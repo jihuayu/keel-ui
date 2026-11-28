@@ -97,6 +97,9 @@
           "expect": {
             "reverted_entry_ids": [1, 2, 4, 5],
             "skipped": [],
+            "restored_keyed_items": [
+              { "entry_id": 4, "ref_id": "c6", "key": "m24", "action": "restore", "generation": 2 }
+            ],
             "state": {
               "active_tab": "notifications",
               "project_name": "Keel UI workspace",
@@ -277,6 +280,57 @@
           "previous": "[redacted]", "value": "[redacted]",
           "source": { "kind": "Agent", "turn_id": 5 }, "reason": "ClearPress",
           "reverted": false, "redacted": true
+        }
+      ]
+    },
+    {
+      "case_id": "settings_page.secret_blind_write",
+      "events": [
+        {
+          "op": "act",
+          "request": { "steps": [{ "ref": "c3", "action": "set_value", "args": ["fixture-token-initial"] }] },
+          "expect": {
+            "turn_id": 1,
+            "ok": true,
+            "reveals": [],
+            "values": { "c3": "[redacted]" },
+            "steps": [{ "index": 0, "ref": "c3", "action": "set_value", "committed": true }]
+          }
+        },
+        {
+          "op": "act",
+          "request": { "steps": [{ "ref": "c3", "action": "set_value", "args": ["different-guess"] }] },
+          "expect": {
+            "turn_id": 2,
+            "ok": true,
+            "reveals": [],
+            "values": { "c3": "[redacted]" },
+            "steps": [{ "index": 0, "ref": "c3", "action": "set_value", "committed": true }]
+          }
+        },
+        {
+          "op": "act",
+          "request": { "steps": [{ "ref": "c3", "action": "expect", "args": ["fixture-token-initial"] }] },
+          "expect": {
+            "turn_id": 3,
+            "ok": false,
+            "steps": [],
+            "reveals": [],
+            "values": {},
+            "failed_step": { "index": 0, "code": "policy_denied" }
+          }
+        },
+        {
+          "op": "act",
+          "request": { "steps": [{ "ref": "c3", "action": "expect", "args": ["different-guess"] }] },
+          "expect": {
+            "turn_id": 4,
+            "ok": false,
+            "steps": [],
+            "reveals": [],
+            "values": {},
+            "failed_step": { "index": 0, "code": "policy_denied" }
+          }
         }
       ]
     }

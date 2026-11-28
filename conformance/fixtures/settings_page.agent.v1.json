@@ -1,7 +1,8 @@
 {
   "schema": "keel.ui.agent.v1",
-  "view_digest": "cb5a7954ecb52f036351d6d0d2f1127aa8ab59ddab56c0acb29839a968f0964a",
-  "policy_digest": "49cbc330f8e955b6c42287b8c6634fb4119811dd8d4a8c6eaabd45f0ac49b6e4",
+  "view_digest": "54f05a663e2b70fa9242235aecf2a9d877d0ef825cbd47b355ce734b16870208",
+  "schema_digest": "9e489f2fba8bdc97be543a0f69c7ff26228e21498adb0e3d324a4f1ada8a0386",
+  "policy_digest": "2f579a47b814b23c0ad0ff71015ce0215fab8bcdcceb25629e14b5ebe299ede5",
   "nodes": [
     {
       "template_id": 1,
@@ -98,7 +99,7 @@
       "value_domain": {"kind": "None"},
       "policy_kind": "Allow",
       "agent_flags": 8,
-      "actions": [],
+      "actions": [{"name": "restore", "callback_import": 15, "args": [8]}],
       "source_span": {"file": "/keel-ws/keel-ui/conformance/fixtures/settings_page.view.json", "line": 29, "col": 9, "end_line": 54, "end_col": 11}
     },
     {

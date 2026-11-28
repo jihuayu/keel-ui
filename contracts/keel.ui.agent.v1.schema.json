@@ -3,10 +3,11 @@
   "title": "keel.ui.agent.v1 sidecar manifest",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema", "view_digest", "policy_digest", "nodes"],
+  "required": ["schema", "view_digest", "schema_digest", "policy_digest", "nodes"],
   "properties": {
     "schema": { "const": "keel.ui.agent.v1" },
     "view_digest": { "$ref": "#/$defs/digest" },
+    "schema_digest": { "$ref": "#/$defs/digest" },
     "policy_digest": { "$ref": "#/$defs/digest" },
     "nodes": {
       "type": "array",
@@ -62,7 +63,10 @@
       "additionalProperties": false,
       "required": ["name", "callback_import", "args"],
       "properties": {
-        "name": { "$ref": "#/$defs/text" },
+        "name": {
+          "description": "A removed keyed item is restored only through a declared `restore` action on its owning collection.",
+          "$ref": "#/$defs/text"
+        },
         "callback_import": { "$ref": "#/$defs/u32" },
         "args": {
           "description": "Ordered scalar CodecId parameters from ViewHIR. SignalHandle8 (9) is an internal handle.",

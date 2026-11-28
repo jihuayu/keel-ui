@@ -15,7 +15,8 @@
           "settings_page.approve_and_undo",
           "settings_page.invalid_batch",
           "settings_page.reject_after_commit",
-          "settings_page.policy_projection"
+          "settings_page.policy_projection",
+          "settings_page.secret_blind_write"
         ]
       }
     ],

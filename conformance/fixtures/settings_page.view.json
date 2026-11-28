@@ -26,7 +26,7 @@
     {
       "template_id": 3,
       "nodes": [
-        {"slot": 1, "kind": "list", "label": "Member list", "key_field": "id", "row_template_id": 4, "virtual": true, "viewport_rows": 8, "rows": [
+        {"slot": 1, "kind": "list", "label": "Member list", "key_field": "id", "row_template_id": 4, "virtual": true, "viewport_rows": 8, "bindings": {"restore": 15}, "rows": [
           {"id": "m01", "name": "Ada Li", "role": "owner"},
           {"id": "m02", "name": "Rafael Kim", "role": "member"},
           {"id": "m03", "name": "Leila Chen", "role": "member"},
