@@ -327,6 +327,18 @@ AccessibleRole accessible_role_for(Role role) noexcept {
     case Role::TextBox: return AccessibleRole::TextBox;
     case Role::Dialog: return AccessibleRole::Dialog;
     case Role::Status: return AccessibleRole::Status;
+    case Role::Menu: return AccessibleRole::Menu;
+    case Role::MenuItem: return AccessibleRole::MenuItem;
+    case Role::TabList: return AccessibleRole::TabList;
+    case Role::Tab: return AccessibleRole::Tab;
+    case Role::TabPanel: return AccessibleRole::TabPanel;
+    case Role::Tree: return AccessibleRole::Tree;
+    case Role::TreeItem: return AccessibleRole::TreeItem;
+    case Role::Table: return AccessibleRole::Table;
+    case Role::Row: return AccessibleRole::Row;
+    case Role::Cell: return AccessibleRole::Cell;
+    case Role::ColumnHeader: return AccessibleRole::ColumnHeader;
+    case Role::Separator: return AccessibleRole::Separator;
     }
     return AccessibleRole::None;
 }
@@ -346,6 +358,18 @@ std::string_view accessible_role_name(AccessibleRole role) noexcept {
     case AccessibleRole::TextBox: return "TextBox";
     case AccessibleRole::Dialog: return "Dialog";
     case AccessibleRole::Status: return "Status";
+    case AccessibleRole::Menu: return "Menu";
+    case AccessibleRole::MenuItem: return "MenuItem";
+    case AccessibleRole::TabList: return "TabList";
+    case AccessibleRole::Tab: return "Tab";
+    case AccessibleRole::TabPanel: return "TabPanel";
+    case AccessibleRole::Tree: return "Tree";
+    case AccessibleRole::TreeItem: return "TreeItem";
+    case AccessibleRole::Table: return "Table";
+    case AccessibleRole::Row: return "Row";
+    case AccessibleRole::Cell: return "Cell";
+    case AccessibleRole::ColumnHeader: return "ColumnHeader";
+    case AccessibleRole::Separator: return "Separator";
     }
     return "None";
 }
@@ -365,6 +389,18 @@ std::string_view atspi_role_name(AccessibleRole role) noexcept {
     case AccessibleRole::TextBox: return "text";
     case AccessibleRole::Dialog: return "dialog";
     case AccessibleRole::Status: return "status bar";
+    case AccessibleRole::Menu: return "menu";
+    case AccessibleRole::MenuItem: return "menu item";
+    case AccessibleRole::TabList: return "page tab list";
+    case AccessibleRole::Tab: return "page tab";
+    case AccessibleRole::TabPanel: return "panel";
+    case AccessibleRole::Tree: return "tree";
+    case AccessibleRole::TreeItem: return "tree item";
+    case AccessibleRole::Table: return "table";
+    case AccessibleRole::Row: return "table row";
+    case AccessibleRole::Cell: return "table cell";
+    case AccessibleRole::ColumnHeader: return "column header";
+    case AccessibleRole::Separator: return "separator";
     }
     return "unknown";
 }
@@ -647,7 +683,7 @@ struct Gtk4NativeHost::Impl {
             throw std::invalid_argument("GTK4 host node ID is invalid or duplicated");
         }
         if (create.primitive > static_cast<uint8_t>(PrimitiveKind::Overlay) ||
-            create.role > static_cast<uint8_t>(Role::Status) ||
+            create.role > static_cast<uint8_t>(Role::Separator) ||
             (create.boundary_flags & static_cast<uint8_t>(~(
                 ui::BOUNDARY_RELAYOUT_RIGID | ui::BOUNDARY_REPAINT_LAYER))) != 0) {
             throw std::invalid_argument("invalid GTK4 host node metadata");
@@ -933,6 +969,18 @@ struct Gtk4NativeHost::Impl {
         case Role::TextBox: return GTK_ACCESSIBLE_ROLE_TEXT_BOX;
         case Role::Dialog: return GTK_ACCESSIBLE_ROLE_DIALOG;
         case Role::Status: return GTK_ACCESSIBLE_ROLE_STATUS;
+        case Role::Menu: return GTK_ACCESSIBLE_ROLE_MENU;
+        case Role::MenuItem: return GTK_ACCESSIBLE_ROLE_MENU_ITEM;
+        case Role::TabList: return GTK_ACCESSIBLE_ROLE_TAB_LIST;
+        case Role::Tab: return GTK_ACCESSIBLE_ROLE_TAB;
+        case Role::TabPanel: return GTK_ACCESSIBLE_ROLE_TAB_PANEL;
+        case Role::Tree: return GTK_ACCESSIBLE_ROLE_TREE;
+        case Role::TreeItem: return GTK_ACCESSIBLE_ROLE_TREE_ITEM;
+        case Role::Table: return GTK_ACCESSIBLE_ROLE_TABLE;
+        case Role::Row: return GTK_ACCESSIBLE_ROLE_ROW;
+        case Role::Cell: return GTK_ACCESSIBLE_ROLE_CELL;
+        case Role::ColumnHeader: return GTK_ACCESSIBLE_ROLE_COLUMN_HEADER;
+        case Role::Separator: return GTK_ACCESSIBLE_ROLE_SEPARATOR;
         }
         return GTK_ACCESSIBLE_ROLE_NONE;
     }
@@ -1161,6 +1209,7 @@ struct Gtk4NativeHost::Impl {
     void native_apply_presented_composite(NodeId id, const Composite& composite) {
         GtkWidget* widget = GTK_WIDGET(native_nodes.at(id).mount);
         gtk_widget_set_opacity(widget, std::clamp(static_cast<double>(composite.opacity), 0.0, 1.0));
+        if (require(id).node.role == Role::TabPanel) gtk_widget_set_visible(widget, composite.opacity > 0);
 
         auto* parent = GTK_FIXED(gtk_widget_get_parent(widget));
         const auto& bounds = require(id).node.bounds;

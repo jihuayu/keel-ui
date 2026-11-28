@@ -70,7 +70,9 @@ using keel::view_backend::BOUNDARY_REPAINT_LAYER;
 
 constexpr std::string_view kRoleNames[] = {
     "None", "Group", "Heading", "Text", "Button", "Link", "Image", "List",
-    "ListItem", "Option", "TextBox", "Dialog", "Status",
+    "ListItem", "Option", "TextBox", "Dialog", "Status", "Menu", "MenuItem",
+    "TabList", "Tab", "TabPanel", "Tree", "TreeItem", "Table", "Row", "Cell",
+    "ColumnHeader", "Separator",
 };
 
 void require(bool condition, const char* message) {
@@ -254,6 +256,18 @@ Win32UiaRole win32_uia_role(Role role) noexcept {
     case Role::TextBox: return {50004, "Edit", 0};
     case Role::Dialog: return {50032, "Window", 0};
     case Role::Status: return {50017, "StatusBar", 0};
+    case Role::Menu: return {50009, "Menu", 0};
+    case Role::MenuItem: return {50011, "MenuItem", 0};
+    case Role::TabList: return {50018, "Tab", 0};
+    case Role::Tab: return {50019, "TabItem", 0};
+    case Role::TabPanel: return {50033, "Pane", 0};
+    case Role::Tree: return {50023, "Tree", 0};
+    case Role::TreeItem: return {50024, "TreeItem", 0};
+    case Role::Table: return {50036, "Table", 0};
+    case Role::Row:
+    case Role::Cell: return {50029, "DataItem", 0};
+    case Role::ColumnHeader: return {50035, "HeaderItem", 0};
+    case Role::Separator: return {50038, "Separator", 0};
     }
     return {50033, "Pane", 0};
 }
@@ -1777,7 +1791,7 @@ struct Win32NativeHost::Impl {
                     "invalid or duplicate Win32 node ID");
             require(create.primitive <= static_cast<uint8_t>(PrimitiveKind::Overlay),
                     "unknown Win32 primitive");
-            require(create.role <= static_cast<uint8_t>(Role::Status), "unknown Win32 role");
+            require(create.role <= static_cast<uint8_t>(Role::Separator), "unknown Win32 role");
             require((create.boundary_flags & ~uint8_t{0x03}) == 0,
                     "unknown Win32 boundary flags");
             require(create.placement.parent == kNoNode || nodes.contains(create.placement.parent),
