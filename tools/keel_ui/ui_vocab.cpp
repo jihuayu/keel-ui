@@ -34,6 +34,10 @@ Dialog(DialogProps {open, title, modal, style, platform bags, on_close, children
 Popover(PopoverProps {open, anchor_id, style, platform bags, on_close, children}).
 Menu(MenuProps {items: []MenuItem{id, label, shortcut, disabled, on_select}, selected_index,
 style, platform bags, on_select}); MenuKey is Up, Down, Home, End, Activate.
+Select(SelectProps {label, open, disabled, options: MenuProps, open_controller, on_open_change}).
+RadioList(MenuProps {items, selected_index, on_select}).
+Switch(SwitchProps {label, checked, disabled, controller, on_change, style}).
+Field(FieldProps {label, input, description, error, disabled, read_only, control, style}).
 Tabs(TabsProps {items: []TabItem{id, label, disabled, on_select, children}, active_index,
 style, platform bags, on_change}).
 Tree(TreeProps {nodes: []TreeNode{id, label, expanded, disabled, on_toggle, children},
@@ -61,7 +65,7 @@ initial), Rx[T].peek_once(). UiKey is Signed(i64), Unsigned(u64), or Text(String
 Controller[T].create(initial, validate, on_value_change), value(), apply_change(next,
 ChangeMeta), unmount(), destroy(). Validate functions are @pure @no_alloc @no_suspend.
 ChangeMeta is {reason, source, committed}. ChangeSource is Mouse, Touch, Pen, Keyboard,
-Shortcut, Virtual, Programmatic, Agent{turn_id}. ChangeReason includes TriggerPress,
+Shortcut, Virtual, Human, Programmatic, Agent{turn_id}. ChangeReason includes TriggerPress,
 TriggerHover, TriggerFocus, ItemPress, Press, ClosePress, ClearPress, RemovePress,
 ListNavigation, InputChange, OutsidePress, EscapeKey, FocusOut, WindowBlur, ParentClose,
 SubmenuSwitch, Swipe, Back, Shortcut, CommandPalette, FindInPage, ItemRemoved, Reset, Restore,
