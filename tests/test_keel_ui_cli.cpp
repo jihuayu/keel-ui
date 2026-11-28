@@ -1,4 +1,5 @@
 #include "keelc_client.hpp"
+#include "keel/common/sha256.hpp"
 #include "keel/obs/agent_stream.hpp"
 #include "keel/sema/json.hpp"
 #include "keel/view_backend/view_hir.hpp"
@@ -603,6 +604,55 @@ void test_worker_write_timeout(const fs::path& fixture) {
     require(read_file(output) == "one-shot", "write timeout did not fall back to one-shot analysis");
 }
 
+void test_bare_compiler_path(const fs::path& fixture) {
+    const auto prefix = fixture / "path-compiler";
+    const auto bin = prefix / "bin";
+    const auto library = prefix / "x" / "ui";
+    fs::create_directories(bin);
+    fs::create_directories(library);
+#if defined(_WIN32)
+    const auto compiler = bin / "keelc.exe";
+#else
+    const auto compiler = bin / "keelc";
+#endif
+    write_file(compiler, "mock compiler\n");
+#if !defined(_WIN32)
+    fs::permissions(compiler, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec,
+                    fs::perm_options::add);
+#endif
+    const auto source_path = library / "controls.keel";
+    constexpr std::string_view source_text = "pub fn controls() -> void {}\n";
+    write_file(source_path, source_text);
+    const auto source_json =
+        R"json({"id":1,"package":"x.ui","from_dependency":false,
+                 "path":"x/ui/controls.keel","content_sha256":")json" +
+        keel::common::sha256_hex(source_text) + R"json("})json";
+    const auto source = JsonReader(source_json).read();
+
+    std::string path_value = bin.string();
+    if (const auto* previous = std::getenv("PATH"); previous && *previous) {
+#if defined(_WIN32)
+        path_value += ';';
+#else
+        path_value += ':';
+#endif
+        path_value += previous;
+    }
+    const Environment path("PATH");
+    path.set(path_value);
+    const Environment compiler_override("KEELC_BIN");
+    compiler_override.set("keelc");
+
+    const KeelcClient client({});
+    std::error_code client_error, compiler_error;
+    const auto resolved = fs::weakly_canonical(client.executable(), client_error);
+    const auto expected = fs::weakly_canonical(compiler, compiler_error);
+    require(!client_error && !compiler_error && resolved == expected,
+            "bare compiler was not resolved through PATH");
+    require(client.verify_bundled_ui_source(prefix, source),
+            "PATH-resolved compiler library root was not verified");
+}
+
 void test_sim_and_dev(const fs::path& tool, const fs::path& simulator, const fs::path& fixture) {
     using namespace keel::view_backend;
     const auto directory = fixture / "preview";
@@ -848,6 +898,7 @@ int main(int argc, char** argv) {
         test_lint(tool, fixture.path());
         test_worker(fixture.path());
         test_worker_write_timeout(fixture.path());
+        test_bare_compiler_path(fixture.path());
         std::cout << "keel-ui CLI tests passed\n";
         return 0;
     } catch (const std::exception& error) {

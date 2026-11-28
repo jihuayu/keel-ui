@@ -108,9 +108,40 @@ ProcessOutput run_process(const fs::path& executable, const Arguments& args, con
             copy(output.stdout_bytes), copy(output.stderr_bytes)};
 }
 
+namespace {
+
+fs::path resolve_executable(const fs::path& executable) {
+    if (executable.empty() || executable.has_parent_path()) return executable;
+#if defined(_WIN32)
+    std::wstring buffer(32768, L'\0');
+    const auto name = executable.wstring();
+    const auto length = SearchPathW(nullptr, name.c_str(), L".exe",
+                                    static_cast<DWORD>(buffer.size()), buffer.data(), nullptr);
+    if (length == 0 || length >= buffer.size()) return executable;
+    return fs::path(buffer.data(), buffer.data() + length);
+#else
+    const auto* path = std::getenv("PATH");
+    if (!path) return executable;
+    std::string_view entries(path);
+    for (;;) {
+        const auto separator = entries.find(':');
+        const auto entry = entries.substr(0, separator);
+        const auto candidate = (entry.empty() ? fs::path(".") : fs::path(entry)) / executable;
+        std::error_code error;
+        if (fs::is_regular_file(candidate, error) && ::access(candidate.c_str(), X_OK) == 0)
+            return candidate;
+        if (separator == std::string_view::npos) break;
+        entries.remove_prefix(separator + 1);
+    }
+    return executable;
+#endif
+}
+
+} // namespace
+
 KeelcClient::KeelcClient(const fs::path& tool_directory) {
     if (const auto* env = std::getenv("KEELC_BIN"); env && *env) {
-        executable_ = env;
+        executable_ = resolve_executable(env);
         return;
     }
     constexpr auto compiler =
@@ -122,10 +153,10 @@ KeelcClient::KeelcClient(const fs::path& tool_directory) {
     executable_ = tool_directory / compiler;
     if (fs::is_regular_file(executable_)) return;
 #ifdef KEEL_UI_DEFAULT_KEELC
-    executable_ = KEEL_UI_DEFAULT_KEELC;
+    executable_ = resolve_executable(KEEL_UI_DEFAULT_KEELC);
     if (fs::is_regular_file(executable_)) return;
 #endif
-    executable_ = compiler;
+    executable_ = resolve_executable(compiler);
 }
 
 ProcessOutput KeelcClient::run(const Arguments& args) const {
