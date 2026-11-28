@@ -335,7 +335,15 @@ struct Gtk4NativeHost::Impl {
 
     explicit Impl(Viewport initial) : view_size(initial) {
         if (!valid_viewport(initial)) throw std::invalid_argument("invalid GTK4 host viewport");
-        text_cache = std::make_unique<ui::ShapedTextCache>(512);
+#if defined(KEEL_HAVE_GTK4)
+        text_cache = std::make_unique<ui::PreparedTextCache>(512,
+            [](std::string_view text, uint32_t font, float size, float width) {
+                const auto prepared = ui::prepare_pango_text(text, font, size, width, ui::FontVariantNumeric::Normal);
+                return prepared ? prepared->bounds : ui::ShapedText{};
+            });
+#else
+        text_cache = std::make_unique<ui::PreparedTextCache>(512);
+#endif
     }
 
     ~Impl() {
@@ -351,7 +359,7 @@ struct Gtk4NativeHost::Impl {
     HostStats stats;
     uint64_t next_gsk_render_id = 1;
     int64_t pending_frame_ns = 0;
-    mutable std::unique_ptr<ui::ShapedTextCache> text_cache;
+    mutable std::unique_ptr<ui::PreparedTextCache> text_cache;
 
     void advance_clock(int64_t elapsed_ns) {
         if (elapsed_ns < 0) throw std::invalid_argument("negative GTK4 frame interval");
@@ -384,15 +392,36 @@ struct Gtk4NativeHost::Impl {
         ++stats.dirty_ops[tier_index(tier)];
     }
 
+#if defined(KEEL_HAVE_GTK4)
+    ui::PreparedTextHandle prepared_pango(NodeState& state) {
+        if (state.prepared && state.prepared->format == ui::PreparedTextFormat::Pango) return state.prepared;
+        const auto& node = state.node;
+        const auto& spec = state.text_spec;
+        if (node.text.empty()) return {};
+        const float width = std::max(0.0f, node.bounds.w - spec.origin_x - node.border_width);
+        if (state.legacy_width != width) {
+            state.legacy_text = ui::prepare_pango_text(node.text, node.font_token, node.font_size, width,
+                spec.tabular_nums ? ui::FontVariantNumeric::TabularNums : ui::FontVariantNumeric::Normal);
+            state.legacy_width = width;
+        }
+        return state.legacy_text;
+    }
+#endif
+
     void update_text_shape(NodeState& state) {
         const auto& node = state.node;
         if (node.primitive != PrimitiveKind::Text && node.primitive != PrimitiveKind::Input) {
             state.node.text_measurement = {};
             return;
         }
+#if defined(KEEL_HAVE_GTK4)
+        const auto prepared = state.prepared ? state.prepared : prepared_pango(state);
+        const auto shaped = prepared ? prepared->bounds : ui::ShapedText{};
+#else
         const float width = std::max(0.0f, node.bounds.w - 2 * node.border_width);
         const auto shaped = state.prepared ? state.prepared->bounds
             : text_cache->measure(node.text, node.font_token, node.font_size, width);
+#endif
         state.node.text_measurement = {
             shaped.w,
             shaped.h,
@@ -962,16 +991,7 @@ struct Gtk4NativeHost::Impl {
     void native_sync_text(GtkWidget* widget, NodeState& state) {
         const auto& node = state.node;
         const auto& spec = state.text_spec;
-        auto prepared = state.prepared;
-        if (!prepared || prepared->format != ui::PreparedTextFormat::Pango) {
-            const float width = std::max(0.0f, node.bounds.w - spec.origin_x - node.border_width);
-            if (state.legacy_width != width) {
-                state.legacy_text = ui::prepare_pango_text(node.text, node.font_token, node.font_size, width,
-                    spec.tabular_nums ? ui::FontVariantNumeric::TabularNums : ui::FontVariantNumeric::Normal);
-                state.legacy_width = width;
-            }
-            prepared = state.legacy_text;
-        }
+        const auto prepared = prepared_pango(state);
         const auto bounds = prepared ? prepared->bounds : ui::ShapedText{};
         state.native_text_measurement = {bounds.w, bounds.h, static_cast<uint32_t>(bounds.lines)};
         if (node.primitive != PrimitiveKind::Text) return;
