@@ -1,5 +1,6 @@
 #include "keel/common/json.hpp"
 #include "keel/ui_host/tui_host.hpp"
+#include "keelc_client.hpp"
 
 #include <chrono>
 #include <cstdlib>
@@ -9,6 +10,8 @@
 
 #ifdef KEEL_TUI_TEST_PTY
 #include <poll.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -23,6 +26,7 @@ namespace {
 using namespace keel::ui;
 using namespace keel::ui_host;
 using namespace keel::view_backend;
+using namespace keel::ui_tool;
 using keel::common::JsonReader;
 using namespace std::chrono_literals;
 
@@ -323,11 +327,97 @@ void test_pty_renderer() {
     close(process);
     close(terminal);
 }
+void test_cli_pty(const std::filesystem::path& tool, const std::filesystem::path& view) {
+    int master;
+    winsize size{6, 30, 0, 0};
+    const auto child = forkpty(&master, nullptr, nullptr, &size);
+    check(child >= 0);
+    if (!child) {
+        execl(tool.c_str(), tool.c_str(), "run", "--target=tui", view.c_str(), static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    std::string output;
+    const auto wait_for = [&](std::string_view expected) {
+        const auto deadline = std::chrono::steady_clock::now() + 4s;
+        while (output.find(expected) == std::string::npos && std::chrono::steady_clock::now() < deadline) {
+            pollfd ready{master, POLLIN, 0};
+            if (poll(&ready, 1, 100) <= 0) continue;
+            char bytes[256];
+            const auto count = read(master, bytes, sizeof(bytes));
+            if (count <= 0) break;
+            output.append(bytes, static_cast<size_t>(count));
+        }
+        check(output.find(expected) != std::string::npos);
+    };
+    const auto send = [&](std::string_view input) {
+        check(write(master, input.data(), input.size()) == static_cast<ssize_t>(input.size()));
+    };
+    wait_for("Draft");
+    check(output.find("\x1b[?2004h") != std::string::npos);
+    check(output.find("\x1b[1;1HTerminal") != std::string::npos && output.find("view") != std::string::npos);
+    output.clear();
+
+    send("\t\x1b[200~界\x1b[201~");
+    wait_for("\x1b[0;7mDraft界");
+    output.clear();
+
+    size.ws_col = 40;
+    check(ioctl(master, TIOCSWINSZ, &size) == 0);
+    wait_for("Draft界");
+    check(output.find("\x1b[2J") != std::string::npos);
+    send("\x04");
+    wait_for("\x1b[?1049l");
+    check(output.find("\x1b[?2004l") != std::string::npos &&
+          output.find("\x1b[?25h") != std::string::npos);
+    int status = 0;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    close(master);
+}
 #endif
+
+void test_cli(const std::filesystem::path& tool) {
+    const ScratchDirectory scratch;
+    const auto view_path = scratch.path() / "terminal.view.json";
+    const auto events = scratch.path() / "events.bin";
+    const auto label = [](std::string text) {
+        return PropertyWrite{PropertyId::Text, DirtyTier::DIRTY_LAYOUT,
+                             {CodecId::GermanString24, 0, std::move(text)}};
+    };
+    ViewHirUnit view;
+    view.view_id = 42;
+    view.fn_name = "terminal";
+    view.module = "sample";
+    view.target_abi_id = 65536 + sizeof(void*);
+    view.templates = {{0, {
+        {.structural_slot_id = 1, .children = {{ChildKind::Node, 1}, {ChildKind::Node, 2}}},
+        {.structural_slot_id = 2, .primitive = PrimitiveKind::Text, .props = {label("Terminal view")}},
+        {.structural_slot_id = 3, .primitive = PrimitiveKind::Input, .props = {label("Draft")}},
+    }}};
+    write_file(view_path, serialize_view_hir_json(view));
+    write_file(events, "\t\x1b[200~👩‍💻界\x1b[201~\x7f\x04");
+    const auto run = [&](std::string command, bool replay) {
+        Arguments args{std::move(command), "--target=tui", view_path.string(), "--headless", "--size=30x6"};
+        if (replay) args.push_back("--events=" + events.string());
+        return run_process(tool, args);
+    };
+    const auto first = run("run", false);
+    check(first.status == 0 && first.out.starts_with("Terminal view\nDraft\n"));
+    const auto simulated = run("sim", true);
+    check(simulated.status == 0 && simulated.out.starts_with("Terminal view\nDraft👩‍💻\n"));
+    check(simulated.out.find('\x1b') == std::string::npos);
+    check(run_process(tool, {"run", "--target=tui", view_path.string(), "--size=0x10"}).status == 2);
+#ifdef KEEL_TUI_TEST_PTY
+    test_cli_pty(tool, view_path);
+#endif
+}
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2) {
+        test_cli(argv[1]);
+        return 0;
+    }
     test_cells_and_ansi();
     test_parser();
     test_focus_and_scroll();

@@ -387,6 +387,22 @@ ShapedText CellGrid::measure(std::string_view text, uint32_t, float, float width
     return result;
 }
 
+size_t previous_tui_grapheme(std::string_view text) {
+    if (text.empty()) return 0;
+    size_t last = 0, offset = 0;
+    for_graphemes(text, [&](std::string_view glyph, int) {
+        last = offset;
+        offset += glyph.size();
+        return true;
+    });
+    // CLI editor input contains only sanitized UTF-8. Fall back to dropping
+    // the final scalar if a pre-baked label contained control bytes.
+    if (offset == text.size()) return last;
+    offset = text.size() - 1;
+    while (offset > 0 && U8_IS_TRAIL(text[offset])) --offset;
+    return offset;
+}
+
 std::string TuiAnsiEmitter::emit(const CellGrid& frame) {
     const bool full = !previous_ || previous_->bounds() != frame.bounds();
     std::string out = full ? "\x1b[0m\x1b[2J" : "";

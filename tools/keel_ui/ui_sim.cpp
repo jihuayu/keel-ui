@@ -18,9 +18,59 @@
 
 namespace keel::ui_tool {
 
+#if KEEL_HAS_UI_SIM
+const view_backend::ViewHirUnit* LoadedViews::find(uint64_t id) const {
+    const auto found = by_id.find(id);
+    return found == by_id.end() ? nullptr : &records[found->second].unit;
+}
+
+LoadedViews parse_views(std::string_view contents) {
+    LoadedViews loaded;
+    auto remaining = contents;
+    bool first_record = true;
+    while (!remaining.empty()) {
+        const auto newline = remaining.find('\n');
+        const auto record = remaining.substr(0, newline);
+        remaining.remove_prefix(newline == remaining.npos ? remaining.size() : newline + 1);
+        if (record.find_first_not_of(" \t\r") == record.npos) continue;
+        keel::common::Json document;
+        try {
+            document = keel::common::JsonReader(record).read();
+        } catch (const std::runtime_error&) {
+            if (!first_record || remaining.empty()) throw;
+            // A standalone ViewHIR document can be formatted across lines.
+            auto unit = view_backend::parse_view_hir_json(contents);
+            loaded.records.push_back({std::move(unit), std::string(contents)});
+            remaining = {};
+            first_record = false;
+            continue;
+        }
+        if (document.at("schema").text() != "keel.ui_state_schemas.v1")
+            loaded.records.push_back({view_backend::parse_view_hir_json(record), std::string(record)});
+        first_record = false;
+    }
+    if (loaded.records.empty()) throw std::runtime_error("input contains no ViewHIR records");
+    std::set<uint64_t> child_ids;
+    for (size_t i = 0; i < loaded.records.size(); ++i) {
+        const auto& unit = loaded.records[i].unit;
+        if (!loaded.by_id.emplace(unit.view_id, i).second)
+            throw std::runtime_error("duplicate ViewHIR unit " + std::to_string(unit.view_id));
+        for (const auto& child : unit.child_imports) child_ids.insert(child.child_view_id);
+    }
+    // Run the first top-level view in the file's order.
+    const auto root = std::ranges::find_if(loaded.records, [&](const auto& record) {
+        return !child_ids.contains(record.unit.view_id);
+    });
+    if (root == loaded.records.end()) throw std::runtime_error("input contains no root ViewHIR unit");
+    loaded.root = static_cast<size_t>(root - loaded.records.begin());
+    return loaded;
+}
+#endif
+
 int run_sim(const Arguments& args) {
     constexpr auto usage =
-        "usage: keel-ui sim --trace <view.hir.json-or-jsonl>\n"
+        "usage: keel-ui sim --target=tui <unit> [--headless] [--size=COLSxROWS] [--events=FILE]\n"
+        "       keel-ui sim --trace <view.hir.json-or-jsonl>\n"
         "       keel-ui sim --agent <view.hir.json-or-jsonl> --sidecar <manifest.json>\n"
         "                     [--advance <ms>] [--settle <ms>]\n"
         "                     <--snapshot|--query <json>|--act <json>|--observe [id]|\n"
@@ -30,66 +80,12 @@ int run_sim(const Arguments& args) {
         return 0;
     }
 #if KEEL_HAS_UI_SIM
-    struct LoadedRecord {
-        view_backend::ViewHirUnit unit;
-        std::string bytes;
-    };
-    struct LoadedViews {
-        std::vector<LoadedRecord> records;
-        std::map<uint64_t, const view_backend::ViewHirUnit*> by_id;
-        const view_backend::ViewHirUnit* root = nullptr;
-        std::string root_bytes;
-    };
-    const auto load = [](const std::string& path) {
-        LoadedViews loaded;
-        const auto contents = read_file(path);
-        auto remaining = std::string_view(contents);
-        bool first_record = true;
-        while (!remaining.empty()) {
-            const auto newline = remaining.find('\n');
-            const auto record = remaining.substr(0, newline);
-            remaining.remove_prefix(newline == remaining.npos ? remaining.size() : newline + 1);
-            if (record.find_first_not_of(" \t\r") == record.npos) continue;
-            keel::common::Json document;
-            try {
-                document = keel::common::JsonReader(record).read();
-            } catch (const std::runtime_error&) {
-                if (!first_record || remaining.empty()) throw;
-                // A standalone ViewHIR document can be formatted across lines.
-                auto unit = view_backend::parse_view_hir_json(contents);
-                loaded.records.push_back({std::move(unit), contents});
-                remaining = {};
-                first_record = false;
-                continue;
-            }
-            if (document.at("schema").text() != "keel.ui_state_schemas.v1")
-                loaded.records.push_back({view_backend::parse_view_hir_json(record), std::string(record)});
-            first_record = false;
-        }
-        if (loaded.records.empty()) throw std::runtime_error("input contains no ViewHIR records");
-        std::set<uint64_t> child_ids;
-        for (const auto& record : loaded.records) {
-            const auto& unit = record.unit;
-            if (!loaded.by_id.emplace(unit.view_id, &unit).second)
-                throw std::runtime_error("duplicate ViewHIR unit " + std::to_string(unit.view_id));
-            for (const auto& child : unit.child_imports) child_ids.insert(child.child_view_id);
-        }
-        // Run the first top-level view in the file's order.
-        const auto root = std::ranges::find_if(loaded.records, [&](const auto& record) {
-            return !child_ids.contains(record.unit.view_id);
-        });
-        if (root == loaded.records.end()) throw std::runtime_error("input contains no root ViewHIR unit");
-        loaded.root = &root->unit;
-        loaded.root_bytes = root->bytes;
-        return loaded;
-    };
     const auto mount_trace = [](ui::SimWindow& sim, const LoadedViews& loaded) {
         ui::HirHostBindings host;
         host.resolve_child = [&](const view_backend::ChildViewImport& child) {
-            const auto found = loaded.by_id.find(child.child_view_id);
-            return found == loaded.by_id.end() ? nullptr : found->second;
+            return loaded.find(child.child_view_id);
         };
-        sim.mount_view_hir(*loaded.root, std::move(host));
+        sim.mount_view_hir(loaded.entry().unit, std::move(host));
     };
 
     class SimAgentHost {
@@ -275,7 +271,7 @@ int run_sim(const Arguments& args) {
     };
 
     if (args.size() == 2 && args[0] == "--trace") {
-        const auto loaded = load(args[1]);
+        const auto loaded = parse_views(read_file(args[1]));
         ui::SimWindow sim({1280, 800});
         mount_trace(sim, loaded);
         std::cout.imbue(std::locale::classic());
@@ -344,15 +340,15 @@ int run_sim(const Arguments& args) {
     if (!view_path || !sidecar_path || commands.empty())
         throw std::invalid_argument("sim --agent requires a view, sidecar, and at least one command");
 
-    const auto loaded = load(*view_path);
+    const auto loaded = parse_views(read_file(*view_path));
     ui::SimWindow sim({1280, 800});
     const auto sidecar = read_file(*sidecar_path);
-    const auto verified = view_backend::read_agent_sidecar(loaded.root_bytes, sidecar);
-    SimAgentHost mounts(sim, *loaded.root, verified.nodes);
+    const auto verified = view_backend::read_agent_sidecar(loaded.entry().bytes, sidecar);
+    SimAgentHost mounts(sim, loaded.entry().unit, verified.nodes);
     ui::AgentHost host;
     host.allow = [](const ui::AgentInvocation&, std::string_view, ui::AgentHost::Time,
                     std::stop_token) { return ui::AgentDecision::Allow; };
-    sim.attach_agent(loaded.root_bytes, sidecar, std::move(host));
+    sim.attach_agent(loaded.entry().bytes, sidecar, std::move(host));
     mounts.mount_all();
     if (advance_ms) sim.clock().advance(*advance_ms);
     if (settle_ms) (void)sim.clock().settle(*settle_ms);

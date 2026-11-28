@@ -62,6 +62,9 @@ private:
     std::vector<Cell> cells_;
 };
 
+// Returns the byte offset of the last UTF-8 grapheme (zero for empty input).
+[[nodiscard]] size_t previous_tui_grapheme(std::string_view text);
+
 enum class TuiPalette { Ansi256, TrueColor };
 
 class TuiAnsiEmitter {
