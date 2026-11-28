@@ -1,5 +1,8 @@
 #include "keel/ui/canvas.hpp"
 
+#include <cairo.h>
+#include <webp/decode.h>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -170,6 +173,144 @@ void test_measure_text() {
     check(measure_text("中文", font).width > 0, "UTF-8 glyphs measure");
 }
 
+void test_raster() {
+    CanvasRecorder canvas;
+    const std::array stops{ColorStop{0, {1, 0, 0}}, ColorStop{1, {0, 0, 1}}};
+    canvas.save();
+    canvas.rect(0, 0, 10, 6);
+    canvas.clip();
+    canvas.begin_path();
+    canvas.rect(0, 0, 20, 6);
+    canvas.set_linear_gradient(CanvasPaint::Fill, 0, 0, 10, 0, stops);
+    canvas.fill();
+    canvas.restore();
+    canvas.begin_path();
+    canvas.rounded_rect(0, 9, 12, 10, 1);
+    canvas.set_radial_gradient(CanvasPaint::Fill, 6, 14, 0, 6, 14, 5, stops);
+    canvas.fill();
+    canvas.begin_path();
+    canvas.rect(22, 4, 3, 3);
+    canvas.set_shadow({0, 0, 1}, 5, 0, 1);
+    canvas.set_fill_color({0, 1, 0});
+    canvas.fill();
+    canvas.set_shadow({0, 0, 0, 0}, 0, 0, 0);
+    canvas.set_fill_color({1, 1, 1});
+    canvas.draw_text("111", 15, 25, {"sans-serif", 12, true});
+    CanvasRaster raster(40, 28);
+    raster.render(canvas.frame());
+    const auto first = raster.pixel_at(0, 3);
+    const auto last = raster.pixel_at(9, 3);
+    check(first.r > first.b && last.b > last.r, "linear gradient endpoints");
+    check(raster.pixel_at(10, 3).a == 0, "clip constrains gradient");
+    check(raster.pixel_at(6, 14).r > raster.pixel_at(6, 14).b &&
+          raster.pixel_at(1, 14).b > raster.pixel_at(1, 14).r, "radial gradient");
+    check(raster.pixel_at(22, 5) == RgbaPixel{0, 255, 0, 255}, "shadow does not obscure its source");
+    check(raster.pixel_at(28, 5) == RgbaPixel{0, 0, 255, 255}, "shadow is offset from its source");
+    const auto blur = raster.pixel_at(26, 5);
+    check(blur.b == 255 && blur.a > 0 && blur.a < 255, "shadow blur feather");
+    bool saw_text = false;
+    for (int y = 16; y < 26; ++y)
+        for (int x = 16; x < 39; ++x)
+            saw_text |= raster.pixel_at(x, y).a > 0;
+    check(saw_text, "recorded text painted glyphs");
+}
+
+void test_partial_repaint() {
+    AnimSlots slots;
+    const auto x = slots.create(4);
+    CanvasRecorder canvas;
+    canvas.rect(0, 0, 38, 3);
+    canvas.set_fill_color({1, 0, 0});
+    canvas.fill();
+    canvas.begin_path();
+    canvas.rect(x, 5, 3, 3);
+    canvas.set_fill_color({0, 1, 0, .6f});
+    canvas.set_shadow({0, 0, 1}, 0, 3, 2);
+    canvas.fill();
+    const auto before = slots.snapshot();
+    CanvasRaster partial(40, 15);
+    partial.render(canvas.frame(), before);
+    slots.set(x, 18);
+    const auto after = slots.snapshot();
+    const auto damage = compute_damage_rects(canvas.frame(), before, after, {0, 0, 40, 15});
+    partial.redraw(canvas.frame(), after, damage);
+    CanvasRaster full(40, 15);
+    full.render(canvas.frame(), after);
+    for (int y = 0; y < 15; ++y)
+        for (int col = 0; col < 40; ++col)
+            check(partial.pixel_at(col, y) == full.pixel_at(col, y), "partial repaint differs from full output");
+}
+
+void test_export() {
+    CanvasExportRequest png, webp;
+    {
+        OffscreenCanvas canvas(12, 8);
+        auto& ctx = canvas.context();
+        auto& slots = canvas.animations();
+        const auto green = slots.create(1);
+        ctx.rect(11, 7, 1, 1);
+        ctx.set_fill_color({0, green, 1, .5f});
+        ctx.fill();
+        check(canvas.probe_far_corner({0, 255, 255, 128}), "probe rendered far corner");
+        check(!canvas.probe_far_corner({0, 0, 0, 0}), "probe detects mismatched corner");
+        png = canvas.export_image(CanvasImageFormat::PNG);
+        slots.set(green, 0);
+        webp = canvas.export_image(CanvasImageFormat::WebP);
+        ctx.reset();
+    }
+    OffscreenCanvas replacement(1, 1);
+    auto fresh = replacement.export_image(CanvasImageFormat::PNG);
+    check(png.id != 0 && png.id < webp.id && webp.id < fresh.id, "export IDs survive canvas replacement");
+    check(fresh.result.get().id == fresh.id, "replacement request ID");
+    const auto p = png.result.get();
+    const auto w = webp.result.get();
+    check(p.id == png.id && w.id == webp.id, "each export result must carry its own ID");
+    constexpr uint8_t signature[]{137, 80, 78, 71, 13, 10, 26, 10};
+    check(p.bytes.size() > sizeof(signature) &&
+          std::ranges::equal(signature, std::span(p.bytes).first(sizeof(signature))), "PNG signature");
+    check(w.bytes.size() >= 16 && std::memcmp(w.bytes.data(), "RIFF", 4) == 0 &&
+          std::memcmp(w.bytes.data() + 8, "WEBPVP8L", 8) == 0, "lossless WebP RIFF signature");
+
+    std::span<const uint8_t> input = p.bytes;
+    const auto read_png = [](void* data, unsigned char* out, unsigned int count) {
+        auto& remaining = *static_cast<std::span<const uint8_t>*>(data);
+        if (count > remaining.size()) return CAIRO_STATUS_READ_ERROR;
+        std::memcpy(out, remaining.data(), count);
+        remaining = remaining.subspan(count);
+        return CAIRO_STATUS_SUCCESS;
+    };
+    const std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)> decoded_png(
+        cairo_image_surface_create_from_png_stream(read_png, &input), cairo_surface_destroy);
+    auto* decoded = decoded_png.get();
+    check(cairo_surface_status(decoded) == CAIRO_STATUS_SUCCESS &&
+          cairo_image_surface_get_width(decoded) == 12 && cairo_image_surface_get_height(decoded) == 8 &&
+          cairo_image_surface_get_format(decoded) == CAIRO_FORMAT_ARGB32, "decode exported PNG with alpha");
+    cairo_surface_flush(decoded);
+    const auto* data = cairo_image_surface_get_data(decoded);
+    const auto stride = cairo_image_surface_get_stride(decoded);
+    const auto decoded_rgba = [&](int x, int y) {
+        uint32_t pixel;
+        std::memcpy(&pixel, data + y * stride + x * 4, sizeof(pixel));
+        const unsigned alpha = pixel >> 24;
+        if (alpha == 0) return RgbaPixel{};
+        return RgbaPixel{static_cast<uint8_t>(((pixel >> 16) & 255) * 255 / alpha),
+                         static_cast<uint8_t>(((pixel >> 8) & 255) * 255 / alpha),
+                         static_cast<uint8_t>((pixel & 255) * 255 / alpha),
+                         static_cast<uint8_t>(alpha)};
+    };
+    check(decoded_rgba(0, 0) == RgbaPixel{} && decoded_rgba(11, 7) == RgbaPixel{0, 255, 255, 128},
+          "decoded PNG RGBA pixels");
+
+    int width = 0, height = 0;
+    const std::unique_ptr<uint8_t, decltype(&WebPFree)> decoded_webp(
+        WebPDecodeRGBA(w.bytes.data(), w.bytes.size(), &width, &height), WebPFree);
+    check(decoded_webp && width == 12 && height == 8, "decode exported WebP");
+    const auto* corner = decoded_webp.get() + (width * height - 1) * 4;
+    check(std::ranges::equal(std::array<uint8_t, 4>{0, 0, 255, 128}, std::span(corner, 4)) &&
+          std::ranges::equal(std::array<uint8_t, 4>{}, std::span(decoded_webp.get(), 4)),
+          "decoded WebP snapshots the later slot value");
+}
+
 } // namespace
 
 int main() {
@@ -179,6 +320,9 @@ int main() {
         test_hit_testing();
         test_animation_and_damage();
         test_measure_text();
+        test_raster();
+        test_partial_repaint();
+        test_export();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

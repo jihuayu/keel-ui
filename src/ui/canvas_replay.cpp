@@ -66,17 +66,18 @@ Color color(const double* values) {
             std::clamp(values[2], 0., 1.), std::clamp(values[3], 0., 1.)};
 }
 
-void set_source(cairo_t* cr, const PaintStyle& paint) {
+cairo_matrix_t set_source(cairo_t* cr, const PaintStyle& paint) {
+    cairo_matrix_t matrix;
+    cairo_get_matrix(cr, &matrix);
     if (!paint.gradient) {
         const auto& c = paint.color;
         cairo_set_source_rgba(cr, c[0], c[1], c[2], c[3]);
-        return;
+        return matrix;
     }
-    cairo_matrix_t matrix;
-    cairo_get_matrix(cr, &matrix);
     cairo_set_matrix(cr, &paint.gradient_transform);
     cairo_set_source(cr, paint.gradient.get());
     cairo_set_matrix(cr, &matrix);
+    return paint.gradient_transform;
 }
 
 cairo_fill_rule_t fill_rule(bool even_odd) {
@@ -454,17 +455,16 @@ bool replay(cairo_t* cr, CanvasFrame frame, AnimSnapshot slots,
         case CanvasOpcode::Fill:
             if (draw) {
                 cairo_set_fill_rule(cr, fill_rule(v[0] != 0));
-                set_source(cr, state.fill);
                 draw(cr, {false, changed || path_changed || state.clip_changed ||
-                                  state.fill.changed || state.shadow_changed, state.shadow});
+                                  state.fill.changed || state.shadow_changed,
+                          state.shadow, set_source(cr, state.fill)});
             }
             break;
         case CanvasOpcode::Stroke:
             if (draw && state.transform_valid && cairo_get_line_width(cr) > 0) {
-                set_source(cr, state.stroke);
                 draw(cr, {true, path_changed || state.transform_changed || state.clip_changed ||
                                  state.width_changed || state.stroke.changed || state.shadow_changed,
-                          state.shadow});
+                          state.shadow, set_source(cr, state.stroke)});
             }
             break;
         case CanvasOpcode::DrawText: {
@@ -481,8 +481,7 @@ bool replay(cairo_t* cr, CanvasFrame frame, AnimSnapshot slots,
             text_width_and_path(layout.get(), text, v[3] != 0, cr, v[0],
                                 v[1] - double(pango_layout_get_baseline(layout.get())) / PANGO_SCALE);
             cairo_set_fill_rule(cr, CAIRO_FILL_RULE_WINDING);
-            set_source(cr, state.fill);
-            draw(cr, {false, affected, state.shadow});
+            draw(cr, {false, affected, state.shadow, set_source(cr, state.fill)});
             cairo_new_path(cr);
             cairo_append_path(cr, path.get());
             break;

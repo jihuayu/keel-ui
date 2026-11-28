@@ -24,6 +24,7 @@ struct Draw {
     bool stroke;
     bool changed;
     Shadow shadow;
+    cairo_matrix_t source_transform;
 };
 
 // Each observer sees the current path, transform, clip, fill rule, stroke

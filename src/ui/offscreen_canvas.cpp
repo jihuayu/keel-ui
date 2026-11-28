@@ -1,0 +1,296 @@
+#include "canvas_replay.hpp"
+
+#include <webp/encode.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <thread>
+
+namespace keel::ui {
+namespace {
+
+using namespace canvas_detail;
+
+void validate_size(int width, int height) {
+    if (width <= 0 || height <= 0) throw std::invalid_argument("canvas size must be positive");
+}
+
+Surface make_image(cairo_format_t format, int width, int height) {
+    Surface result(cairo_image_surface_create(format, width, height), cairo_surface_destroy);
+    check_status(cairo_surface_status(result.get()));
+    return result;
+}
+
+RgbaPixel read_pixel(const uint8_t* address) {
+    uint32_t argb;
+    std::memcpy(&argb, address, sizeof(argb));
+    const unsigned alpha = argb >> 24;
+    if (!alpha) return {};
+    const auto channel = [=](unsigned shift) {
+        return static_cast<uint8_t>(std::min(255u, (((argb >> shift) & 255) * 255 + alpha / 2) / alpha));
+    };
+    return {channel(16), channel(8), channel(0), static_cast<uint8_t>(alpha)};
+}
+
+void paint_path(cairo_t* cr, bool stroke) {
+    if (stroke) cairo_stroke_preserve(cr);
+    else cairo_fill_preserve(cr);
+}
+
+void blur_line(uint8_t* pixels, size_t length, size_t step, int radius, std::span<uint8_t> scratch) {
+    const size_t reach = static_cast<size_t>(radius);
+    const unsigned count = 2 * static_cast<unsigned>(radius) + 1;
+    uint64_t sum = 0;
+    for (size_t i = 0; i < std::min(length, reach); ++i) sum += pixels[i * step];
+    for (size_t i = 0; i < length; ++i) {
+        if (i + reach < length) sum += pixels[(i + reach) * step];
+        scratch[i] = static_cast<uint8_t>((sum + count / 2) / count);
+        if (i >= reach) sum -= pixels[(i - reach) * step];
+    }
+    for (size_t i = 0; i < length; ++i) pixels[i * step] = scratch[i];
+}
+
+void blur_mask(cairo_surface_t* surface, int radius) {
+    cairo_surface_flush(surface);
+    auto* pixels = cairo_image_surface_get_data(surface);
+    const size_t stride = cairo_image_surface_get_stride(surface);
+    const size_t w = cairo_image_surface_get_width(surface);
+    const size_t h = cairo_image_surface_get_height(surface);
+    std::vector<uint8_t> line(std::max(w, h));
+    for (size_t y = 0; y < h; ++y) blur_line(pixels + y * stride, w, 1, radius, line);
+    for (size_t x = 0; x < w; ++x) blur_line(pixels + x, h, stride, radius, line);
+    cairo_surface_mark_dirty(surface);
+}
+
+void paint_shadow(cairo_t* cr, const Draw& draw) {
+    const auto& shadow = draw.shadow;
+    const auto& c = shadow.color;
+    if (c[3] <= 0) return;
+
+    const auto shape = path_bounds(cr, draw.stroke);
+    const auto clip = clip_bounds(cr);
+    if (shape.w <= 0 || shape.h <= 0 || clip.w <= 0 || clip.h <= 0) return;
+    const double r = shadow_radius(shadow);
+
+    // Include source pixels outside the output clip. Their blur can still
+    // contribute to a visible shadow, including during a clipped repaint.
+    const double left = std::floor(std::max(double(clip.x), shape.x + shadow.x) - r - 1);
+    const double top = std::floor(std::max(double(clip.y), shape.y + shadow.y) - r - 1);
+    const double right = std::ceil(std::min(double(clip.x) + clip.w, shape.x + shape.w + shadow.x) + r + 1);
+    const double bottom = std::ceil(std::min(double(clip.y) + clip.h, shape.y + shape.h + shadow.y) + r + 1);
+    const double w = right - left, h = bottom - top;
+    if (w <= 0 || h <= 0) return;
+    if (std::max({w, h, r}) > std::numeric_limits<int>::max())
+        throw std::length_error("canvas shadow exceeds raster limits");
+
+    const auto mask = make_image(CAIRO_FORMAT_A8, static_cast<int>(w), static_cast<int>(h));
+    const auto shadow_cr = make_context(mask.get());
+    auto* out = shadow_cr.get();
+    cairo_matrix_t matrix;
+    cairo_get_matrix(cr, &matrix);
+    const auto translated = [&](cairo_matrix_t m) {
+        m.x0 += shadow.x - left;
+        m.y0 += shadow.y - top;
+        return m;
+    };
+    auto source_matrix = translated(draw.source_transform);
+    cairo_set_matrix(out, &source_matrix);
+    cairo_set_source(out, cairo_get_source(cr));
+    auto path_matrix = translated(matrix);
+    cairo_set_matrix(out, &path_matrix);
+    const Path path(cairo_copy_path(cr), cairo_path_destroy);
+    check_status(path->status);
+    cairo_append_path(out, path.get());
+    cairo_set_fill_rule(out, cairo_get_fill_rule(cr));
+    cairo_set_line_width(out, cairo_get_line_width(cr));
+    paint_path(out, draw.stroke);
+    check_status(cairo_status(out));
+    if (r > 0) blur_mask(mask.get(), static_cast<int>(r));
+
+    cairo_save(cr);
+    cairo_identity_matrix(cr);
+    cairo_set_source_rgba(cr, c[0], c[1], c[2], c[3]);
+    cairo_mask_surface(cr, mask.get(), left, top);
+    cairo_restore(cr);
+}
+
+void render_into(cairo_surface_t* target, CanvasFrame frame, AnimSnapshot slots,
+                 std::span<const Rect> damage) {
+    const auto cr = make_context(target);
+    for (const auto& rect : damage) {
+        if (!std::isfinite(rect.x) || !std::isfinite(rect.y) ||
+            !std::isfinite(rect.w) || !std::isfinite(rect.h))
+            throw std::invalid_argument("invalid canvas damage rectangle");
+        if (rect.w > 0 && rect.h > 0) cairo_rectangle(cr.get(), rect.x, rect.y, rect.w, rect.h);
+    }
+    cairo_clip(cr.get());
+    cairo_set_operator(cr.get(), CAIRO_OPERATOR_CLEAR);
+    cairo_paint(cr.get());
+    cairo_set_operator(cr.get(), CAIRO_OPERATOR_OVER);
+    replay(cr.get(), frame, slots, [](cairo_t* context, const Draw& draw) {
+        paint_shadow(context, draw);
+        paint_path(context, draw.stroke);
+    });
+}
+
+cairo_status_t write_png(void* closure, const unsigned char* data, unsigned int length) noexcept {
+    auto& bytes = *static_cast<std::vector<uint8_t>*>(closure);
+    try {
+        bytes.insert(bytes.end(), data, data + length);
+        return CAIRO_STATUS_SUCCESS;
+    } catch (...) {
+        return CAIRO_STATUS_WRITE_ERROR;
+    }
+}
+
+class ExportQueue {
+public:
+    ExportQueue() : worker_([this] { run(); }) {}
+
+    ~ExportQueue() {
+        {
+            const std::lock_guard lock(mutex_);
+            stopping_ = true;
+        }
+        ready_.notify_one();
+        worker_.join();
+    }
+
+    std::future<CanvasExport> submit(std::packaged_task<CanvasExport()> task) {
+        auto result = task.get_future();
+        {
+            const std::lock_guard lock(mutex_);
+            tasks_.push_back(std::move(task));
+        }
+        ready_.notify_one();
+        return result;
+    }
+
+private:
+    void run() {
+        for (;;) {
+            std::packaged_task<CanvasExport()> task;
+            {
+                std::unique_lock lock(mutex_);
+                ready_.wait(lock, [this] { return stopping_ || !tasks_.empty(); });
+                if (tasks_.empty()) return;
+                task = std::move(tasks_.front());
+                tasks_.pop_front();
+            }
+            task();
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    std::deque<std::packaged_task<CanvasExport()>> tasks_;
+    bool stopping_ = false;
+    std::thread worker_;
+};
+
+uint64_t new_request_id() {
+    static std::atomic<uint64_t> next{1};
+    auto id = next.load(std::memory_order_relaxed);
+    do {
+        if (id == std::numeric_limits<uint64_t>::max())
+            throw std::length_error("canvas export request IDs exhausted");
+    } while (!next.compare_exchange_weak(id, id + 1, std::memory_order_relaxed));
+    return id;
+}
+
+} // namespace
+
+struct CanvasRaster::Image {
+    Image(int w, int h) : width(w), height(h), surface(make_image(CAIRO_FORMAT_ARGB32, w, h)) {}
+    int width, height;
+    Surface surface;
+};
+
+CanvasRaster::CanvasRaster(int width, int height) {
+    validate_size(width, height);
+    image_ = std::make_unique<Image>(width, height);
+}
+
+CanvasRaster::~CanvasRaster() = default;
+
+void CanvasRaster::render(CanvasFrame frame, AnimSnapshot slots) {
+    const Rect area{0, 0, static_cast<float>(image_->width), static_cast<float>(image_->height)};
+    redraw(frame, slots, std::span(&area, 1));
+}
+
+void CanvasRaster::redraw(CanvasFrame frame, AnimSnapshot slots, std::span<const Rect> damage) {
+    if (!damage.empty()) render_into(image_->surface.get(), frame, slots, damage);
+}
+
+RgbaPixel CanvasRaster::pixel_at(int x, int y) const {
+    if (x < 0 || y < 0 || x >= image_->width || y >= image_->height)
+        throw std::out_of_range("canvas pixel");
+    auto* surface = image_->surface.get();
+    cairo_surface_flush(surface);
+    const size_t stride = cairo_image_surface_get_stride(surface);
+    return read_pixel(cairo_image_surface_get_data(surface) + size_t(y) * stride + size_t(x) * 4);
+}
+
+bool CanvasRaster::probe_far_corner(RgbaPixel expected) const {
+    return pixel_at(image_->width - 1, image_->height - 1) == expected;
+}
+
+std::vector<uint8_t> CanvasRaster::encode(CanvasImageFormat format) const {
+    auto* surface = image_->surface.get();
+    cairo_surface_flush(surface);
+    if (format == CanvasImageFormat::PNG) {
+        std::vector<uint8_t> bytes;
+        check_status(cairo_surface_write_to_png_stream(surface, write_png, &bytes));
+        return bytes;
+    }
+    if (format != CanvasImageFormat::WebP) throw std::invalid_argument("unknown canvas export format");
+    const auto width = image_->width, height = image_->height;
+    if (width > WEBP_MAX_DIMENSION || height > WEBP_MAX_DIMENSION)
+        throw std::length_error("canvas size exceeds WebP limits");
+    const auto stride = cairo_image_surface_get_stride(surface);
+    const auto* data = cairo_image_surface_get_data(surface);
+    std::vector<uint8_t> rgba(size_t(width) * height * 4);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const auto p = read_pixel(data + size_t(y) * stride + size_t(x) * 4);
+            const size_t at = (size_t(y) * width + x) * 4;
+            rgba[at] = p.r;
+            rgba[at + 1] = p.g;
+            rgba[at + 2] = p.b;
+            rgba[at + 3] = p.a;
+        }
+    }
+    uint8_t* bytes = nullptr;
+    const size_t length = WebPEncodeLosslessRGBA(rgba.data(), width, height, width * 4, &bytes);
+    const std::unique_ptr<uint8_t, decltype(&WebPFree)> encoded(bytes, WebPFree);
+    if (!length) throw std::runtime_error("WebP encoding failed");
+    return {encoded.get(), encoded.get() + length};
+}
+
+OffscreenCanvas::OffscreenCanvas(int width, int height) : width_(width), height_(height) {
+    validate_size(width, height);
+}
+
+CanvasExportRequest OffscreenCanvas::export_image(CanvasImageFormat format) const {
+    const auto id = new_request_id();
+    const auto frame = recorder_.frame();
+    auto job = [id, width = width_, height = height_, format, slots = animations_.snapshot(),
+                bytes = std::vector(frame.begin(), frame.end())] {
+        CanvasRaster raster(width, height);
+        raster.render(bytes, slots);
+        return CanvasExport{id, raster.encode(format)};
+    };
+    static ExportQueue queue;
+    return {id, queue.submit(std::packaged_task<CanvasExport()>(std::move(job)))};
+}
+
+bool OffscreenCanvas::probe_far_corner(RgbaPixel expected) const {
+    CanvasRaster raster(width_, height_);
+    raster.render(recorder_.frame(), animations_.snapshot());
+    return raster.probe_far_corner(expected);
+}
+
+} // namespace keel::ui

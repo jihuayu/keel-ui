@@ -2,7 +2,9 @@
 
 #include "keel/ui/mount_batch.hpp"
 
+#include <future>
 #include <initializer_list>
+#include <memory>
 #include <mutex>
 
 namespace keel::ui {
@@ -155,5 +157,56 @@ private:
 // old footprints of moving draws, clip changes, antialiasing and shadows.
 [[nodiscard]] std::vector<Rect> compute_damage_rects(CanvasFrame frame, AnimSnapshot before,
                                                      AnimSnapshot after, Rect viewport);
+
+struct RgbaPixel {
+    uint8_t r, g, b, a;
+    bool operator==(const RgbaPixel&) const = default;
+};
+
+enum class CanvasImageFormat : uint8_t { PNG, WebP };
+
+// Software backing store for canvas hosts and offscreen capture. Coordinates
+// use a top-left origin. Pixel reads return straight (unpremultiplied) RGBA.
+class CanvasRaster {
+public:
+    CanvasRaster(int width, int height);
+    ~CanvasRaster();
+
+    void render(CanvasFrame frame, AnimSnapshot slots = {});
+    void redraw(CanvasFrame frame, AnimSnapshot slots, std::span<const Rect> damage);
+    [[nodiscard]] RgbaPixel pixel_at(int x, int y) const;
+    [[nodiscard]] bool probe_far_corner(RgbaPixel expected) const;
+    [[nodiscard]] std::vector<uint8_t> encode(CanvasImageFormat format) const;
+
+private:
+    struct Image;
+    std::unique_ptr<Image> image_;
+};
+
+struct CanvasExport {
+    uint64_t id;
+    std::vector<uint8_t> bytes;
+};
+
+struct CanvasExportRequest {
+    uint64_t id = 0;
+    std::future<CanvasExport> result;
+};
+
+// Record on the engine thread. Each export snapshots its own frame and slots
+// so it can finish after the recorder has been reset or destroyed.
+class OffscreenCanvas {
+public:
+    OffscreenCanvas(int width, int height);
+    [[nodiscard]] CanvasRecorder& context() noexcept { return recorder_; }
+    [[nodiscard]] AnimSlots& animations() noexcept { return animations_; }
+    [[nodiscard]] CanvasExportRequest export_image(CanvasImageFormat format) const;
+    [[nodiscard]] bool probe_far_corner(RgbaPixel expected) const;
+
+private:
+    int width_, height_;
+    CanvasRecorder recorder_;
+    AnimSlots animations_;
+};
 
 } // namespace keel::ui
