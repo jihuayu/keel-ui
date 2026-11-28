@@ -119,7 +119,8 @@
       "focus.tab_order_skips_inert",
       "focus.roving_and_activation",
       "focus.dialog_trap_and_restore",
-      "focus.agent_channel_preserves_human"
+      "focus.agent_channel_preserves_human",
+      "focus.dialog_dismiss_without_restore"
     ],
     "accessibility": [
       "a11y.tree_projection_parity",
@@ -130,22 +131,26 @@
     "text-position": [
       "text.grapheme_offsets",
       "text.bidi_visual_caret",
+      "text.bidi_even_levels_and_disjoint_selection",
       "text.ime_chinese_commit",
       "text.ime_japanese_cancel",
       "text.ime_korean_replace_selection",
-      "text.ime_agent_coexistence"
+      "text.ime_agent_coexistence",
+      "text.ime_combining_mark_commit"
     ],
     "file-grants": [
       "grant.dialog_least_privilege",
       "grant.dnd_clipboard_lifetimes",
       "grant.delegation_narrows_scope",
-      "grant.denials_revocation_and_class_isolation"
+      "grant.denials_revocation_and_class_isolation",
+      "grant.transitive_revocation_and_ordered_symlink_resolution"
     ],
     "window-lifecycle": [
       "window.core_lifecycle",
       "window.close_cancel_and_multi_window",
       "window.transient_desktop_states",
-      "window.idempotence_and_id_reuse"
+      "window.idempotence_and_id_reuse",
+      "window.close_cancel_after_owner_change"
     ]
   }
 }

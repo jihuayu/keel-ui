@@ -583,6 +583,105 @@
         "next_window_seq": 3,
         "last_result": {"ok": false, "error": "window_id_reused"}
       }
+    },
+    {
+      "id": "window.close_cancel_after_owner_change",
+      "description": "Activation changes save an inactive cancellation state so cancelling a pending close never creates a second active window.",
+      "hosts": ["macos", "windows", "linux", "ios", "android"],
+      "events": [
+        {
+          "op": "create",
+          "window": "w1",
+          "restoration_id": "main",
+          "expect": {"windows": {"w1": "created"}}
+        },
+        {
+          "op": "create",
+          "window": "w2",
+          "restoration_id": "inspector",
+          "expect": {
+            "windows": {"w1": "created", "w2": "created"},
+            "next_window_seq": 3
+          }
+        },
+        {
+          "op": "show",
+          "window": "w1",
+          "expect": {"windows": {"w1": "shown", "w2": "created"}}
+        },
+        {
+          "op": "show",
+          "window": "w2",
+          "expect": {"windows": {"w1": "shown", "w2": "shown"}}
+        },
+        {
+          "op": "activate",
+          "window": "w1",
+          "expect": {"windows": {"w1": "active", "w2": "shown"}}
+        },
+        {
+          "op": "focus",
+          "window": "w1",
+          "node": "editor",
+          "expect": {"focus": {"w1": "editor"}}
+        },
+        {
+          "op": "close_requested",
+          "window": "w1",
+          "expect": {
+            "windows": {"w1": "close_pending", "w2": "shown"},
+            "active": "w1",
+            "key": "w1"
+          }
+        },
+        {
+          "op": "activate",
+          "window": "w2",
+          "expect": {
+            "windows": {"w1": "close_pending", "w2": "active"},
+            "active": "w2",
+            "key": "w2",
+            "focus": {"w1": "editor"}
+          }
+        },
+        {
+          "op": "close_cancelled",
+          "window": "w1",
+          "expect": {
+            "windows": {"w1": "inactive", "w2": "active"},
+            "active": "w2",
+            "key": "w2",
+            "focus": {"w1": "editor"}
+          }
+        },
+        {
+          "op": "close_requested",
+          "window": "w2",
+          "expect": {
+            "windows": {"w1": "inactive", "w2": "close_pending"},
+            "active": "w2",
+            "key": "w2"
+          }
+        },
+        {
+          "op": "close_cancelled",
+          "window": "w2",
+          "expect": {
+            "windows": {"w1": "inactive", "w2": "active"},
+            "active": "w2",
+            "key": "w2"
+          }
+        }
+      ],
+      "expect": {
+        "windows": {"w1": "inactive", "w2": "active"},
+        "active": "w2",
+        "key": "w2",
+        "focus": {"w1": "editor"},
+        "grants": {},
+        "next_window_seq": 3,
+        "last_result": {"ok": true, "error": null}
+      }
     }
   ]
 }

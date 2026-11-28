@@ -204,6 +204,34 @@
       }
     }
   },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "host": { "enum": ["macos", "windows", "ios", "android"] } },
+        "required": ["host"]
+      },
+      "then": {
+        "properties": {
+          "text": {
+            "properties": { "offset_unit": { "const": "utf16" } }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "host": { "const": "linux" } },
+        "required": ["host"]
+      },
+      "then": {
+        "properties": {
+          "text": {
+            "properties": { "offset_unit": { "const": "unicode_scalar" } }
+          }
+        }
+      }
+    }
+  ],
   "$defs": {
     "native": { "type": "string", "minLength": 1 },
     "caseIds": {

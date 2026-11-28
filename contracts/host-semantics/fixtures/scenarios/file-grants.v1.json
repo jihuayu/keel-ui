@@ -902,6 +902,173 @@
           "reason": "unknown_grant"
         }
       }
+    },
+    {
+      "id": "grant.transitive_revocation_and_ordered_symlink_resolution",
+      "description": "Revocation reaches every delegated descendant and parent steps are resolved after symlinks.",
+      "filesystem": [
+        {"path": "/home", "kind": "dir"},
+        {"path": "/home/ada", "kind": "dir"},
+        {"path": "/home/ada/project", "kind": "dir"},
+        {"path": "/home/ada/project/notes.md", "kind": "file"},
+        {"path": "/home/ada/project/portal", "kind": "symlink", "target": "/srv/private"},
+        {"path": "/srv", "kind": "dir"},
+        {"path": "/srv/private", "kind": "dir"},
+        {"path": "/srv/escape.md", "kind": "file"}
+      ],
+      "events": [
+        {
+          "op": "issue",
+          "grant": "project-dir",
+          "source": "open-dialog",
+          "path": "/home/ada/project",
+          "lifetime": "window",
+          "window": "w1",
+          "expect": {
+            "last_result": {
+              "ok": true,
+              "decision": "allow",
+              "reason": null,
+              "grant": "project-dir"
+            },
+            "grants": {
+              "project-dir": {
+                "domain": "fs",
+                "boundary": "native_ui",
+                "state": "active",
+                "source": "open-dialog",
+                "path": "/home/ada/project/**",
+                "actions": ["read"],
+                "lifetime": "window"
+              }
+            }
+          }
+        },
+        {
+          "op": "access",
+          "grant": "project-dir",
+          "domain": "fs",
+          "action": "read",
+          "path": "/home/ada/project/portal/../escape.md",
+          "expect": {
+            "last_result": {
+              "ok": false,
+              "decision": "deny",
+              "reason": "scope_not_granted"
+            }
+          }
+        },
+        {
+          "op": "delegate",
+          "grant": "child-read",
+          "parent": "project-dir",
+          "actions": ["read"],
+          "path": "/home/ada/project/notes.md",
+          "expect": {
+            "last_result": {
+              "ok": true,
+              "decision": "allow",
+              "reason": null,
+              "grant": "child-read"
+            }
+          }
+        },
+        {
+          "op": "delegate",
+          "grant": "grandchild-read",
+          "parent": "child-read",
+          "actions": ["read"],
+          "path": "/home/ada/project/notes.md",
+          "expect": {
+            "last_result": {
+              "ok": true,
+              "decision": "allow",
+              "reason": null,
+              "grant": "grandchild-read"
+            }
+          }
+        },
+        {
+          "op": "access",
+          "grant": "grandchild-read",
+          "domain": "fs",
+          "action": "read",
+          "path": "/home/ada/project/notes.md",
+          "expect": {
+            "last_result": {"ok": true, "decision": "allow", "reason": null}
+          }
+        },
+        {
+          "op": "revoke",
+          "grant": "project-dir",
+          "expect": {
+            "last_result": {"ok": true, "decision": null, "reason": null},
+            "grants": {
+              "project-dir": {"state": "revoked"},
+              "child-read": {"state": "revoked"},
+              "grandchild-read": {"state": "revoked"}
+            }
+          }
+        },
+        {
+          "op": "access",
+          "grant": "child-read",
+          "domain": "fs",
+          "action": "read",
+          "path": "/home/ada/project/notes.md",
+          "expect": {
+            "last_result": {"ok": false, "decision": "deny", "reason": "revoked"}
+          }
+        },
+        {
+          "op": "access",
+          "grant": "grandchild-read",
+          "domain": "fs",
+          "action": "read",
+          "path": "/home/ada/project/notes.md",
+          "expect": {
+            "last_result": {"ok": false, "decision": "deny", "reason": "revoked"}
+          }
+        }
+      ],
+      "expect": {
+        "grants": {
+          "project-dir": {
+            "domain": "fs",
+            "boundary": "native_ui",
+            "state": "revoked",
+            "source": "open-dialog",
+            "path": "/home/ada/project/**",
+            "actions": ["read"],
+            "lifetime": "window"
+          },
+          "child-read": {
+            "domain": "fs",
+            "boundary": "native_ui",
+            "state": "revoked",
+            "source": "delegation",
+            "path": "/home/ada/project/notes.md",
+            "actions": ["read"],
+            "lifetime": "window",
+            "parent": "project-dir"
+          },
+          "grandchild-read": {
+            "domain": "fs",
+            "boundary": "native_ui",
+            "state": "revoked",
+            "source": "delegation",
+            "path": "/home/ada/project/notes.md",
+            "actions": ["read"],
+            "lifetime": "window",
+            "parent": "child-read"
+          }
+        },
+        "last_result": {
+          "ok": false,
+          "decision": "deny",
+          "reason": "revoked"
+        }
+      }
     }
   ]
 }

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import bisect
 import copy
 import hashlib
 import json
@@ -11,7 +13,7 @@ import math
 import posixpath
 import re
 import sys
-import unicodedata
+import zlib
 from pathlib import Path
 
 
@@ -54,6 +56,13 @@ FAMILY_BY_HOST = {
     "linux": "desktop",
     "ios": "mobile",
     "android": "mobile",
+}
+TEXT_OFFSET_UNIT_BY_HOST = {
+    "macos": "utf16",
+    "windows": "utf16",
+    "linux": "unicode_scalar",
+    "ios": "utf16",
+    "android": "utf16",
 }
 SCENARIOS = {
     "focus": ("focus.v1.json", "focus.v1.schema.json"),
@@ -421,6 +430,7 @@ class FocusEngine:
         self.last_action = self.state.get("last_action")
         self.error = self.state.get("error")
         self.modal_stack = [self.state["dialog"]] if self.state.get("dialog") else []
+        self.focus_restore_stack = [None] * len(self.modal_stack)
         self._validate()
 
     def _validate(self):
@@ -569,22 +579,53 @@ class FocusEngine:
         if scope not in self.scopes:
             self.error = "unknown_scope"
             return
+        previous_focus = copy.deepcopy(self.state["human"])
         self.modal_stack.append(scope)
+        self.focus_restore_stack.append(previous_focus)
         if not self._set_focus(target):
             self.modal_stack.pop()
+            self.focus_restore_stack.pop()
             return
         self.state["dialog"] = scope
+
+    def _nearest_focusable_ancestor(self, scope):
+        if scope not in self.scopes:
+            return None
+        for ancestor in scope_chain(self.scopes, scope):
+            for node in self.nodes:
+                if node["scope"] == ancestor and self._eligible(node):
+                    return node["id"]
+        return None
 
     def _close_scope(self, scope):
         if not self.modal_stack or self.modal_stack[-1] != scope:
             self.error = "no_open_scope"
             return
         self.modal_stack.pop()
+        previous_focus = self.focus_restore_stack.pop() or {}
         config = self.scopes[scope]
         restore = config.get("restore")
         self.state["dialog"] = self.modal_stack[-1] if self.modal_stack else None
-        if restore is not None and not self._set_focus(restore):
+        if restore is not None and self._set_focus(restore):
             self.error = None
+            self.last_action = f"dismiss:{scope}"
+            return
+        if previous_focus.get("node") is not None and self._set_focus(
+            previous_focus["node"]
+        ):
+            self.error = None
+            self.last_action = f"dismiss:{scope}"
+            return
+        fallback_scope = previous_focus.get("scope") or config.get("parent")
+        fallback = self._nearest_focusable_ancestor(fallback_scope)
+        if fallback is not None:
+            self._set_focus(fallback)
+        else:
+            self.state["human"]["node"] = None
+            self.state["human"]["scope"] = None
+            self.state["human"].pop("selection", None)
+            self.state["human"].pop("composition", None)
+        self.error = None
         self.last_action = f"dismiss:{scope}"
 
     def _key(self, event):
@@ -922,6 +963,7 @@ class AccessibilityEngine:
             if node["role"] != "TextBox":
                 self.last_result = {"ok": False, "error": "action_not_supported"}
                 return self._snapshot()
+            require("value" in event, f"set_value action on {node_id} has no value")
             node["value"] = event["value"]
         elif action == "dismiss":
             if parent is None or not node.get("transient", False):
@@ -948,61 +990,248 @@ class AccessibilityEngine:
         return self._snapshot()
 
 
+UNICODE_VERSION = "16.0.0"
 ZWJ = "\u200d"
-EMOJI_MODIFIERS = range(0x1F3FB, 0x1F400)
-REGIONAL_INDICATORS = range(0x1F1E6, 0x1F200)
+_CONTROL_CLASSES = {"Control", "CR", "LF"}
+_HANGUL_L = ((0x1100, 0x115F), (0xA960, 0xA97C))
+_HANGUL_V = ((0x1160, 0x11A7), (0xD7B0, 0xD7C6))
+_HANGUL_T = ((0x11A8, 0x11FF), (0xD7CB, 0xD7FB))
+# Unicode 16.0.0 Grapheme_Cluster_Break, Extended_Pictographic and
+# Indic_Conjunct_Break ranges, generated from the UCD 16.0.0 files and stored
+# as zlib-compressed, base85-encoded JSON.
+# Sources:
+# https://www.unicode.org/Public/16.0.0/ucd/auxiliary/GraphemeBreakProperty.txt
+# https://www.unicode.org/Public/16.0.0/ucd/emoji/emoji-data.txt
+# https://www.unicode.org/Public/16.0.0/ucd/DerivedCoreProperties.txt
+_GRAPHEME_UCD_B85 = (
+    "c-rk-OUrG?as4lMya&5qRb8H%7!nc)&L9vYj3Nu=Vsj-F4FbmhJ+;=V5*lWZU>v@|sjjtm?|yf^y3e0KefwWOef#AP-"
+    "~QqEKYae?r|-"
+    "Y}@#`P{<MTJ4e)YTG4T~p#Up>DYzMuRhcjuW82zfgX2>5;Tc@psF&F4wThdtNc0p5luKQ8#V`8=*CAMg7<AmlSY2>4<CfRK-sd_5"
+    "05k1IaFqm?mH&Qv+`9pI<<1%8RY$q(k)BlB<Zw&#<CdF<>5guH<_@;<X1pC<l-"
+    "XT83%9A88H1V6<i|61Zt@>_XOR}%5avsM0Po+IACtFDc@w(2^l>!_TAa*oP5DCa2uaquo4-"
+    "yVHy_|{(W1H8&Hlw)cq`s=1P7}{Ve6LaCFavbHj%5jwA`quHSt1phexXN*qbCu^J&(-"
+    "tG=PLiA{7`!W?Fsb@^PWUJz73ThC|~n_G4FTq+dJ~xJNfO!d?gXT!Ef;gyoq=4F8+eQ;&WZy#XjCOz^i=B@74TX%x^Aq@&|b|FBk"
+    "K2kLtx*x>`&3px$%DXWy^J|2pz(3@^s;Y78&N@M;V%#xRL^wAs~WN1I*aa4`;7?YU^rRrwd?U$yz7%~$1Ll&?K_FUq+pCs2;Y`C^"
+    "=th({Yj`2+bi{(<oi?XP$@_#-~^=LRO9dq2q)pJN-Em%zNlRQ`$lnv1|(gyteJ7omL=3;EX;f57Y8g>RSYTBvKOoP~0h%2_N&ZQf"
+    "|}e#Pflh4w`l`5}ISpW+vIm1!tbdm*qF!j&KMm_$7CYfb}m8k*C<oQCEuFn3ABqiveIz}$uAE--"
+    "hY{Q{W@A|8Fb`u6f$wFi4ABqsxMGBjU-`3lL*fXoce-FP8<K}VrUGz)E_UC4+`Xsm~{kQ2Gk<ae{a%V`3w?+$A?Rm0&s?ukr|ZQ)"
+    "EHWlpP{#u}_zonnVn=&~)h+HzU@t=cbZxN6y0$T^nk8yoM&F2veL)jpi>T<=bbU{KaR*!QGI2>lz?zwzcqA{7eer2HCl<su~&+VP"
+    "MQMG6qoLW@Y>SxVlANfgeVuB0(O_Q5?)W(lvx8+b02?h_qH;)OjPCBkc?{7hEkEqn^6R$<clUGKTZ$vE*<Pkq0vZ(G&BFYDX!77n"
+    ")myj9;BEH9J7i{GDh8ngbht9(vRCN+Ag2UVVVW4*U(?{W6eyMM0!Nq>@Y;oCTb>w9QYC5?yhXgq~y<0X6=n{bzJD!<$3)jsd?UFC"
+    "b1?<(KBd{_BB{?NWmx<8r^cW-"
+    "=!yS}UXZnsDCBYjLp^+k_YXuP8P6Y5WN`JwWo%L|rwN8vjPSN(Uge(7p5TX;8Se{Rp`)qLI_zpL@PJ$_f?cYD09#_M)}ZWQkN)Su"
+    "h^x$4giYwW^RJ~SSa(Rd24#w<_zh0GA{{9F0=Y`lc~`(5Af#z*)xHeqYb_QmP?j_Ny||0sWtUugWI$0syC(d#L+p5k`>SM~RPhW1"
+    "g?SmpKl39TRLBru`z>ir(t@6q!SnvV$8cd3++c;hR48wc?ig~t@`@5d3g#xC67kNQ3ePt`Zy#zVNvpDKUO#*29O`>pr8-"
+    "*3IQ##VSW-oo8pQ+rE3B!l_7<E{3jt`Q!Mr?5A^!quNtIm9)e$t>a3nDvj_<z1C``#tqVZpUiRq~glN8(-"
+    "nuIE1VIN&S(@ZhVBhysh$fm$y~k?((+EJJtS4b%>;~+IPDAqw-IGf9m^gkEuO9{!`;Wd;F)yfA;uKjsGn9nT!i}dtL1<d60er%U?"
+    "Y|OY^fv<zJKKt$7=>eQVYHt~G>r<0E_;>-!$BrSWS0dzbpR%o@9J*JrBFyFOQa-"
+    "JhlYEbsiT{L%SC`J?+6>R-vvWVUdZ7b>sEXKQ?Rujj4xyx-mU2wP*efA{{}+Mm1k=hpt*y+611=Pvz`%ogtQr^;Wop7vV8{a)j}c"
+    "YnY2eXrlW>wUN9s6D+tx7O$G^|ZB~cFEghI3C+;J~!>TOm1V2_rBe~tN!)=+}fY}c70d%^?u#julsg=SM}X4|Em0!uRGMf==Ox#6"
+    "P-UQfA#lh{uI+8W5U*$^L1JtAIalP8ZY77nB||I&!hP~v&+|hIkU^3Dt~(8E8OMHDzDqS)ZU)&qxn8-"
+    "HQvIz@e%I&wcpO_`j_f&`6v4mNn_RD^6yCgoz@3O`r!2XI$B?+*VEB@YWp=Ajo<0^9JS|kdyd+3x;;njX?buY4^GRwBYAgveIBjP"
+    ")AH^}-kp{oNAlye{5z6=r`PAv`aCTUO#QX8caj;xv+)u>jZN4ZyRbLD!nbh<SN}}oWj$V|@v`2Jru}HGFHHKvT3?v-"
+    "h4uKF#@Bj$P2+1lo~H3M>;9SgXI;Ok{?_*<eQ!Pfrt!BPf7AF|kGE;Ot@X1>Kbv=cSN@hCCi!74zfJPnTArBXiQUeBmH&2sLj7s^"
+    "Zj$fT^4uiPt>uMDURZQ{X%DBBUH$cU39rUmcsD-6RlmzV@wV4o_L`5=*o3XI>T7-"
+    "A(g)u1!zDkw?K78s<}LqS^50v&xa5nsJaNerFaP)=imRlt%4_-Hk`LbYpUeL9))y{);l18{SN`sg*1PxmcCByk_3T>D-"
+    "s{=5p1s$vYyEn!U)TC=fAz{=z3rb~`KP!2(<}e<wtsr%pJvkKYkhj_uPgo1{?S#u;kNyLWxuCar1=j9j*xicD|{OV@$CE@&rB*7@"
+    "=_ng=<){R0h!c$hH7S=4S=D&5gosXsrJm6jhFCg%<@;Q&twkqcngmqJQ`2oDt~ePW#Wym@NLZgwS5<|?=tE4Ti=&_OlAqM##^}SQ"
+    "*db2d?%y!m%K{Gg*(5-r{ginsDHQHd)3|^pQZ6>doE<pA!)4dquWpWAljY_*>gx5PvO~k39rUm*c-"
+    "DwdvyMx{Iy?`VSo4P@|Vi*@!J}|w%0=TTDr^KK8@c#UH?)2J)T?RxvjAYd)Mcx&$~WXeLcQg<J<OG$Ucj<&qDSYlE#(4`>**pz5b"
+    "5YU)v)gdn8&vhV)~!{tM~9X#E$`f6@9aq~9{RjX8g<&qDevT3?0qRkVHz>8CL7{I2{x9;WeV{T0$*(fTN)kB}5*yeV2gh4fRjz6j"
+    "}yOm1U-@4X*g`_V_gA9`Q%KP3O7<$Xxr*V!Ez7xu;+Pw)Ne+OJ;rVlrE}+qcxd-R;?GPw!vF6LDBqSnJPw{rRc)-"
+    "9F7v#~(xS$7p#TlIPL!$58w+T0SSE_FLyS<+sl7%I{sDtG-"
+    "^ZuJ!7@K3(gx;(zJgV!fqw%<{f^K7IGizkmAGpFjQjw>%}zFBhKv`ui_G{rLT#@a%mQCx5h`_tSCbXQ&5QE?O(JOl6naNGleEXUi"
+    "!uuFh;TG4M`);rw~&{COeIQl6Zlibvd3RLO_(1oDLPq*P1S9DMGST#}?j>4`j`w-"
+    "DYPw%RX(fe0P44`VSliG*W6Vn7#XqI05=bG{!XjgRnYY{aXu;Y4v%Y&iyFUomr_IM#p1(|HUk=2!=PLse=hsS1Y_JKfx^N#EF_CB"
+    "P`IN?6hL+%g>Lc5anPm*dDFFif3k(kN=m5Xa&3s71;pSq1|Rhes_wE;StpXJ0bUmC<*h@~#9*z+DOEpKq>;oaaM6#Wo1}EGNklkL"
+    "OqXCGX-Rc~0&e>7peG@~NJt7R;R4<~dc)L^+F2>s)C9fr#JWxA^>ax$>l$10o*Zazjk0w<%>d5lR3dA9&7%m&pdd#b?_Nm1QOYp6"
+    "!Gi3_?C#)~O{o;m(1OPtiOzFVk|Bf`~uh+0LA*<d^a+Jg1{N;f8^bPZc&Lpfhps%7ZbKBY<<6XUZtW8Ot+uiC|)`r;N!7({Sn_0|"
+    "EC3!FBLAP5LB9yo1;CTyIkc*As`;AmRf&`;NovsYB_sC9_@y=F<+$=RqR^#vyn;Pmz*@bs-"
+    "c!6$oEAp<FtkTrfG849<mc?ou!}w?FtLKF0(^JicW+*T^jiA|B#v>G{TU8X1`w_#mI+dP#7tk?S@I%f}@Y5c0WCLBuccOZ*1E#T$"
+    "6mHBruV<#&{$cINzmKjM*}^O&aRN&f2FG>4ahlMAM467e_Nxfm2$D_y{)0N;Z7mxSLU6bC|nfFI&hg(hKL8~xo}8w=|eMEn7N#Am"
+    "%{>p8|v!H_gzvo8vCEX%zEB0kGkz+k~WUvj1wT$d%sW#Mwl(xKPFMUv%e|HbpmHMy{Ume$Y0<%K1uW#I^C>GHzD>1uYD{l!tp(!s"
+    "~VL46YDhl{i1;AFC%-18W>-"
+    "1YYX0Y7qoZLNom^^ij~$Y=RU^gPFEYi(?V)sr0ZIsQpd?@k%^>^a2eID?4CbB=8$4&KS5d<DaIp!}dNIJj_;<cbgQdY)}Qy7+K#@"
+    "!{xT>frLi(IJrG<lp4L*_&fxI%+qZv?p=$x!*y=r;dEN#%yF=ro#t=Zc5_f@tkclgwT^v!RCH?K)}P4Hw9ud$^4sbGlW=82E1XtC"
+    "1E)*CCwO!%4C6OIWWOYm#Pfrm&y1txY8y^+F*8>oM?lIWzt`U<JGiPl^<p5vXbGlk6r4cObon<&u=f+r$w5gCRt=@mp>rl5BPeX-"
+    "v;+`CIkEsk8fS&q>eUS7%^N7F<lJ7ng3G<{f=WRf4K+KRDP4EZ1*?Ut!s|bWXAKW=XZji;um<d$05f+#BcERJirI}+^0#Fc;un6>"
+    "bXpxB+N4>cslW(oAYrUAoxNX<Xk#jNtdI@YXC0UlBRQhD~B%=1JCvwcsUAb^TDX2A;lwvtNa)4VG<MX;9Y#0NIE3o5kUw1$ASMjD"
+    "ttW{Z5-uH4ch9XP2<JL@mhUhV-xA!W>iy7XNtoY8`54cbb*HUs%7VrQsZQr!w1TJKM^|u<#+2%wMklN6YWAl6hdhnftpY*Yf>T%6"
+    "zCCJcsIAcgR<GBZPHG8@ov3(hjXT+Ti>l57gC{M&QM$6VUrdzB9*e)7CF~Q`R=HlJNRAb9gG=JD}??XSKp5>BGq>;+H$Vif?K4dL"
+    "@6R3QX#&xewV6mFMm}g;*y}s=^Sf0kx2P&sAbMp%ihV<h}6zpc{xg;g)Y$*LMi(#SvDacx3sVwT!Tuw<YK&8LsIShvr{C4N~U3MN"
+    "r@)Jf=S<}Cq9Apl;n8>qNn68&xJu}p$o+RWeUM}rG=0NQIuTE`fw^qgxd_Dl6hgs*^(&Dtj8*lX0a%+mP@K(6<BDdE#TLHh9usCI"
+    "FoMA^irU`CFvlZ>(VPyCn{-&cGksITx&w@ckDt=q?~u6K3(H9-"
+    "d{A_TqKH#oUv3&ur1PgxiVe|LTS28A#Up8TBZ)+`AUkt5~Xj+UMRezl4_YAqEm7?g=NxJ$cU_v6M3OaMEUu`vn4G=@&4)^&TvVE9"
+    "5s}DeIX1%CFN5y0-"
+    "4&mZ4%8wn`jF;%G{+X_9ePPxm+Jm)qoQ`P_^t_lydGagzrv`#0kEOdKY?EWd>Si)lOq?t$GXjNm}R<srHnk52?_^Sj*Q*HOH3eC?"
+    "L~GG<P8*s+<R<$PR%1qcU8r4N>N;HE}oJ?RvNM?i6w&wd}G?UGz<Pf{_^VMl(&5&g-"
+    "&YN*T=2(3K6Oi)ag>ElHJgLah(kd`N|)h3A4AR=^`=)xx{A^e#>FhqTZps&{B7Xd&jTR^zmqw9p|c3m{$3q*ghNIkg4{qGm~#a;6"
+    "3&;<)6pM(w&Vlqq({&^1(~PUM9y5x<+<jk9*+9O-~2RXZomj`_3Qkq#88P~baV@XvG;X^zt6A3&6RnHt}jYDmQk<dyR>=hZvt{-"
+    "jz3ljAw18?)yJrj7z~4qq6^>K%6KR4~pbSIE@WGo&a*m$H#gqE+Y+ag-"
+    "L$M7(rA(n}<J3ip$|JXoZQD1@*=%A@s_E9?P1g@Q;qQ!_lIM3fq<q{c#o8&tL&&fmSfI;28Y$cenrB~m*NWY1Ex0wJ@>z*(aJ(lz"
+    "cEH$);O7=vCf3_4JT#3sH2H6h%5Pmh-"
+    "2wT<4A3gLEo(yPC7T>hWq)}K3Y6M9P~GhR0owv$DuD+HM+QU%6{b;OYZ9mXD#*?0+`#zCwjImG|;ULkTYg%zd4e@-"
+    "4IsxJ_KVxo}i(2>vRBbK2flhId9uq7WQg&D#{QkX|Fqp#4y*d?wbD=fi>i8V&Zct(ZXlW}6T56ls^#>!tI_N6OutB>%Ou8gfwN6J"
+    "fA3RYh!$nN6%RZ+#6{xaH=iN4>uGPL{3&>1}PI5qzBOdfHZzT)K(x{|2BARwN~u&T;OJQaU-"
+    "8GQfM^XVUd!&o&gcmw|PkKg`KVb#I2m7_>L<L)v7a~U~;m#%=~e5RJtL;wav!4d>T-"
+    "ZDWZjg?uZ%c8Ne%CMj(rVu97oYZ2JKnx1RD1kUA5J!o!m!eGKBW-"
+    "$!q@OoFg~I9$yt#ol`uE#!zx(|Cm#_cy`@jG4htJ=9{nPh9va7g(&5M@M`I+rse)#&E&tJa#r>}qfBi`q1I^v_QIOsx5bcr|cjN9"
+    "RA_gvg#nIMLGD-Mcyr{cJ{UX;WX?_7v?Zt;wRR$LR$RlZHcCaJ?Gt|EXa?)V}GITd#th&$>zzLoEeyNZZ4RvZyANVV-"
+    "=#2~L?jVSYm;(XbLrGsgT-"
+    "15EXdM#ZTrSM(444R{{5End(1tQL;m{zJD#P%wN2VU_iTqRt(NSKL(SG*0ew53=Y6it$$*xNwtZHm8GPOp~M1g~Xw@SL_gg>gyWg"
+    "=<9X9L3lWFFamxHN?*phr?Jc{kd!5n(~sJzXEO3h2V|<L2OC3jrdIxQ@m;-"
+    "UbPg9f`h9A5}3&#;t?xiT)|)tng04<xKfuye9BUj@0iI2AByYXx%`K8P7uqf_zmJQ+>(Yr$e9k-"
+    "46$ePilYpe|HI0MfYVS`EzMt9a!~d<LvXY+iMHIPSyT3pftM9Sqp3FAOXH)qA$OtlCJYZ9lsn?1F0BR6e9=EI-"
+    "<`hnTfQ`e8EBz<>8+PXPG5SJUyqY^((<!6{p>>LrDr_~@tvXy3pchvZ~4;nvwfEL%y&_~Ehcz*eTV-Cf=2nhd}r<H(zliOyb)Xn^"
+    "+G|v_bo4Y63z1cCVjs~42rGt_KYE~ik;n;UfX!fzdJ-$UfZM(r<@3Lf|h3n>*y`(h<^?8`fCupH~MK_h~CLt-U&t?-"
+    "d9J{Hqj}6>(aw2FN)sKE-#UGFleDeRK6HJGhGcp%6BdgWYgQ*<?S8Vdr8~>nN$L^&?Zt_oC-pb3ivbhV`ig6RNl#ASa0p}RR(>Pi"
+    "vDfB+x^antWXd|`7xJ%Od<HMLoo*UEc8{>&a^1-"
+    "ZffMy9&q|9g`kjz;??j(=z;7;lc;?T1s!+oK!zh_HKvz=cjdzkM9WCa%b;IzTX7C5&RL4{rQ)pJi&oFK`~wI$P%pp2=vPGf72N1n"
+    "-U7yDDs~1xfvBwaMK7cJfPW{^BN*ia7<~XMtAEi4Xghz<&M%MP$|EQ{A1h?l=w|9fx9s(o_IfFJ8?@JFsry59f688m^4IlQSmQ)G"
+    "V1D^8=U0(aSk4O;v-"
+    "JPJ{p&wK@85|(Y$JO3)nA@ZpTE@c{`X)0Gi``3Kgl$}apRKuMPzWwP@A}EJ#{Z<!mpg#2ovVW)P3fO+sjjTV=^)DI`YJ~YV^bn-"
+    ">Lh(6KXAqju>%V>QhIOI3m?jz<<lYhmI{_8Yn-GoTrYQagF`KT~_iqQoUs|z?{*4iEx$isfkJx_~M8$bi|0GM{Yn|7kfZx4&Zoc3"
+    ">^*fW`mx?J6*a1u<*yeh5x>NoZtVo&+q@2&g}md&*}dU&gTCH&g1X@yYu*uGx(1)_>VLAk2Cnc+8KP=h976}A7}6%XYe0q@E>RJA"
+    "7}6%XYe0q@E>RJA7}6%XYe0q@c;8O_|ISd`0bC1Cja7(HNX5r%rF03@{2!$;C~iB|JmZ_KPY_lm%scsbz<vi"
+)
+_GRAPHEME_TABLES = None
 
 
-def _is_extend(character):
+def _range_table(ranges):
+    ordered = sorted((int(start), int(end)) for start, end in ranges)
+    return [item[0] for item in ordered], [item[1] for item in ordered]
+
+
+def _grapheme_tables():
+    global _GRAPHEME_TABLES
+    if _GRAPHEME_TABLES is None:
+        encoded = zlib.decompress(base64.b85decode(_GRAPHEME_UCD_B85))
+        data = json.loads(encoded.decode("utf-8"))
+        gcb_ranges = []
+        for name, ranges in data["gcb"].items():
+            gcb_ranges.extend((start, end, name) for start, end in ranges)
+        gcb_ranges.sort()
+        _GRAPHEME_TABLES = {
+            "gcb_starts": [item[0] for item in gcb_ranges],
+            "gcb_ends": [item[1] for item in gcb_ranges],
+            "gcb_values": [item[2] for item in gcb_ranges],
+            "ep": _range_table(data["extended_pictographic"]),
+            "incb": {
+                name: _range_table(ranges)
+                for name, ranges in data["incb"].items()
+            },
+        }
+    return _GRAPHEME_TABLES
+
+
+def _in_ranges(codepoint, table):
+    starts, ends = table
+    index = bisect.bisect_right(starts, codepoint) - 1
+    return index >= 0 and codepoint <= ends[index]
+
+
+def _grapheme_class(character):
     codepoint = ord(character)
+    if 0xAC00 <= codepoint <= 0xD7A3:
+        return "LV" if (codepoint - 0xAC00) % 28 == 0 else "LVT"
+    for name, ranges in (
+        ("L", _HANGUL_L),
+        ("V", _HANGUL_V),
+        ("T", _HANGUL_T),
+    ):
+        if any(start <= codepoint <= end for start, end in ranges):
+            return name
+    tables = _grapheme_tables()
+    index = bisect.bisect_right(tables["gcb_starts"], codepoint) - 1
+    if index >= 0 and codepoint <= tables["gcb_ends"][index]:
+        return tables["gcb_values"][index]
+    return "Other"
+
+
+def _is_extended_pictographic(character):
+    return _in_ranges(ord(character), _grapheme_tables()["ep"])
+
+
+def _indic_conjunct_break(character):
+    codepoint = ord(character)
+    for name, table in _grapheme_tables()["incb"].items():
+        if _in_ranges(codepoint, table):
+            return name
+    return "None"
+
+
+def _indic_conjunct_join(text, index):
+    if _indic_conjunct_break(text[index]) != "Consonant":
+        return False
+    cursor = index - 1
+    has_linker = False
+    while cursor >= 0:
+        value = _indic_conjunct_break(text[cursor])
+        if value not in {"Extend", "Linker"}:
+            break
+        has_linker = has_linker or value == "Linker"
+        cursor -= 1
     return (
-        unicodedata.category(character) in {"Mn", "Mc", "Me"}
-        or codepoint in EMOJI_MODIFIERS
-        or 0xFE00 <= codepoint <= 0xFE0F
-        or 0xE0100 <= codepoint <= 0xE01EF
+        has_linker
+        and cursor >= 0
+        and _indic_conjunct_break(text[cursor]) == "Consonant"
     )
 
 
-def _is_regional(character):
-    return ord(character) in REGIONAL_INDICATORS
+def _grapheme_join(text, index):
+    previous = text[index - 1]
+    current = text[index]
+    previous_class = _grapheme_class(previous)
+    current_class = _grapheme_class(current)
+    if previous_class == "CR" and current_class == "LF":
+        return True
+    if previous_class in _CONTROL_CLASSES or current_class in _CONTROL_CLASSES:
+        return False
+    if previous_class == "L" and current_class in {"L", "V", "LV", "LVT"}:
+        return True
+    if previous_class in {"LV", "V"} and current_class in {"V", "T"}:
+        return True
+    if previous_class in {"LVT", "T"} and current_class == "T":
+        return True
+    if current_class in {"Extend", "ZWJ"}:
+        return True
+    if current_class == "SpacingMark":
+        return True
+    if previous_class == "Prepend":
+        return True
+    if _indic_conjunct_join(text, index):
+        return True
+    if _is_extended_pictographic(current) and previous == ZWJ:
+        cursor = index - 2
+        while cursor >= 0 and _grapheme_class(text[cursor]) == "Extend":
+            cursor -= 1
+        if cursor >= 0 and _is_extended_pictographic(text[cursor]):
+            return True
+    if (
+        previous_class == "Regional_Indicator"
+        and current_class == "Regional_Indicator"
+    ):
+        count = 0
+        cursor = index - 1
+        while cursor >= 0 and _grapheme_class(text[cursor]) == "Regional_Indicator":
+            count += 1
+            cursor -= 1
+        if count % 2 == 1:
+            return True
+    return False
 
 
 def split_graphemes(text):
+    if not text:
+        return []
     clusters = []
-    current = ""
-    regional_count = 0
-    join_next = False
-    previous = ""
-    for character in text:
-        if not current:
-            current = character
-            regional_count = 1 if _is_regional(character) else 0
-            join_next = character == ZWJ
-            previous = character
+    start = 0
+    for index in range(1, len(text)):
+        if _grapheme_join(text, index):
             continue
-        attach = False
-        if previous == "\r" and character == "\n":
-            attach = True
-        elif join_next:
-            attach = True
-        elif character == ZWJ:
-            attach = True
-        elif _is_extend(character):
-            attach = True
-        elif _is_regional(character) and regional_count % 2 == 1:
-            attach = True
-        if attach:
-            current += character
-            if _is_regional(character):
-                regional_count += 1
-        else:
-            clusters.append(current)
-            current = character
-            regional_count = 1 if _is_regional(character) else 0
-        join_next = character == ZWJ
-        previous = character
-    if current:
-        clusters.append(current)
+        clusters.append(text[start:index])
+        start = index
+    clusters.append(text[start:])
     return clusters
 
 
@@ -1070,9 +1299,10 @@ def _check_native_roundtrip(report, text, selection, unit, context):
 
 def _visual_reorder(levels):
     order = list(range(len(levels)))
-    for level in range(max(levels, default=0), 0, -1):
-        if level % 2 == 0:
-            continue
+    lowest_odd = min((level for level in levels if level % 2 == 1), default=None)
+    if lowest_odd is None:
+        return order
+    for level in range(max(levels), lowest_odd - 1, -1):
         index = 0
         while index < len(order):
             if levels[order[index]] < level:
@@ -1151,9 +1381,16 @@ class ImeEngine:
                 self.anchor_selection["anchor"], self.anchor_selection["focus"]
             )
             end = max(self.anchor_selection["anchor"], self.anchor_selection["focus"])
-            committed = split_graphemes(event["text"])
-            self.text = "".join(clusters[:start] + committed + clusters[end:])
-            caret = start + len(committed)
+            prefix = "".join(clusters[:start])
+            insertion_end = len(prefix) + len(event["text"])
+            self.text = prefix + event["text"] + "".join(clusters[end:])
+            caret = 0
+            cursor = 0
+            for cluster in split_graphemes(self.text):
+                cursor += len(cluster)
+                if cursor > insertion_end:
+                    break
+                caret += 1
             self.selection = {"anchor": caret, "focus": caret}
             self.composition = None
             self.anchor_selection = None
@@ -1184,22 +1421,28 @@ class FileSystem:
 
     def canonicalize(self, path, depth=0):
         require(depth < 32, f"symlink loop at {path}")
-        normalized = posixpath.normpath(path)
-        require(normalized.startswith("/"), f"non-absolute access path {path}")
-        if normalized == "/":
-            return "/", False
-        parts = [part for part in normalized.split("/") if part]
-        current = "/"
+        require(path.startswith("/"), f"non-absolute access path {path}")
+        parts = path.split("/")
+        resolved = []
         for index, part in enumerate(parts):
-            candidate = posixpath.join(current, part)
+            if part in {"", "."}:
+                continue
+            if part == "..":
+                if resolved:
+                    resolved.pop()
+                continue
+            candidate = posixpath.join("/", *resolved, part)
             entry = self.entries.get(candidate)
             if entry is not None and entry["kind"] == "symlink":
                 rest = parts[index + 1 :]
-                target = posixpath.join(entry["target"], *rest) if rest else entry["target"]
-                resolved, _ = self.canonicalize(target, depth + 1)
-                return resolved, True
-            current = candidate
-        return current, False
+                target = entry["target"]
+                if not target.startswith("/"):
+                    target = posixpath.join("/", *resolved, target)
+                target = posixpath.join(target, *rest) if rest else target
+                canonical, _ = self.canonicalize(target, depth + 1)
+                return canonical, True
+            resolved.append(part)
+        return posixpath.join("/", *resolved), False
 
     def entry(self, canonical_path):
         return self.entries.get(posixpath.normpath(canonical_path))
@@ -1366,8 +1609,22 @@ class GrantEngine:
         grant = self.grants.get(event["grant"])
         if grant is None:
             return self._result(False, "deny", "unknown_grant")
-        if grant["state"] == "active":
-            grant["state"] = "revoked"
+        pending = [event["grant"]]
+        visited = set()
+        while pending:
+            grant_id = pending.pop()
+            if grant_id in visited:
+                continue
+            visited.add(grant_id)
+            current = self.grants.get(grant_id)
+            if current is None:
+                continue
+            current["state"] = "revoked"
+            pending.extend(
+                child_id
+                for child_id, child in self.grants.items()
+                if child.get("parent") == grant_id
+            )
         return self._result(True, None, None)
 
     def _expire(self):
@@ -1459,8 +1716,11 @@ class WindowEngine:
     def _deactivate_current(self):
         if self.active is not None:
             window = self.windows.get(self.active)
-            if window is not None and window["state"] == "active":
-                window["state"] = "inactive"
+            if window is not None:
+                if window["state"] == "active":
+                    window["state"] = "inactive"
+                elif window["state"] == "close_pending":
+                    window["previous_state"] = "inactive"
         self.active = None
         self.key = None
 
@@ -1547,7 +1807,10 @@ class WindowEngine:
         elif operation == "close_cancelled":
             if state != "close_pending":
                 return self._result(False, "invalid_transition")
-            window["state"] = window["previous_state"]
+            restored = window["previous_state"]
+            if restored == "active" and self.active != window_id:
+                restored = "inactive"
+            window["state"] = restored
             window["previous_state"] = None
         elif operation == "closing":
             if state != "close_pending":
@@ -1732,6 +1995,11 @@ def _run_bidi_case(case, report, context):
         positions == sorted(positions),
         f"{context}: caret stops are not ordered by visual x",
     )
+    visual_edges = sorted({stop["x"] for stop in stops})
+    report.check(
+        len(visual_edges) >= len(clusters) + 1,
+        f"{context}: not enough visual edges for grapheme rectangles",
+    )
     for stop in stops:
         report.check(
             0 <= stop["logical_offset"] <= len(clusters),
@@ -1775,18 +2043,36 @@ def _run_bidi_case(case, report, context):
         start = selection["logical"]["start"]
         end = selection["logical"]["end"]
         require(0 <= start < end <= len(clusters), f"{context}: invalid bidi range")
-        start_x = query_stop(
-            {"logical_offset": start, "affinity": "downstream"}
-        )["x"]
-        end_x = query_stop({"logical_offset": end, "affinity": "downstream"})["x"]
-        expected_rect = {
-            "line": 0,
-            "x": min(start_x, end_x),
-            "width": abs(end_x - start_x),
-        }
+        selected = set(range(start, end))
+        positions = [
+            position
+            for position, logical in enumerate(case["visual_order"])
+            if logical in selected
+        ]
+        spans = []
+        for position in positions:
+            if spans and position == spans[-1][1] + 1:
+                spans[-1][1] = position
+            else:
+                spans.append([position, position])
+        expected_rects = []
+        for first, last in spans:
+            require(
+                last + 1 < len(visual_edges),
+                f"{context}: missing caret stop for visual span",
+            )
+            left = visual_edges[first]
+            right = visual_edges[last + 1]
+            expected_rects.append(
+                {
+                    "line": 0,
+                    "x": min(left, right),
+                    "width": abs(right - left),
+                }
+            )
         report.equal(
             selection["rects"],
-            [expected_rect],
+            expected_rects,
             f"{context}.selection[{index}]",
         )
     for index, move in enumerate(case["arrow_right"]):
@@ -1930,9 +2216,13 @@ class Verifier:
                 self.fail(str(error))
                 continue
             schema = schemas.get(schema_name)
+            schema_errors = []
             if schema is not None:
-                for error in SchemaValidator(schema).validate(scenario):
+                schema_errors = SchemaValidator(schema).validate(scenario)
+                for error in schema_errors:
                     self.fail(f"{path.relative_to(ROOT)}: {error}")
+            if schema_errors:
+                continue
             self.scenarios[domain] = scenario
             case_ids = [case["id"] for case in scenario.get("cases", [])]
             self.report.equal(
@@ -2007,9 +2297,10 @@ class Verifier:
                 required_events.issubset(events),
                 f"{host}: missing window lifecycle event mapping",
             )
-            self.report.check(
-                fixture["text"]["offset_unit"] in {"utf8", "utf16", "unicode_scalar"},
-                f"{host}: invalid text offset unit",
+            self.report.equal(
+                fixture["text"]["offset_unit"],
+                TEXT_OFFSET_UNIT_BY_HOST[host],
+                f"{host}: native text offset unit",
             )
             for section in (
                 fixture["focus"],

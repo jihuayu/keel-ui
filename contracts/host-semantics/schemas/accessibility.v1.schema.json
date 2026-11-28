@@ -157,7 +157,16 @@
         "action": { "$ref": "#/$defs/action" },
         "value": { "type": "string" },
         "expect": { "$ref": "#/$defs/snapshot" }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "action": { "const": "set_value" } },
+            "required": ["action"]
+          },
+          "then": { "required": ["value"] }
+        }
+      ]
     },
     "case": {
       "type": "object",

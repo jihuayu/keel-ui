@@ -537,6 +537,80 @@
         "dialog": null,
         "error": null
       }
+    },
+    {
+      "id": "focus.dialog_dismiss_without_restore",
+      "description": "A modal without a configured or usable restore target returns focus to the actual prior target instead of the closed scope.",
+      "initial": {
+        "nodes": [
+          {"id": "project", "role": "TextBox", "label": "Project name", "scope": "content", "focusable": true},
+          {"id": "disabled-restore", "role": "Button", "label": "Disabled restore", "scope": "content", "focusable": true, "disabled": true},
+          {"id": "dialog-cancel", "role": "Button", "label": "Cancel", "scope": "dialog", "focusable": true},
+          {"id": "dialog-disabled-cancel", "role": "Button", "label": "Cancel disabled restore", "scope": "dialog-disabled", "focusable": true}
+        ],
+        "scopes": {
+          "window": {"parent": null, "trap": false},
+          "content": {"parent": "window", "trap": false},
+          "dialog": {"parent": "window", "trap": true},
+          "dialog-disabled": {"parent": "window", "trap": true, "restore": "disabled-restore"}
+        },
+        "groups": {},
+        "state": {
+          "human": {"node": "project", "scope": "content"},
+          "agent": {"node": null},
+          "window_active": true,
+          "dialog": null
+        }
+      },
+      "events": [
+        {
+          "kind": "open_scope",
+          "scope": "dialog",
+          "focus": "dialog-cancel",
+          "expect": {
+            "human": {"node": "dialog-cancel", "scope": "dialog"},
+            "dialog": "dialog"
+          }
+        },
+        {
+          "kind": "key",
+          "key": "Escape",
+          "expect": {
+            "human": {"node": "project", "scope": "content"},
+            "dialog": null,
+            "last_action": "dismiss:dialog",
+            "error": null
+          }
+        },
+        {
+          "kind": "open_scope",
+          "scope": "dialog-disabled",
+          "focus": "dialog-disabled-cancel",
+          "expect": {
+            "human": {"node": "dialog-disabled-cancel", "scope": "dialog-disabled"},
+            "dialog": "dialog-disabled",
+            "error": null
+          }
+        },
+        {
+          "kind": "key",
+          "key": "Escape",
+          "expect": {
+            "human": {"node": "project", "scope": "content"},
+            "dialog": null,
+            "last_action": "dismiss:dialog-disabled",
+            "error": null
+          }
+        }
+      ],
+      "expect": {
+        "human": {"node": "project", "scope": "content"},
+        "agent": {"node": null},
+        "window_active": true,
+        "dialog": null,
+        "last_action": "dismiss:dialog-disabled",
+        "error": null
+      }
     }
   ]
 }

@@ -196,6 +196,9 @@ focus and MUST NOT announce the confirmation/agent overlay as part of the page.
 Core text offsets count extended grapheme clusters in logical order, starting at
 zero. A position is always a cluster boundary. A selection is:
 
+The reference boundary model is UAX #29 Extended Grapheme Clusters pinned to
+Unicode 16.0.0.
+
 ```json
 {"anchor": 3, "focus": 5}
 ```
