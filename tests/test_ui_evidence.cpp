@@ -8,8 +8,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <source_location>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -113,6 +115,35 @@ void test_ciede2000_reference_pairs() {
     close_to(white.l, 100.0, 0.02, "white lightness");
     close_to(white.a, 0.0, 0.02, "white a");
     close_to(white.b, 0.0, 0.02, "white b");
+    const LabColor neutral{50, 0, 0};
+    const auto nan = std::numeric_limits<double>::quiet_NaN();
+    const auto inf = std::numeric_limits<double>::infinity();
+    check(std::isnan(keel::ui::ciede2000({nan, 0, 0}, neutral)));
+    check(std::isnan(keel::ui::ciede2000(neutral, {50, inf, 0})));
+    check(std::isnan(keel::ui::ciede2000({50, 0, -inf}, neutral)));
+}
+
+void test_ppm_sample_ranges() {
+    using namespace keel::ui;
+    const auto decode = [](std::string_view bytes) {
+        return decode_ppm("pixel", "pixel.ppm", std::as_bytes(std::span(bytes)));
+    };
+    using namespace std::string_view_literals;
+    const auto low_max = decode("P6\n1 1\n15\n\x0f\x08\x01"sv);
+    const auto full_byte = decode("P6\n1 1\n255\n\xff\x88\x11"sv);
+    const auto high_max = decode("P6\n1 1\n60000\n\xea\x60\x7d\x00\x0f\xa0"sv);
+    const auto adjacent = decode("P6\n1 1\n60000\n\xea\x60\x7d\x01\x0f\xa0"sv);
+    close_to(compare_visual_artifacts(low_max, full_byte).max, 0, 1e-12, "8-bit scaling");
+    close_to(compare_visual_artifacts(low_max, high_max).max, 0, 1e-12, "16-bit scaling");
+    check(compare_visual_artifacts(high_max, adjacent).max > 0, "lost 16-bit precision");
+
+    for (const auto bytes : {"P6\n1 1\n15\n\x00\x00\x10"sv,
+                             "P6\n1 1\n256\n\x00\x00\x00\x00\x01\x01"sv}) {
+        try {
+            (void)decode(bytes);
+            check(false, "accepted a PPM sample above maxval");
+        } catch (const std::runtime_error&) {}
+    }
 }
 
 void test_ppm_and_matrix() {
@@ -144,6 +175,33 @@ void test_ppm_and_matrix() {
               json.find("\"pass\":false") != std::string::npos, json);
     check(render_deltae00_matrix_text(matrix).find("result: FAIL") != std::string::npos,
           "text matrix result");
+
+    for (const auto render : {serialize_deltae00_matrix_json, render_deltae00_matrix_text}) {
+        auto malformed = matrix;
+        malformed.cells.pop_back();
+        try {
+            (void)render(malformed);
+            check(false, "accepted a matrix with a missing cell");
+        } catch (const std::invalid_argument&) {}
+        malformed = matrix;
+        malformed.cells.push_back(matrix.cells.back());
+        try {
+            (void)render(malformed);
+            check(false, "accepted a matrix with an extra cell");
+        } catch (const std::invalid_argument&) {}
+        malformed = matrix;
+        malformed.cells.back().candidate_index = 0;
+        try {
+            (void)render(malformed);
+            check(false, "accepted a matrix with a misplaced cell");
+        } catch (const std::invalid_argument&) {}
+        malformed = matrix;
+        ++malformed.candidates.back().width;
+        try {
+            (void)render(malformed);
+            check(false, "accepted a matrix with mismatched artifact dimensions");
+        } catch (const std::invalid_argument&) {}
+    }
 }
 
 void test_cli(const fs::path& tool) {
@@ -179,6 +237,7 @@ void test_cli(const fs::path& tool) {
 int main(int argc, char** argv) {
     try {
         test_ciede2000_reference_pairs();
+        test_ppm_sample_ranges();
         test_ppm_and_matrix();
         if (argc == 2) test_cli(argv[1]);
         return 0;

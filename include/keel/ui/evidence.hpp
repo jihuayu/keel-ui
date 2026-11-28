@@ -26,14 +26,22 @@ struct LabColor {
 [[nodiscard]] LabColor srgb_to_lab(Srgb8 color) noexcept;
 
 // CIEDE2000 color difference. Inputs are CIE L*a*b* under the same white point.
+// Returns NaN if either color has a non-finite component.
 [[nodiscard]] double ciede2000(const LabColor& first, const LabColor& second) noexcept;
+
+struct SrgbSample {
+    uint16_t r = 0;
+    uint16_t g = 0;
+    uint16_t b = 0;
+};
 
 struct VisualArtifact {
     std::string id;
     std::string path;
     uint32_t width = 0;
     uint32_t height = 0;
-    std::vector<Srgb8> pixels;
+    std::vector<SrgbSample> pixels;
+    uint16_t max_value = 255; // Inclusive upper bound for the stored samples.
 };
 
 // Parses an opaque binary PPM (P6) image. Throws std::runtime_error when the
@@ -60,7 +68,7 @@ struct DeltaE00Matrix {
     double threshold = 2.0;
     std::vector<VisualArtifact> references;
     std::vector<VisualArtifact> candidates;
-    std::vector<DeltaE00Cell> cells; // Row-major references x candidates.
+    std::vector<DeltaE00Cell> cells; // One cell per pair, in row-major order.
     bool pass = false;
 };
 
@@ -74,6 +82,7 @@ struct DeltaE00Matrix {
     std::vector<VisualArtifact> references, std::vector<VisualArtifact> candidates,
     double threshold = 2.0);
 
+// Both renderers throw std::invalid_argument for an inconsistent matrix.
 [[nodiscard]] std::string serialize_deltae00_matrix_json(const DeltaE00Matrix& matrix);
 [[nodiscard]] std::string render_deltae00_matrix_text(const DeltaE00Matrix& matrix);
 

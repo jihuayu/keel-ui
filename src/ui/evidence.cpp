@@ -14,8 +14,7 @@ namespace {
 constexpr double pi = 3.14159265358979323846;
 constexpr double radians = pi / 180.0;
 
-double linear_channel(uint8_t channel) noexcept {
-    const double value = channel / 255.0;
+double linear_channel(double value) noexcept {
     return value <= 0.04045 ? value / 12.92 : std::pow((value + 0.055) / 1.055, 2.4);
 }
 
@@ -120,12 +119,10 @@ size_t reserve_capacity(size_t value) {
     return value;
 }
 
-} // namespace
-
-LabColor srgb_to_lab(Srgb8 color) noexcept {
-    const double r = linear_channel(color.r);
-    const double g = linear_channel(color.g);
-    const double b = linear_channel(color.b);
+LabColor sample_to_lab(SrgbSample color, double max_value) noexcept {
+    const double r = linear_channel(color.r / max_value);
+    const double g = linear_channel(color.g / max_value);
+    const double b = linear_channel(color.b / max_value);
     const double x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047;
     const double y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b;
     const double z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883;
@@ -135,7 +132,40 @@ LabColor srgb_to_lab(Srgb8 color) noexcept {
     return {116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)};
 }
 
+bool finite_lab(const LabColor& color) noexcept {
+    return std::isfinite(color.l) && std::isfinite(color.a) && std::isfinite(color.b);
+}
+
+void validate_matrix(const DeltaE00Matrix& matrix) {
+    const auto rows = matrix.references.size();
+    const auto columns = matrix.candidates.size();
+    if ((columns != 0 && rows > std::numeric_limits<size_t>::max() / columns) ||
+        matrix.cells.size() != rows * columns)
+        throw std::invalid_argument("delta E matrix cell count does not match its dimensions");
+
+    for (size_t row = 0; row < rows; ++row) {
+        for (size_t column = 0; column < columns; ++column) {
+            const auto& cell = matrix.cells[row * columns + column];
+            if (cell.reference_index != row || cell.candidate_index != column)
+                throw std::invalid_argument("delta E matrix cell indices are out of order");
+            const auto& reference = matrix.references[row];
+            const auto& candidate = matrix.candidates[column];
+            if (reference.width != candidate.width || reference.height != candidate.height)
+                throw std::invalid_argument("delta E matrix artifact dimensions do not match");
+        }
+    }
+}
+
+} // namespace
+
+LabColor srgb_to_lab(Srgb8 color) noexcept {
+    return sample_to_lab({color.r, color.g, color.b}, 255.0);
+}
+
 double ciede2000(const LabColor& first, const LabColor& second) noexcept {
+    if (!finite_lab(first) || !finite_lab(second))
+        return std::numeric_limits<double>::quiet_NaN();
+
     const double c1 = std::hypot(first.a, first.b);
     const double c2 = std::hypot(second.a, second.b);
     const double c_mean = (c1 + c2) / 2.0;
@@ -185,8 +215,9 @@ double ciede2000(const LabColor& first, const LabColor& second) noexcept {
     const double l_term = delta_l / s_l;
     const double c_term = delta_c / s_c;
     const double h_term = delta_h / s_h;
-    return std::sqrt(std::max(0.0, l_term * l_term + c_term * c_term + h_term * h_term +
-                                      r_t * c_term * h_term));
+    const double radicand = l_term * l_term + c_term * c_term + h_term * h_term +
+        r_t * c_term * h_term;
+    return std::sqrt(std::isfinite(radicand) ? std::max(0.0, radicand) : radicand);
 }
 
 VisualArtifact decode_ppm(std::string id, std::string path, std::span<const std::byte> bytes) {
@@ -213,14 +244,17 @@ VisualArtifact decode_ppm(std::string id, std::string path, std::span<const std:
     if (payload != text.size() - tokens.offset)
         throw std::runtime_error("unexpected trailing bytes in PPM payload");
 
-    VisualArtifact artifact{std::move(id), std::move(path), width, height, {}};
+    VisualArtifact artifact{std::move(id), std::move(path), width, height, {},
+                            static_cast<uint16_t>(max_value)};
     artifact.pixels.reserve(pixel_count);
     const auto* cursor = bytes.data() + tokens.offset;
-    const auto sample = [&](size_t index) -> uint8_t {
-        if (bytes_per_sample == 1) return static_cast<uint8_t>(cursor[index]);
-        const uint32_t value = (static_cast<uint8_t>(cursor[index * 2]) << 8) |
-            static_cast<uint8_t>(cursor[index * 2 + 1]);
-        return static_cast<uint8_t>((value * 255u + max_value / 2u) / max_value);
+    const auto sample = [&](size_t index) -> uint16_t {
+        const uint16_t value = bytes_per_sample == 1
+            ? static_cast<uint8_t>(cursor[index])
+            : (static_cast<uint8_t>(cursor[index * 2]) << 8) |
+                static_cast<uint8_t>(cursor[index * 2 + 1]);
+        if (value > max_value) throw std::runtime_error("PPM sample exceeds max value");
+        return value;
     };
     for (size_t pixel = 0; pixel < pixel_count; ++pixel) {
         const size_t channel = pixel * 3;
@@ -236,13 +270,15 @@ DeltaE00Distribution compare_visual_artifacts(
     if (reference.pixels.size() != candidate.pixels.size())
         throw std::invalid_argument("visual artifact pixel counts do not match");
     if (reference.pixels.empty()) throw std::invalid_argument("visual artifact is empty");
+    if (reference.max_value == 0 || candidate.max_value == 0)
+        throw std::invalid_argument("visual artifact max value must be positive");
 
     std::vector<double> deltas;
     deltas.reserve(reference.pixels.size());
     double total = 0;
     for (size_t i = 0; i < reference.pixels.size(); ++i) {
-        const double delta = ciede2000(srgb_to_lab(reference.pixels[i]),
-                                      srgb_to_lab(candidate.pixels[i]));
+        const double delta = ciede2000(sample_to_lab(reference.pixels[i], reference.max_value),
+                                      sample_to_lab(candidate.pixels[i], candidate.max_value));
         deltas.push_back(delta);
         total += delta;
     }
@@ -283,6 +319,7 @@ DeltaE00Matrix compute_deltae00_matrix(
 }
 
 std::string serialize_deltae00_matrix_json(const DeltaE00Matrix& matrix) {
+    validate_matrix(matrix);
     std::string out = "{";
     json_string_member(out, "schema", matrix.schema);
     out += ',';
@@ -344,6 +381,7 @@ std::string serialize_deltae00_matrix_json(const DeltaE00Matrix& matrix) {
 }
 
 std::string render_deltae00_matrix_text(const DeltaE00Matrix& matrix) {
+    validate_matrix(matrix);
     std::ostringstream out;
     out.precision(6);
     out << "CIEDE2000 matrix (threshold max delta E00 <= " << matrix.threshold << ")\n";
