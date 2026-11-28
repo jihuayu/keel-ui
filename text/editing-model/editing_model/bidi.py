@@ -440,10 +440,14 @@ class BidiLine:
                 self._stops_by_key[key].x for key in keys if key in self._stops_by_key
             }
             if not positions:
-                # A host may provide only one affinity at a logical boundary.
+                # A terminal offset has one adjacent cluster, so its other
+                # affinity can still identify this edge at a direction change.
+                terminal_keys = [
+                    key for key in keys if key[0] in (0, self.grapheme_count)
+                ]
                 positions = {
                     self._stops_by_key[offset, affinity].x
-                    for offset, _ in keys
+                    for offset, _ in terminal_keys or keys
                     for affinity in Affinity
                     if (offset, affinity) in self._stops_by_key
                 }

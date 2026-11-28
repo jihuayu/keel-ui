@@ -672,6 +672,34 @@ class BidiTests(unittest.TestCase):
                     [{"line": 0, "x": x, "width": width}],
                 )
 
+    def test_mixed_direction_zero_width_with_single_affinity_stops(self):
+        for levels, affinity, stops_by_x, spans in (
+            ([0, 1], "downstream", [(0, 0), (2, 0), (1, 10)], [(0, 0), (0, 10)]),
+            (
+                [0, 0, 1],
+                "downstream",
+                [(0, 5), (1, 15), (3, 15), (2, 25)],
+                [(5, 10), (15, 0), (15, 10)],
+            ),
+            (
+                [1, 0, 0],
+                "upstream",
+                [(1, 5), (0, 15), (2, 25), (3, 25)],
+                [(5, 10), (15, 10), (25, 0)],
+            ),
+        ):
+            with self.subTest(levels=levels, affinity=affinity):
+                stops = [
+                    CaretStop(index, offset, x, affinity)
+                    for index, (offset, x) in enumerate(stops_by_x)
+                ]
+                line = self.basic_line(levels, stops=stops, base=0)
+                for logical, (x, width) in enumerate(spans):
+                    self.assertEqual(
+                        line.selection_json((logical, logical + 1)),
+                        [{"line": 0, "x": x, "width": width}],
+                    )
+
     def test_arrow_movement_walks_visual_stops(self):
         stops = [
             CaretStop(0, 0, 0, "downstream"),
