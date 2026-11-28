@@ -161,6 +161,6 @@ if(KEEL_LAYOUT_BROWSER)
         add_test(NAME keel_ui_layout_browser_parity COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/test_layout_browser.py"
             "$<TARGET_FILE:keel_ui_layout_parity_tests>" "${KEEL_LAYOUT_BROWSER}")
-        set_tests_properties(keel_ui_layout_browser_parity PROPERTIES TIMEOUT 35)
+        set_tests_properties(keel_ui_layout_browser_parity PROPERTIES TIMEOUT 45)
     endif()
 endif()

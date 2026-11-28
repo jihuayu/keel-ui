@@ -5,8 +5,10 @@ import json
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -83,16 +85,41 @@ def main():
         fixture = folder / "bare-divs.html"
         fixture.write_text(FIXTURE, encoding="utf-8")
         command = [browser, "--headless", "--disable-gpu", "--no-first-run",
+                   "--disable-background-networking", "--disable-component-update",
+                   "--disable-extensions", "--disable-sync", "--no-default-browser-check",
                    f"--user-data-dir={folder / 'profile'}", "--dump-dom", fixture.as_uri()]
         if getattr(os, "geteuid", lambda: -1)() == 0:
             command.insert(1, "--no-sandbox")
-        result = subprocess.run(command, capture_output=True, text=True, timeout=20)
-        if result.returncode:
-            raise RuntimeError(result.stderr)
-    match = re.search(r'<pre id="keel-parity">(.*?)</pre>', result.stdout)
-    if not match:
-        raise RuntimeError("Chromium did not return the fixture rectangles")
-    browser_rects = json.loads(html.unescape(match[1]))
+        stdout, stderr = folder / "dom.html", folder / "browser.log"
+        snapshot = re.compile(r'<pre id="keel-parity">(\[.+?\])</pre>')
+        # The fixture is complete as soon as Chromium returns the DOM.
+        # An installed browser can continue running helpers during teardown.
+        with stdout.open("wb") as dom, stderr.open("wb") as log:
+            with subprocess.Popen(command, stdout=dom, stderr=log, start_new_session=os.name != "nt") as process:
+                try:
+                    deadline = time.monotonic() + 30
+                    while True:
+                        status = process.poll()
+                        match = snapshot.search(stdout.read_text(errors="replace"))
+                        if match:
+                            break
+                        if status is not None or time.monotonic() >= deadline:
+                            raise RuntimeError(f"Chromium did not return the fixture rectangles: "
+                                               f"{stderr.read_text(errors='replace')}")
+                        time.sleep(0.05)
+                finally:
+                    try:
+                        process.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        if os.name == "nt":
+                            process.kill()
+                        else:
+                            try:
+                                os.killpg(process.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                        process.wait(timeout=3)
+        browser_rects = json.loads(html.unescape(match[1]))
     if len(engine_rects) != len(browser_rects):
         raise RuntimeError(f"expected {len(browser_rects)} rectangles, got {len(engine_rects)}")
     for i, (native, browser) in enumerate(zip(engine_rects, browser_rects)):
