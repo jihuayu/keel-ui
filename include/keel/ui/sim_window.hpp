@@ -1,11 +1,13 @@
 #pragma once
 
+#include "keel/ui/agent_bridge.hpp"
 #include "keel/ui/layout_pipeline.hpp"
 
 #include <functional>
 #include <iosfwd>
 #include <memory>
 #include <optional>
+#include <string>
 
 namespace keel::ui {
 
@@ -52,6 +54,36 @@ struct HirHostBindings {
     std::array<std::optional<uint32_t>, 3> event_ids{}; // Click, Input, Scroll
 };
 
+// UI-thread timer queue with explicit virtual time. Driver operations never
+// sleep, and scheduled callbacks observe their virtual deadline.
+class SimClock {
+public:
+    struct TimerHandle {
+        uint64_t id = 0;
+        bool operator==(const TimerHandle&) const = default;
+    };
+
+    using TimerCallback = std::function<void()>;
+    using FilmSample = std::function<void(uint64_t)>;
+
+    explicit SimClock(uint64_t start_ms = 0);
+    ~SimClock();
+    SimClock(const SimClock&) = delete;
+    SimClock& operator=(const SimClock&) = delete;
+
+    [[nodiscard]] uint64_t now_ms() const noexcept;
+    [[nodiscard]] TimerHandle schedule(uint64_t delay_ms, TimerCallback callback);
+    [[nodiscard]] bool cancel(TimerHandle handle);
+    void advance(uint64_t delta_ms);
+    [[nodiscard]] uint64_t settle(uint64_t max_budget_ms);
+    [[nodiscard]] bool is_quiescent() const noexcept;
+    void film(uint64_t duration_ms, uint64_t step_ms, const FilmSample& sample);
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
 class SimWindow {
 public:
     explicit SimWindow(Viewport viewport, TextMeasure measure = nullptr);
@@ -82,9 +114,39 @@ public:
     void input_text(NodeId id, std::string_view text);
     void scroll_node(NodeId id, float dx, float dy);
 
+    [[nodiscard]] SimClock& clock() noexcept;
+    [[nodiscard]] const SimClock& clock() const noexcept;
+
+    // The trusted view and sidecar are retained by the bridge. Mounts connect
+    // live host state and checked dispatch callbacks to this simulator.
+    void attach_agent(std::string_view trusted_view_hir, std::string_view sidecar,
+                      AgentHost host = {});
+    void attach_agent(const ViewHirUnit& trusted_view, std::string_view sidecar,
+                      AgentHost host = {});
+    void detach_agent() noexcept;
+    [[nodiscard]] bool has_agent() const noexcept;
+    [[nodiscard]] AgentBridge& agent();
+    [[nodiscard]] const AgentBridge& agent() const;
+
+    AgentHandle mount_agent(AgentMount mount);
+    bool unmount_agent(AgentHandle handle);
+    void record_agent_change(AgentHandle handle, std::optional<Literal> previous,
+                             std::optional<Literal> value, ChangeMeta change);
+    void record_agent_removal(AgentHandle item, AgentHandle collection, ChangeMeta change);
+
+    [[nodiscard]] std::string snapshot();
+    [[nodiscard]] std::string query(const AgentQuery& request, std::stop_token cancel = {});
+    [[nodiscard]] std::string query(std::string_view request, std::stop_token cancel = {});
+    [[nodiscard]] std::string act(std::string_view request, std::stop_token cancel = {});
+    [[nodiscard]] std::string observe(uint64_t after_id = 0);
+    [[nodiscard]] std::string history();
+    [[nodiscard]] std::string undo_source(UndoSource source, std::stop_token cancel = {});
+
     [[nodiscard]] MountBatch commit();
     [[nodiscard]] MountBatch last_batch() const;
     void clear_trace() noexcept;
+    [[nodiscard]] const FrameTrace& trace() const noexcept;
+    [[nodiscard]] std::string trace_json() const;
     [[nodiscard]] size_t last_commit_mount_ops() const noexcept;
     [[nodiscard]] size_t last_commit_relayout_nodes() const noexcept;
     [[nodiscard]] size_t last_commit_repaint_layers() const noexcept;

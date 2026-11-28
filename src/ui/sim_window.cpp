@@ -2,10 +2,14 @@
 
 #include <algorithm>
 #include <charconv>
+#include <limits>
 #include <locale>
+#include <map>
+#include <stdexcept>
 #include <ostream>
 #include <sstream>
 #include <set>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 
@@ -223,6 +227,109 @@ void accessibility_json(std::ostream& out, const LayoutPipeline& layout, NodeId 
 
 } // namespace
 
+struct SimClock::State {
+    static constexpr uint64_t max_callbacks_per_drive = 512;
+    using Key = std::pair<uint64_t, uint64_t>;
+
+    uint64_t now = 0;
+    uint64_t next_id = 0;
+    bool driving = false;
+    std::map<Key, TimerCallback> timers;
+    std::unordered_map<uint64_t, Key> by_id;
+
+    static uint64_t saturated_add(uint64_t value, uint64_t delta) {
+        return delta > std::numeric_limits<uint64_t>::max() - value
+            ? std::numeric_limits<uint64_t>::max()
+            : value + delta;
+    }
+
+    struct Drive {
+        explicit Drive(State& state) : state(state) {
+            require(!state.driving, "a SimClock callback cannot drive its own clock");
+            state.driving = true;
+        }
+        ~Drive() { state.driving = false; }
+        State& state;
+    };
+
+    void drain(uint64_t until, bool seek) {
+        size_t callbacks = 0;
+        while (callbacks < max_callbacks_per_drive) {
+            if (timers.empty()) return;
+            auto timer = timers.begin();
+            if (timer->first.first > until) return;
+            auto callback = std::move(timer->second);
+            const auto key = timer->first;
+            timers.erase(timer);
+            by_id.erase(key.second);
+            if (seek && key.first > now) now = key.first;
+            ++callbacks;
+            callback();
+        }
+    }
+
+    void advance_to(uint64_t target) {
+        drain(target, true);
+        now = target;
+    }
+};
+
+SimClock::SimClock(uint64_t start_ms) : state_(std::make_unique<State>()) {
+    state_->now = start_ms;
+}
+SimClock::~SimClock() = default;
+
+uint64_t SimClock::now_ms() const noexcept { return state_->now; }
+
+SimClock::TimerHandle SimClock::schedule(uint64_t delay_ms, TimerCallback callback) {
+    require(bool(callback), "SimClock requires a timer callback");
+    require(state_->next_id != std::numeric_limits<uint64_t>::max(), "SimClock timer IDs exhausted");
+    const auto id = state_->next_id++;
+    const auto deadline = State::saturated_add(state_->now, delay_ms);
+    const State::Key key{deadline, id};
+    state_->timers.emplace(key, std::move(callback));
+    state_->by_id.emplace(id, key);
+    return {id};
+}
+
+bool SimClock::cancel(TimerHandle handle) {
+    const auto found = state_->by_id.find(handle.id);
+    if (found == state_->by_id.end()) return false;
+    state_->timers.erase(found->second);
+    state_->by_id.erase(found);
+    return true;
+}
+
+void SimClock::advance(uint64_t delta_ms) {
+    State::Drive drive(*state_);
+    state_->advance_to(State::saturated_add(state_->now, delta_ms));
+}
+
+uint64_t SimClock::settle(uint64_t max_budget_ms) {
+    State::Drive drive(*state_);
+    const auto start = state_->now;
+    const auto limit = State::saturated_add(start, max_budget_ms);
+    state_->drain(limit, true);
+    if (!state_->timers.empty() && limit > state_->now) state_->now = limit;
+    return state_->now > start ? state_->now - start : 0;
+}
+
+bool SimClock::is_quiescent() const noexcept { return state_->timers.empty(); }
+
+void SimClock::film(uint64_t duration_ms, uint64_t step_ms, const FilmSample& sample) {
+    require(step_ms != 0, "SimClock film step must be positive");
+    require(bool(sample), "SimClock film requires a sampler");
+    State::Drive drive(*state_);
+    state_->advance_to(state_->now);
+    sample(0);
+    for (uint64_t elapsed = 0; elapsed < duration_ms;) {
+        const auto step = std::min(step_ms, duration_ms - elapsed);
+        state_->advance_to(State::saturated_add(state_->now, step));
+        elapsed += step;
+        sample(elapsed);
+    }
+}
+
 struct SimWindow::State {
     using Unit = std::shared_ptr<const ViewHirUnit>;
     using SubscriptionId = uint64_t;
@@ -288,10 +395,12 @@ struct SimWindow::State {
         std::variant<std::string, Style, GroupSyncPlan> value;
     };
 
-    State(Viewport viewport, TextMeasure measure) : layout(viewport, 256, measure) {}
+    State(Viewport viewport, TextMeasure measure) : layout(viewport, 256, measure), clock(0) {}
 
     LayoutPipeline layout;
+    SimClock clock;
     HirHostBindings host;
+    std::unique_ptr<AgentBridge> agent;
     std::unordered_map<NodeId, NodeState> runtime;
     std::vector<Signal> signals;
     std::unordered_map<SubscriptionId, Subscription> subscriptions;
@@ -879,6 +988,68 @@ void SimWindow::scroll_node(NodeId id, float dx, float dy) {
     (void)commit();
 }
 
+SimClock& SimWindow::clock() noexcept { return state_->clock; }
+const SimClock& SimWindow::clock() const noexcept { return state_->clock; }
+
+void SimWindow::attach_agent(std::string_view trusted_view_hir, std::string_view sidecar, AgentHost host) {
+    require(!state_->agent, "SimWindow already has an AgentBridge");
+    state_->agent = std::make_unique<AgentBridge>(trusted_view_hir, sidecar, std::move(host));
+}
+
+void SimWindow::attach_agent(const ViewHirUnit& trusted_view, std::string_view sidecar, AgentHost host) {
+    const auto trusted = view_backend::serialize_view_hir_json(trusted_view);
+    attach_agent(trusted, sidecar, std::move(host));
+}
+
+void SimWindow::detach_agent() noexcept { state_->agent.reset(); }
+
+bool SimWindow::has_agent() const noexcept { return bool(state_->agent); }
+
+AgentBridge& SimWindow::agent() {
+    require(bool(state_->agent), "SimWindow has no AgentBridge");
+    return *state_->agent;
+}
+
+const AgentBridge& SimWindow::agent() const {
+    require(bool(state_->agent), "SimWindow has no AgentBridge");
+    return *state_->agent;
+}
+
+AgentHandle SimWindow::mount_agent(AgentMount mount) { return agent().mount(std::move(mount)); }
+
+bool SimWindow::unmount_agent(AgentHandle handle) { return agent().unmount(handle); }
+
+void SimWindow::record_agent_change(AgentHandle handle, std::optional<Literal> previous,
+                                    std::optional<Literal> value, ChangeMeta change) {
+    agent().record_change(handle, std::move(previous), std::move(value), change);
+}
+
+void SimWindow::record_agent_removal(AgentHandle item, AgentHandle collection, ChangeMeta change) {
+    agent().record_removal(item, collection, change);
+}
+
+std::string SimWindow::snapshot() { return agent().snapshot(); }
+
+std::string SimWindow::query(const AgentQuery& request, std::stop_token cancel) {
+    return agent().query(request, cancel);
+}
+
+std::string SimWindow::query(std::string_view request, std::stop_token cancel) {
+    return agent().query(request, cancel);
+}
+
+std::string SimWindow::act(std::string_view request, std::stop_token cancel) {
+    return agent().act(request, cancel);
+}
+
+std::string SimWindow::observe(uint64_t after_id) { return agent().observe(after_id); }
+
+std::string SimWindow::history() { return agent().history(); }
+
+std::string SimWindow::undo_source(UndoSource source, std::stop_token cancel) {
+    return agent().undo_source(source, cancel);
+}
+
 MountBatch SimWindow::commit() {
     require(!state_->dispatching, "SimWindow commits after the event returns");
     return state_->layout.commit();
@@ -888,6 +1059,17 @@ MountBatch SimWindow::last_batch() const { return layout().last_batch(); }
 
 void SimWindow::clear_trace() noexcept {
     state_->layout.clear_trace();
+}
+
+const FrameTrace& SimWindow::trace() const noexcept { return layout().trace(); }
+
+std::string SimWindow::trace_json() const {
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    write_trace(out, *this);
+    auto result = out.str();
+    if (!result.empty() && result.back() == '\n') result.pop_back();
+    return result;
 }
 
 size_t SimWindow::last_commit_mount_ops() const noexcept { return layout().trace().mount_ops; }
