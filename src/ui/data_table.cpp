@@ -144,6 +144,7 @@ void DataTable::Impl::render(Viewport next_viewport, double next_x, double next_
         auto title = columns[column].title;
         if (sort && sort->column == column) title += sort->ascending ? " ↑" : " ↓";
         window.set_text(headers[i], title);
+        window.set_name(headers[i], title);
     }
 
     while (body_rows.size() > rows.size()) {
@@ -182,7 +183,9 @@ void DataTable::Impl::render(Viewport next_viewport, double next_x, double next_
             }
             auto cell = mounted.cells[j];
             patch(window, cell, cell_style);
-            window.set_text(cell, cells[cell_index++]);
+            const auto& text = cells[cell_index++];
+            window.set_text(cell, text);
+            window.set_name(cell, text);
         }
     }
 }

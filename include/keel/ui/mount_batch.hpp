@@ -20,7 +20,8 @@ enum {
     KEEL_MOUNT_SET_PAINT = 4,
     KEEL_MOUNT_SET_BOUNDS = 5,
     KEEL_MOUNT_SET_TEXT = 6,
-    KEEL_MOUNT_SET_REPAINT_LAYER = 7
+    KEEL_MOUNT_SET_REPAINT_LAYER = 7,
+    KEEL_MOUNT_SET_NAME = 8
 };
 
 typedef struct KeelMountBatchHeader {
@@ -97,6 +98,7 @@ typedef struct KeelMountOp {
         KeelMountPaint paint;
         KeelMountBounds bounds;
         KeelMountText text;
+        KeelMountString name;
         uint32_t repaint_layer; /* 0 = disabled, 1 = enabled */
         uint8_t bytes[36];
     } payload;
@@ -124,6 +126,7 @@ enum class MountOpcode : uint8_t {
     MoveNode = KEEL_MOUNT_MOVE_NODE, SetComposite = KEEL_MOUNT_SET_COMPOSITE,
     SetPaint = KEEL_MOUNT_SET_PAINT, SetBounds = KEEL_MOUNT_SET_BOUNDS,
     SetText = KEEL_MOUNT_SET_TEXT, SetRepaintLayer = KEEL_MOUNT_SET_REPAINT_LAYER,
+    SetName = KEEL_MOUNT_SET_NAME,
 };
 
 static_assert(std::endian::native == std::endian::little);

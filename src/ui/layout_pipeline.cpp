@@ -324,14 +324,15 @@ bool LayoutPipeline::contains(NodeId id) const {
 }
 
 void LayoutPipeline::reserve_frame(size_t nodes, size_t strings, size_t tree_changes) {
-    // A node can emit at most five property ops. Tree ops are budgeted separately.
+    // Tree ops are budgeted separately.
+    constexpr size_t property_ops = 6;
     constexpr size_t max_bytes = UINT32_MAX;
     constexpr size_t header = sizeof(KeelMountBatchHeader), op = sizeof(KeelMountOp);
-    if (strings > max_bytes - header || nodes > (max_bytes - header - strings) / (5 * op) ||
-        tree_changes > (max_bytes - header - strings - nodes * 5 * op) / op) {
+    if (strings > max_bytes - header || nodes > (max_bytes - header - strings) / (property_ops * op) ||
+        tree_changes > (max_bytes - header - strings - nodes * property_ops * op) / op) {
         throw std::length_error("UI frame exceeds MountBatch ABI");
     }
-    const auto bytes = header + (nodes * 5 + tree_changes) * op + strings;
+    const auto bytes = header + (nodes * property_ops + tree_changes) * op + strings;
     if (bytes > arena_.capacity()) arena_.reserve(std::max(bytes, std::min(max_bytes, arena_.capacity() * 2)));
     const auto reserve = [](auto& v, size_t count) {
         if (count > v.capacity()) v.reserve(std::max(count, v.capacity() * 2));
@@ -513,6 +514,19 @@ void LayoutPipeline::set_text(NodeId id, std::string_view text) {
     mark_dirty(id, DIRTY_LAYOUT);
 }
 
+void LayoutPipeline::set_name(NodeId id, std::string_view name) {
+    auto& n = require_node(id);
+    if (n.name == name) return;
+    const size_t strings = string_bytes_ - n.name.size() + name.size();
+    reserve_frame(nodes_.size(), strings, tree_changes_.size());
+    n.name.assign(name);
+    string_bytes_ = strings;
+    if (n.mounted) {
+        n.name_dirty = true;
+        queue(id, DIRTY_PAINT);
+    }
+}
+
 void LayoutPipeline::resize(Viewport viewport) {
     validate_viewport(viewport);
     if (viewport == viewport_) return;
@@ -620,6 +634,7 @@ void LayoutPipeline::emit(NodeId id, MountOpcode opcode) {
     case SetPaint: op.payload.paint = n.style.paint; break;
     case SetBounds: op.payload.bounds = {n.bounds, n.style.border_width}; break;
     case SetText: op.payload.text = {arena_.copy_string(n.text), n.style.font_token, n.style.font_size}; break;
+    case SetName: op.payload.name = arena_.copy_string(n.name); break;
     case SetRepaintLayer: op.payload.repaint_layer = (n.boundary_flags & BOUNDARY_REPAINT_LAYER) != 0; break;
     default: throw std::logic_error("invalid UI property operation");
     }
@@ -944,6 +959,11 @@ MountBatch LayoutPipeline::commit() {
     for (NodeId id : dirty_[static_cast<size_t>(DIRTY_PAINT)]) {
         auto& n = get(id);
         if (n.removed) continue;
+        if (n.name_dirty) {
+            emit(id, SetName);
+            n.name_dirty = false;
+        }
+        if (!n.layer_dirty && !n.paint_dirty) continue;
         if (n.layer_dirty) {
             if (n.mounted || (n.boundary_flags & BOUNDARY_REPAINT_LAYER)) emit(id, SetRepaintLayer);
             n.layer_dirty = false;

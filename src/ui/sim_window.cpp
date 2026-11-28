@@ -888,6 +888,10 @@ void SimWindow::set_text(NodeId id, std::string_view text) {
     state_->layout.set_text(id, text);
 }
 
+void SimWindow::set_name(NodeId id, std::string_view name) {
+    state_->layout.set_name(id, name);
+}
+
 void SimWindow::set_property(NodeId id, PropertyId property, const Literal& value) {
     const auto* schema = property_schema(property);
     require(schema && schema->codec_id == value.codec_id, "invalid SimWindow property codec");
@@ -1206,7 +1210,7 @@ std::string SimWindow::accessibility_tree_json() const {
 void write_trace(std::ostream& out, const SimWindow& sim) {
     constexpr std::string_view op_names[] = {
         "CreateNode", "RemoveNode", "MoveNode", "SetComposite", "SetPaint", "SetBounds",
-        "SetText", "SetRepaintLayer",
+        "SetText", "SetRepaintLayer", "SetName",
     };
     const auto batch = sim.last_batch();
     const auto precision = out.precision();
@@ -1237,6 +1241,9 @@ void write_trace(std::ostream& out, const SimWindow& sim) {
         } else if (op.opcode == KEEL_MOUNT_SET_TEXT) {
             out << ",\"text\":";
             json_string(out, batch.string(op.payload.text.text));
+        } else if (op.opcode == KEEL_MOUNT_SET_NAME) {
+            out << ",\"name\":";
+            json_string(out, batch.string(op.payload.name));
         }
         out << '}';
     }

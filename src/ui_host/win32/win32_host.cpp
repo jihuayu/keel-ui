@@ -155,6 +155,7 @@ DirtyTier dirty_tier_for(uint8_t opcode) {
         return DirtyTier::DIRTY_LAYOUT;
     case SetPaint:
     case SetRepaintLayer:
+    case SetName:
         return DirtyTier::DIRTY_PAINT;
     case SetComposite:
         return DirtyTier::DIRTY_COMPOSITE;
@@ -1890,6 +1891,13 @@ struct Win32NativeHost::Impl {
             require(op.payload.repaint_layer <= 1, "invalid Win32 repaint layer flag");
             require_node(op.node_id).repaint_layer = op.payload.repaint_layer != 0;
             break;
+        case keel::ui::MountOpcode::SetName: {
+            auto& node = require_node(op.node_id);
+            const std::string name(batch.string(op.payload.name));
+            node.name_utf16 = utf8_to_utf16(name);
+            node.name = name;
+            break;
+        }
         }
     }
 

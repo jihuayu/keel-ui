@@ -898,6 +898,17 @@ struct Gtk4NativeHost::Impl {
                 count_tier(DirtyTier::DIRTY_PAINT);
                 apply_set_repaint_layer(op);
                 break;
+            case ui::MountOpcode::SetName: {
+                count_tier(DirtyTier::DIRTY_PAINT);
+                auto& name = require(op.node_id).node.name;
+                name = batch.string(op.payload.name);
+#if defined(KEEL_HAVE_GTK4)
+                if (const auto native = native_nodes.find(op.node_id); native != native_nodes.end())
+                    gtk_accessible_update_property(GTK_ACCESSIBLE(native->second.widget),
+                        GTK_ACCESSIBLE_PROPERTY_LABEL, name.empty() ? nullptr : name.c_str(), -1);
+#endif
+                break;
+            }
             default:
                 throw std::invalid_argument("unknown GTK4 host mount opcode");
             }

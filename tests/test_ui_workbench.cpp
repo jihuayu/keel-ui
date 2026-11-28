@@ -138,6 +138,33 @@ void data_table_failed_resize() {
     check(table.visible_rows() == WorkbenchRange{0, 5});
 }
 
+void data_table_accessible_names() {
+    Orders source;
+    SimWindow window({80, 48});
+    DataTable table(window, kNoNode, source, {{"First", 80}, {"Second", 80}}, {80, 48});
+    const auto header = window.layout().node(table.header()).first_child;
+    const auto row = window.layout().node(table.body()).first_child;
+    const auto cell = window.layout().node(row).first_child;
+    const auto has_name = [](const MountBatch& batch, MountOpcode opcode, NodeId id, std::string_view name) {
+        for (uint32_t i = 0; i < batch.size(); ++i) {
+            const auto op = batch.op(i);
+            if (op.node_id == id && op.opcode == static_cast<uint8_t>(opcode))
+                return batch.string(opcode == MountOpcode::CreateNode ? op.payload.create.name : op.payload.name) == name;
+        }
+        return false;
+    };
+    const auto initial = window.commit();
+    check(has_name(initial, MountOpcode::CreateNode, header, "First"));
+    check(has_name(initial, MountOpcode::CreateNode, cell, "0:0"));
+    const auto recycled = window.frame([&] { table.scroll_to(80, 24); });
+    check(has_name(recycled, MountOpcode::SetName, header, "Second"));
+    check(has_name(recycled, MountOpcode::SetName, cell, "1:1"));
+    const auto tree = window.accessibility_tree_json();
+    check(tree.find("\"role\":\"ColumnHeader\",\"name\":\"Second\"") != tree.npos);
+    check(tree.find("\"role\":\"Cell\",\"name\":\"1:1\"") != tree.npos);
+    check(window.click_by_role(Role::Cell, "1:1") && table.selected(1));
+}
+
 size_t subtree_size(const LayoutPipeline& layout, NodeId node) {
     size_t count = 1;
     for (auto child = layout.node(node).first_child; child; child = layout.node(child).next_sibling)
@@ -473,6 +500,7 @@ int main() {
     try {
         data_table();
         data_table_failed_resize();
+        data_table_accessible_names();
         dock_mount_reentrancy();
         dock_move_focus();
         dock_area();

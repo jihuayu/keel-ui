@@ -1027,6 +1027,9 @@ void MacOsNativeHost::apply(ui::MountBatch batch) {
             case SetRepaintLayer:
                 node.set_repaint_boundary(op.payload.repaint_layer != 0);
                 break;
+            case SetName:
+                node.view.accessibilityLabel = copy_string(batch.string(op.payload.name));
+                break;
             default:
                 throw std::invalid_argument("unknown MountBatch opcode");
             }
