@@ -600,7 +600,9 @@ void test_resumability(bool emit_fixture = false) {
     const SsrEachKeyBinding key{{501, 74002}, {field(2)}};
     const std::array messages{SsrEventBinding{{503, 84321}, 19, 31, "click", {field(3)}},
                               SsrEventBinding{{503, 84321}, 20, 32, "input", {literal("static: café")}}};
-    const auto compiled = compile_view_hir_to_ssr(hir, {.each_keys = std::span(&key, 1), .events = messages});
+    const auto compiled = compile_view_hir_to_ssr(hir, {
+        .each_keys = std::span(&key, 1), .events = messages, .enable_agent = true,
+    });
     const SsrDataSource source{
         .read_field = [](void* context, const FieldImport& field, const SsrRowScope* row) noexcept
             -> std::span<const std::byte> {
@@ -636,6 +638,9 @@ void test_resumability(bool emit_fixture = false) {
     check(html.find(record) != html.npos);
     check(html.find("data-keel-on-input=\"32:4294967297:static%3a%20caf%c3%a9\"") != html.npos);
     check(html.find("data-keel-msg") == html.npos);
+    check(occurrences(html, " data-keel-agent") == 1 && html.starts_with("<div data-keel-agent "));
+    check(html.find("<script") == html.npos && html.find("<link") == html.npos &&
+          html.find(".wasm") == html.npos, "SSR must request zero blocking JS/WASM bytes");
     check(html.find("<!--k:74003--><em>linked child</em><!--/k:74003-->") != html.npos);
     check(html.find("--!>") == html.npos);
     std::swap(items[0], items[1]);
@@ -671,6 +676,23 @@ void test_resumability(bool emit_fixture = false) {
         invalid[1].event_name = name;
         rejects([&] { (void)compile_view_hir_to_ssr(hir, {.events = invalid}); });
     }
+}
+
+void test_agent_marker_ssg() {
+    ViewHirUnit hir;
+    auto root = node(1);
+    root.children = {{ChildKind::Node, 1, kNoIndex, 0, {}}};
+    hir.templates = {{1, {root, node(2, PrimitiveKind::Input), node(3, PrimitiveKind::Text)}}};
+
+    const auto plain = render_ssg(compile_view_hir_to_ssr(hir));
+    const auto marked = render_ssg(compile_view_hir_to_ssr(hir, {.enable_agent = true}));
+    check(plain && marked);
+    check(plain->html.find("data-keel-agent") == plain->html.npos);
+    check(occurrences(marked->html, " data-keel-agent") == 2);
+    check(marked->html.find("<input data-keel-agent") == marked->html.npos);
+    check(marked->html.find("<script") == marked->html.npos &&
+          marked->html.find("<link") == marked->html.npos &&
+          marked->html.find(".wasm") == marked->html.npos);
 }
 
 void test_streaming_budget() {
@@ -763,6 +785,7 @@ int main(int argc, char** argv) {
     test_css_string_safety();
     test_reactive_css();
     test_resumability();
+    test_agent_marker_ssg();
     test_streaming_budget();
     std::cout << "view SSR HTML tests passed\n";
 }

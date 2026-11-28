@@ -5,6 +5,20 @@ export const DIRTY_COMPOSITE = 0, DIRTY_PAINT = 1, DIRTY_LAYOUT = 2, DIRTY_TREE 
 export const OP_SET_COMPOSITE = 0, OP_SET_PAINT = 1, OP_SET_TEXT = 2, OP_SET_ATTR = 3
 export const OP_REPLACE_SLOT = 4, OP_INSERT_NODE = 5, OP_MOVE_NODE = 6, OP_REMOVE_NODE = 7
 
+const string = {type: "string"}
+const array = items => ({type: "array", items})
+const object = (properties, required = []) => ({type: "object", properties, required})
+export const WEB_MCP_SCHEMAS = {
+  snapshot: object({}),
+  query: object({text: string, kind: string, within: string, closed: {type: "boolean"}, from: {}}),
+  act: object({steps: array(object({ref: string, action: string, args: array({})}, ["ref", "action", "args"]))}, ["steps"]),
+}
+export const WEB_MCP_DESCRIPTIONS = {
+  snapshot: "Read the current Keel view",
+  query: "Search the Keel view by text, kind, or section",
+  act: "Apply a sequence of semantic actions to the Keel view",
+}
+
 const unsafe = /^(?:__proto__|constructor|prototype)$/
 const eventPrefix = "data-keel-on-"
 const legacyEvent = "data-keel-msg"
@@ -83,6 +97,68 @@ export function dispose(state) {
   for (const [type, listener] of state.listeners) state.root.removeEventListener(type, listener, true)
   state.listeners.clear()
   state.loading.clear()
+  state.stopTrackingComposition()
+}
+
+const isEditor = node => node?.tagName === "INPUT" || node?.tagName === "TEXTAREA" || node?.isContentEditable
+
+function trackComposition(state) {
+  const document = state.root.ownerDocument
+  const composing = new Set()
+  const target = event => event.composedPath?.()[0] ?? event.target
+  const start = event => composing.add(target(event))
+  const end = event => composing.delete(target(event))
+  const active = () => {
+    let node = document.activeElement
+    while (node?.shadowRoot?.activeElement) node = node.shadowRoot.activeElement
+    return node
+  }
+  document.addEventListener?.("compositionstart", start, true)
+  document.addEventListener?.("compositionend", end, true)
+  state.isHumanEditing = () => composing.size > 0 || isEditor(active())
+  state.guardHumanFocus = action => {
+    const node = active()
+    let selection
+    try {
+      selection = [node?.selectionStart, node?.selectionEnd]
+    } catch {}
+    const restore = () => {
+      if (node && active() !== node) node.focus?.({preventScroll: true})
+      if (selection?.every(Number.isInteger)) {
+        try {
+          node.selectionStart = selection[0]
+          node.selectionEnd = selection[1]
+        } catch {}
+      }
+    }
+    let result
+    try {
+      result = action()
+    } catch (error) {
+      restore()
+      throw error
+    }
+    if (typeof result?.then === "function") return result.finally(restore)
+    restore()
+    return result
+  }
+  state.stopTrackingComposition = () => {
+    document.removeEventListener?.("compositionstart", start, true)
+    document.removeEventListener?.("compositionend", end, true)
+    composing.clear()
+  }
+}
+
+// An SSR marker advertises availability. The host explicitly loads the bridge
+// when it needs an agent and has a trusted semantic adapter and policy.
+export async function createAgent(state, options) {
+  const bridge = await import("./keel-ui-agent.mjs")
+  return bridge.createAgent(state, options)
+}
+
+export async function registerWebMcpTools(agent, options) {
+  const bridge = await import("./keel-ui-agent.mjs")
+  return bridge.registerWebMcpTools(agent, options)
 }
 
 // Scope paths are outermost first. Slot IDs are strings and [key] selects a row.
@@ -197,6 +273,7 @@ export function resumeKeelRoot(root, options = {}) {
     entries: new WeakMap(), rows: new WeakMap(), listeners: new Map(), loading: new Map(),
   }
   state.dispose = () => dispose(state)
+  trackComposition(state)
   indexSubtree(state, [root], [])
   return state
 }

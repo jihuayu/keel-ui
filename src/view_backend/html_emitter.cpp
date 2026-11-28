@@ -806,6 +806,8 @@ private:
         if (anchor_node) html += anchor(node.structural_slot_id);
         html += '<';
         html += tag;
+        if (options_.enable_agent && depth == 1 && &build.view == &unit_.templates.front())
+            html += " data-keel-agent";
         emit_classes(html, node, slot, properties,
                      properties.contains(PropertyId::Direction) || reactive_styles.contains(PropertyId::Direction),
                      properties.contains(PropertyId::BorderWidth) || reactive_styles.contains(PropertyId::BorderWidth));

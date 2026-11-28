@@ -10,7 +10,7 @@ import {
   DIRTY_COMPOSITE, DIRTY_LAYOUT, DIRTY_PAINT, DIRTY_TREE,
   OP_INSERT_NODE, OP_MOVE_NODE, OP_REMOVE_NODE, OP_REPLACE_SLOT,
   OP_SET_ATTR, OP_SET_COMPOSITE, OP_SET_PAINT, OP_SET_TEXT,
-  applyMountBatch, dispose, resumeKeelRoot,
+  applyMountBatch, createAgent, dispose, registerWebMcpTools, resumeKeelRoot,
 } from "../../std/wasm/loader/keel-ui-resume.mjs"
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
@@ -160,6 +160,7 @@ class DOMElement extends DOMNode {
     this.scrollTop = 0
     this.scrollLeft = 0
     this._class = ""
+    this._value = ""
   }
 
   get className() {
@@ -200,12 +201,31 @@ class DOMElement extends DOMNode {
     return this.attributes.has(String(name))
   }
 
+  focus() {
+    this.ownerDocument.activeElement = this
+  }
+
+  get value() {
+    return this._value
+  }
+
+  set value(value) {
+    this._value = String(value)
+    this.selectionStart = this.selectionEnd = this._value.length
+  }
+
   click() {
     return this.dispatchEvent(new KeelEvent("click"))
   }
 }
 
-class DOMDocument {
+class DOMDocument extends DOMNode {
+  constructor() {
+    super(null, 9)
+    this.ownerDocument = this
+    this.activeElement = null
+  }
+
   createElement(tagName) {
     return new DOMElement(this, tagName)
   }
@@ -225,6 +245,7 @@ const decodeEntities = value => value.replace(/&(amp|lt|gt|quot|#39);/g, (_, nam
 function parseHTML(markup) {
   const document = new DOMDocument()
   const holder = document.createElement("div")
+  document.appendChild(holder)
   const stack = [holder]
   const token = /<!--([\s\S]*?)-->|<\/([A-Za-z][\w:-]*)\s*>|<([A-Za-z][\w:-]*)((?:\s+[^\s=/>]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)*)\s*(\/?)>|([^<]+)/g
   let match
@@ -492,7 +513,10 @@ function emittedResumeFixture() {
 }
 
 test("C++ SSR output resumes scoped rows, text, and exact event callbacks", async () => {
-  const root = parseHTML(emittedResumeFixture())
+  const html = emittedResumeFixture()
+  assert.doesNotMatch(html, /<(?:script|link)\b|\.wasm\b/i, "SSR emits 0 B of blocking JS and WASM")
+  const root = parseHTML(html)
+  assert.ok(root.hasAttribute("data-keel-agent"))
   const calls = []
   const state = resumeKeelRoot(root, {
     loadChunk(chunk) {
@@ -502,6 +526,7 @@ test("C++ SSR output resumes scoped rows, text, and exact event callbacks", asyn
       }
     },
   })
+  assert.deepEqual(calls, [])
   const listScope = ["74001"]
   const firstKey = "id:42--!>"
   const rowScope = key => [...listScope, "74002", [key], "84321"]
@@ -756,9 +781,410 @@ test("dispose removes delegated listeners and resume remains zero-remount", asyn
   assert.equal(state.rootRemounts, 0)
 })
 
-test("gzip byte budget and reported size", () => {
-  const source = readFileSync(new URL("../../std/wasm/loader/keel-ui-resume.mjs", import.meta.url))
-  const compressed = gzipSync(source)
-  console.log(`keel-ui-resume: ${source.length} bytes raw, ${compressed.length} bytes gzip`)
-  assert.ok(compressed.length <= 3500, `gzip is ${compressed.length} bytes`)
+test("agent reads and guarded writes preserve human focus, selection, and composition", async () => {
+  const root = parseHTML(`<main data-keel-agent>
+    <!--k:panel--><section data-keel-node="panel"><textarea data-keel-node="draft"></textarea></section><!--/k:panel-->
+    <input data-keel-node="input"><button data-keel-node="other">Other</button>
+  </main>`)
+  const state = resumeKeelRoot(root)
+  const document = root.ownerDocument
+  const draft = state.nodes.get("draft")
+  const input = state.nodes.get("input")
+  const other = state.nodes.get("other")
+  const entries = [{ref: "row1", label: "Virtual result"}]
+  let compositionEnds = 0, commits = 0, queries = 0
+  draft.addEventListener("compositionend", () => compositionEnds++)
+  draft.value = "draft かな"
+  draft.selectionStart = 2
+  draft.selectionEnd = 6
+  draft.focus()
+  // Start before the optional agent bundle is loaded.
+  draft.dispatchEvent(new KeelEvent("compositionstart"))
+  const agent = await createAgent(state, {
+    snapshot: () => entries,
+    query(request) {
+      queries++
+      return request.closed ? entries : []
+    },
+    prepareAct: () => ({
+      steps: [{
+        ref: "row1",
+        policy_kind: "Allow",
+        commit() {
+          commits++
+          other.focus()
+          applyMountBatch(state, [
+            {op: OP_SET_TEXT, nodeId: "input", value: "new value"},
+            {op: OP_REMOVE_NODE, slot: "panel", key: "panel"},
+          ])
+          return {value: true}
+        },
+      }],
+    }),
+    allow: ({reason}) => reason === "closed",
+  })
+  const request = {steps: [{ref: "row1", action: "press", args: []}]}
+  const verifyDraft = active => {
+    assert.equal(document.activeElement, active)
+    assert.deepEqual([draft.selectionStart, draft.selectionEnd], [2, 6])
+    assert.equal(draft.value, "draft かな")
+    assert.equal(draft.parentNode, state.nodes.get("panel"))
+    assert.equal(compositionEnds, 0)
+    assert.equal(commits, 0)
+  }
+  assert.equal((await agent.act(request)).failed_step.code, "human_editing")
+  assert.deepEqual(await agent.query({closed: true}), entries)
+  assert.deepEqual(await agent.query(), [])
+  assert.equal(queries, 2)
+  verifyDraft(draft)
+
+  // A focus change alone does not release an active composition.
+  other.focus()
+  assert.equal((await agent.act(request)).failed_step.code, "human_editing")
+  verifyDraft(other)
+  draft.dispatchEvent(new KeelEvent("compositionend"))
+
+  // A native input's selection is also protected outside composition.
+  input.value = "another draft"
+  input.selectionStart = 1
+  input.selectionEnd = 4
+  input.focus()
+  assert.equal((await agent.act(request)).failed_step.code, "human_editing")
+  assert.deepEqual(await agent.snapshot(), entries)
+  assert.equal(document.activeElement, input)
+  assert.deepEqual([input.value, input.selectionStart, input.selectionEnd], ["another draft", 1, 4])
+  assert.equal(compositionEnds, 1)
+
+  other.focus()
+  assert.equal((await agent.act(request)).ok, true)
+  assert.equal(commits, 1)
+  assert.equal(state.nodes.get("panel"), undefined)
+  state.dispose()
+  assert.ok(Object.values(document.listeners).every(list => list.length === 0))
+})
+
+test("agent operations restore focus and selection for every human-focused control", async () => {
+  const root = parseHTML(`<main>
+    <button data-keel-node="human">Human</button>
+    <a data-keel-node="link" href="/docs">Link</a>
+    <input data-keel-node="edit">
+    <button data-keel-node="steal">Steal</button>
+    <!--k:panel--><section data-keel-node="panel"></section><!--/k:panel-->
+  </main>`)
+  const state = resumeKeelRoot(root)
+  const document = root.ownerDocument
+  const human = state.nodes.get("human")
+  const link = state.nodes.get("link")
+  const edit = state.nodes.get("edit")
+  const steal = state.nodes.get("steal")
+  let commits = 0, reads = 0
+  const stealFocus = () => steal.focus()
+  const agent = await createAgent(state, {
+    snapshot() {
+      reads++
+      stealFocus()
+    },
+    query() {
+      reads++
+      stealFocus()
+    },
+    prepareAct: () => ({
+      steps: [{
+        ref: "row",
+        policy_kind: "Allow",
+        commit() {
+          commits++
+          stealFocus()
+          applyMountBatch(state, [
+            {op: OP_SET_TEXT, nodeId: "edit", value: "agent text"},
+            {op: OP_REMOVE_NODE, slot: "panel", key: "panel"},
+          ])
+          return {value: "done"}
+        },
+      }],
+    }),
+  })
+  const request = {steps: [{ref: "row", action: "press", args: []}]}
+  human.focus()
+  let receipt = await agent.act(request)
+  assert.equal(receipt.ok, true)
+  assert.equal(receipt.values.row, "done")
+  assert.equal(document.activeElement, human)
+  assert.equal(commits, 1)
+  assert.equal(state.nodes.get("panel"), undefined)
+
+  link.selectionStart = 1
+  link.selectionEnd = 3
+  link.focus()
+  receipt = await agent.act(request)
+  assert.equal(receipt.ok, true)
+  assert.equal(document.activeElement, link)
+  assert.deepEqual([link.selectionStart, link.selectionEnd], [1, 3])
+
+  edit.value = "human draft"
+  edit.selectionStart = 2
+  edit.selectionEnd = 5
+  edit.focus()
+  await agent.snapshot()
+  assert.equal(reads, 1)
+  assert.equal(document.activeElement, edit)
+  assert.deepEqual([edit.selectionStart, edit.selectionEnd], [2, 5])
+
+  link.dispatchEvent(new KeelEvent("compositionstart"))
+  link.focus()
+  await agent.query()
+  assert.equal(reads, 2)
+  assert.equal(document.activeElement, link)
+  assert.equal((await agent.act(request)).failed_step.code, "human_editing")
+  assert.equal(document.activeElement, link)
+  link.dispatchEvent(new KeelEvent("compositionend"))
+  assert.equal(commits, 2)
+  state.dispose()
+})
+
+test("WebMCP requires explicit authorization and rechecks editing after approval", async () => {
+  const root = parseHTML(`<main data-keel-agent><input data-keel-node="edit"></main>`)
+  const document = root.ownerDocument
+  const tools = new Map()
+  document.modelContext = {
+    async registerTool(tool, {signal}) {
+      tools.set(tool.name, tool)
+      signal.addEventListener("abort", () => tools.delete(tool.name))
+    },
+  }
+  const state = resumeKeelRoot(root)
+  const edit = state.nodes.get("edit")
+  const request = {steps: [{ref: "save", action: "press", args: []}]}
+  let commits = 0, reads = 0
+  const agent = await createAgent(state, {
+    snapshot: () => ++reads,
+    query: () => ++reads,
+    prepareAct: () => ({
+      steps: [{
+        ref: "save", policy_kind: "Confirm", confirmation_prompt: "Save changes?",
+        commit: () => ({value: ++commits}),
+      }],
+    }),
+  })
+  assert.equal(tools.size, 0)
+  assert.equal((await agent.act(request)).failed_step.code, "approval_denied")
+  assert.deepEqual(await agent.query({closed: true}), {ok: false, code: "approval_denied"})
+  await assert.rejects(registerWebMcpTools(agent), /requires an explicit allow/)
+  assert.equal(tools.size, 0)
+
+  let approve, awaitingConfirmation, confirmImmediately = false
+  const confirmation = new Promise(resolve => { awaitingConfirmation = resolve })
+  const gates = []
+  const unregister = await registerWebMcpTools(agent, {
+    allow(details) {
+      gates.push([details.operation, details.reason])
+      if (details.reason === "external") return details.operation !== "snapshot"
+      if (details.reason === "closed") return false
+      assert.equal(details.prompt, "Save changes?")
+      assert.equal(details.ref, "save")
+      if (confirmImmediately) return true
+      return new Promise(resolve => {
+        approve = resolve
+        awaitingConfirmation()
+      })
+    },
+  })
+  assert.deepEqual([...tools.keys()], ["keel_snapshot", "keel_query", "keel_act"])
+  assert.equal(tools.get("keel_act").annotations.consequentialHint, true)
+  assert.equal(tools.get("keel_snapshot").annotations.readOnlyHint, true)
+  assert.equal(tools.get("keel_query").annotations.untrustedContentHint, true)
+  assert.deepEqual(await tools.get("keel_snapshot").execute({}), {ok: false, code: "policy_denied"})
+  assert.deepEqual(await tools.get("keel_query").execute({closed: true}), {ok: false, code: "approval_denied"})
+  assert.equal(reads, 0)
+  const pending = tools.get("keel_act").execute(request)
+  await confirmation
+  const query = tools.get("keel_query").execute({})
+  await Promise.resolve()
+  assert.equal(reads, 0)
+  edit.value = "draft"
+  edit.selectionStart = 0
+  edit.selectionEnd = 2
+  edit.focus()
+  edit.dispatchEvent(new KeelEvent("compositionstart"))
+  approve(true)
+  assert.equal((await pending).failed_step.code, "human_editing")
+  assert.equal(await query, 1)
+  assert.equal(document.activeElement, edit)
+  assert.deepEqual([edit.selectionStart, edit.selectionEnd], [0, 2])
+  assert.equal(commits, 0)
+  edit.dispatchEvent(new KeelEvent("compositionend"))
+  assert.deepEqual(gates, [
+    ["snapshot", "external"], ["query", "external"], ["query", "closed"],
+    ["act", "external"], ["act", "confirm"], ["query", "external"],
+  ])
+  const act = tools.get("keel_act")
+  confirmImmediately = true
+  root.focus()
+  const receipt = await act.execute(request)
+  assert.equal(receipt.ok, true)
+  assert.deepEqual(receipt.steps, [{index: 0, ref: "save", action: "press", committed: true}])
+  assert.equal(commits, 1)
+  unregister()
+  assert.equal(tools.size, 0)
+  assert.deepEqual(await act.execute(request), {ok: false, code: "cancelled"})
+  state.dispose()
+})
+
+test("Confirm leases time out or cancel, restore preparation, and release the queue", async () => {
+  const root = parseHTML(`<main><button data-keel-node="save">Save</button></main>`)
+  const state = resumeKeelRoot(root)
+  const request = {steps: [{ref: "save", action: "press", args: []}]}
+  let commits = 0, opened = false, restored = false, approvalSignal
+  const prepare = (_, {signal}) => {
+    signal.addEventListener("abort", () => { restored = true }, {once: true})
+    return {
+      steps: [{
+        ref: "save",
+        policy_kind: "Confirm",
+        confirmation_prompt: "Save changes?",
+        commit: () => ({value: ++commits}),
+      }],
+    }
+  }
+  const agent = await createAgent(state, {
+    snapshot: () => [],
+    query: () => [],
+    prepareAct: prepare,
+    approvalTimeoutMs: 0,
+    allow({reason, signal}) {
+      if (reason !== "confirm") return true
+      opened = true
+      approvalSignal = signal
+      signal.addEventListener("abort", () => { opened = false }, {once: true})
+      return new Promise(() => {})
+    },
+  })
+  const expired = await agent.act(request)
+  assert.deepEqual(expired.failed_step, {index: 0, code: "approval_expired"})
+  assert.equal(opened, false)
+  assert.equal(restored, true)
+  assert.equal(approvalSignal.aborted, true)
+  assert.equal(commits, 0)
+  assert.deepEqual(await agent.query({text: "next"}), [])
+
+  const tools = new Map()
+  root.ownerDocument.modelContext = {
+    async registerTool(tool, {signal}) {
+      tools.set(tool.name, tool)
+      signal.addEventListener("abort", () => tools.delete(tool.name))
+    },
+  }
+  let abortRestored = false
+  let startAbort
+  const abortStarted = new Promise(resolve => { startAbort = resolve })
+  const abortAllow = ({reason, signal}) => {
+    if (reason !== "confirm") return true
+    startAbort()
+    signal.addEventListener("abort", () => { abortRestored = true }, {once: true})
+    return new Promise(() => {})
+  }
+  const abortAgent = await createAgent(state, {
+    snapshot: () => [],
+    query: () => [],
+    prepareAct: prepare,
+    allow: abortAllow,
+  })
+  const unregister = await registerWebMcpTools(abortAgent, {allow: abortAllow})
+  const abort = new AbortController()
+  const pending = tools.get("keel_act").execute(request, {signal: abort.signal})
+  await abortStarted
+  abort.abort()
+  assert.deepEqual((await pending).failed_step, {index: 0, code: "cancelled"})
+  assert.equal(abortRestored, true)
+  assert.deepEqual(await abortAgent.query({text: "next"}), [])
+  unregister()
+  state.dispose()
+})
+
+test("agent receipts reject stale refs and omit values for refs that expire", async () => {
+  const root = parseHTML(`<main><button data-keel-node="save">Save</button></main>`)
+  const state = resumeKeelRoot(root)
+  const live = new Set(["first", "second"])
+  let commits = 0
+  const agent = await createAgent(state, {
+    snapshot: () => [],
+    query: () => [],
+    isLive: ref => live.has(ref),
+    prepareAct: request => ({
+      steps: request.steps.map(step => ({
+        ref: step.ref,
+        policy_kind: "Allow",
+        commit() {
+          commits++
+          if (step.ref === "second") live.delete("first")
+          return {value: step.ref}
+        },
+      })),
+    }),
+  })
+  const receipt = await agent.act({
+    steps: [
+      {ref: "first", action: "press", args: []},
+      {ref: "second", action: "press", args: []},
+    ],
+  })
+  assert.equal(receipt.ok, true)
+  assert.deepEqual(receipt.steps.map(step => step.ref), ["first", "second"])
+  assert.deepEqual(Object.entries(receipt.values), [["second", "second"]])
+
+  const beforeStale = commits
+  const stale = await agent.act({steps: [{ref: "missing", action: "press", args: []}]})
+  assert.deepEqual(stale.failed_step, {index: 0, code: "stale_ref"})
+  assert.equal(commits, beforeStale)
+
+  live.add("first")
+  const partial = await agent.act({
+    steps: [
+      {ref: "first", action: "press", args: []},
+      {ref: "missing", action: "press", args: []},
+    ],
+  })
+  assert.deepEqual(partial.failed_step, {index: 1, code: "stale_ref"})
+  assert.deepEqual(Object.entries(partial.values), [["first", "first"]])
+  assert.equal(commits, beforeStale + 1)
+
+  live.add("approval")
+  let approvedCommits = 0
+  const approvalAgent = await createAgent(state, {
+    snapshot: () => [],
+    query: () => [],
+    isLive: ref => live.has(ref),
+    prepareAct: () => ({
+      steps: [{
+        ref: "approval",
+        policy_kind: "Confirm",
+        confirmation_prompt: "Approve?",
+        commit: () => ({value: ++approvedCommits}),
+      }],
+    }),
+    allow({reason}) {
+      if (reason === "confirm") live.delete("approval")
+      return true
+    },
+  })
+  const expiredDuringApproval = await approvalAgent.act({
+    steps: [{ref: "approval", action: "press", args: []}],
+  })
+  assert.deepEqual(expiredDuringApproval.failed_step, {index: 0, code: "stale_ref"})
+  assert.equal(approvedCommits, 0)
+  state.dispose()
+})
+
+test("gzip byte budgets for the resume module and on-demand agent", () => {
+  for (const [name, budget] of [["keel-ui-resume", 5500], ["keel-ui-agent", 1800]]) {
+    const source = readFileSync(new URL(`../../std/wasm/loader/${name}.mjs`, import.meta.url))
+    const compressed = gzipSync(source)
+    console.log(`${name}: ${source.length} bytes raw, ${compressed.length} bytes gzip`)
+    assert.ok(compressed.length <= budget, `${name} gzip is ${compressed.length} bytes (limit ${budget})`)
+    if (name === "keel-ui-resume") {
+      const code = source.toString()
+      assert.doesNotMatch(code, /(?:from|import)\s*["'][^"']*keel-ui-agent/)
+      assert.match(code, /import\(["']\.\/keel-ui-agent\.mjs["']\)/)
+    }
+  }
 })
