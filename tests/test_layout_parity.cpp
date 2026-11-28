@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <iostream>
+#include <initializer_list>
 #include <source_location>
 #include <stdexcept>
 #include <string>
@@ -27,7 +28,16 @@ void expect_rect(const LayoutPipeline& layout, NodeId node, Rect expected,
     }
 }
 
-void test_flex_wrap() {
+void browser_rects(std::ostream* out, const LayoutPipeline& layout,
+                   std::initializer_list<NodeId> nodes) {
+    if (!out) return;
+    for (NodeId id : nodes) {
+        const auto r = layout.node(id).bounds;
+        *out << '[' << r.x << ',' << r.y << ',' << r.w << ',' << r.h << "]\n";
+    }
+}
+
+void test_flex_wrap(std::ostream* oracle) {
     LayoutPipeline layout({240, 120});
     NodeSpec container;
     container.style.display = Display::Flex;
@@ -56,6 +66,7 @@ void test_flex_wrap() {
     expect_rect(layout, a, {110, 0, 100, 20});
     expect_rect(layout, b, {0, 100, 100, 20});
     expect_rect(layout, d, {110, 90, 100, 30});
+    browser_rects(oracle, layout, {a, b, c, d});
     check(layout.node(c).hitbox.z_index == 0 && layout.node(d).hitbox.z_index == 3);
 
     container.style.direction = Direction::RowReverse;
@@ -67,9 +78,10 @@ void test_flex_wrap() {
     expect_rect(layout, a, {30, 100, 100, 20});
     expect_rect(layout, b, {140, 48, 100, 20});
     expect_rect(layout, d, {30, 48, 100, 30});
+    browser_rects(oracle, layout, {a, b, c, d});
 }
 
-void test_flex_growth_and_shrink() {
+void test_flex_growth_and_shrink(std::ostream* oracle) {
     LayoutPipeline layout({300, 100});
     NodeSpec container;
     container.style.display = Display::Flex;
@@ -92,6 +104,7 @@ void test_flex_growth_and_shrink() {
     expect_rect(layout, a, {0, 0, 80, 100});
     expect_rect(layout, b, {90, 0, 113.328125f, 100});
     expect_rect(layout, c, {213.328125f, 0, 86.671875f, 100});
+    browser_rects(oracle, layout, {a, b, c});
 
     layout.resize({200, 100});
     container.style.column_gap = 0;
@@ -109,9 +122,10 @@ void test_flex_growth_and_shrink() {
     expect_rect(layout, a, {0, 0, 100, 100});
     expect_rect(layout, b, {100, 0, 55.5625f, 100});
     expect_rect(layout, c, {155.5625f, 0, 44.4375f, 100});
+    browser_rects(oracle, layout, {a, b, c});
 }
 
-void test_grid_tracks_and_spans() {
+void test_grid_tracks_and_spans(std::ostream* oracle) {
     LayoutPipeline layout({400, 180});
     NodeSpec grid;
     grid.style.display = Display::Grid;
@@ -144,6 +158,7 @@ void test_grid_tracks_and_spans() {
     expect_rect(layout, e, {0, 70, 80, 110});
     expect_rect(layout, f, {90, 70, 310, 110});
     expect_rect(layout, g, {160, 70, 76.65625f, 110});
+    browser_rects(oracle, layout, {a, b, c, d, e, f, g});
 
     auto wide = layout.node(b).style;
     wide.width = 100;
@@ -185,7 +200,7 @@ void test_grid_intrinsic_and_implicit_rows() {
     expect_rect(layout, b, {0, 16, 80, 12});
 }
 
-void test_environment_insets() {
+void test_environment_insets(std::ostream* oracle) {
     LayoutPipeline layout({320, 500});
     NodeSpec viewport;
     viewport.style.display = Display::Flex;
@@ -207,10 +222,12 @@ void test_environment_insets() {
     (void)layout.commit();
     expect_rect(layout, child, {11, 28, 300, 278});
     expect_rect(layout, decoration, {11, 28, 24, 14});
+    browser_rects(oracle, layout, {child, decoration});
     environment.keyboard.bottom = 0;
     layout.set_environment(environment);
     (void)layout.commit();
     expect_rect(layout, child, {11, 28, 300, 434});
+    browser_rects(oracle, layout, {child, decoration});
     layout.set_environment(environment);
     check(layout.commit().size() == 0 && layout.trace().relayout_nodes == 0);
 }
@@ -269,13 +286,16 @@ void test_counter(TextBackend backend) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool dump_browser_rects = argc == 2 && std::string_view(argv[1]) == "--browser-rects";
+    if (argc != 1 && !dump_browser_rects) return 2;
+    std::ostream* oracle = dump_browser_rects ? &std::cout : nullptr;
     try {
-        test_flex_wrap();
-        test_flex_growth_and_shrink();
-        test_grid_tracks_and_spans();
+        test_flex_wrap(oracle);
+        test_flex_growth_and_shrink(oracle);
+        test_grid_tracks_and_spans(oracle);
         test_grid_intrinsic_and_implicit_rows();
-        test_environment_insets();
+        test_environment_insets(oracle);
         test_prepared_cache();
         test_counter(TextBackend::Deterministic);
         test_counter(TextBackend::Native);

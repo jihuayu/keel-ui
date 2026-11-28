@@ -151,3 +151,16 @@ if(KEEL_NODE_EXECUTABLE)
     set_tests_properties(keelc_wasm_ui_resume PROPERTIES
         ENVIRONMENT "KEEL_SSR_TEST_BINARY=$<TARGET_FILE:keelc_view_ssr_html_tests>")
 endif()
+
+find_program(KEEL_LAYOUT_BROWSER NAMES chromium chromium-browser google-chrome "Google Chrome" chrome.exe
+    PATHS "/Applications/Google Chrome.app/Contents/MacOS"
+    DOC "Chromium-compatible browser for the live layout parity test")
+if(KEEL_LAYOUT_BROWSER)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME keel_ui_layout_browser_parity COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/test_layout_browser.py"
+            "$<TARGET_FILE:keel_ui_layout_parity_tests>" "${KEEL_LAYOUT_BROWSER}")
+        set_tests_properties(keel_ui_layout_browser_parity PROPERTIES TIMEOUT 35)
+    endif()
+endif()
