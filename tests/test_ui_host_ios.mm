@@ -470,6 +470,64 @@ void test_agent_human_editing_rechecks(IosNativeHost& host) {
     host.end_human_editing();
 }
 
+void test_agent_dispatch_generation_recheck(IosNativeHost& host) {
+    IosAgentBridge bridge(&host);
+    IosAgentHandle target{};
+    bool open = false;
+    bool retire_after_open = false;
+    size_t opened_reads = 0;
+    size_t openings = 0;
+    size_t restores = 0;
+    size_t writes = 0;
+
+    AgentNodeDescriptor section;
+    section.template_id = 300;
+    section.structural_slot_id = 1;
+    section.component_kind = "Accordion";
+    section.label = "Advanced";
+    section.policy_kind = AgentPolicy::Allow;
+    section.agent_flags = FLAG_REVEALS_CHILDREN;
+    const auto disclosure = bridge.mount({
+        .descriptor = section,
+        .read = [&] {
+            if (open && retire_after_open && ++opened_reads == 2) {
+                check(bridge.unmount(target));
+            }
+            return IosAgentState{.is_open = open};
+        },
+        .disclose = [&](const IosAgentInvocation& step) -> std::function<void()> {
+            check(step.reveal);
+            open = true;
+            ++openings;
+            return [&] {
+                open = false;
+                ++restores;
+            };
+        },
+    });
+
+    auto control = descriptor(2, "Agent value", AgentPolicy::Allow);
+    control.section_chain = {"Advanced"};
+    target = bridge.mount({
+        .descriptor = control,
+        .parent = disclosure,
+        .read = [] { return IosAgentState{.value = Literal{CodecId::GermanString24, 0, "initial"}}; },
+        .dispatch = [&](const IosAgentInvocation&) {
+            ++writes;
+            return IosAgentDispatch{true, {}};
+        },
+    });
+    bridge.set_options({
+        .confirm = [](std::string_view, const IosAgentInvocation& step) {
+            check(step.reveal);
+            return IosAgentDecision::Allow;
+        },
+    });
+    retire_after_open = true;
+    check(Reply(bridge.act(request(target, "set_value", R"("next")"))).code() == "stale_ref");
+    check(!open && openings == 1 && restores == 1 && writes == 0);
+}
+
 void run_tests(UIWindow* window) {
     const std::string report = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/result"].UTF8String;
     std::ofstream out(report, std::ios::trunc);
@@ -481,6 +539,7 @@ void run_tests(UIWindow* window) {
         {"agent masking, confirmation, and authorize_expect", test_agent_policy_and_confirmation},
         {"agent disclosure rollback and numeric codecs", test_agent_disclosure_and_numeric_codec},
         {"agent human-editing rechecks", test_agent_human_editing_rechecks},
+        {"agent dispatch generation recheck", test_agent_dispatch_generation_recheck},
     };
     size_t passed = 0;
     for (const auto& [name, test] : tests) {

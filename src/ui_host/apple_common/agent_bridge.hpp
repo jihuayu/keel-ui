@@ -1230,6 +1230,7 @@ struct AgentBridge {
                 step.node->handle, index, step.action, step.args, turn, false};
             if (!actions_available()) return fail(index, "unavailable");
             if (host && host->is_human_editing()) return fail(index, "human_editing");
+            if (!is_live(step.node->handle)) return fail(index, "stale_ref");
             Dispatch outcome;
             try {
                 outcome = step.node->mount.dispatch(invocation);
