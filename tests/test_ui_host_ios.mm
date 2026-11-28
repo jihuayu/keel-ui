@@ -155,7 +155,11 @@ void test_image_surface_and_spring(IosNativeHost& host) {
     check(layer.contents == (__bridge id)surface && layer.contentsScale == 2);
     const auto surface_id = IOSurfaceGetID(surface);
     CFRelease(surface);
-    check(IOSurfaceGetID((__bridge IOSurfaceRef)layer.contents) == surface_id);
+    id backing = layer.contents;
+    check(backing && IOSurfaceGetID((__bridge IOSurfaceRef)backing) == surface_id);
+    [layer setNeedsDisplay];
+    [layer displayIfNeeded];
+    check(layer.contents == backing);
     host.set_gpu_surface(2, nullptr);
     check(layer.contents == nil);
 

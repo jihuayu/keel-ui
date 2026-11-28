@@ -44,6 +44,24 @@
 }
 @end
 
+@interface KeelIosCanvasLayer : CALayer
+@property(nonatomic) BOOL keelHasSurface;
+@end
+
+@implementation KeelIosCanvasLayer
+- (void)display {
+    // Preserve the producer's contents across UIKit repaint invalidations.
+    if (!self.keelHasSurface) [super display];
+}
+@end
+
+@interface KeelIosCanvasView : UIView
+@end
+
+@implementation KeelIosCanvasView
++ (Class)layerClass { return KeelIosCanvasLayer.class; }
+@end
+
 namespace keel::ui_host {
 namespace {
 
@@ -330,8 +348,8 @@ struct IosNativeHost::State {
         NSString* name = copy_string(node.name);
         switch (node.kind) {
         case PrimitiveKind::View:
-        case PrimitiveKind::Canvas:
         case PrimitiveKind::Overlay: node.view = [UIView new]; break;
+        case PrimitiveKind::Canvas: node.view = [KeelIosCanvasView new]; break;
         case PrimitiveKind::Text:
             node.view = node.label = [KeelIosTextView new];
             node.label.keelColor = UIColor.labelColor;
@@ -772,8 +790,10 @@ void IosNativeHost::set_gpu_surface(NodeId id, IOSurfaceRef surface, double cont
         throw std::invalid_argument("invalid GpuView contents scale");
     }
     const LayerTransaction transaction;
-    node.view.layer.contentsScale = contents_scale;
-    node.view.layer.contents = (__bridge ::id)surface;
+    auto layer = (KeelIosCanvasLayer*)node.view.layer;
+    layer.keelHasSurface = surface != nullptr;
+    layer.contentsScale = contents_scale;
+    layer.contents = (__bridge ::id)surface;
 }
 
 void IosNativeHost::set_spring(NodeId id, float angular_frequency) {
