@@ -193,6 +193,57 @@ void test_trajectory_replays_decisions_state_and_history() {
         write_text(trajectory_path, trajectory);
         expect_failure(copy.path, "history differs at value");
     }
+    {
+        FixtureCopy copy;
+        const auto trajectory_path = copy.fixture("settings_trajectory.expected.json");
+        auto trajectory = read_text(trajectory_path);
+        trajectory = replace_once(std::move(trajectory),
+            R"("reveal_decision": "allow")", R"("reveal_decision": "deny")");
+        write_text(trajectory_path, trajectory);
+        expect_failure(copy.path, "trajectory receipt ok differs from replayed outcome");
+    }
+    {
+        FixtureCopy copy;
+        const auto trajectory_path = copy.fixture("settings_trajectory.expected.json");
+        auto trajectory = read_text(trajectory_path);
+        trajectory = replace_once(std::move(trajectory),
+            R"("ok": true,)", R"("ok": false,)");
+        write_text(trajectory_path, trajectory);
+        expect_failure(copy.path, "trajectory receipt ok differs from replayed outcome");
+    }
+    {
+        FixtureCopy copy;
+        const auto trajectory_path = copy.fixture("settings_trajectory.expected.json");
+        auto trajectory = read_text(trajectory_path);
+        trajectory = replace_once(std::move(trajectory),
+            R"("failed_step": { "index": 0, "code": "stale_ref" })",
+            R"("failed_step": { "index": 1, "code": "stale_ref" })");
+        write_text(trajectory_path, trajectory);
+        expect_failure(copy.path,
+                       "trajectory receipt failed_step differs from replayed outcome");
+    }
+    {
+        FixtureCopy copy;
+        const auto trajectory_path = copy.fixture("settings_trajectory.expected.json");
+        auto trajectory = read_text(trajectory_path);
+        trajectory = replace_once(std::move(trajectory),
+            R"("failed_step": { "index": 0, "code": "stale_ref" })",
+            R"("failed_step": { "index": 0, "code": "policy_denied" })");
+        write_text(trajectory_path, trajectory);
+        expect_failure(copy.path,
+                       "trajectory receipt failed_step differs from replayed outcome");
+    }
+    {
+        FixtureCopy copy;
+        const auto trajectory_path = copy.fixture("settings_trajectory.expected.json");
+        auto trajectory = read_text(trajectory_path);
+        trajectory = replace_once(std::move(trajectory),
+            R"({ "index": 1, "section_chain": ["Members"] })",
+            R"({ "index": 0, "section_chain": ["Members"] })");
+        write_text(trajectory_path, trajectory);
+        expect_failure(copy.path,
+                       "trajectory receipt reveals differ from replayed outcome");
+    }
 }
 
 std::vector<keel::conformance::EvidenceRecord> evidence_for(
