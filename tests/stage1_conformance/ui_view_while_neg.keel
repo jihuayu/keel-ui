@@ -1,0 +1,5 @@
+import x.ui
+
+@x.ui.view fn invalid() {
+    while true {}
+}
