@@ -86,7 +86,7 @@ export function dispose(state) {
   state.stopTrackingComposition()
 }
 
-const isEditor = node => node?.tagName === "INPUT" || node?.tagName === "TEXTAREA"
+const isEditor = node => node?.tagName === "INPUT" || node?.tagName === "TEXTAREA" || node?.isContentEditable
 
 function trackComposition(state) {
   const document = state.root.ownerDocument
@@ -94,12 +94,39 @@ function trackComposition(state) {
   const target = event => event.composedPath?.()[0] ?? event.target
   const start = event => composing.add(target(event))
   const end = event => composing.delete(target(event))
+  const active = () => {
+    let node = document.activeElement
+    while (node?.shadowRoot?.activeElement) node = node.shadowRoot.activeElement
+    return node
+  }
   document.addEventListener?.("compositionstart", start, true)
   document.addEventListener?.("compositionend", end, true)
-  state.isHumanEditing = () => {
-    let active = document.activeElement
-    while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement
-    return composing.size > 0 || isEditor(active)
+  state.isHumanEditing = () => composing.size > 0 || isEditor(active())
+  state.guardHumanFocus = action => {
+    const node = active()
+    let selection
+    try {
+      selection = [node?.selectionStart, node?.selectionEnd]
+    } catch {}
+    const restore = () => {
+      if (node && active() !== node) node.focus?.({preventScroll: true})
+      if (selection?.every(Number.isInteger)) {
+        try {
+          node.selectionStart = selection[0]
+          node.selectionEnd = selection[1]
+        } catch {}
+      }
+    }
+    let result
+    try {
+      result = action()
+    } catch (error) {
+      restore()
+      throw error
+    }
+    if (typeof result?.then === "function") return result.finally(restore)
+    restore()
+    return result
   }
   state.stopTrackingComposition = () => {
     document.removeEventListener?.("compositionstart", start, true)

@@ -15,6 +15,7 @@ export function createAgent(state, {snapshot, query, prepareAct, allow} = {}) {
   if (![snapshot, query, prepareAct, state?.isHumanEditing].every(fn => typeof fn === "function"))
     throw new TypeError("keel: resumed root and semantic agent adapter required")
   let tail = Promise.resolve(), nextTurn = 0
+  const guard = action => state.guardHumanFocus?.(action) ?? action()
 
   async function act(request, authorize, stopped) {
     const turn_id = ++nextTurn
@@ -24,7 +25,7 @@ export function createAgent(state, {snapshot, query, prepareAct, allow} = {}) {
     for (const [index, step] of request.steps.entries())
       if (typeof step?.ref !== "string" || typeof step.action !== "string" || !Array.isArray(step.args))
         return fail(index, "invalid_structure")
-    const {failed_step, steps} = await prepareAct(request)
+    const {failed_step, steps} = await guard(() => prepareAct(request))
     if (failed_step) return fail(failed_step.index, failed_step.code)
     for (const [index, step] of request.steps.entries()) {
       const plan = steps[index]
@@ -40,7 +41,8 @@ export function createAgent(state, {snapshot, query, prepareAct, allow} = {}) {
       }
       if (stopped()) return fail(index, "cancelled")
       if (!expects && state.isHumanEditing()) return fail(index, "human_editing")
-      const {code, committed = !expects && !code, value} = plan.commit({kind: "Agent", turn_id})
+      const {code, committed = !expects && !code, value} =
+        guard(() => plan.commit({kind: "Agent", turn_id}))
       if (!code || committed) receipt.steps.push({index, ref, action: step.action, committed})
       if (code) return fail(index, code)
       if (value !== undefined) receipt.values[ref] = value
@@ -57,13 +59,13 @@ export function createAgent(state, {snapshot, query, prepareAct, allow} = {}) {
       if (stopped()) return failure("cancelled")
       if (external && !await authorize("external")) return failure("policy_denied")
       if (stopped()) return failure("cancelled")
-      if (operation === "snapshot") return snapshot()
+      if (operation === "snapshot") return guard(snapshot)
       if (operation === "act") return act(request, authorize, stopped)
       if (!request || typeof request !== "object" || Array.isArray(request) ||
           (request.closed !== undefined && typeof request.closed !== "boolean"))
         return failure("invalid_structure")
       if (request.closed && !await authorize("closed")) return failure("approval_denied")
-      return stopped() ? failure("cancelled") : query(request)
+      return stopped() ? failure("cancelled") : guard(() => query(request))
     })
     tail = pending.catch(() => {})
     return pending

@@ -863,6 +863,83 @@ test("agent reads and guarded writes preserve human focus, selection, and compos
   assert.ok(Object.values(document.listeners).every(list => list.length === 0))
 })
 
+test("agent operations restore focus and selection for every human-focused control", async () => {
+  const root = parseHTML(`<main>
+    <button data-keel-node="human">Human</button>
+    <a data-keel-node="link" href="/docs">Link</a>
+    <input data-keel-node="edit">
+    <button data-keel-node="steal">Steal</button>
+    <!--k:panel--><section data-keel-node="panel"></section><!--/k:panel-->
+  </main>`)
+  const state = resumeKeelRoot(root)
+  const document = root.ownerDocument
+  const human = state.nodes.get("human")
+  const link = state.nodes.get("link")
+  const edit = state.nodes.get("edit")
+  const steal = state.nodes.get("steal")
+  let commits = 0
+  const stealFocus = () => steal.focus()
+  const agent = await createAgent(state, {
+    snapshot() {
+      stealFocus()
+      return []
+    },
+    query() {
+      stealFocus()
+      return []
+    },
+    prepareAct: () => ({
+      steps: [{
+        ref: "row",
+        policy_kind: "Allow",
+        commit() {
+          commits++
+          stealFocus()
+          applyMountBatch(state, [
+            {op: OP_SET_TEXT, nodeId: "edit", value: "agent text"},
+            {op: OP_REMOVE_NODE, slot: "panel", key: "panel"},
+          ])
+          return {value: "done"}
+        },
+      }],
+    }),
+  })
+  const request = {steps: [{ref: "row", action: "press", args: []}]}
+  human.focus()
+  let receipt = await agent.act(request)
+  assert.equal(receipt.ok, true)
+  assert.equal(receipt.values.row, "done")
+  assert.equal(document.activeElement, human)
+  assert.equal(commits, 1)
+  assert.equal(state.nodes.get("panel"), undefined)
+
+  link.selectionStart = 1
+  link.selectionEnd = 3
+  link.focus()
+  receipt = await agent.act(request)
+  assert.equal(receipt.ok, true)
+  assert.equal(document.activeElement, link)
+  assert.deepEqual([link.selectionStart, link.selectionEnd], [1, 3])
+
+  edit.value = "human draft"
+  edit.selectionStart = 2
+  edit.selectionEnd = 5
+  edit.focus()
+  await agent.snapshot()
+  assert.equal(document.activeElement, edit)
+  assert.deepEqual([edit.selectionStart, edit.selectionEnd], [2, 5])
+
+  link.dispatchEvent(new KeelEvent("compositionstart"))
+  link.focus()
+  await agent.query()
+  assert.equal(document.activeElement, link)
+  assert.equal((await agent.act(request)).failed_step.code, "human_editing")
+  assert.equal(document.activeElement, link)
+  link.dispatchEvent(new KeelEvent("compositionend"))
+  assert.equal(commits, 2)
+  state.dispose()
+})
+
 test("WebMCP requires explicit authorization and rechecks editing after approval", async () => {
   const root = parseHTML(`<main data-keel-agent><input data-keel-node="edit"></main>`)
   const document = root.ownerDocument
