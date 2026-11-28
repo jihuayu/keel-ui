@@ -400,7 +400,7 @@ struct SimWindow::State {
     LayoutPipeline layout;
     SimClock clock;
     HirHostBindings host;
-    std::unique_ptr<AgentBridge> agent;
+    std::shared_ptr<AgentBridge> agent;
     std::unordered_map<NodeId, NodeState> runtime;
     std::vector<Signal> signals;
     std::unordered_map<SubscriptionId, Subscription> subscriptions;
@@ -993,7 +993,7 @@ const SimClock& SimWindow::clock() const noexcept { return state_->clock; }
 
 void SimWindow::attach_agent(std::string_view trusted_view_hir, std::string_view sidecar, AgentHost host) {
     require(!state_->agent, "SimWindow already has an AgentBridge");
-    state_->agent = std::make_unique<AgentBridge>(trusted_view_hir, sidecar, std::move(host));
+    state_->agent = std::make_shared<AgentBridge>(trusted_view_hir, sidecar, std::move(host));
 }
 
 void SimWindow::attach_agent(const ViewHirUnit& trusted_view, std::string_view sidecar, AgentHost host) {
@@ -1015,39 +1015,71 @@ const AgentBridge& SimWindow::agent() const {
     return *state_->agent;
 }
 
-AgentHandle SimWindow::mount_agent(AgentMount mount) { return agent().mount(std::move(mount)); }
+AgentHandle SimWindow::mount_agent(AgentMount mount) {
+    const auto bridge = state_->agent;
+    require(bool(bridge), "SimWindow has no AgentBridge");
+    return bridge->mount(std::move(mount));
+}
 
-bool SimWindow::unmount_agent(AgentHandle handle) { return agent().unmount(handle); }
+bool SimWindow::unmount_agent(AgentHandle handle) {
+    const auto bridge = state_->agent;
+    require(bool(bridge), "SimWindow has no AgentBridge");
+    return bridge->unmount(handle);
+}
 
 void SimWindow::record_agent_change(AgentHandle handle, std::optional<Literal> previous,
                                     std::optional<Literal> value, ChangeMeta change) {
-    agent().record_change(handle, std::move(previous), std::move(value), change);
+    const auto bridge = state_->agent;
+    require(bool(bridge), "SimWindow has no AgentBridge");
+    bridge->record_change(handle, std::move(previous), std::move(value), change);
 }
 
 void SimWindow::record_agent_removal(AgentHandle item, AgentHandle collection, ChangeMeta change) {
-    agent().record_removal(item, collection, change);
+    const auto bridge = state_->agent;
+    require(bool(bridge), "SimWindow has no AgentBridge");
+    bridge->record_removal(item, collection, change);
 }
 
-std::string SimWindow::snapshot() { return agent().snapshot(); }
+std::string SimWindow::snapshot() {
+    const auto bridge = state_->agent;
+    require(bool(bridge), "SimWindow has no AgentBridge");
+    return bridge->snapshot();
+}
 
 std::string SimWindow::query(const AgentQuery& request, std::stop_token cancel) {
-    return agent().query(request, cancel);
+    const auto bridge = state_->agent;
+    require(bool(bridge), "SimWindow has no AgentBridge");
+    return bridge->query(request, cancel);
 }
 
 std::string SimWindow::query(std::string_view request, std::stop_token cancel) {
-    return agent().query(request, cancel);
+    const auto bridge = state_->agent;
+    require(bool(bridge), "SimWindow has no AgentBridge");
+    return bridge->query(request, cancel);
 }
 
 std::string SimWindow::act(std::string_view request, std::stop_token cancel) {
-    return agent().act(request, cancel);
+    const auto bridge = state_->agent;
+    require(bool(bridge), "SimWindow has no AgentBridge");
+    return bridge->act(request, cancel);
 }
 
-std::string SimWindow::observe(uint64_t after_id) { return agent().observe(after_id); }
+std::string SimWindow::observe(uint64_t after_id) {
+    const auto bridge = state_->agent;
+    require(bool(bridge), "SimWindow has no AgentBridge");
+    return bridge->observe(after_id);
+}
 
-std::string SimWindow::history() { return agent().history(); }
+std::string SimWindow::history() {
+    const auto bridge = state_->agent;
+    require(bool(bridge), "SimWindow has no AgentBridge");
+    return bridge->history();
+}
 
 std::string SimWindow::undo_source(UndoSource source, std::stop_token cancel) {
-    return agent().undo_source(source, cancel);
+    const auto bridge = state_->agent;
+    require(bool(bridge), "SimWindow has no AgentBridge");
+    return bridge->undo_source(source, cancel);
 }
 
 MountBatch SimWindow::commit() {

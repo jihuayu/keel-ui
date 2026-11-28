@@ -294,6 +294,60 @@ struct SimDisclosure {
     }
 };
 
+struct AgentLifecycleFixture {
+    explicit AgentLifecycleFixture(bool confirm = false) {
+        ViewNode node;
+        node.structural_slot_id = 1;
+        unit.view_id = 91;
+        unit.templates = {{0, {node}}};
+        agent_descriptor.template_id = 0;
+        agent_descriptor.structural_slot_id = 1;
+        agent_descriptor.component_kind = "button";
+        agent_descriptor.label = "Lifecycle action";
+        agent_descriptor.policy_kind = confirm ? AgentPolicy::Confirm : AgentPolicy::Allow;
+        agent_descriptor.confirmation_prompt = confirm ? "Run the lifecycle action?" : "";
+        agent_descriptor.origin = AgentValueOrigin::Public;
+        unit.agent_descriptors.push_back(agent_descriptor);
+        unit.callback_imports.push_back({1, 1, CallbackRole::AgentActionEntry, true, "press"});
+        unit.agent_descriptors.back().actions.push_back({"press", 0, {}});
+        sidecar = generate_view_hir_agent_sidecar(serialize_view_hir_json(unit));
+    }
+
+    void attach() {
+        AgentHost host;
+        host.allow = [this](const AgentInvocation&, std::string_view, AgentHost::Time, std::stop_token) {
+            if (during_approval) during_approval();
+            return AgentDecision::Allow;
+        };
+        sim.attach_agent(unit, sidecar, std::move(host));
+    }
+
+    AgentHandle mount() {
+        return sim.mount_agent({
+            .template_id = 0,
+            .structural_slot_id = 1,
+            .read = [this] {
+                return AgentState{.button_text = "Run", .shown = true, .version = state_version};
+            },
+            .dispatch = [this](const AgentInvocation&, std::stop_token) {
+                ++dispatches;
+                ++state_version;
+                if (during_dispatch) during_dispatch();
+                return AgentDispatch{.committed = true};
+            },
+        });
+    }
+
+    SimWindow sim{{320, 200}};
+    ViewHirUnit unit;
+    AgentNodeDescriptor agent_descriptor;
+    std::string sidecar;
+    uint64_t state_version = 0;
+    size_t dispatches = 0;
+    std::function<void()> during_approval;
+    std::function<void()> during_dispatch;
+};
+
 class SettingsPage {
 public:
     static constexpr uint32_t main_template = 1;
@@ -1115,6 +1169,27 @@ void test_sim_agent_generation_scope() {
     }
 }
 
+void test_sim_agent_detach_during_callbacks() {
+    {
+        AgentLifecycleFixture fixture(true);
+        fixture.attach();
+        fixture.during_approval = [&] { fixture.sim.detach_agent(); };
+        (void)fixture.mount();
+        Reply result(fixture.sim.act(R"({"steps":[{"ref":"Lifecycle action","action":"press","args":[]}]})"));
+        check(result.at("ok").flag() && fixture.dispatches == 1);
+        check(!fixture.sim.has_agent());
+    }
+    {
+        AgentLifecycleFixture fixture;
+        fixture.attach();
+        fixture.during_dispatch = [&] { fixture.sim.detach_agent(); };
+        (void)fixture.mount();
+        Reply result(fixture.sim.act(R"({"steps":[{"ref":"Lifecycle action","action":"press","args":[]}]})"));
+        check(result.at("ok").flag() && fixture.dispatches == 1);
+        check(!fixture.sim.has_agent());
+    }
+}
+
 void test_settings_agent_full_loop() {
     SettingsPage page(ApprovalMode::Allow);
     page.during_approval = [&] {
@@ -1567,6 +1642,7 @@ int main() {
     test_sim_events_and_invariants();
     test_sim_clock();
     test_sim_agent_generation_scope();
+    test_sim_agent_detach_during_callbacks();
     test_settings_agent_full_loop();
     test_settings_agent_denied_and_expired();
     test_settings_agent_secret_and_policy();
