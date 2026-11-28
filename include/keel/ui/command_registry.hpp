@@ -6,6 +6,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <utility>
 
 namespace keel::ui {
 
@@ -47,6 +49,21 @@ public:
 
     [[nodiscard]] std::optional<CommandInfo> active(CommandRegistration registration) const;
     [[nodiscard]] std::vector<CommandInfo> search(std::string_view text = {}) const;
+    // Keeps the dispatch gate held while `fn` checks and dispatches, so live
+    // focus changes cannot land between the final policy check and execution.
+    template <class Fn>
+    decltype(auto) with_active_command(CommandRegistration registration, Fn&& fn) const {
+        std::optional<CommandInfo> current;
+        const std::lock_guard dispatch_lock(dispatch_mutex_);
+        {
+            const std::lock_guard lock(mutex_);
+            if (const auto found = commands_.find(registration); found != commands_.end()) {
+                if (const auto level = depth(found->second->scope))
+                    current = read({registration, found->second, *level});
+            }
+        }
+        return std::invoke(std::forward<Fn>(fn), std::move(current));
+    }
     bool dispatch_shortcut(std::string_view shortcut);
     [[nodiscard]] bool palette_open() const;
     void close_palette();
@@ -66,6 +83,7 @@ private:
     bool invoke(CommandRegistration registration, const ChangeMeta& change);
 
     mutable std::mutex mutex_;
+    mutable std::recursive_mutex dispatch_mutex_;
     std::map<CommandRegistration, std::shared_ptr<const CommandSpec>> commands_;
     std::vector<CommandScope> focus_path_;
     CommandRegistration next_registration_ = 1;

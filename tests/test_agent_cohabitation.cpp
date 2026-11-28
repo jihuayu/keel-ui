@@ -242,6 +242,40 @@ void focus_scoped_commands() {
     check(sim.unmount_agent(editor_handle) && !registry.active(registered_editor));
 }
 
+void command_scope_is_rechecked_at_dispatch() {
+    Fixture fixture;
+    const auto slot = fixture.add("Button", "Save after validation");
+    fixture.action(slot, "press");
+    SimWindow sim({640, 480});
+    fixture.attach(sim);
+    CommandState state;
+    bool lose_scope = false;
+    size_t calls = 0;
+    AgentBridge* bridge = nullptr;
+    sim.mount_agent({.template_id = 1, .structural_slot_id = slot,
+        .validate = [&](const AgentInvocation&) -> std::optional<std::string> {
+            if (lose_scope) bridge->command_registry().set_focus_path({});
+            return {};
+        },
+        .dispatch = [&](const AgentInvocation&, std::stop_token) {
+            ++calls;
+            return AgentDispatch{.committed = true};
+        },
+        .commands = {{"press", {.id = "save.after_validation", .label = "Save after validation",
+            .scope = 7, .read = [&] { return state; },
+            .invoke = [](const ChangeMeta&) { return true; }}}}});
+    bridge = &sim.agent();
+    const std::array<CommandScope, 1> path{7};
+    bridge->command_registry().set_focus_path(path);
+    const auto act = [&] {
+        return Reply(sim.act(R"({"steps":[{"ref":"Save after validation","action":"press","args":[]}]})"));
+    };
+    check(act().json.at("ok").flag() && calls == 1);
+    lose_scope = true;
+    const Reply blocked(act());
+    check(blocked.json.at("failed_step").at("code").text() == "command_unavailable" && calls == 1);
+}
+
 void offscreen_virtual_query() {
     Fixture fixture;
     const auto list_slot = fixture.add("VirtualList", "Directory");
@@ -483,6 +517,7 @@ int main() {
         surgical_undo();
         ghost_preview();
         focus_scoped_commands();
+        command_scope_is_rechecked_at_dispatch();
         offscreen_virtual_query();
         closed_probes();
         mcp_roundtrip();

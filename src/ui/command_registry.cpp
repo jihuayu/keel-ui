@@ -35,6 +35,7 @@ bool CommandRegistry::remove(CommandRegistration registration) {
 }
 
 void CommandRegistry::set_focus_path(std::span<const CommandScope> path) {
+    const std::lock_guard dispatch_lock(dispatch_mutex_);
     const std::lock_guard lock(mutex_);
     focus_path_.assign(path.begin(), path.end());
 }

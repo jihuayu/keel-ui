@@ -722,21 +722,25 @@ struct AgentBridge::Impl {
 
     using CommandAccess = std::variant<CommandState, Failure>;
 
-    CommandAccess command_access(const Node& node, std::string_view action) const {
-        const auto binding = node.commands.find(action);
-        if (binding == node.commands.end()) return CommandState{};
-        const auto command = command_registry.active(binding->second);
-        if (!command) return failed("command_unavailable", node);
-        const auto policy = command->state.policy;
+    CommandAccess command_access(const Node& node, const CommandInfo& command) const {
+        const auto policy = command.state.policy;
         if (policy == Hidden) return failed("target_not_found", node);
         // A live command can restrict a compiled capability. Masked
         // commands need the corresponding data policy on the descriptor.
         if (policy == Deny || ((policy == Secret || policy == Redact) && node.policy.mask != policy))
             return failed("policy_denied", node);
-        auto access = command->state;
+        auto access = command.state;
         if (policy == Confirm && access.confirmation_prompt.empty())
-            access.confirmation_prompt = "Run " + command->label + '?';
+            access.confirmation_prompt = "Run " + command.label + '?';
         return access;
+    }
+
+    CommandAccess command_access(const Node& node, std::string_view action) const {
+        const auto binding = node.commands.find(action);
+        if (binding == node.commands.end()) return CommandState{};
+        const auto command = command_registry.active(binding->second);
+        if (!command) return failed("command_unavailable", node);
+        return command_access(node, *command);
     }
 
     std::string row(const Node& node) const {
@@ -1114,13 +1118,14 @@ struct AgentBridge::Impl {
         const auto binding = node.commands.find(step.action);
         if (binding != node.commands.end()) access = command_access(node, step.action);
         if (const auto* failure = std::get_if<Failure>(&access)) return {false, *failure};
-        const auto& command = std::get<CommandState>(access);
-        const auto prompt = command.policy == Confirm ? std::string_view(command.confirmation_prompt) : "";
+        const auto approved_command = std::get<CommandState>(access);
+        const auto prompt = approved_command.policy == Confirm
+            ? std::string_view(approved_command.confirmation_prompt) : "";
         if (auto failure = approve(turn, step.node, call, cancel, prompt)) return {false, failure};
         if (binding != node.commands.end()) {
             const auto current = command_access(node, step.action);
             if (const auto* failure = std::get_if<Failure>(&current)) return {false, *failure};
-            if (std::get<CommandState>(current) != command)
+            if (std::get<CommandState>(current) != approved_command)
                 return {false, failed("validation_failed", node, "command changed during approval")};
         }
         if ((guard && !guard()) || !node.binding.dispatch)
@@ -1136,22 +1141,48 @@ struct AgentBridge::Impl {
         }
         AgentDispatch result;
         bool dispatched = false;
+        std::optional<Failure> boundary_failure;
+        const auto run_dispatch = [&] {
+            dispatched = true;
+            turn.lock.unlock();
+            try {
+                result = node.binding.dispatch(call, cancel);
+            } catch (...) {
+                turn.lock.lock();
+                throw;
+            }
+            turn.lock.lock();
+        };
         try {
             if (node.binding.validate) result.error = node.binding.validate(call);
             if (!result.error && !cancel.stop_requested()) {
-                dispatched = true;
-                turn.lock.unlock();
-                try {
-                    result = node.binding.dispatch(call, cancel);
-                } catch (...) {
-                    turn.lock.lock();
-                    throw;
+                if (binding == node.commands.end()) {
+                    run_dispatch();
+                } else {
+                    command_registry.with_active_command(binding->second,
+                        [&](std::optional<CommandInfo> current) {
+                            if (!current) {
+                                boundary_failure = failed("command_unavailable", node);
+                                return;
+                            }
+                            auto current_access = command_access(node, *current);
+                            if (const auto* failure = std::get_if<Failure>(&current_access)) {
+                                boundary_failure = *failure;
+                                return;
+                            }
+                            if (std::get<CommandState>(current_access) != approved_command) {
+                                boundary_failure = failed("validation_failed", node,
+                                                          "command changed during approval");
+                                return;
+                            }
+                            run_dispatch();
+                        });
                 }
-                turn.lock.lock();
             }
         } catch (...) {
             result.error = "controller rejected the action";
         }
+        if (boundary_failure) return {false, std::move(boundary_failure)};
 
         const auto current = live(node.handle);
         if (!current) return {result.committed, failed("stale_ref", node)};
