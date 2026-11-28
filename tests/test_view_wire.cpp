@@ -193,7 +193,7 @@ void test_round_trip() {
                             std::array<uint8_t, 8>{'K', 'V', 'W', '1', 1, 0, 0, 0}));
     check(module.header().target_abi_id == 0x00010008);
     check(module.header().state_layout_fingerprint == hir.state_layout_fingerprint);
-    check(module.header().state_layout_fingerprint == UINT64_C(0xe2cec7f37a95a6fe));
+    check(module.header().state_layout_fingerprint == UINT64_C(0x61e767957682c4c1));
     check(module.header().total_byte_len == desktop.size());
     check(module.header().section_count == 6);
     check(module.header().required_features == FEAT_EXPR_BYTECODE);

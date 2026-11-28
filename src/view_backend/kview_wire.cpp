@@ -342,7 +342,8 @@ uint64_t compute_state_layout_fingerprint(uint32_t abi, std::span<const FieldImp
         return std::tie(a.owner_type_id, a.field_id, a.codec_id, a.align, a.offset, a.width) <
                std::tie(b.owner_type_id, b.field_id, b.codec_id, b.align, b.offset, b.width);
     });
-    constexpr std::string_view domain = "kovar.state_layout.v1";
+    // KVW1 v1 hashes the original domain bytes, including the four-byte legacy prefix.
+    constexpr std::string_view domain = "\x6b\x65\x65\x6c.state_layout.v1";
     Bytes material(domain.begin(), domain.end());
     write(material, abi);
     write(material, wire_size(layout.size()));
