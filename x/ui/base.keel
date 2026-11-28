@@ -2,6 +2,122 @@
 
 package x.ui
 
+import x.ui.controller.{ChangeMeta, ChangeReason, Controller}
+import x.ui.behaviors.focus.{FocusKey, RovingFocus}
+import x.ui.behaviors.form.{FieldControl}
+import x.ui.behaviors.popup.{ModalMode, PopupPreset}
+
+// Allocate the signal and any selectors in the control's mount owner.
+// Hosts can publish after dispatching a primitive callback, or use
+// apply_change for a programmatic write with explicit provenance.
+pub trait ControlValue {
+    fn create_signal(self, graph: WriteCtx) -> SignalHandle
+    fn publish_signal(self, graph: WriteCtx, signal: SignalHandle) -> bool
+}
+
+impl ControlValue for bool {
+    fn create_signal(self, graph: WriteCtx) -> SignalHandle {
+        let mut write = graph
+        return write.create_bool(self)
+    }
+    fn publish_signal(self, graph: WriteCtx, signal: SignalHandle) -> bool {
+        let mut write = graph
+        return write.set_bool(signal, self)
+    }
+}
+
+impl ControlValue for i64 {
+    fn create_signal(self, graph: WriteCtx) -> SignalHandle {
+        let mut write = graph
+        return write.create_i64(self)
+    }
+    fn publish_signal(self, graph: WriteCtx, signal: SignalHandle) -> bool {
+        let mut write = graph
+        return write.set_i64(signal, self)
+    }
+}
+
+impl ControlValue for String {
+    fn create_signal(self, graph: WriteCtx) -> SignalHandle {
+        let mut write = graph
+        return write.create_str(self)
+    }
+    fn publish_signal(self, graph: WriteCtx, signal: SignalHandle) -> bool {
+        let mut write = graph
+        return write.set_str(signal, self)
+    }
+}
+
+pub struct ControlSignal[T] {
+    pub controller: Controller[T],
+    signal: SignalHandle,
+}
+
+impl[T: ControlValue] ControlSignal[T] {
+    pub fn create(graph: WriteCtx, controller: Controller[T]) -> ControlSignal[T] {
+        let signal = controller.value().create_signal(graph)
+        return ControlSignal[T] { controller: controller, signal: signal }
+    }
+
+    pub fn rx(self) -> Rx[T] { return Rx[T].from_signal(self.signal, self.controller.value()) }
+
+    pub fn publish(self, graph: WriteCtx) -> bool {
+        return self.controller.value().publish_signal(graph, self.signal)
+    }
+
+    pub fn apply_change(self, graph: WriteCtx, next: T, change: ChangeMeta) -> Result[void, String] {
+        self.controller.apply_change(next, change) catch |error| { return Err(error) }
+        let _ = self.publish(graph)
+        return Ok(void)
+    }
+}
+
+fn accept_change[T](controller: Option[Controller[T]], value: T, reason: ChangeReason) -> bool {
+    if let Some(target) = controller {
+        target.apply_change(value, ChangeMeta.from_current(reason, true)) catch |_| { return false }
+    }
+    return true
+}
+
+@pure @no_alloc
+fn signal_binding(binding: RxBinding) -> Option[SignalHandle] {
+    return match binding {
+        .Signal(handle) | .LivePaint(handle) | .LiveComposite(handle) => Some(handle),
+        _ => None,
+    }
+}
+
+fn bind_index(mut graph: WriteCtx, value: Rx[i64]) -> Option[SelectorHandle] {
+    let signal = signal_binding(value.binding) orelse { return None }
+    if graph.peek_i64(signal).is_none() { return None }
+    return Some(graph.create_selector(signal))
+}
+
+@pure
+fn index_selected(value: Rx[i64], selector: Option[SelectorHandle], key: i64) -> Rx[bool] {
+    let initial = value.initial == key
+    if let Some(handle) = selector {
+        return Rx[bool].selected(handle, UiKey.Signed(key), initial)
+    }
+    return Rx.const (initial)
+}
+
+@pure
+fn choose_view(cond: Rx[bool], yes: @pure fn() -> UiNode, no: @pure fn() -> UiNode) -> UiNode {
+    let choice = WhenProps { cond: cond, then_view: yes, else_view: no }
+    let snapshot = if cond.initial { yes() } else { no() }
+    if cond.is_const() { return snapshot }
+    // Preserve the initial primitive and its properties for snapshot readers.
+    return UiNode { control: UiControl.Conditional(choice), ..snapshot }
+}
+
+@pure
+fn focusable(desktop: Option[DesktopProps], enabled: bool) -> Option[DesktopProps] {
+    if enabled { return desktop }
+    let bag = desktop orelse DesktopProps {}
+    return Some(DesktopProps { focusable: false, ..bag })
+}
+
 pub struct ButtonProps {
     pub label: String,
     pub disabled: Rx[bool],
@@ -15,7 +131,7 @@ pub struct ButtonProps {
     pub on_click: Option[fn() -> void] = None,
 }
 
-pub struct DialogProps {
+@view pub struct DialogProps {
     pub open: Rx[bool],
     pub title: String = "",
     pub modal: bool = true,
@@ -26,10 +142,18 @@ pub struct DialogProps {
     pub linux: Option[LinuxProps] = None,
     pub web: Option[WebProps] = None,
     pub on_close: Option[fn() -> void] = None,
+    pub controller: Option[Controller[bool]] = None,
     pub children: []UiNode,
 }
 
-pub struct PopoverProps {
+impl DialogProps {
+    @pure
+    pub fn popup_preset(self) -> PopupPreset {
+        return PopupPreset { mode: if self.modal { ModalMode.FullModal } else { ModalMode.None } }
+    }
+}
+
+@view pub struct PopoverProps {
     pub open: Rx[bool],
     pub anchor_id: String = "",
     pub style: Style = Style {},
@@ -51,8 +175,11 @@ pub struct MenuItem {
 }
 
 pub struct MenuProps {
-    pub items: []MenuItem,
+    pub items: ListItems[MenuItem],
     pub selected_index: Rx[i64],
+    pub open: Option[Rx[bool]] = None,
+    pub selector: Option[SelectorHandle] = None,
+    pub controller: Option[Controller[i64]] = None,
     pub style: Style = Style {},
     pub desktop: Option[DesktopProps] = None,
     pub macos: Option[MacOsProps] = None,
@@ -71,15 +198,35 @@ pub enum MenuKey {
 }
 
 impl MenuProps {
-    // Hosts call this before applying a keyboard event to selected_index.
+    pub fn bind(self, graph: WriteCtx) -> MenuProps {
+        if self.selector.is_some() { return self }
+        return MenuProps { selector: bind_index(graph, self.selected_index), ..self }
+    }
+
     @pure @no_alloc
     pub fn selection_for_key(self, key: MenuKey) -> i64 {
         let count = self.items.len
         if count <= 0 {
             return -1
         }
-        let current = self.selected_index.peek_once()
+        let current = self.selected_index.initial
         return menu_selection_for_key(current, key, count)
+    }
+
+    pub fn navigate(self, graph: WriteCtx, key: MenuKey) -> i64 {
+        let mut current = self.selected_index.initial
+        if let Some(signal) = signal_binding(self.selected_index.binding) {
+            current = graph.peek_i64(signal) orelse current
+        }
+        let direction = match key {
+            .Up => FocusKey.Up, .Down => FocusKey.Down, .Home => FocusKey.Home,
+            .End => FocusKey.End, .Activate => FocusKey.Activate,
+        }
+        let items = self.items
+        let target = RovingFocus {}.navigate(direction, current, items.len, |i: i64| !items.at(i).disabled) orelse {
+            return -1
+        }
+        return target.index
     }
 }
 
@@ -104,54 +251,52 @@ fn empty_view() -> UiNode {
 }
 
 @pure
-pub fn Button(props: ButtonProps) -> UiNode {
-    let on_click: Option[fn() -> void] = if props.disabled.peek_once() {
-        None
-    } else {
-        props.on_click
-    }
+fn button_node(props: ButtonProps, disabled: bool) -> UiNode {
     return Container(ContainerProps {
         role: props.role,
         style: props.style,
-        desktop: props.desktop,
+        desktop: focusable(props.desktop, !disabled),
         macos: props.macos,
         windows: props.windows,
         linux: props.linux,
         web: props.web,
-        on_click: on_click,
-        children: [
-            Text(TextProps { text: Rx.const (props.label) }),
-        ],
+        on_click: if disabled { None } else { props.on_click },
+        children: [Text(TextProps { text: Rx.const (props.label) })],
     })
 }
 
 @pure
-fn dialog_overlay(props: DialogProps) -> UiNode {
-    let content = Column(ColumnProps {
-        style: Style { gap: 8 },
-        children: props.children,
+pub fn Button(props: ButtonProps) -> UiNode {
+    return choose_view(props.disabled, || button_node(props, true), || button_node(props, false))
+}
+
+@pure
+fn close_handler(controller: Option[Controller[bool]], notify: Option[fn() -> void]) -> Option[fn() -> void] {
+    if controller.is_none() { return notify }
+    return Some(|| {
+        if accept_change(controller, false, ChangeReason.ClosePress) {
+            if let Some(close) = notify { close() }
+        }
     })
-    if props.title.len > 0 {
-        return Overlay(OverlayProps {
-            role: Role.Dialog,
-            style: props.style,
-            desktop: props.desktop,
-            macos: props.macos,
-            windows: props.windows,
-            linux: props.linux,
-            web: props.web,
-            on_click: props.on_close,
-            children: [
-                Text(TextProps {
-                    text: Rx.const (props.title),
-                    font: FontToken.TitleMd,
-                    role: Role.Heading,
-                }),
-                content,
-            ],
-        })
+}
+
+@pure
+pub fn Dialog(props: DialogProps) -> UiNode {
+    let content = Column(ColumnProps { style: Style { gap: 8 }, children: props.children })
+    let children = if props.title.len > 0 {
+        copy_children([
+            Text(TextProps {
+                text: Rx.const (props.title),
+                font: FontToken.TitleMd,
+                role: Role.Heading,
+            }),
+            content,
+        ])
+    } else {
+        copy_children([content])
     }
-    return Overlay(OverlayProps {
+    let overlay = UiNode {
+        kind: PrimitiveKind.Overlay,
         role: Role.Dialog,
         style: props.style,
         desktop: props.desktop,
@@ -159,22 +304,14 @@ fn dialog_overlay(props: DialogProps) -> UiNode {
         windows: props.windows,
         linux: props.linux,
         web: props.web,
-        on_click: props.on_close,
-        children: [content],
-    })
+        on_click: close_handler(props.controller, props.on_close),
+        children: children,
+    }
+    return When(WhenProps { cond: props.open, then_view: || overlay, else_view: empty_view })
 }
 
 @pure
-pub fn Dialog(props: DialogProps) -> UiNode {
-    return When(WhenProps {
-        cond: props.open,
-        then_view: || dialog_overlay(props),
-        else_view: || empty_view(),
-    })
-}
-
-@pure
-fn popover_overlay(props: PopoverProps) -> UiNode {
+pub fn Popover(props: PopoverProps) -> UiNode {
     let web = match props.web {
         Some(bag) => {
             let test_id = if bag.test_id.len > 0 { bag.test_id } else { props.anchor_id }
@@ -182,7 +319,7 @@ fn popover_overlay(props: PopoverProps) -> UiNode {
         },
         None => Some(WebProps { test_id: props.anchor_id }),
     }
-    return Overlay(OverlayProps {
+    let overlay = Overlay(OverlayProps {
         role: Role.Group,
         style: props.style,
         desktop: props.desktop,
@@ -193,15 +330,7 @@ fn popover_overlay(props: PopoverProps) -> UiNode {
         on_click: props.on_close,
         children: props.children,
     })
-}
-
-@pure
-pub fn Popover(props: PopoverProps) -> UiNode {
-    return When(WhenProps {
-        cond: props.open,
-        then_view: || popover_overlay(props),
-        else_view: || empty_view(),
-    })
+    return When(WhenProps { cond: props.open, then_view: || overlay, else_view: empty_view })
 }
 
 struct IndexedMenuItem {
@@ -210,44 +339,34 @@ struct IndexedMenuItem {
 }
 
 @pure
-fn menu_entries(items: []MenuItem) -> ListItems[IndexedMenuItem] {
+fn menu_entries(items: ListItems[MenuItem]) -> ListItems[IndexedMenuItem] {
     return ListItems[IndexedMenuItem] {
         len: items.len,
-        at: |index: i64| IndexedMenuItem { index: index, item: items[index] },
+        at: |index: i64| IndexedMenuItem { index: index, item: items.at(index) },
     }
 }
 
 @pure
-fn menu_item_click(
-    item: MenuItem,
-    index: i64,
-    on_select: Option[fn(i64) -> void],
+fn selection_click(
+    disabled: bool, index: i64, controller: Option[Controller[i64]],
+    local: Option[fn() -> void], global: Option[fn(i64) -> void],
 ) -> Option[fn() -> void] {
-    if item.disabled {
-        return None
-    }
-    return match item.on_select {
-        Some(local) => Some(|| {
-            local()
-            match on_select {
-                Some(global) => global(index),
-                None => {},
-            }
-        }),
-        None => match on_select {
-            Some(global) => Some(|| global(index)),
-            None => None,
-        },
-    }
+    if disabled || (controller.is_none() && local.is_none() && global.is_none()) { return None }
+    return Some(|| {
+        if accept_change(controller, index, ChangeReason.ItemPress) {
+            if let Some(notify) = local { notify() }
+            if let Some(notify) = global { notify(index) }
+        }
+    })
 }
 
 @pure
 fn menu_item_node(
     entry: IndexedMenuItem,
-    selected_index: i64,
-    on_select: Option[fn(i64) -> void],
+    props: MenuProps,
+    role: Role,
+    selected: bool,
 ) -> UiNode {
-    let selected = entry.index == selected_index && !entry.item.disabled
     let style = if selected { Style { bg: ColorToken.Accent } } else { Style {} }
     let label = if entry.item.shortcut.len > 0 {
         f"{entry.item.label}  {entry.item.shortcut}"
@@ -256,8 +375,9 @@ fn menu_item_node(
     }
     return Container(ContainerProps {
         style: style,
-        role: Role.MenuItem,
-        on_click: menu_item_click(entry.item, entry.index, on_select),
+        role: role,
+        desktop: focusable(None, !entry.item.disabled),
+        on_click: selection_click(entry.item.disabled, entry.index, props.controller, entry.item.on_select, props.on_select),
         children: [
             Text(TextProps { text: Rx.const (label) }),
         ],
@@ -265,10 +385,10 @@ fn menu_item_node(
 }
 
 @pure
-pub fn Menu(props: MenuProps) -> UiNode {
-    let selected_index = props.selected_index.peek_once()
+fn menu_content(props: MenuProps, options: bool) -> UiNode {
+    let item_role = if options { Role.Option } else { Role.MenuItem }
     return Column(ColumnProps {
-        role: Role.Menu,
+        role: if options { Role.List } else { Role.Menu },
         style: props.style,
         desktop: props.desktop,
         macos: props.macos,
@@ -279,10 +399,62 @@ pub fn Menu(props: MenuProps) -> UiNode {
             Each(EachProps[IndexedMenuItem, i64] {
                 items: Rx.const (menu_entries(props.items)),
                 key: |entry| entry.index,
-                render: |entry| menu_item_node(entry, selected_index, props.on_select),
+                render: |entry| {
+                    if entry.item.disabled { return menu_item_node(entry, props, item_role, false) }
+                    let selected = index_selected(props.selected_index, props.selector, entry.index)
+                    return choose_view(selected, || menu_item_node(entry, props, item_role, true), || menu_item_node(entry, props, item_role, false))
+                },
             }),
         ],
     })
+}
+
+@pure
+pub fn Menu(props: MenuProps) -> UiNode {
+    return choose_view(props.open orelse Rx.const (true), || menu_content(props, false), empty_view)
+}
+
+pub struct SelectProps {
+    pub label: Rx[String],
+    pub open: Rx[bool],
+    pub disabled: Option[Rx[bool]] = None,
+    pub options: MenuProps,
+    pub open_controller: Option[Controller[bool]] = None,
+    pub on_open_change: Option[fn(bool) -> void] = None,
+}
+
+impl SelectProps {
+    pub fn bind(self, graph: WriteCtx) -> SelectProps {
+        return SelectProps { options: self.options.bind(graph), ..self }
+    }
+}
+
+@pure
+pub fn Select(props: SelectProps) -> UiNode {
+    let disabled = props.disabled orelse Rx.const (false)
+    return Column(ColumnProps {
+        role: Role.Group,
+        children: [
+            choose_view(props.open, || select_trigger(props, disabled, true), || select_trigger(props, disabled, false)),
+            choose_view(props.open, || RadioList(props.options), empty_view),
+        ],
+    })
+}
+
+@pure
+fn select_trigger(props: SelectProps, disabled: Rx[bool], open: bool) -> UiNode {
+    let trigger: @pure fn(bool) -> UiNode = |blocked: bool| Container(ContainerProps {
+        role: Role.Button,
+        desktop: focusable(None, !blocked),
+        on_click: toggle_handler(blocked, open, props.open_controller, props.on_open_change, ChangeReason.TriggerPress),
+        children: [Text(TextProps { text: props.label })],
+    })
+    return choose_view(disabled, || trigger(true), || trigger(false))
+}
+
+@pure
+pub fn RadioList(props: MenuProps) -> UiNode {
+    return menu_content(props, true)
 }
 
 pub struct TabItem {
@@ -290,12 +462,14 @@ pub struct TabItem {
     pub label: String,
     pub disabled: bool = false,
     pub on_select: Option[fn() -> void] = None,
-    pub children: []UiNode,
+    pub children: UiChildren = UiChildren {},
 }
 
 pub struct TabsProps {
-    pub items: []TabItem,
+    pub items: ListItems[TabItem],
     pub active_index: Rx[i64],
+    pub selector: Option[SelectorHandle] = None,
+    pub controller: Option[Controller[i64]] = None,
     pub style: Style = Style {},
     pub desktop: Option[DesktopProps] = None,
     pub macos: Option[MacOsProps] = None,
@@ -305,76 +479,79 @@ pub struct TabsProps {
     pub on_change: Option[fn(i64) -> void] = None,
 }
 
+impl TabsProps {
+    pub fn bind(self, graph: WriteCtx) -> TabsProps {
+        if self.selector.is_some() { return self }
+        return TabsProps { selector: bind_index(graph, self.active_index), ..self }
+    }
+}
+
 struct IndexedTab {
     index: i64,
     item: TabItem,
 }
 
 @pure
-fn tab_entries(items: []TabItem) -> ListItems[IndexedTab] {
+fn tab_entries(items: ListItems[TabItem]) -> ListItems[IndexedTab] {
     return ListItems[IndexedTab] {
         len: items.len,
-        at: |index: i64| IndexedTab { index: index, item: items[index] },
+        at: |index: i64| IndexedTab { index: index, item: items.at(index) },
     }
 }
 
 @pure
-fn tab_click(
-    item: TabItem,
-    index: i64,
-    on_change: Option[fn(i64) -> void],
-) -> Option[fn() -> void] {
-    if item.disabled {
-        return None
-    }
-    return match item.on_select {
-        Some(local) => Some(|| {
-            local()
-            match on_change {
-                Some(change) => change(index),
-                None => {},
-            }
-        }),
-        None => match on_change {
-            Some(change) => Some(|| change(index)),
-            None => None,
-        },
-    }
-}
-
-@pure
-fn tab_node(entry: IndexedTab, active_index: i64, on_change: Option[fn(i64) -> void]) -> UiNode {
-    let selected = entry.index == active_index && !entry.item.disabled
+fn tab_node(entry: IndexedTab, props: TabsProps, selected: bool) -> UiNode {
     let style = if selected { Style { bg: ColorToken.Accent } } else { Style {} }
     return Container(ContainerProps {
         style: style,
         role: Role.Tab,
-        on_click: tab_click(entry.item, entry.index, on_change),
-        children: [
-            Text(TextProps { text: Rx.const (entry.item.label) }),
-        ],
+        desktop: focusable(None, !entry.item.disabled),
+        on_click: selection_click(entry.item.disabled, entry.index, props.controller, entry.item.on_select, props.on_change),
+        children: [Text(TextProps { text: Rx.const (entry.item.label) })],
     })
 }
 
+impl UiChildren {
+    @pure
+    pub fn from_slice(children: []UiNode) -> UiChildren { return copy_children(children) }
+}
+
 @pure
-fn active_tab_panel(items: []TabItem, active_index: i64) -> UiNode {
-    if active_index < 0 || active_index >= items.len {
-        return Column(ColumnProps {
-            role: Role.TabPanel,
-            style: Style { flex: 1.0 },
-            children: [],
-        })
-    }
-    return Column(ColumnProps {
+fn tab_panel(children: UiChildren) -> UiNode {
+    return UiNode {
+        kind: PrimitiveKind.View,
         role: Role.TabPanel,
         style: Style { flex: 1.0 },
-        children: items[active_index].children,
+        children: children,
+    }
+}
+
+@pure
+fn tab_panels(props: TabsProps) -> UiNode {
+    let active = props.active_index.initial
+    let valid = active >= 0 && active < props.items.len
+    let dynamic = props.selector.is_some()
+    let entries = tab_entries(props.items)
+    let panels = if dynamic {
+        entries
+    } else {
+        ListItems[IndexedTab] { len: if valid { 1 } else { 0 }, at: |_: i64| entries.at(active) }
+    }
+    return Column(ColumnProps {
+        style: Style { flex: 1.0 },
+        children: [Each(EachProps[IndexedTab, i64] {
+            items: Rx.const (panels),
+            key: |entry| entry.index,
+            render: |entry| choose_view(
+                index_selected(props.active_index, props.selector, entry.index),
+                || tab_panel(entry.item.children), empty_view,
+            ),
+        })],
     })
 }
 
 @pure
 pub fn Tabs(props: TabsProps) -> UiNode {
-    let active_index = props.active_index.peek_once()
     return Column(ColumnProps {
         role: Role.Group,
         style: props.style,
@@ -391,11 +568,15 @@ pub fn Tabs(props: TabsProps) -> UiNode {
                     Each(EachProps[IndexedTab, i64] {
                         items: Rx.const (tab_entries(props.items)),
                         key: |entry| entry.index,
-                        render: |entry| tab_node(entry, active_index, props.on_change),
+                        render: |entry| {
+                            if entry.item.disabled { return tab_node(entry, props, false) }
+                            let selected = index_selected(props.active_index, props.selector, entry.index)
+                            return choose_view(selected, || tab_node(entry, props, true), || tab_node(entry, props, false))
+                        },
                     }),
                 ],
             }),
-            active_tab_panel(props.items, active_index),
+            tab_panels(props),
         ],
     })
 }
@@ -406,12 +587,13 @@ pub struct TreeNode {
     pub expanded: Rx[bool],
     pub disabled: bool = false,
     pub on_toggle: Option[fn() -> void] = None,
-    pub children: []TreeNode,
+    pub children: ListItems[TreeNode],
 }
 
 pub struct TreeProps {
-    pub nodes: []TreeNode,
+    pub nodes: ListItems[TreeNode],
     pub selected_id: Rx[i64],
+    pub selector: Option[SelectorHandle] = None,
     pub indent: i32 = 20,
     pub row_height: i32 = 32,
     pub style: Style = Style {},
@@ -423,16 +605,23 @@ pub struct TreeProps {
     pub on_select: Option[fn(i64) -> void] = None,
 }
 
+impl TreeProps {
+    pub fn bind(self, graph: WriteCtx) -> TreeProps {
+        if self.selector.is_some() { return self }
+        return TreeProps { selector: bind_index(graph, self.selected_id), ..self }
+    }
+}
+
 struct IndexedTreeNode {
     depth: i64,
     node: TreeNode,
 }
 
 @pure
-fn tree_entries(nodes: []TreeNode, depth: i64) -> ListItems[IndexedTreeNode] {
+fn tree_entries(nodes: ListItems[TreeNode], depth: i64) -> ListItems[IndexedTreeNode] {
     return ListItems[IndexedTreeNode] {
         len: nodes.len,
-        at: |index: i64| IndexedTreeNode { depth: depth, node: nodes[index] },
+        at: |index: i64| IndexedTreeNode { depth: depth, node: nodes.at(index) },
     }
 }
 
@@ -463,47 +652,40 @@ fn tree_node_click(
 }
 
 @pure
-fn tree_node_view(
-    entry: IndexedTreeNode,
-    selected_id: i64,
-    indent: i32,
-    row_height: i32,
-    on_select: Option[fn(i64) -> void],
-) -> UiNode {
+fn tree_node_view(entry: IndexedTreeNode, props: TreeProps) -> UiNode {
     let node = entry.node
-    let selected = node.id == selected_id && !node.disabled
-    let style = Style {
-        bg: if selected { ColorToken.Accent } else { ColorToken.Transparent },
-        padding: Edges { left: (entry.depth as i32) * indent },
-    }
     let descendants = When(WhenProps {
         cond: node.expanded,
         then_view: || Each(EachProps[IndexedTreeNode, i64] {
             items: Rx.const (tree_entries(node.children, entry.depth + 1)),
             key: |child| child.node.id,
-            render: |child| tree_node_view(child, selected_id, indent, row_height, on_select),
+            render: |child| tree_node_view(child, props),
         }),
-        else_view: || empty_view(),
+        else_view: empty_view,
     })
-    return Column(ColumnProps {
-        style: style,
+    let row: @pure fn(bool) -> UiNode = |selected: bool| Column(ColumnProps {
+        style: Style {
+            bg: if selected { ColorToken.Accent } else { ColorToken.Transparent },
+            padding: Edges { left: (entry.depth as i32) * props.indent },
+        },
         role: Role.TreeItem,
-        on_click: tree_node_click(node, on_select),
+        desktop: focusable(None, !node.disabled),
+        on_click: tree_node_click(node, props.on_select),
         children: [
             Column(ColumnProps {
-                style: Style { height: row_height },
-                children: [
-                    Text(TextProps { text: Rx.const (node.label) }),
-                ],
+                style: Style { height: props.row_height },
+                children: [Text(TextProps { text: Rx.const (node.label) })],
             }),
             descendants,
         ],
     })
+    if node.disabled { return row(false) }
+    let selected = index_selected(props.selected_id, props.selector, node.id)
+    return choose_view(selected, || row(true), || row(false))
 }
 
 @pure
 pub fn Tree(props: TreeProps) -> UiNode {
-    let selected_id = props.selected_id.peek_once()
     return Column(ColumnProps {
         role: Role.Tree,
         style: props.style,
@@ -512,19 +694,11 @@ pub fn Tree(props: TreeProps) -> UiNode {
         windows: props.windows,
         linux: props.linux,
         web: props.web,
-        children: [
-            Each(EachProps[IndexedTreeNode, i64] {
-                items: Rx.const (tree_entries(props.nodes, 0)),
-                key: |entry| entry.node.id,
-                render: |entry| tree_node_view(
-                    entry,
-                    selected_id,
-                    props.indent,
-                    props.row_height,
-                    props.on_select,
-                ),
-            }),
-        ],
+        children: [Each(EachProps[IndexedTreeNode, i64] {
+            items: Rx.const (tree_entries(props.nodes, 0)),
+            key: |entry| entry.node.id,
+            render: |entry| tree_node_view(entry, props),
+        })],
     })
 }
 
@@ -565,6 +739,29 @@ impl SortState {
     }
 }
 
+// A single integer carries the full sort state so a sort switch only
+// touches the old and new selector buckets, even when direction changes.
+@pure @no_alloc
+fn sort_key(sort: SortState) -> i64 {
+    if sort.column < 0 || sort.column == 9223372036854775807 { return -1 }
+    return match sort.direction {
+        .None => -1,
+        .Ascending => sort.column,
+        .Descending => -2 - sort.column,
+    }
+}
+
+impl ControlValue for SortState {
+    fn create_signal(self, graph: WriteCtx) -> SignalHandle {
+        let mut write = graph
+        return write.create_i64(sort_key(self))
+    }
+    fn publish_signal(self, graph: WriteCtx, signal: SignalHandle) -> bool {
+        let mut write = graph
+        return write.set_i64(signal, sort_key(self))
+    }
+}
+
 pub struct TableColumn {
     pub key: String = "",
     pub title: String,
@@ -575,15 +772,20 @@ pub struct TableColumn {
 
 pub struct TableRow {
     pub id: i64,
-    pub cells: []String,
+    pub cells: ListItems[String],
 }
 
 pub struct DataTableProps {
-    pub columns: []TableColumn,
+    pub columns: ListItems[TableColumn],
     pub rows: Rx[ListItems[TableRow]],
     pub sort: Rx[SortState],
     pub sort_column: Rx[i64],
     pub sort_ascending: Rx[bool],
+    pub selected_id: Option[Rx[i64]] = None,
+    pub sort_selector: Option[SelectorHandle] = None,
+    pub row_selector: Option[SelectorHandle] = None,
+    pub sort_controller: Option[Controller[SortState]] = None,
+    pub row_controller: Option[Controller[i64]] = None,
     pub row_height: i32 = 40,
     pub header_height: i32 = 32,
     pub style: Style = Style {},
@@ -596,61 +798,81 @@ pub struct DataTableProps {
     pub on_row_click: Option[fn(i64) -> void] = None,
 }
 
+impl DataTableProps {
+    pub fn bind(self, graph: WriteCtx) -> DataTableProps {
+        let mut sort_selector = self.sort_selector
+        if sort_selector.is_none() {
+            let source = if self.sort.is_const() {
+                self.sort_column
+            } else {
+                Rx[i64] { binding: self.sort.binding, initial: sort_key(self.sort.initial) }
+            }
+            sort_selector = bind_index(graph, source)
+        }
+        let mut row_selector = self.row_selector
+        if row_selector.is_none() {
+            if let Some(selected) = self.selected_id { row_selector = bind_index(graph, selected) }
+        }
+        return DataTableProps { sort_selector: sort_selector, row_selector: row_selector, ..self }
+    }
+}
+
 struct IndexedColumn {
     index: i64,
     column: TableColumn,
 }
 
 @pure
-fn column_entries(columns: []TableColumn) -> ListItems[IndexedColumn] {
+fn column_entries(columns: ListItems[TableColumn]) -> ListItems[IndexedColumn] {
     return ListItems[IndexedColumn] {
         len: columns.len,
-        at: |index: i64| IndexedColumn { index: index, column: columns[index] },
+        at: |index: i64| IndexedColumn { index: index, column: columns.at(index) },
     }
 }
 
-@pure
 fn cell_text(row: TableRow, index: i64) -> String {
     if index < 0 || index >= row.cells.len {
         return ""
     }
-    return row.cells[index]
+    return row.cells.at(index)
 }
 
 @pure
-fn table_header_click(
-    column: TableColumn,
-    index: i64,
-    on_sort: Option[fn(i64) -> void],
-) -> Option[fn() -> void] {
-    if !column.sortable {
-        return None
-    }
-    return match on_sort {
-        Some(sort) => Some(|| sort(index)),
-        None => None,
-    }
-}
-
-@pure
-fn table_header_cell(
-    entry: IndexedColumn,
-    sort: SortState,
-    on_sort: Option[fn(i64) -> void],
-) -> UiNode {
-    let column = entry.column
-    let style = Style { width: column.width,..column.style }
-    return Container(ContainerProps {
-        style: style,
-        role: Role.Cell,
-        on_click: table_header_click(column, entry.index, on_sort),
-        children: [
-            Text(TextProps { text: Rx.const (column.title ++ sort.marker(entry.index)) }),
-        ],
+fn table_header_click(entry: IndexedColumn, props: DataTableProps) -> Option[fn() -> void] {
+    if !entry.column.sortable || (props.sort_controller.is_none() && props.on_sort.is_none()) { return None }
+    return Some(|| {
+        if let Some(controller) = props.sort_controller {
+            let change = ChangeMeta.from_current(ChangeReason.ItemPress, true)
+            controller.apply_change(controller.value().toggled(entry.index), change) catch |_| { return }
+        }
+        if let Some(sort) = props.on_sort { sort(entry.index) }
     })
 }
 
 @pure
+fn table_header_cell(entry: IndexedColumn, marker: String, props: DataTableProps) -> UiNode {
+    let column = entry.column
+    return Container(ContainerProps {
+        style: Style { width: column.width, ..column.style },
+        role: Role.Cell,
+        on_click: table_header_click(entry, props),
+        children: [Text(TextProps { text: Rx.const (column.title ++ marker) })],
+    })
+}
+
+@pure
+fn table_header(entry: IndexedColumn, props: DataTableProps) -> UiNode {
+    let cell: @pure fn(String) -> UiNode = |marker: String| table_header_cell(entry, marker, props)
+    if !props.sort.is_const() {
+        let sort = Rx[i64] { binding: props.sort.binding, initial: sort_key(props.sort.initial) }
+        let ascending = index_selected(sort, props.sort_selector, entry.index)
+        let descending = index_selected(sort, props.sort_selector, -2 - entry.index)
+        return choose_view(ascending, || cell(" ^"), || choose_view(descending, || cell(" v"), || cell("")))
+    }
+    let selected = index_selected(props.sort_column, props.sort_selector, entry.index)
+    return choose_view(selected, || choose_view(props.sort_ascending, || cell(" ^"), || cell(" v")), || cell(""))
+}
+
 fn table_body_cell(row: TableRow, entry: IndexedColumn) -> UiNode {
     let style = Style { width: entry.column.width,..entry.column.style }
     return Container(ContainerProps {
@@ -663,49 +885,28 @@ fn table_body_cell(row: TableRow, entry: IndexedColumn) -> UiNode {
 }
 
 @pure
-fn table_body_row(
-    row: TableRow,
-    columns: []TableColumn,
-    on_row_click: Option[fn(i64) -> void],
-) -> UiNode {
-    let on_click: Option[fn() -> void] = match on_row_click {
-        Some(click) => Some(|| click(row.id)),
-        None => None,
+fn table_body_row(row: TableRow, props: DataTableProps) -> UiNode {
+    let selected = match props.selected_id {
+        Some(value) => index_selected(value, props.row_selector, row.id),
+        None => Rx[bool].const(false),
     }
-    return Row(RowProps {
-        role: Role.Row,
-        on_click: on_click,
-        children: [
-            Each(EachProps[IndexedColumn, i64] {
-                items: Rx.const (column_entries(columns)),
-                key: |entry| entry.index,
-                render: |entry| table_body_cell(row, entry),
-            }),
-        ],
+    let on_click = selection_click(false, row.id, props.row_controller, None, props.on_row_click)
+    let cells = Each(EachProps[IndexedColumn, i64] {
+        items: Rx.const (column_entries(props.columns)),
+        key: |entry| entry.index,
+        render: |entry| table_body_cell(row, entry),
     })
-}
-
-@pure
-fn data_table_sort(props: DataTableProps) -> SortState {
-    let explicit = props.sort.peek_once()
-    if !props.sort.is_const() {
-        return explicit
-    }
-    let column = props.sort_column.peek_once()
-    if column < 0 {
-        return SortState {}
-    }
-    let direction = if props.sort_ascending.peek_once() {
-        SortDirection.Ascending
-    } else {
-        SortDirection.Descending
-    }
-    return SortState { column: column, direction: direction }
+    let view: @pure fn(bool) -> UiNode = |active: bool| Row(RowProps {
+        role: Role.Row,
+        style: Style { bg: if active { ColorToken.Accent } else { ColorToken.Transparent } },
+        on_click: on_click,
+        children: [cells],
+    })
+    return choose_view(selected, || view(true), || view(false))
 }
 
 @pure
 pub fn DataTable(props: DataTableProps) -> UiNode {
-    let sort = data_table_sort(props)
     let style = Style {
         direction: FlexDir.Column,
         sized_by_parent: true,
@@ -727,7 +928,7 @@ pub fn DataTable(props: DataTableProps) -> UiNode {
                     Each(EachProps[IndexedColumn, i64] {
                         items: Rx.const (column_entries(props.columns)),
                         key: |entry| entry.index,
-                        render: |entry| table_header_cell(entry, sort, props.on_sort),
+                        render: |entry| table_header(entry, props),
                     }),
                 ],
             }),
@@ -736,9 +937,131 @@ pub fn DataTable(props: DataTableProps) -> UiNode {
                 row_height: props.row_height,
                 overscan: 1,
                 key: |row| row.id,
-                render_row: |row| table_body_row(row, props.columns, props.on_row_click),
+                render_row: |row| table_body_row(row, props),
                 style: Style { flex: 1.0 },
             }),
+        ],
+    })
+}
+
+@pure
+fn toggle_handler(
+    disabled: bool, value: bool, controller: Option[Controller[bool]], notify: Option[fn(bool) -> void],
+    reason: ChangeReason,
+) -> Option[fn() -> void] {
+    if disabled || (controller.is_none() && notify.is_none()) { return None }
+    return Some(|| {
+        let mut current = value
+        if let Some(target) = controller { current = target.value() }
+        let next = !current
+        if accept_change(controller, next, reason) {
+            if let Some(change) = notify { change(next) }
+        }
+    })
+}
+
+pub struct SwitchProps {
+    pub label: String,
+    pub checked: Rx[bool],
+    pub disabled: Option[Rx[bool]] = None,
+    pub controller: Option[Controller[bool]] = None,
+    pub on_change: Option[fn(bool) -> void] = None,
+    pub style: Style = Style {},
+}
+
+@pure
+fn switch_node(props: SwitchProps, checked: bool, disabled: bool) -> UiNode {
+    let marker = if checked { "On" } else { "Off" }
+    return Row(RowProps {
+        role: Role.Button,
+        style: props.style,
+        desktop: focusable(None, !disabled),
+        on_click: toggle_handler(disabled, checked, props.controller, props.on_change, ChangeReason.Press),
+        children: [
+            Text(TextProps { text: Rx.const (props.label) }),
+            Text(TextProps { text: Rx.const (marker) }),
+        ],
+    })
+}
+
+@pure
+fn switch_state(props: SwitchProps, checked: bool) -> UiNode {
+    let disabled = props.disabled orelse Rx.const (false)
+    return choose_view(disabled, || switch_node(props, checked, true), || switch_node(props, checked, false))
+}
+
+@pure
+pub fn Switch(props: SwitchProps) -> UiNode {
+    return choose_view(props.checked, || switch_state(props, true), || switch_state(props, false))
+}
+
+impl InputProps {
+    @pure
+    pub fn controlled(self, controller: Controller[String]) -> InputProps {
+        let notify = self.on_input
+        return InputProps {
+            on_input: Some(|value: String| {
+                if accept_change(Some(controller), value, ChangeReason.InputChange) {
+                    if let Some(edit) = notify { edit(value) }
+                }
+            }),
+            ..self,
+        }
+    }
+}
+
+pub struct FieldProps {
+    pub label: String,
+    pub input: InputProps,
+    pub description: Option[Rx[String]] = None,
+    pub error: Option[Rx[String]] = None,
+    pub disabled: Option[Rx[bool]] = None,
+    pub read_only: Option[Rx[bool]] = None,
+    pub control: Option[FieldControl[String]] = None,
+    pub style: Style = Style {},
+}
+
+@pure
+fn field_description(text: Option[Rx[String]], role: Role) -> UiNode {
+    if let Some(value) = text { return Text(TextProps { text: value, role: role }) }
+    return empty_view()
+}
+
+@pure
+fn field_editable(props: FieldProps) -> UiNode {
+    let input = props.input
+    if let Some(control) = props.control {
+        return Input(InputProps {
+            on_input: Some(|value: String| {
+                control.apply_change(value, ChangeMeta.from_current(ChangeReason.InputChange, true)) catch |_| { return }
+                if let Some(notify) = input.on_input { notify(value) }
+            }),
+            ..input,
+        })
+    }
+    return Input(input)
+}
+
+@pure
+fn field_input(props: FieldProps) -> UiNode {
+    let input = props.input
+    let disabled = props.disabled orelse Rx.const (false)
+    let read_only = props.read_only orelse Rx.const (false)
+    return choose_view(disabled, || Input(InputProps {
+        desktop: focusable(input.desktop, false), on_input: None, on_click: None, ..input,
+    }), || choose_view(read_only, || Input(InputProps { on_input: None, ..input }), || field_editable(props)))
+}
+
+@pure
+pub fn Field(props: FieldProps) -> UiNode {
+    return Column(ColumnProps {
+        role: Role.Group,
+        style: props.style,
+        children: [
+            Text(TextProps { text: Rx.const (props.label), role: Role.Text }),
+            field_input(props),
+            field_description(props.description, Role.Text),
+            field_description(props.error, Role.Status),
         ],
     })
 }
