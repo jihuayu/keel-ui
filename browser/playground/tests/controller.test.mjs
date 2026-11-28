@@ -334,6 +334,25 @@ test("malformed diagnostics use the malformed-message rejection path", (t) => {
   assert.equal(controller.state.diagnostics.length, 0);
 });
 
+test("sparse worker diagnostics are rejected as malformed", (t) => {
+  const worker = new ManualWorker();
+  const controller = new PlaygroundController({ worker, watchdogMs: 0 });
+  t.after(() => controller.dispose());
+
+  const { revision, requestId } = controller.run(runOptions(modalDiagnosticFixture));
+  const diagnostics = [...modalDiagnosticFixture.diagnostics];
+  const message = createDiagnosticsMessage({ revision, requestId, diagnostics });
+  diagnostics.length += 1;
+
+  assert.equal(controller.handleWorkerMessage(message), false);
+  assert.equal(controller.state.rejectedMessages, 1);
+  assert.equal(controller.state.lastEvent.kind, "protocol_reject");
+  assert.match(controller.state.lastEvent.message, /diagnostics\[1\]/);
+  assert.equal(controller.state.diagnostics.length, 0);
+  assert.equal(controller.state.diagnosticsRevision, null);
+  assert.equal(controller.state.status, RUN_STATUS.RUNNING);
+});
+
 test("late termination cannot overwrite a completed result", (t) => {
   const worker = new ManualWorker();
   const controller = new PlaygroundController({ worker, watchdogMs: 0 });

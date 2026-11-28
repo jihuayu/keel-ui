@@ -145,19 +145,22 @@ function validatePayload(kind, payload, issues) {
       }
       break;
 
-    case MESSAGE_KIND.DIAGNOSTICS:
-      if (!Array.isArray(payload.diagnostics)) {
+    case MESSAGE_KIND.DIAGNOSTICS: {
+      const { diagnostics } = payload;
+      if (!Array.isArray(diagnostics)) {
         issues.push("payload.diagnostics: must be an array");
-      } else {
-        payload.diagnostics.forEach((diagnostic, index) => {
-          validateDiagnostic(
-            `payload.diagnostics[${index}]`,
-            diagnostic,
-            issues,
-          );
-        });
+        break;
+      }
+      for (let index = 0; index < diagnostics.length; index += 1) {
+        const issuePrefix = `payload.diagnostics[${index}]`;
+        if (!Object.hasOwn(diagnostics, index)) {
+          issues.push(`${issuePrefix}: missing diagnostic`);
+          break;
+        }
+        validateDiagnostic(issuePrefix, diagnostics[index], issues);
       }
       break;
+    }
 
     case MESSAGE_KIND.PREVIEW_PATCH:
       if (!isPositiveInteger(payload.treeVersion)) {
