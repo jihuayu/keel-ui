@@ -524,6 +524,61 @@ void committed_postcondition_and_simulator() {
     check(sim.last_commit_mount_ops() > 0);
 }
 
+void host_read_failures_are_contained() {
+    ViewFixture view;
+    view.input("Input", "Public fragile", CodecId::GermanString24);
+    auto& masked = view.input("Input", "Masked fragile", CodecId::GermanString24);
+    masked.policy_kind = AgentPolicy::Redact;
+    Controller visible{.state = {.value = word("visible-before")}};
+    Controller hidden{.state = {.value = word("hidden-before")}};
+    bool fail_visible = true, fail_hidden = true;
+    auto visible_mount = visible.bind(1);
+    visible_mount.read = [&] {
+        if (fail_visible) throw std::runtime_error("host-visible-detail");
+        return visible.state;
+    };
+    auto hidden_mount = hidden.bind(2);
+    hidden_mount.read = [&] {
+        if (fail_hidden) throw std::runtime_error("host-hidden-detail");
+        return hidden.state;
+    };
+    hidden_mount.dispatch = [&](const AgentInvocation& call, auto) {
+        auto result = hidden.write(call);
+        fail_hidden = true;
+        return result;
+    };
+    auto bridge = view.load();
+    bridge->mount(std::move(visible_mount));
+    bridge->mount(std::move(hidden_mount));
+
+    const Reply snapshot(bridge->snapshot());
+    const Json* public_entry = nullptr;
+    const Json* masked_entry = nullptr;
+    for (const auto& entry : snapshot.items()) {
+        if (entry.at("label").text() == "Public fragile") public_entry = &entry;
+        if (entry.at("label").text() == "Masked fragile") masked_entry = &entry;
+    }
+    check(public_entry && masked_entry);
+    check(public_entry->at("error").text() == "state read failed");
+    check(masked_entry->at("error").text() == "[redacted]");
+    check(snapshot.wire.find("host-visible-detail") == std::string::npos &&
+          snapshot.wire.find("host-hidden-detail") == std::string::npos);
+
+    fail_visible = false;
+    fail_hidden = false;
+    const Reply act(bridge->act(R"({"steps":[
+        {"ref":"Public fragile","action":"set_value","args":["visible-after"]},
+        {"ref":"Masked fragile","action":"set_value","args":["hidden-after"]}]})"));
+    check(act.code() == "validation_failed" && act.at("failed_step").at("index").number<size_t>() == 1);
+    check(act.at("failed_step").at("diagnostic").text() == "[redacted]");
+    const auto& steps = act.at("steps").items();
+    check(steps.size() == 2 && steps[0].at("committed").flag() && steps[1].at("committed").flag());
+    check(act.wire.find("host-visible-detail") == std::string::npos &&
+          act.wire.find("host-hidden-detail") == std::string::npos);
+    const Reply history(bridge->history());
+    check(history.items().size() == 1 && history.items()[0].at("value").text() == "visible-after");
+}
+
 void undo_preserves_human_edits() {
     ViewFixture view;
     view.input("Slider", "Volume", CodecId::U32);
@@ -711,6 +766,7 @@ int main(int argc, char** argv) {
         a_pending_approval_is_single_flight();
         cross_thread_commit_callback();
         committed_postcondition_and_simulator();
+        host_read_failures_are_contained();
         undo_preserves_human_edits();
         undo_drift_and_keyed_removal();
         reveal_and_snapshot_limits();

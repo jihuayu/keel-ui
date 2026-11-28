@@ -27,6 +27,7 @@ using common::Json;
 using Fields = std::vector<std::pair<std::string, std::string>>;
 
 constexpr std::string_view redaction = "[redacted]";
+constexpr std::string_view state_read_failure = "state read failed";
 constexpr size_t snapshot_limit = 100;
 constexpr size_t virtual_limit = 50;
 constexpr size_t reveal_limit = 24;
@@ -183,7 +184,18 @@ struct Node {
     std::optional<Gesture> gesture;
 
     const AgentNodeDescriptor& descriptor() const { return schema.descriptor; }
-    AgentState read() const { return binding.read ? binding.read() : AgentState{}; }
+    std::optional<AgentState> try_read() const {
+        if (!binding.read) return AgentState{};
+        try {
+            return binding.read();
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+    AgentState read() const {
+        if (auto state = try_read()) return std::move(*state);
+        return AgentState{.error = std::string(state_read_failure)};
+    }
 };
 
 using NodePtr = std::shared_ptr<Node>;
@@ -989,16 +1001,19 @@ struct AgentBridge::Impl {
                 (!host.authorize_expect || !host.authorize_expect(invocation(step, turn, index, reason)))) {
                 return {false, failed("policy_denied", node)};
             }
-            const auto state = node.read();
+            const auto state = node.try_read();
+            if (!state) return {false, failed("validation_failed", node, std::string(state_read_failure))};
             const auto& arg = step.args.front();
             const bool matches = node.policy.mask == Redact
-                ? (arg.text == "is_set" ? state.is_set : state.is_open) == true
-                : equal_value(state.value, arg);
+                ? (arg.text == "is_set" ? state->is_set : state->is_open) == true
+                : equal_value(state->value, arg);
             return {false, matches ? std::nullopt : std::optional(failed("expect_failed", node))};
         }
 
         if (auto failure = reveal(turn, index, step.node, changes, cancel)) return {false, failure};
-        if (!active(node, node.read())) return {false, failed("target_not_found", node)};
+        const auto target_state = node.try_read();
+        if (!target_state) return {false, failed("validation_failed", node, std::string(state_read_failure))};
+        if (!active(node, *target_state)) return {false, failed("target_not_found", node)};
         const auto call = invocation(step, turn, index, reason);
         if (auto failure = approve(turn, step.node, call, cancel)) return {false, failure};
         if ((guard && !guard()) || !node.binding.dispatch)
@@ -1006,7 +1021,12 @@ struct AgentBridge::Impl {
 
         const auto key = field(node);
         const auto before_revision = revision(key);
-        const auto before = node.policy.mask == Secret ? std::nullopt : node.read().value;
+        std::optional<Literal> before;
+        if (node.policy.mask != Secret) {
+            const auto state = node.try_read();
+            if (!state) return {false, failed("validation_failed", node, std::string(state_read_failure))};
+            before = state->value;
+        }
         AgentDispatch result;
         bool dispatched = false;
         try {
@@ -1039,7 +1059,9 @@ struct AgentBridge::Impl {
 
         if (!result.committed)
             return {false, failed(cancel.stop_requested() ? "cancelled" : "validation_failed", node, result.error)};
-        const auto after = current->read().value;
+        const auto after_state = current->try_read();
+        if (!after_state) return {true, failed("validation_failed", *current, std::string(state_read_failure))};
+        const auto after = after_state->value;
         if (before != after && revision(key) == before_revision)
             record(*current, key, before, after, call.change);
 
@@ -1047,11 +1069,10 @@ struct AgentBridge::Impl {
         if (step.action == "set_value" || step.action == "clear" ||
             (step.action.starts_with("set_") && step.args.size() == 1 && step.args[0].codec_id == value_codec(node))) {
             if (!live(node.handle)) return {true, failed("stale_ref", node)};
-            const auto state = node.read();
-            const bool filled = state.value &&
-                (state.value->codec_id != CodecId::GermanString24 || !state.value->text.empty());
-            const bool applied = step.action == "clear" ? !state.is_set.value_or(filled)
-                : !step.args.empty() && equal_value(state.value, step.args.front());
+            const bool filled = after_state->value &&
+                (after_state->value->codec_id != CodecId::GermanString24 || !after_state->value->text.empty());
+            const bool applied = step.action == "clear" ? !after_state->is_set.value_or(filled)
+                : !step.args.empty() && equal_value(after_state->value, step.args.front());
             if (!applied) return {true, failed("validation_failed", node, "write postcondition failed")};
         }
         return {true, {}, result.restored};
