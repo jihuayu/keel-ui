@@ -68,6 +68,10 @@ if(KEEL_UI_KEELC)
     set_property(TEST test_keel_ui_cli APPEND PROPERTY
         ENVIRONMENT "KEEL_TOOL_PATH=$<TARGET_FILE_DIR:keel-ui>")
     add_test(NAME keelc_stage1_ui_rx_selector COMMAND "${CMAKE_COMMAND}" -E env "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache" "${KEEL_UI_KEELC}" run "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_rx_selector.keel")
+    add_test(NAME keelc_stage1_ui_behaviors_base COMMAND "${KEEL_UI_KEELC}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_behaviors_base.keel")
+    set_tests_properties(keelc_stage1_ui_behaviors_base PROPERTIES
+        TIMEOUT 60 ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
 endif()
 
 find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)
