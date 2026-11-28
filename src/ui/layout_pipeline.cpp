@@ -535,6 +535,8 @@ void LayoutPipeline::set_style(NodeId id, Style style) {
     if (old.composite != style.composite) {
         const auto& a = old.composite;
         const auto& b = style.composite;
+        if (a.scroll_x != b.scroll_x) n.scroll_changes |= KEEL_MOUNT_SCROLL_X_CHANGED;
+        if (a.scroll_y != b.scroll_y) n.scroll_changes |= KEEL_MOUNT_SCROLL_Y_CHANGED;
         if ((a.opacity > 0) != (b.opacity > 0)
             || std::tie(a.a, a.b, a.c, a.d, a.tx, a.ty, a.scroll_x, a.scroll_y) !=
             std::tie(b.a, b.b, b.c, b.d, b.tx, b.ty, b.scroll_x, b.scroll_y)) schedule_prepaint(id);
@@ -570,6 +572,21 @@ ShaderView* LayoutPipeline::shader(NodeId id) { return require_node(id).shader.g
 const ShaderView* LayoutPipeline::shader(NodeId id) const {
     (void)node(id);
     return get(id).shader.get();
+}
+
+void LayoutPipeline::sync_scroll_offset(NodeId id, ScrollAxis axis, float offset) {
+    const auto found = nodes_.find(id);
+    if (found == nodes_.end() || found->second.removed || !scrolls(found->second.primitive) ||
+        !std::isfinite(offset)) return;
+    auto& n = found->second;
+    auto& composite = n.style.composite;
+    const bool horizontal = axis == ScrollAxis::X;
+    auto& current = horizontal ? composite.scroll_x : composite.scroll_y;
+    const auto changed = horizontal ? KEEL_MOUNT_SCROLL_X_CHANGED : KEEL_MOUNT_SCROLL_Y_CHANGED;
+    n.scroll_changes &= ~changed;
+    if (current == offset) return;
+    current = offset;
+    schedule_prepaint(id);
 }
 
 void LayoutPipeline::set_text(NodeId id, std::string_view text) {
@@ -724,7 +741,12 @@ void LayoutPipeline::emit(NodeId id, MountOpcode opcode) {
     op.opcode = static_cast<uint8_t>(opcode);
     op.node_id = id;
     switch (opcode) {
-    case SetComposite: op.payload.composite = n.style.composite; ++trace_.composite_ops; break;
+    case SetComposite:
+        op.payload.composite = n.style.composite;
+        op.reserved[0] = KEEL_MOUNT_HAS_SCROLL_FLAGS | n.scroll_changes;
+        n.scroll_changes = 0;
+        ++trace_.composite_ops;
+        break;
     case SetPaint: op.payload.paint = n.style.paint; break;
     case SetBounds: op.payload.bounds = {n.bounds, n.style.border_width, n.paint_order}; break;
     case SetText:

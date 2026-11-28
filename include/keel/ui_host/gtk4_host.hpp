@@ -1,5 +1,6 @@
 #pragma once
 
+#include "keel/ui/agent_bridge.hpp"
 #include "keel/ui/layout_pipeline.hpp"
 #include "keel/ui/gpu_view.hpp"
 
@@ -7,16 +8,21 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 struct _GtkWidget;
 struct _GtkGLArea;
 struct _GskRenderNode;
+struct _GdkTexture;
+struct _GDBusConnection;
 
 namespace keel::ui_host {
 
@@ -34,6 +40,7 @@ using view_backend::PrimitiveKind;
 // been replayed. The MountBatch ABI intentionally has no platform string slot.
 struct LinuxProps {
     std::string gtk_css_class;
+    bool tabular_nums = false;
 };
 
 enum class AccessibleRole : uint8_t {
@@ -56,6 +63,110 @@ struct TextMeasurement {
     float height = 0;
     uint32_t lines = 0;
 };
+
+struct Gtk4PreparedText {
+    struct Glyph {
+        uint32_t index;
+        int advance, x_offset, y_offset; // Pango units
+        bool cluster_start, color;
+    };
+
+    struct Run {
+        std::string font; // Pango's in-process serialized font identity
+        float x, baseline;
+        std::vector<Glyph> glyphs;
+    };
+
+    TextMeasurement measurement;
+    std::vector<Run> runs;
+};
+
+struct Gtk4DmabufPlane {
+    int fd = -1;
+    uint32_t stride = 0;
+    uint32_t offset = 0;
+};
+
+struct Gtk4DmabufFrame {
+    uint32_t fourcc = 0;
+    uint64_t modifier = 0;
+    std::vector<Gtk4DmabufPlane> planes;
+    std::shared_ptr<const void> owner;
+    bool premultiplied = true;
+};
+
+struct Gtk4MemoryFrame {
+    std::span<const std::byte> rgba;
+    size_t stride = 0;
+    std::shared_ptr<const void> owner;
+    bool premultiplied = true;
+};
+
+struct Gtk4GpuFrame {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::optional<Gtk4DmabufFrame> dmabuf;
+    std::optional<Gtk4MemoryFrame> memory;
+};
+
+enum class Gtk4GpuBacking { Unavailable, Dmabuf, Memory };
+
+struct Gtk4GpuSurface {
+    uint64_t frame = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool requested_dmabuf = false;
+    Gtk4GpuBacking backing = Gtk4GpuBacking::Unavailable;
+};
+
+enum class Gtk4PortalStatus { Success, Cancelled, Unavailable, Error };
+enum class Gtk4FileDialogMode { Open, OpenMultiple, Save, SelectFolder };
+
+struct Gtk4FileDialogRequest {
+    Gtk4FileDialogMode mode = Gtk4FileDialogMode::Open;
+    std::string title;
+    std::string initial_folder_uri;
+    std::string suggested_name;
+};
+
+struct Gtk4FileDialogResult {
+    Gtk4PortalStatus status = Gtk4PortalStatus::Unavailable;
+    std::vector<std::string> uris;
+    std::string error;
+};
+using Gtk4FileDialogCompletion = std::function<void(Gtk4FileDialogResult)>;
+using Gtk4PortalValue = std::variant<bool, int32_t, uint32_t, double, std::string, std::array<double, 3>>;
+
+struct Gtk4PortalSettings {
+    Gtk4PortalStatus status = Gtk4PortalStatus::Unavailable;
+    std::map<std::string, Gtk4PortalValue, std::less<>> values;
+    std::string error;
+};
+
+enum class Gtk4ColorScheme { NoPreference, Dark, Light };
+
+struct Gtk4Appearance {
+    Gtk4ColorScheme color_scheme = Gtk4ColorScheme::NoPreference;
+    std::optional<std::array<double, 3>> accent_color;
+    bool high_contrast = false;
+    bool reduced_motion = false;
+};
+
+class Gtk4PortalBackend {
+public:
+    virtual ~Gtk4PortalBackend() = default;
+    virtual void choose_file(Gtk4FileDialogRequest request, _GtkWidget* parent,
+                             Gtk4FileDialogCompletion completion) = 0;
+    [[nodiscard]] virtual Gtk4PortalSettings read_settings(std::string_view name_space) = 0;
+};
+
+#if defined(KEEL_HAVE_GTK4)
+// Returns an owned render node, or null for text with no visible glyphs.
+[[nodiscard]] _GskRenderNode* gtk4_text_render_node(const Gtk4PreparedText& text, uint32_t rgba);
+// The backend retains an injected connection. The default uses the session bus.
+[[nodiscard]] std::shared_ptr<Gtk4PortalBackend> make_gtk4_portal_backend(
+    _GDBusConnection* connection = nullptr);
+#endif
 
 // Portable mirror of the state materialized by the GTK backend. Bounds are
 // parent-local, exactly like RetainedNode::bounds in LayoutPipeline.
@@ -80,6 +191,7 @@ struct HostNode {
     uint64_t paint_revision = 0;
     uint64_t composite_revision = 0;
     std::string gtk_css_class;
+    bool tabular_nums = false;
     TextMeasurement text_measurement;
 };
 
@@ -188,9 +300,48 @@ public:
     [[nodiscard]] AccessibilityNode accessibility_tree() const;
     [[nodiscard]] std::string accessibility_tree_json() const;
 
+    // The prompt lives outside the retained tree and leaves keyboard focus
+    // on the current editor. A second prompt is rejected while one is pending.
+    bool present_confirmation(std::string prompt,
+                              std::function<void(ui::AgentDecision)> resolution);
+    void resolve_confirmation(ui::AgentDecision decision);
+    [[nodiscard]] bool confirmation_visible() const noexcept;
+    [[nodiscard]] std::string_view confirmation_prompt() const noexcept;
+
+    // Thread-safe pre-layout. The engine can warm the same cache consumed by
+    // apply_mount_batch before handing the batch to the GTK thread.
+    [[nodiscard]] std::shared_ptr<const Gtk4PreparedText> prepare_text(
+        std::string_view text, uint32_t font_token, float font_size, float width,
+        bool tabular_nums = false) const;
     [[nodiscard]] TextMeasurement measure_text(std::string_view text, uint32_t font_token,
-                                               float font_size, float width) const;
+                                               float font_size, float width,
+                                               bool tabular_nums = false) const;
     [[nodiscard]] TextMeasurement text_measurement(NodeId id) const;
+
+    // The renderer can also report editing state during headless replay.
+    // GTK tracks real focus and preedit independently of this guard.
+    void set_human_editing(NodeId id, bool focused, bool composing = false);
+    [[nodiscard]] bool has_marked_text() const noexcept;
+    [[nodiscard]] std::optional<NodeId> focused_editing_node() const noexcept;
+    void end_human_editing();
+    void flush_deferred_text();
+    [[nodiscard]] size_t deferred_text_updates() const noexcept;
+
+    // Attaches an external frame to a live Canvas (the GpuView mount primitive).
+    // The producer must hand off completed, immutable content. Keep each plane
+    // FD and pixel span valid through its owner until the host and renderer
+    // release the frame. Supplying memory enables fallback after failed import.
+    Gtk4GpuSurface submit_gpu_frame(NodeId id, Gtk4GpuFrame frame);
+    void detach_gpu_surface(NodeId id);
+    [[nodiscard]] std::optional<Gtk4GpuSurface> gpu_surface(NodeId id) const;
+
+    void set_portal_backend(std::shared_ptr<Gtk4PortalBackend> backend);
+    // Native file dialogs use the host window and complete on the GTK thread.
+    // Backends may complete inline, including when no chooser is available.
+    void choose_file(Gtk4FileDialogRequest request, Gtk4FileDialogCompletion completion);
+    // Settings reads perform bounded synchronous D-Bus I/O in the native backend.
+    [[nodiscard]] Gtk4PortalSettings read_portal_settings(std::string_view name_space) const;
+    [[nodiscard]] Gtk4Appearance portal_appearance() const;
 
     // Springs advance only through this explicit clock, in fixed 120 Hz steps.
     // Composite scroll offsets apply immediately; transform/opacity animate.
@@ -206,6 +357,9 @@ public:
     void reset() noexcept;
 
 #if defined(KEEL_HAVE_GTK4)
+    // Reports user-driven adjustment changes on the GTK thread. Forward these
+    // offsets to LayoutPipeline::sync_scroll_offset on the layout thread.
+    void set_native_scroll_handler(std::function<void(NodeId, ui::ScrollAxis, float)> handler);
     bool initialize_native(std::string* error = nullptr);
     void shutdown_native() noexcept;
     void present_native();
@@ -221,9 +375,42 @@ public:
     size_t present_gpu_frames();
     // Borrowed snapshot of a repaint boundary, available after GTK renders it.
     [[nodiscard]] _GskRenderNode* native_render_node(NodeId boundary) const noexcept;
+    [[nodiscard]] _GdkTexture* native_gpu_texture(NodeId id) const noexcept;
     [[nodiscard]] unsigned native_accessible_role(NodeId id) const noexcept;
     [[nodiscard]] TextMeasurement native_text_measurement(NodeId id) const;
 #endif
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+struct Gtk4AgentOptions {
+    std::function<ui::AgentDecision(std::string_view, const ui::AgentInvocation&)> confirm;
+    bool present_non_activating_prompt = true;
+    std::function<bool(const ui::AgentInvocation&)> authorize_expect;
+};
+
+// Use the trusted view and its sidecar to install semantic bindings. Serialize
+// calls on the host thread, which is the GTK thread for a native host.
+class Gtk4AgentBridge {
+public:
+    Gtk4AgentBridge(std::string_view trusted_view_hir, std::string_view sidecar,
+                    Gtk4NativeHost* host = nullptr, Gtk4AgentOptions options = {});
+    Gtk4AgentBridge(std::span<const uint8_t> trusted_kview,
+                    const view_backend::ViewHostRegistry& registry, bool sandbox_mode,
+                    std::string_view sidecar, Gtk4NativeHost* host = nullptr,
+                    Gtk4AgentOptions options = {});
+    ~Gtk4AgentBridge();
+
+    ui::AgentHandle mount(ui::AgentMount mount);
+    bool unmount(ui::AgentHandle handle);
+    [[nodiscard]] bool is_live(ui::AgentHandle handle) const noexcept;
+    void set_host(Gtk4NativeHost* host) noexcept;
+    void set_options(Gtk4AgentOptions options);
+    [[nodiscard]] std::string snapshot();
+    [[nodiscard]] std::string query(std::string_view request, std::stop_token cancel = {});
+    [[nodiscard]] std::string act(std::string_view request, std::stop_token cancel = {});
 
 private:
     struct Impl;

@@ -174,11 +174,14 @@ target_link_libraries(keel_canvas PRIVATE keel_ui)
 set_target_properties(keel_canvas PROPERTIES CXX_VISIBILITY_PRESET hidden)
 install(TARGETS keel_canvas LIBRARY DESTINATION lib RUNTIME DESTINATION bin ARCHIVE DESTINATION lib)
 
-add_library(keel_ui_host_gtk4 STATIC src/ui_host/gtk4/gtk4_host.cpp)
+add_library(keel_ui_host_gtk4 STATIC
+    src/ui_host/gtk4/gtk4_host.cpp
+    src/ui_host/gtk4/gtk4_agent_bridge.cpp
+    src/ui_host/gtk4/gtk4_portal.cpp)
 target_link_libraries(keel_ui_host_gtk4 PUBLIC keel_ui)
 if(KEEL_ENABLE_GTK4_NATIVE)
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(KEEL_GTK4 REQUIRED IMPORTED_TARGET gtk4)
+    pkg_check_modules(KEEL_GTK4 REQUIRED IMPORTED_TARGET gtk4 pangocairo>=1.50 gio-2.0)
     target_sources(keel_ui PRIVATE src/ui/prepared_text_pango.cpp)
     target_compile_definitions(keel_ui PRIVATE KEEL_HAVE_GTK4=1)
     target_link_libraries(keel_ui PRIVATE PkgConfig::KEEL_GTK4)

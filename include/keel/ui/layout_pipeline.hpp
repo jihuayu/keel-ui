@@ -29,6 +29,7 @@ enum class Direction : uint8_t { Row, Column, RowReverse, ColumnReverse };
 enum class FlexWrap : uint8_t { NoWrap, Wrap, WrapReverse };
 enum class Align : uint8_t { Stretch, Start, Center, End, Baseline, Auto };
 enum class Justify : uint8_t { Start, Center, End, SpaceBetween, SpaceAround, SpaceEvenly };
+enum class ScrollAxis : uint8_t { X, Y };
 
 enum class AlignContent : uint8_t { Stretch, Start, Center, End, SpaceBetween, SpaceAround, SpaceEvenly };
 
@@ -142,6 +143,9 @@ public:
     // Use create_node/remove_node for insertions/removals.
     void reorder_children(NodeId parent, std::span<const NodeId> order);
     void set_style(NodeId id, Style style);
+    // Accept an offset already applied by the host and update prepaint geometry.
+    // Feedback for a retired node is ignored while the host catches up.
+    void sync_scroll_offset(NodeId id, ScrollAxis axis, float offset);
     void set_text(NodeId id, std::string_view text);
     void set_shader(NodeId id, std::unique_ptr<ShaderView> shader);
     [[nodiscard]] ShaderView* shader(NodeId id);
@@ -169,6 +173,7 @@ private:
         uint32_t depth = 1;
         uint8_t declared_boundaries = 0;
         uint8_t pending = 0;
+        uint8_t scroll_changes = KEEL_MOUNT_SCROLL_X_CHANGED | KEEL_MOUNT_SCROLL_Y_CHANGED;
         bool removed = false, mounted = false, text_dirty = true, bounds_dirty = true;
         bool layer_dirty = true, paint_dirty = true, overflow = false, overlap = false, text_overflow = false;
         bool composite_visible = true;
