@@ -28,9 +28,11 @@ bool sized_by_parent(const NodeSpec& spec) {
 
 bool same_external_size(const Style& a, const Style& b) {
     return std::tie(a.width, a.height, a.min_width, a.min_height, a.max_width, a.max_height,
-                    a.flex, a.sized_by_parent, a.margin, a.overlay_x, a.overlay_y) ==
+                    a.flex, a.sized_by_parent, a.margin, a.overlay_x, a.overlay_y,
+                    a.flex_grow, a.flex_shrink, a.flex_basis, a.align_self, a.order) ==
            std::tie(b.width, b.height, b.min_width, b.min_height, b.max_width, b.max_height,
-                    b.flex, b.sized_by_parent, b.margin, b.overlay_x, b.overlay_y);
+                    b.flex, b.sized_by_parent, b.margin, b.overlay_x, b.overlay_y,
+                    b.flex_grow, b.flex_shrink, b.flex_basis, b.align_self, b.order);
 }
 
 void validate_viewport(Viewport v) {
@@ -55,6 +57,49 @@ Rect inset(Rect box, const Style& s) {
             std::max(0.0f, box.h - s.padding.top - s.padding.bottom - 2 * s.border_width)};
 }
 
+bool is_row(Direction direction) {
+    return direction == Direction::Row || direction == Direction::RowReverse;
+}
+
+Align alignment(const Style& parent, const Style& child) {
+    return child.align_self == Align::Auto ? parent.align : child.align_self;
+}
+
+float row_gap(const Style& style) { return style.row_gap < 0 ? style.gap : style.row_gap; }
+float column_gap(const Style& style) { return style.column_gap < 0 ? style.gap : style.column_gap; }
+
+template<class Vector>
+struct ScratchScope {
+    Vector& vector;
+    size_t saved = vector.size();
+    ~ScratchScope() { vector.resize(saved); }
+};
+
+struct Spacing {
+    float start, between;
+};
+
+Spacing spacing(Justify distribution, float remaining, size_t count) {
+    switch (distribution) {
+    case Justify::Start: return {};
+    case Justify::Center: return {remaining / 2, 0};
+    case Justify::End: return {remaining, 0};
+    case Justify::SpaceBetween:
+        return {0, count > 1 ? std::max(0.0f, remaining) / static_cast<float>(count - 1) : 0};
+    case Justify::SpaceAround:
+        if (count > 0 && remaining > 0) {
+            const float space = remaining / static_cast<float>(count);
+            return {space / 2, space};
+        }
+        return {};
+    case Justify::SpaceEvenly: {
+        const float space = std::max(0.0f, remaining) / static_cast<float>(count + 1);
+        return {space, space};
+    }
+    }
+    return {};
+}
+
 struct Axis {
     bool row;
     float main(Viewport v) const { return row ? v.w : v.h; }
@@ -69,6 +114,8 @@ struct Axis {
     float trailing(Edges e) const { return row ? e.right : e.bottom; }
     float cross_leading(Edges e) const { return row ? e.top : e.left; }
     float cross_trailing(Edges e) const { return row ? e.bottom : e.right; }
+    float min_main(const Style& s) const { return row ? s.min_width : s.min_height; }
+    float max_main(const Style& s) const { return row ? s.max_width : s.max_height; }
     float margin(Edges e) const { return leading(e) + trailing(e); }
     float cross_margin(Edges e) const { return cross_leading(e) + cross_trailing(e); }
 };
@@ -115,7 +162,8 @@ constexpr Composite identity{1, 0, 0, 1, 0, 0, 1, 0, 0};
 void LayoutPipeline::validate_style(const Style& s) {
     const float numbers[] = {
         s.width, s.height, s.min_width, s.min_height, s.max_width, s.max_height, s.flex,
-        s.gap, s.border_width, s.padding.top, s.padding.right, s.padding.bottom,
+        s.gap, s.row_gap, s.column_gap, s.flex_grow, s.flex_shrink, s.flex_basis,
+        s.border_width, s.padding.top, s.padding.right, s.padding.bottom,
         s.padding.left, s.margin.top, s.margin.right, s.margin.bottom, s.margin.left,
         s.overlay_x, s.overlay_y, s.font_size, s.composite.a, s.composite.b, s.composite.c,
         s.composite.d, s.composite.tx, s.composite.ty, s.composite.opacity,
@@ -123,6 +171,11 @@ void LayoutPipeline::validate_style(const Style& s) {
     };
     if (!std::all_of(std::begin(numbers), std::end(numbers), [](float n) { return std::isfinite(n); }) ||
         s.font_size <= 0 || s.font_variant_numeric > FontVariantNumeric::TabularNums || s.flex < 0 || s.border_width < 0 ||
+        s.flex_grow < 0 || s.flex_shrink < -1 || s.flex_basis < -1 ||
+        s.row_gap < -1 || s.column_gap < -1 || s.flex_wrap > FlexWrap::WrapReverse ||
+        s.direction > Direction::ColumnReverse || s.align > Align::Baseline ||
+        s.align_self > Align::Auto || s.align_content > AlignContent::SpaceEvenly ||
+        s.display > Display::Flex ||
         s.padding.top < 0 || s.padding.right < 0 || s.padding.bottom < 0 || s.padding.left < 0) {
         throw std::invalid_argument("invalid UI style");
     }
@@ -180,6 +233,8 @@ void LayoutPipeline::reserve_frame(size_t nodes, size_t strings, size_t tree_cha
     for (auto& queue : dirty_) reserve(queue, nodes);
     for (auto* v : {&retired_, &prepaint_, &overlap_, &overlap_scratch_}) reserve(*v, nodes);
     reserve(tree_changes_, tree_changes);
+    reserve(flex_items_, nodes);
+    reserve(flex_lines_, nodes);
 }
 
 NodeId LayoutPipeline::create_node(NodeId parent, NodeSpec spec, NodeId before) {
@@ -386,13 +441,14 @@ bool LayoutPipeline::definite_extent(const Node& node, bool width) const {
     // Follow inherited constraints back to an explicit extent or the viewport.
     for (const Node* n = &node; n->parent != kNoNode;) {
         const auto& parent = get(n->parent);
-        const bool main = width == (parent.style.direction == Direction::Row);
+        const bool main = width == (is_row(parent.style.direction));
         const bool overlay = n->primitive == PrimitiveKind::Overlay;
         const bool unbounded = main && scrolls(parent.primitive) && !overlay;
         const bool flexed = main && n->style.flex > 0 && !unbounded && !overlay;
         if (!flexed) {
             if ((width ? n->style.width : n->style.height) >= 0) return true;
-            const bool stretched = !main && parent.style.align == Align::Stretch;
+            const bool stretched = !main && parent.style.flex_wrap == FlexWrap::NoWrap &&
+                alignment(parent.style, n->style) == Align::Stretch;
             if (!stretched && !(sized_by_parent(*n) && !unbounded)) return false;
         }
         n = &parent;
@@ -406,10 +462,10 @@ bool LayoutPipeline::relayout_stops_here(const Node& node) const {
     if (style.flex <= 0) return (node.declared_boundaries & BOUNDARY_RELAYOUT_RIGID) != 0;
     if (node.parent == kNoNode) return false;
     const auto& parent = get(node.parent);
-    if (scrolls(parent.primitive)) return false;
-    const bool row = parent.style.direction == Direction::Row;
+    if (scrolls(parent.primitive) || parent.style.flex_wrap != FlexWrap::NoWrap) return false;
+    const bool row = is_row(parent.style.direction);
     const bool cross_solved = (row ? style.height : style.width) >= 0 ||
-                              (parent.style.align == Align::Stretch && definite_extent(parent, !row));
+                              (alignment(parent.style, style) == Align::Stretch && definite_extent(parent, !row));
     return cross_solved && definite_extent(parent, row);
 }
 
@@ -504,11 +560,12 @@ bool LayoutPipeline::covered(NodeId id, uint8_t flags) const {
     return false;
 }
 
-Viewport LayoutPipeline::measure(NodeId id, Viewport available) {
+Viewport LayoutPipeline::measure(NodeId id, Viewport available, Viewport forced) {
     auto& n = get(id);
-    if (n.measure_frame == frame_ && n.measure_offer == available) return n.measured;
+    if (n.measure_frame == frame_ && n.measure_offer == available && n.measure_forced == forced)
+        return n.measured;
     const auto& s = n.style;
-    Viewport result{s.width, s.height};
+    Viewport result{forced.w < 0 ? s.width : forced.w, forced.h < 0 ? s.height : forced.h};
     if (sized_by_parent(n)) {
         if (result.w < 0 && std::isfinite(available.w)) result.w = available.w;
         if (result.h < 0 && std::isfinite(available.h)) result.h = available.h;
@@ -523,8 +580,12 @@ Viewport LayoutPipeline::measure(NodeId id, Viewport available) {
         if (has_text(n.primitive)) {
             const auto shape = measure_text(n, inner.w);
             content = {shape.w, shape.h};
+        } else if (s.display == Display::Flex || s.flex_wrap != FlexWrap::NoWrap) {
+            const bool row = is_row(s.direction);
+            content = layout_flex(id, {0, 0, inner.w, inner.h}, false,
+                                  row ? !auto_w : !auto_h, row ? !auto_h : !auto_w);
         } else {
-            const Axis axis{s.direction == Direction::Row};
+            const Axis axis{is_row(s.direction)};
             float main = 0, cross = 0;
             size_t count = 0;
             for (NodeId child = n.first_child; child != kNoNode; child = get(child).next_sibling) {
@@ -537,7 +598,7 @@ Viewport LayoutPipeline::measure(NodeId id, Viewport available) {
                 cross = std::max(cross, axis.cross(size) + axis.cross_margin(margin));
                 ++count;
             }
-            if (count > 1) main += static_cast<float>(count - 1) * s.gap;
+            if (count > 1) main += static_cast<float>(count - 1) * (axis.row ? column_gap(s) : row_gap(s));
             content = axis.size(main, cross);
         }
         if (auto_w) result.w = content.w + pad_x;
@@ -545,6 +606,7 @@ Viewport LayoutPipeline::measure(NodeId id, Viewport available) {
     }
     n.measure_frame = frame_;
     n.measure_offer = available;
+    n.measure_forced = forced;
     n.measured = clamp_size(s, result);
     return n.measured;
 }
@@ -600,93 +662,227 @@ void LayoutPipeline::layout(NodeId id, Rect rect) {
     }
     if (n.first_child == kNoNode) return;
 
-    const Axis axis{s.direction == Direction::Row};
+    (void)layout_flex(id, inner, true, true, true);
+}
+
+float LayoutPipeline::flex_baseline(NodeId id, float width, float height) {
+    const auto& node = get(id);
+    if (!has_text(node.primitive) || node.text.empty()) return height;
+    const auto inner = inset({0, 0, width, height}, node.style);
+    const auto& s = node.style;
+    if (text_backend_ == TextBackend::Native) {
+        return inner.y + text_cache_.prepare(node.text, node.fingerprint, s.font_token, s.font_size,
+                                             inner.w, s.font_variant_numeric)->first_baseline;
+    }
+    return inner.y + s.font_size * 0.9f;
+}
+
+void LayoutPipeline::layout_overlays(NodeId id, Rect inner, uint32_t z) {
+    for (NodeId child = get(id).first_child; child != kNoNode; child = get(child).next_sibling) {
+        auto& node = get(child);
+        if (node.primitive != PrimitiveKind::Overlay) continue;
+        const auto size = measure(child, {inner.w, inner.h});
+        const auto& s = node.style;
+        node.hitbox.z_index = z++;
+        layout(child, {inner.x + s.overlay_x + s.margin.left, inner.y + s.overlay_y + s.margin.top,
+                       size.w, size.h});
+    }
+}
+
+Viewport LayoutPipeline::layout_flex(NodeId id, Rect inner, bool arrange,
+                                     bool definite_main, bool definite_cross) {
+    const auto& parent = get(id);
+    const auto& s = parent.style;
+    const Axis axis{is_row(s.direction)};
+    const bool css = s.display == Display::Flex;
+    const bool wrap = s.flex_wrap != FlexWrap::NoWrap;
+    const bool reverse = s.direction == Direction::RowReverse || s.direction == Direction::ColumnReverse;
+    const bool wrap_reverse = s.flex_wrap == FlexWrap::WrapReverse;
+    const bool scroll = scrolls(parent.primitive);
     const Viewport inside{inner.w, inner.h};
-    const float available_main = axis.main(inside);
-    float occupied = 0, weights = 0;
-    size_t flow_count = 0;
-    for (NodeId child = n.first_child; child != kNoNode; child = get(child).next_sibling) {
-        auto& c = get(child);
+    const float available_main = scroll ? infinity : axis.main(inside);
+    const float available_cross = axis.cross(inside);
+    const float main_gap = axis.row ? column_gap(s) : row_gap(s);
+    const float cross_gap = axis.row ? row_gap(s) : column_gap(s);
+    ScratchScope items{flex_items_};
+    ScratchScope lines{flex_lines_};
+
+    size_t index = 0;
+    bool ordered = false;
+    for (NodeId child = parent.first_child; child != kNoNode; child = get(child).next_sibling) {
+        const auto& c = get(child);
         if (c.primitive == PrimitiveKind::Overlay) continue;
-        const Style& cs = c.style;
-        const float cross = std::max(0.0f, axis.cross(inside) - axis.cross_margin(cs.margin));
-        const float main_offer = scrolls(n.primitive) ? infinity :
-                                 std::max(0.0f, available_main - axis.margin(cs.margin));
-        c.flex_extent = cs.flex > 0 && !scrolls(n.primitive)
-                          ? axis.main(clamp_size(cs, {0, 0}))
-                          : axis.main(measure(child, axis.size(main_offer, cross)));
-        if (!scrolls(n.primitive)) weights += cs.flex;
-        occupied += c.flex_extent + axis.margin(cs.margin);
-        ++flow_count;
+        flex_items_.push_back({child, index++});
+        ordered |= c.style.order != 0;
     }
-    if (flow_count > 1) occupied += static_cast<float>(flow_count - 1) * s.gap;
-    float remaining = std::max(0.0f, available_main - occupied);
-    // Redistribute space left over by max-constrained flex children.
-    while (remaining > 0 && weights > 0) {
-        const float unit = remaining / weights;
-        float used = 0, active = 0;
-        for (NodeId child = n.first_child; child != kNoNode; child = get(child).next_sibling) {
-            auto& c = get(child);
-            if (c.primitive == PrimitiveKind::Overlay || c.style.flex <= 0) continue;
-            const float requested = c.flex_extent + unit * c.style.flex;
-            const float next = axis.main(clamp_size(c.style, axis.size(requested, 0)));
-            used += next - c.flex_extent;
-            c.flex_extent = next;
-            if (next == requested) active += c.style.flex;
-        }
-        remaining = std::max(0.0f, remaining - used);
-        if (active >= weights || used <= 0) break;
-        weights = active;
+    auto flow = std::span(flex_items_).subspan(items.saved);
+    if (ordered) {
+        std::sort(flow.begin(), flow.end(), [&](const auto& a, const auto& b) {
+            return std::tie(get(a.id).style.order, a.index) < std::tie(get(b.id).style.order, b.index);
+        });
     }
 
-    float position = axis.main({inner.x, inner.y}), gap = s.gap;
-    const float cross_start = axis.cross({inner.x, inner.y});
-    switch (s.justify) {
-    case Justify::Center: position += remaining / 2; break;
-    case Justify::End: position += remaining; break;
-    case Justify::SpaceBetween:
-        if (flow_count > 1) gap += remaining / static_cast<float>(flow_count - 1);
-        break;
-    case Justify::SpaceAround:
-        if (flow_count > 0) {
-            const float space = remaining / static_cast<float>(flow_count);
-            gap += space;
-            position += space / 2;
-        }
-        break;
-    case Justify::SpaceEvenly: {
-        const float space = remaining / static_cast<float>(flow_count + 1);
-        gap += space;
-        position += space;
-        break;
-    }
-    case Justify::Start: break;
-    }
-
-    uint32_t z_flow = 0, z_overlay = static_cast<uint32_t>(flow_count);
-    for (NodeId child = n.first_child; child != kNoNode; child = get(child).next_sibling) {
-        auto& c = get(child);
+    const auto clamp_main = [&](const Style& child, float value) {
+        return limit(value, axis.min_main(child), axis.max_main(child));
+    };
+    const auto cross_offer = [&](const Style& child) {
+        return std::max(0.0f, available_cross - axis.cross_margin(child.margin));
+    };
+    const auto base = [&](const FlexItem& item) {
+        const auto& c = get(item.id);
         const auto& cs = c.style;
-        if (c.primitive == PrimitiveKind::Overlay) {
-            const auto size = measure(child, inside);
-            c.hitbox.z_index = z_overlay++;
-            layout(child, {inner.x + cs.overlay_x + cs.margin.left, inner.y + cs.overlay_y + cs.margin.top,
-                           size.w, size.h});
-            continue;
+        if (cs.flex_basis >= 0) return cs.flex_basis;
+        if (cs.flex > 0 && !scroll) return 0.0f;
+        const float declared = axis.main({cs.width, cs.height});
+        if (declared >= 0) return declared;
+        const float offer = css && !sized_by_parent(c) ? infinity
+            : std::max(0.0f, available_main - axis.margin(cs.margin));
+        return axis.main(measure(item.id, axis.size(offer, cross_offer(cs))));
+    };
+
+    float hypothetical = 0;
+    size_t first = 0;
+    for (size_t i = 0; i < flow.size(); ++i) {
+        auto& item = flow[i];
+        const auto& cs = get(item.id).style;
+        item.base = base(item);
+        item.main = clamp_main(cs, item.base);
+        const float outer = item.main + axis.margin(cs.margin);
+        if (wrap && i > first && hypothetical + main_gap + outer > available_main) {
+            flex_lines_.push_back({first, i, hypothetical});
+            first = i;
+            hypothetical = 0;
         }
-        const float cross_space = std::max(0.0f, axis.cross(inside) - axis.cross_margin(cs.margin));
-        const bool auto_cross = axis.cross({cs.width, cs.height}) < 0;
-        const float cross_extent = auto_cross && s.align == Align::Stretch
-            ? axis.cross(clamp_size(cs, axis.size(0, cross_space)))
-            : axis.cross(measure(child, axis.size(c.flex_extent, cross_space)));
-        float offset = axis.cross_leading(cs.margin);
-        if (s.align == Align::Center) offset += (cross_space - cross_extent) / 2;
-        if (s.align == Align::End || s.align == Align::Baseline) offset += cross_space - cross_extent;
-        position += axis.leading(cs.margin);
-        c.hitbox.z_index = z_flow++;
-        layout(child, axis.rect(position, cross_start + offset, c.flex_extent, cross_extent));
-        position += c.flex_extent + axis.trailing(cs.margin) + gap;
+        hypothetical += outer + (i > first ? main_gap : 0);
     }
+    if (first < flow.size()) flex_lines_.push_back({first, flow.size(), hypothetical});
+
+    float total_cross = 0, widest = 0;
+    for (size_t i = lines.saved; i < flex_lines_.size(); ++i) {
+        auto& line = flex_lines_[i];
+        auto members = flow.subspan(line.first, line.end - line.first);
+        const bool grows = line.main < available_main;
+        float fixed = static_cast<float>(members.size() - 1) * main_gap;
+        for (auto& item : members) {
+            const auto& cs = get(item.id).style;
+            item.factor = grows ? cs.flex + cs.flex_grow : (cs.flex_shrink < 0 ? float(css) : cs.flex_shrink);
+            item.frozen = !definite_main || scroll || item.factor <= 0 ||
+                          (grows ? item.base > item.main : item.base < item.main);
+            fixed += axis.margin(cs.margin);
+        }
+        if (definite_main && !scroll) {
+            float initial_free = available_main - fixed;
+            for (const auto& item : members) initial_free -= item.frozen ? item.main : item.base;
+            while (true) {
+                float free = available_main - fixed, factors = 0, weights = 0;
+                for (const auto& item : members) {
+                    free -= item.frozen ? item.main : item.base;
+                    if (!item.frozen) {
+                        factors += item.factor;
+                        weights += grows ? item.factor : item.factor * item.base;
+                    }
+                }
+                if (weights <= 0) break;
+                // The legacy flex shorthand always consumes its share of the
+                // container. CSS grow/shrink preserves partial factors.
+                if (css && factors < 1 && std::abs(initial_free * factors) < std::abs(free))
+                    free = initial_free * factors;
+                float violation = 0;
+                for (auto& item : members) {
+                    if (item.frozen) continue;
+                    const float weight = grows ? item.factor : item.factor * item.base;
+                    const float target = item.base + free * (weight / weights);
+                    item.main = clamp_main(get(item.id).style, target);
+                    item.violation = item.main - target;
+                    violation += item.violation;
+                }
+                if (violation == 0) break;
+                for (auto& item : members) {
+                    if (!item.frozen && item.violation != 0 && (item.violation > 0) == (violation > 0))
+                        item.frozen = true;
+                }
+            }
+        } else if (!definite_main && !scroll) {
+            // An intrinsic main extent uses the content size of a legacy flex child.
+            for (auto& item : members) {
+                const auto& cs = get(item.id).style;
+                if (cs.flex > 0 && cs.flex_basis < 0)
+                    item.main = axis.main(measure(item.id, axis.size(available_main, cross_offer(cs))));
+            }
+        }
+
+        line.main = fixed;
+        float below_baseline = 0;
+        for (auto& item : members) {
+            const auto& cs = get(item.id).style;
+            line.main += item.main;
+            const bool stretches = alignment(s, cs) == Align::Stretch && axis.cross({cs.width, cs.height}) < 0;
+            if (!wrap && definite_cross && stretches) {
+                item.cross = axis.cross(clamp_size(cs, axis.size(0, cross_offer(cs))));
+            } else {
+                const auto forced = css ? axis.size(item.main, -1) : Viewport{-1, -1};
+                item.cross = axis.cross(measure(item.id, axis.size(item.main, cross_offer(cs)), forced));
+            }
+            if (css && axis.row && alignment(s, cs) == Align::Baseline) {
+                item.baseline = flex_baseline(item.id, item.main, item.cross);
+                line.baseline = std::max(line.baseline, item.baseline + axis.cross_leading(cs.margin));
+                below_baseline = std::max(below_baseline,
+                    item.cross - item.baseline + axis.cross_trailing(cs.margin));
+            }
+            line.cross = std::max(line.cross, item.cross + axis.cross_margin(cs.margin));
+        }
+        line.cross = std::max(line.cross, line.baseline + below_baseline);
+        if (!wrap && definite_cross) line.cross = available_cross;
+        widest = std::max(widest, line.main);
+        total_cross += line.cross + (i == lines.saved ? 0 : cross_gap);
+    }
+
+    if (!arrange) return axis.size(widest, total_cross);
+    const size_t line_count = flex_lines_.size() - lines.saved;
+    const float free_cross = available_cross - total_cross;
+    const float stretch = wrap && line_count && s.align_content == AlignContent::Stretch
+        ? std::max(0.0f, free_cross) / static_cast<float>(line_count) : 0;
+    const auto cross_spacing = wrap && s.align_content != AlignContent::Stretch
+        ? spacing(static_cast<Justify>(static_cast<unsigned>(s.align_content) - 1), free_cross, line_count)
+        : Spacing{};
+    float cross_position = cross_spacing.start;
+    const auto end = flex_lines_.size();
+    const float main_origin = axis.main({inner.x, inner.y}), cross_origin = axis.cross({inner.x, inner.y});
+    for (size_t i = lines.saved; i < end; ++i) {
+        const auto line = flex_lines_[i];
+        const float cross_size = line.cross + stretch;
+        const float remaining = axis.main(inside) - line.main;
+        const auto distribution = spacing(s.justify, css ? remaining : std::max(0.0f, remaining),
+                                          line.end - line.first);
+        float position = distribution.start;
+        for (size_t j = line.first; j < line.end; ++j) {
+            const auto item = flow[j];
+            auto& child = get(item.id);
+            const auto& cs = child.style;
+            const Align align = alignment(s, cs);
+            const float cross_lead = wrap_reverse ? axis.cross_trailing(cs.margin) : axis.cross_leading(cs.margin);
+            const float cross_space = std::max(0.0f, cross_size - axis.cross_margin(cs.margin));
+            const float extent = align == Align::Stretch && axis.cross({cs.width, cs.height}) < 0
+                ? axis.cross(clamp_size(cs, axis.size(0, cross_space))) : item.cross;
+            float cross = cross_position + cross_lead;
+            if (align == Align::Center) cross += (cross_space - extent) / 2;
+            if (align == Align::End || (align == Align::Baseline && !(css && axis.row)))
+                cross += cross_space - extent;
+            if (align == Align::Baseline && css && axis.row)
+                cross = cross_position + (wrap_reverse ? cross_size - line.baseline - extent + item.baseline
+                                                       : line.baseline - item.baseline);
+            position += reverse ? axis.trailing(cs.margin) : axis.leading(cs.margin);
+            const float main = reverse ? axis.main(inside) - position - item.main : position;
+            if (wrap_reverse) cross = available_cross - cross - extent;
+            child.hitbox.z_index = static_cast<uint32_t>(j);
+            layout(item.id, axis.rect(main_origin + main, cross_origin + cross, item.main, extent));
+            position += item.main + (reverse ? axis.leading(cs.margin) : axis.trailing(cs.margin)) +
+                        main_gap + distribution.between;
+        }
+        cross_position += cross_size + cross_gap + cross_spacing.between;
+    }
+    layout_overlays(id, inner, static_cast<uint32_t>(flow.size()));
+    return axis.size(widest, total_cross);
 }
 
 void LayoutPipeline::schedule_prepaint(NodeId id) {

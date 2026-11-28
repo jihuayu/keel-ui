@@ -43,6 +43,7 @@ PreparedTextHandle shape_pango_text(std::string_view text, uint32_t font, float 
         pango_attr_list_insert(attributes.get(), pango_attr_font_features_new("tnum=1,kern=0"));
         pango_layout_set_attributes(layout.get(), attributes.get());
     }
+    prepared->first_baseline = pango_layout_get_baseline(layout.get()) / scale;
     int w, h;
     pango_layout_get_size(layout.get(), &w, &h);
     prepared->bounds = {w / scale, h / scale, static_cast<size_t>(pango_layout_get_line_count(layout.get()))};

@@ -198,6 +198,7 @@ PreparedTextHandle PreparedTextCache::prepare_fallback(std::string_view text, ui
                                                        float size, float width) {
     auto prepared = std::make_shared<PreparedText>();
     if (text.empty()) return prepared;
+    prepared->first_baseline = size * 0.9f;
     ShapedTextRun run(text, glyph_advance(font, size), size * 1.2f, width);
     ShapedGlyph glyph{};
     while (run.next(glyph)) {

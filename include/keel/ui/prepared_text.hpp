@@ -35,6 +35,7 @@ struct ShapedGlyph {
 // Immutable render data. The platform payload owns already positioned glyph runs.
 struct PreparedText {
     ShapedText bounds;
+    float first_baseline = 0;
     PreparedTextFormat format = PreparedTextFormat::Deterministic;
     std::shared_ptr<const void> platform_runs;
     std::vector<ShapedGlyph> glyphs;

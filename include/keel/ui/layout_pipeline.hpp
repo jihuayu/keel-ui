@@ -21,9 +21,13 @@ enum class Role : uint8_t {
     None, Group, Heading, Text, Button, Link, Image, List, ListItem, Option,
     TextBox, Dialog, Status,
 };
-enum class Direction : uint8_t { Row, Column };
-enum class Align : uint8_t { Stretch, Start, Center, End, Baseline };
+enum class Display : uint8_t { Stack, Flex };
+enum class Direction : uint8_t { Row, Column, RowReverse, ColumnReverse };
+enum class FlexWrap : uint8_t { NoWrap, Wrap, WrapReverse };
+enum class Align : uint8_t { Stretch, Start, Center, End, Baseline, Auto };
 enum class Justify : uint8_t { Start, Center, End, SpaceBetween, SpaceAround, SpaceEvenly };
+
+enum class AlignContent : uint8_t { Stretch, Start, Center, End, SpaceBetween, SpaceAround, SpaceEvenly };
 
 struct Viewport {
     float w, h;
@@ -41,6 +45,14 @@ struct Style {
     float width = -1, height = -1;
     float min_width = 0, min_height = 0, max_width = -1, max_height = -1;
     float flex = 0, gap = 0, border_width = 0;
+    // Stack preserves the original Keel defaults. Flex uses CSS defaults.
+    Display display = Display::Stack;
+    float flex_grow = 0, flex_shrink = -1, flex_basis = -1;
+    float row_gap = -1, column_gap = -1;
+    int32_t order = 0;
+    FlexWrap flex_wrap = FlexWrap::NoWrap;
+    Align align_self = Align::Auto;
+    AlignContent align_content = AlignContent::Stretch;
     Edges padding, margin;
     float overlay_x = 0, overlay_y = 0;
     Direction direction = Direction::Column;
@@ -129,14 +141,25 @@ private:
         NodeId last_child = kNoNode, prev_sibling = kNoNode, repaint_layer = kNoNode;
         uint64_t layout_frame = 0, paint_frame = 0, prepaint_frame = 0, overlap_frame = 0;
         uint64_t measure_frame = 0;
-        Viewport measured{}, measure_offer{};
+        Viewport measured{}, measure_offer{}, measure_forced{};
         PreparedTextHandle prepared;
         Rect text_box{};
-        float flex_extent = 0;
         float sent_border_width = 0;
         Rect clip{};
         Composite world{};
         TextFingerprint fingerprint{};
+    };
+
+    struct FlexItem {
+        NodeId id;
+        size_t index;
+        float base = 0, main = 0, cross = 0, baseline = 0;
+        float factor = 0, violation = 0;
+        bool frozen = false;
+    };
+    struct FlexLine {
+        size_t first, end;
+        float main = 0, cross = 0, baseline = 0;
     };
 
     struct TreeChange {
@@ -163,9 +186,12 @@ private:
     void emit(NodeId id, MountOpcode opcode);
     void emit_tree(const TreeChange& change);
     void layout(NodeId id, Rect rect);
+    Viewport layout_flex(NodeId id, Rect inner, bool arrange, bool definite_main, bool definite_cross);
+    float flex_baseline(NodeId id, float width, float height);
+    void layout_overlays(NodeId id, Rect inner, uint32_t z);
     ShapedText measure_text(const Node& node, float width);
     void update_prepared_text(Node& node, Rect inner);
-    Viewport measure(NodeId id, Viewport available);
+    Viewport measure(NodeId id, Viewport available, Viewport forced = {-1, -1});
     void prepaint(NodeId id);
     void prepaint(NodeId id, const Composite& parent, Rect clip);
     void check_overlap(NodeId id);
@@ -191,6 +217,8 @@ private:
     std::pmr::vector<TreeChange> tree_changes_{&frame_memory_};
     std::pmr::vector<NodeId> retired_{&frame_memory_}, prepaint_{&frame_memory_};
     std::pmr::vector<NodeId> overlap_{&frame_memory_}, overlap_scratch_{&frame_memory_};
+    std::pmr::vector<FlexItem> flex_items_{&frame_memory_};
+    std::pmr::vector<FlexLine> flex_lines_{&frame_memory_};
     FrameArena arena_{4096, &frame_memory_};
     PreparedTextCache text_cache_;
     TextBackend text_backend_;

@@ -15,6 +15,102 @@ void check(bool condition, std::source_location location = std::source_location:
                                              std::to_string(location.line()));
 }
 
+void expect_rect(const LayoutPipeline& layout, NodeId node, Rect expected,
+                 std::source_location location = std::source_location::current()) {
+    const auto rect = layout.node(node).bounds;
+    constexpr float browser_rounding = 1.0f / 64; // Chromium subpixel layout units.
+    const auto close = [](float a, float b) { return std::abs(a - b) <= browser_rounding; };
+    if (!(close(rect.x, expected.x) && close(rect.y, expected.y) &&
+          close(rect.w, expected.w) && close(rect.h, expected.h))) {
+        std::cerr << "actual rect " << rect.x << ' ' << rect.y << ' ' << rect.w << ' ' << rect.h << '\n';
+        check(false, location);
+    }
+}
+
+void test_flex_wrap() {
+    LayoutPipeline layout({240, 120});
+    NodeSpec container;
+    container.style.display = Display::Flex;
+    container.style.direction = Direction::Row;
+    container.style.flex_wrap = FlexWrap::Wrap;
+    container.style.row_gap = 12;
+    container.style.column_gap = 10;
+    container.style.align = Align::Start;
+    container.style.align_content = AlignContent::SpaceBetween;
+    const auto root = layout.create_node(kNoNode, container);
+    NodeSpec spec;
+    spec.style.width = 100;
+    spec.style.height = 20;
+    const auto a = layout.create_node(root, spec);
+    spec.style.align_self = Align::End;
+    const auto b = layout.create_node(root, spec);
+    spec.style.align_self = Align::Auto;
+    spec.style.order = -1;
+    spec.style.height = 30;
+    const auto c = layout.create_node(root, spec);
+    spec.style.order = 0;
+    const auto d = layout.create_node(root, spec);
+    (void)layout.commit();
+
+    expect_rect(layout, c, {0, 0, 100, 30});
+    expect_rect(layout, a, {110, 0, 100, 20});
+    expect_rect(layout, b, {0, 100, 100, 20});
+    expect_rect(layout, d, {110, 90, 100, 30});
+    check(layout.node(c).hitbox.z_index == 0 && layout.node(d).hitbox.z_index == 3);
+
+    container.style.direction = Direction::RowReverse;
+    container.style.flex_wrap = FlexWrap::WrapReverse;
+    container.style.align_content = AlignContent::Start;
+    layout.set_style(root, container.style);
+    (void)layout.commit();
+    expect_rect(layout, c, {140, 90, 100, 30});
+    expect_rect(layout, a, {30, 100, 100, 20});
+    expect_rect(layout, b, {140, 48, 100, 20});
+    expect_rect(layout, d, {30, 48, 100, 30});
+}
+
+void test_flex_growth_and_shrink() {
+    LayoutPipeline layout({300, 100});
+    NodeSpec container;
+    container.style.display = Display::Flex;
+    container.style.direction = Direction::Row;
+    container.style.column_gap = 10;
+    const auto root = layout.create_node(kNoNode, container);
+    NodeSpec spec;
+    spec.style.flex_grow = 1;
+    spec.style.flex_basis = 60;
+    spec.style.max_width = 80;
+    const auto a = layout.create_node(root, spec);
+    spec.style.flex_grow = 2;
+    spec.style.flex_basis = 40;
+    spec.style.max_width = -1;
+    const auto b = layout.create_node(root, spec);
+    spec.style.flex_grow = 1;
+    spec.style.flex_basis = 50;
+    const auto c = layout.create_node(root, spec);
+    (void)layout.commit();
+    expect_rect(layout, a, {0, 0, 80, 100});
+    expect_rect(layout, b, {90, 0, 113.328125f, 100});
+    expect_rect(layout, c, {213.328125f, 0, 86.671875f, 100});
+
+    layout.resize({200, 100});
+    container.style.column_gap = 0;
+    layout.set_style(root, container.style);
+    spec.style.flex_grow = 0;
+    spec.style.flex_basis = 120;
+    spec.style.min_width = 100;
+    layout.set_style(a, spec.style);
+    spec.style.flex_basis = 100;
+    spec.style.min_width = 0;
+    layout.set_style(b, spec.style);
+    spec.style.flex_basis = 80;
+    layout.set_style(c, spec.style);
+    (void)layout.commit();
+    expect_rect(layout, a, {0, 0, 100, 100});
+    expect_rect(layout, b, {100, 0, 55.5625f, 100});
+    expect_rect(layout, c, {155.5625f, 0, 44.4375f, 100});
+}
+
 void test_prepared_cache() {
     PreparedTextCache cache(2);
     const auto first = cache.prepare("A蟹\nB", 0, 10, 30.01f);
@@ -71,6 +167,8 @@ void test_counter(TextBackend backend) {
 
 int main() {
     try {
+        test_flex_wrap();
+        test_flex_growth_and_shrink();
         test_prepared_cache();
         test_counter(TextBackend::Deterministic);
         test_counter(TextBackend::Native);

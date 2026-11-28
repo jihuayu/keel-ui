@@ -7,6 +7,7 @@
 #include "prepared_text_dwrite.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <limits>
 
@@ -128,6 +129,10 @@ PreparedTextHandle shape_platform_text(std::string_view text, uint32_t font, flo
     DWRITE_TEXT_METRICS metrics{};
     RunRecorder recorder;
     if (FAILED(layout->GetMetrics(&metrics)) || FAILED(layout->Draw(nullptr, &recorder, 0, 0))) return {};
+    std::vector<DWRITE_LINE_METRICS> lines(metrics.lineCount);
+    UINT32 line_count = 0;
+    if (!lines.empty() && SUCCEEDED(layout->GetLineMetrics(lines.data(), metrics.lineCount, &line_count)))
+        prepared->first_baseline = lines.front().baseline;
     prepared->bounds = {metrics.widthIncludingTrailingWhitespace, metrics.height, metrics.lineCount};
     prepared->platform_runs = std::make_shared<const DirectWriteRuns>(std::move(recorder.runs));
     return prepared;

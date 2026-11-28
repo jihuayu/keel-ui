@@ -61,6 +61,7 @@ PreparedTextHandle shape_platform_text(std::string_view text, uint32_t font_toke
             // CoreText includes the space consumed at a soft break in the advance.
             if (wrapped) advance -= CTLineGetTrailingWhitespaceWidth(line);
             result.w = std::max(result.w, static_cast<float>(advance));
+            if (result.lines == 0) prepared->first_baseline = static_cast<float>(ascent);
             lines->push_back({std::shared_ptr<const void>(line, CFRelease), result.h + ascent});
             result.h += static_cast<float>(ascent + descent + leading);
             ++result.lines;
@@ -70,6 +71,7 @@ PreparedTextHandle shape_platform_text(std::string_view text, uint32_t font_toke
             [string getLineStart:nullptr end:&end contentsEnd:&contents_end forRange:NSMakeRange(start, 0)];
             NSString* paragraph = [string substringWithRange:NSMakeRange(start, contents_end - start)];
             if (paragraph.length == 0) {
+                if (result.lines == 0) prepared->first_baseline = static_cast<float>(CTFontGetAscent(font));
                 result.h += static_cast<float>(empty_height);
                 ++result.lines;
             } else {
