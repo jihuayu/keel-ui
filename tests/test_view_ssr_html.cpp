@@ -163,10 +163,10 @@ void test_static_css_and_ssg() {
     ViewHirUnit hir;
     auto column = node(1);
     column.children = {child(1), child(5), child(6), child(7)};
-    column.props = {prop(Direction, literal(EnumTag32, 0)), px(Gap, 12)};
+    column.props = {prop(Direction, literal(EnumTag32, 1)), px(Gap, 12), px(Flex, 0)};
     auto row = node(2);
     row.children = {child(2)};
-    row.props = {prop(Direction, literal(EnumTag32, 1)), px(Flex, 1)};
+    row.props = {prop(Direction, literal(EnumTag32, 0)), px(Flex, 1)};
     auto container = node(3);
     container.children = {child(3)};
     container.style_idx = 0;
@@ -176,6 +176,7 @@ void test_static_css_and_ssg() {
     inner.style_idx = 1;
     inner.boundary_flags = BOUNDARY_REPAINT_LAYER;
     auto text = node(5, PrimitiveKind::Text);
+    text.props = {prop(Font, literal(EnumTag32, 2))};
     rx(text, Text, {literal("你好 & "), literal("<world>"), {ExprOp::Concat, {}, 0}});
     auto image = node(6, PrimitiveKind::Image);
     image.props = {prop(Text, literal("A \"photo\""))};
@@ -240,12 +241,19 @@ void test_static_css_and_ssg() {
     check(html.find("</img>") == html.npos && html.find("</input>") == html.npos);
     for (const auto declaration : {"background-color:#112233ff", "color:#010203ff", "flex-direction:column",
                                    "flex-direction:row", "gap:12px", "padding:16px", "margin:0",
-                                   "flex:1", "border-radius:5px", "border-width:1px", "border-style:solid",
+                                   "flex:1", "flex:0 0 auto", "font-size:20px", "font-weight:600",
+                                   "border-radius:5px", "border-width:1px", "border-style:solid",
                                    "border-color:#405060ff", "opacity:0.5", "box-shadow:0 2px 8px #0003",
                                    "align-items:center", "justify-content:space-between", "width:200px",
                                    "height:42px", "overflow:auto", "contain:size layout}",
                                    "contain:paint}", "contain:size layout paint}"})
         check(occurrences(css, declaration) == 1, declaration);
+    const auto markup = std::string_view(html).substr(css.size() + 15);
+    const auto root_end = markup.find('>');
+    const auto row_end = markup.find('>', root_end + 1);
+    check(markup.substr(0, root_end).find(class_for(css, "flex-direction:column")) != markup.npos);
+    check(markup.substr(root_end + 1, row_end - root_end).find(
+        class_for(css, "flex-direction:row")) != markup.npos);
     check(occurrences(std::string_view(html).substr(css.size() + 15), class_for(css, "padding:16px")) == 2,
           "identical normalized properties should share an atomic class");
     for (const auto selector : {":hover{", ":focus-visible{", ":active{", "@media(prefers-color-scheme:dark)"})
