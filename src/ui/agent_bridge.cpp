@@ -1311,6 +1311,11 @@ bool AgentBridge::unmount(AgentHandle handle) {
     return true;
 }
 
+bool AgentBridge::is_live(AgentHandle handle) const {
+    const std::lock_guard lock(impl_->mutex);
+    return bool(impl_->live(handle));
+}
+
 uint64_t AgentBridge::next_generation() const {
     const std::lock_guard lock(impl_->mutex);
     return impl_->next_generation;

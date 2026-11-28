@@ -151,6 +151,8 @@ public:
 
     AgentHandle mount(AgentMount mount);
     bool unmount(AgentHandle handle);
+    // Unmounting an ancestor retires its descendants as well.
+    [[nodiscard]] bool is_live(AgentHandle handle) const;
     // The first generation the next mount will allocate. Hosts carrying the
     // allocation across bridge lifetimes use this as the next base.
     [[nodiscard]] uint64_t next_generation() const;

@@ -454,6 +454,41 @@ ViewHirUnit view_fixture() {
     return view;
 }
 
+void test_stale_agent_bindings() {
+    const auto unit = view_fixture();
+    const auto hir = serialize_view_hir_json(unit);
+    const auto sidecar = generate_view_hir_agent_sidecar(hir);
+    auto view = new_view();
+    auto& surface = gpui_embed_surface(*view);
+    check(keel_gpui_view_set_bounds(view.get(), {0, 0, 100, 100}) == KEEL_GPUI_OK);
+    FrameArena frame;
+    create(frame, 1, 0, PrimitiveKind::View);
+    bounds(frame, 1, {0, 0, 100, 100});
+    create(frame, 2, 1, PrimitiveKind::View);
+    bounds(frame, 2, {10, 10, 20, 20});
+    create(frame, 3, 1, PrimitiveKind::Input);
+    bounds(frame, 3, {60, 60, 30, 30});
+    check(apply(view.get(), frame.seal()) == KEEL_GPUI_OK);
+
+    auto& bridge = surface.install_agent_bridge(hir, sidecar);
+    const auto parent = surface.mount_agent_node(2, {.template_id = 1, .structural_slot_id = 1, .key = "parent",
+        .read = [] { return AgentState{.is_open = true}; }});
+    const auto child = surface.mount_agent_node(3, {.template_id = 1, .structural_slot_id = 3,
+        .parent = parent, .key = "child", .read = [] { return AgentState{.is_open = true}; }});
+
+    FrameArena remove;
+    remove.push({.opcode = KEEL_MOUNT_REMOVE_NODE, .node_id = 2});
+    check(apply(view.get(), remove.seal()) == KEEL_GPUI_OK);
+    check(!bridge.is_live(parent) && !bridge.is_live(child));
+
+    std::optional<AgentHandle> remounted;
+    try {
+        remounted = surface.mount_agent_node(3, {.template_id = 1, .structural_slot_id = 1, .key = "remounted",
+            .read = [] { return AgentState{.is_open = true}; }});
+    } catch (...) {}
+    check(remounted.has_value());
+}
+
 struct Controller {
     bool open = false, enabled = false;
     uint64_t version = 0;
@@ -589,5 +624,6 @@ int main() {
     test_texture_retain_reentrancy();
     test_pointer_capture_cancel();
     test_pointer_capture_retirement();
+    test_stale_agent_bindings();
     test_agent_conformance();
 }

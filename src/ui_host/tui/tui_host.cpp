@@ -849,6 +849,11 @@ void TuiNativeHost::present(const LayoutPipeline& layout) {
         s.agent->unmount(pair.second);
         return true;
     });
+    if (s.agent) {
+        std::erase_if(s.agent_nodes, [&](const auto& pair) {
+            return !s.agent->is_live(pair.second);
+        });
+    }
     if (!s.indices.contains(s.pressed)) s.pressed = kNoNode;
     s.rebuild();
 }

@@ -382,6 +382,32 @@ void test_agent_policy_and_overlay() {
     offline.mount({.template_id = 1, .structural_slot_id = 2});
     const auto denied = offline.act(action("Save", "press"));
     check(JsonReader(denied).read().at("failed_step").at("code").text() == "approval_denied");
+
+    LayoutPipeline binding_layout({20, 5}, 64, CellGrid::measure);
+    const auto binding_root = binding_layout.create_node(0, box(20, 5));
+    const auto parent_node = binding_layout.create_node(binding_root, box(10, 1));
+    const auto child_node = binding_layout.create_node(binding_root, box(10, 1));
+    (void)binding_layout.commit();
+    TuiNativeHost bindings(20, 5);
+    bindings.present(binding_layout);
+    auto& binding_bridge = bindings.install_agent_bridge(hir, sidecar);
+    const auto parent_binding = bindings.mount_agent_node(parent_node,
+        {.template_id = 1, .structural_slot_id = 1, .key = "parent",
+         .read = [] { return AgentState{.is_open = true}; }});
+    const auto child_binding = bindings.mount_agent_node(child_node,
+        {.template_id = 1, .structural_slot_id = 2, .parent = parent_binding, .key = "child",
+         .read = [] { return AgentState{.is_open = true}; }});
+    binding_layout.remove_node(parent_node);
+    (void)binding_layout.commit();
+    bindings.present(binding_layout);
+    check(!binding_bridge.is_live(parent_binding) && !binding_bridge.is_live(child_binding));
+    std::optional<AgentHandle> remounted;
+    try {
+        remounted = bindings.mount_agent_node(child_node,
+            {.template_id = 1, .structural_slot_id = 1, .key = "remounted",
+             .read = [] { return AgentState{.is_open = true}; }});
+    } catch (...) {}
+    check(remounted.has_value());
 }
 
 #ifdef KEEL_TUI_TEST_PTY

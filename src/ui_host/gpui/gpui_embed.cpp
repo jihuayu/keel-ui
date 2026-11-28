@@ -285,6 +285,7 @@ struct GpuiEmbedSurface::Impl {
             agent->unmount(mount->second);
             mounts.erase(mount);
         }
+        std::erase_if(mounts, [&](const auto& mount) { return !agent->is_live(mount.second); });
     }
 
     void compute_regions() {
