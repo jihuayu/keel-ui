@@ -1,0 +1,127 @@
+//! Validated UI writes with explicit provenance and a shared mount lifetime.
+
+package x.ui
+
+import std.collections.{Vec}
+
+pub enum ChangeSource {
+    Mouse,
+    Touch,
+    Pen,
+    Keyboard,
+    Shortcut,
+    Virtual,
+    Programmatic,
+    Agent { turn_id: u64 },
+}
+
+pub enum ChangeReason {
+    TriggerPress,
+    TriggerHover,
+    TriggerFocus,
+    ItemPress,
+    Press,
+    ClosePress,
+    ClearPress,
+    RemovePress,
+    ListNavigation,
+    InputChange,
+    OutsidePress,
+    EscapeKey,
+    FocusOut,
+    WindowBlur,
+    ParentClose,
+    SubmenuSwitch,
+    Swipe,
+    Back,
+    Shortcut,
+    CommandPalette,
+    FindInPage,
+    ItemRemoved,
+    Reset,
+    Restore,
+    ActionResolved,
+    Timeout,
+    Unmount,
+    Imperative,
+}
+
+impl ChangeReason {
+    @pure @no_alloc @no_suspend
+    pub fn is_dismissal(self) -> bool {
+        return match self {
+            .EscapeKey | .OutsidePress | .FocusOut | .WindowBlur | .Back | .Swipe => true,
+            _ => false,
+        }
+    }
+}
+
+pub struct ChangeMeta {
+    pub reason: ChangeReason,
+    pub source: ChangeSource,
+    pub committed: bool = true,
+}
+
+// Dispatchers can bind the source once for the duration of a UI action.
+pub const UI_CHANGE_SOURCE: Key[ChangeSource] = Key[ChangeSource] {}
+
+impl ChangeMeta {
+    @no_suspend pub fn from_current(reason: ChangeReason, committed: bool) -> ChangeMeta {
+        let source = context.get(UI_CHANGE_SOURCE) orelse ChangeSource.Programmatic
+        return ChangeMeta { reason: reason, source: source, committed: committed }
+    }
+}
+
+pub type ValidateFn[T] = @pure @no_alloc @no_suspend fn(T, ChangeMeta) -> Result[void, String]
+
+struct ControllerState[T] {
+    value: T,
+    unmounted: bool = false,
+}
+
+// UI-thread handle. Copies share the value and mount state, including copies
+// retained by suspended actions. Unmount first and destroy the storage once
+// those actions have finished.
+pub struct Controller[T] {
+    state: Vec[ControllerState[T]],
+    validate: Option[ValidateFn[T]],
+    on_value_change: Option[fn(T, ChangeMeta) -> void],
+}
+
+impl[T] Controller[T] {
+    pub fn create(
+        initial: T,
+        validate: Option[ValidateFn[T]],
+        on_value_change: Option[fn(T, ChangeMeta) -> void],
+    ) -> Controller[T] {
+        let state = Vec[ControllerState[T]].with_capacity(1)
+        state.push(ControllerState[T] { value: initial })
+        return Controller[T] { state: state, validate: validate, on_value_change: on_value_change }
+    }
+
+    @no_suspend pub fn value(self) -> T { return self.state.index_get(0).value }
+
+    @no_suspend pub fn unmount(self) -> void {
+        let mut state = self.state.index_get(0)
+        state.unmounted = true
+        let _ = self.state.set(0, state)
+    }
+
+    pub fn apply_change(self, next: T, change: ChangeMeta) -> Result[void, String] {
+        let mut state = self.state.index_get(0)
+        if state.unmounted {
+            return Err("unmounted")
+        }
+        if let Some(validate) = self.validate {
+            validate(next, change) catch |message| { return Err(message) }
+        }
+        state.value = next
+        let _ = self.state.set(0, state)
+        if let Some(notify) = self.on_value_change {
+            notify(next, change)
+        }
+        return Ok(void)
+    }
+
+    pub fn destroy(self) -> void { self.state.destroy() }
+}
