@@ -14,6 +14,7 @@ struct GpuViewport {
     uint32_t pixel_width = 0;
     uint32_t pixel_height = 0;
     float scale = 1;
+    [[nodiscard]] static GpuViewport from_logical(double width, double height, float scale) noexcept;
     friend bool operator==(const GpuViewport&, const GpuViewport&) = default;
 };
 

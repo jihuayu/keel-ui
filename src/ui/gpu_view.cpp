@@ -1,8 +1,10 @@
 #include "keel/ui/gpu_view.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -91,6 +93,16 @@ struct GpuViewHost::Impl {
         }
     }
 };
+
+GpuViewport GpuViewport::from_logical(double width, double height, float scale) noexcept {
+    if (!std::isfinite(scale) || scale <= 0) return {};
+    const auto pixels = [scale](double extent) -> uint32_t {
+        if (!std::isfinite(extent) || extent <= 0) return 0;
+        return static_cast<uint32_t>(std::min(std::ceil(extent * scale),
+                                              double{std::numeric_limits<uint32_t>::max()}));
+    };
+    return {pixels(width), pixels(height), scale};
+}
 
 GpuViewHost::GpuViewHost(std::unique_ptr<GpuRenderer> renderer)
     : impl_(std::make_unique<Impl>(std::move(renderer))) {}

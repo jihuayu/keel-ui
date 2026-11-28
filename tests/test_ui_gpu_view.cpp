@@ -1,5 +1,11 @@
 #include "keel/ui/gpu_view.hpp"
 
+#ifdef __APPLE__
+#include "keel/ui_host/macos_host.hpp"
+#import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
+#endif
+
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -153,9 +159,97 @@ void test_hatch() {
     check(!HatchRegistry::with_view(destroyed, [](auto) {}), "destroyed registry left a live key");
 }
 
+#ifdef __APPLE__
+class SurfaceRenderer final : public GpuRenderer {
+public:
+    void resize(GpuViewport viewport) noexcept override { viewport_ = viewport; }
+    std::shared_ptr<const GpuSurface> render(std::stop_token) noexcept override {
+        @autoreleasepool {
+            NSDictionary* properties = @{
+                (__bridge NSString*)kIOSurfaceWidth: @(viewport_.pixel_width),
+                (__bridge NSString*)kIOSurfaceHeight: @(viewport_.pixel_height),
+                (__bridge NSString*)kIOSurfaceBytesPerElement: @4,
+                (__bridge NSString*)kIOSurfacePixelFormat: @(0x42475241), // BGRA
+            };
+            IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+            check(surface != nullptr, "IOSurface allocation failed");
+            id_.store(IOSurfaceGetID(surface));
+            auto frame = keel::ui_host::macos_gpu_surface(surface);
+            CFRelease(surface);
+            return frame;
+        }
+    }
+
+    IOSurfaceID id() const { return id_.load(); }
+
+private:
+    GpuViewport viewport_;
+    std::atomic<IOSurfaceID> id_{0};
+};
+
+void test_macos_composition() {
+    using namespace keel::ui_host;
+    MacOsNativeHost mac;
+    FrameArena arena;
+    const auto make_node = [&](NodeId id, NodeId parent) {
+        KeelMountOp create{};
+        create.node_id = id;
+        create.opcode = static_cast<uint8_t>(MountOpcode::CreateNode);
+        create.payload.create.placement.parent = parent;
+        arena.push(create);
+        KeelMountOp bounds{};
+        bounds.node_id = id;
+        bounds.opcode = static_cast<uint8_t>(MountOpcode::SetBounds);
+        bounds.payload.bounds.rect = {0, 0, 24, 12};
+        arena.push(bounds);
+    };
+    make_node(1, kNoNode);
+    make_node(2, 1);
+    mac.apply(arena.seal());
+
+    const auto hatch = mac.hatch(1);
+    NSView* node = (__bridge NSView*)mac.native_view_of(1);
+    check(HatchRegistry::with_view(hatch, [&](auto view) {
+        check(appkit_view(view) == node, "AppKit hatch resolved a different NSView");
+    }), "AppKit hatch failed to acquire");
+
+    auto renderer = std::make_unique<SurfaceRenderer>();
+    auto* renderer_ptr = renderer.get();
+    auto gpu = std::make_shared<GpuViewHost>(std::move(renderer));
+    mac.set_gpu_view(1, gpu);
+    const auto deadline = std::chrono::steady_clock::now() + 4s;
+    size_t presented = 0;
+    while (!(presented = mac.present_gpu_frames()) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    check(presented == 1 && node.subviews.count == 2 && (__bridge void*)node.subviews.lastObject ==
+              mac.native_view_of(2), "GPU layer was not placed below native children");
+    NSView* gpu_view = node.subviews.firstObject;
+    CFTypeRef contents = (__bridge CFTypeRef)gpu_view.layer.contents;
+    check(contents && CFGetTypeID(contents) == IOSurfaceGetTypeID(),
+          "CALayer contents is not an IOSurface");
+    IOSurfaceRef surface = (IOSurfaceRef)contents;
+    check(IOSurfaceGetID(surface) == renderer_ptr->id() &&
+              IOSurfaceGetWidth(surface) == 24 && IOSurfaceGetHeight(surface) == 12,
+          "CALayer did not receive the original IOSurface");
+
+    KeelMountOp remove{};
+    remove.node_id = 1;
+    remove.opcode = static_cast<uint8_t>(MountOpcode::RemoveNode);
+    arena.push(remove);
+    mac.apply(arena.seal());
+    check(!HatchRegistry::with_view(hatch, [](auto) {}) && !gpu->take_frame() &&
+              mac.present_gpu_frames() == 0 && gpu_view.layer.contents == nil,
+          "unmount left an AppKit hatch or GPU surface attached");
+}
+#endif
+
 } // namespace
 
 int main() {
     test_render_thread();
     test_hatch();
+#ifdef __APPLE__
+    @autoreleasepool { test_macos_composition(); }
+#endif
 }

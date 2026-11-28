@@ -173,7 +173,7 @@ if(APPLE)
     add_library(keel_ui_host_macos STATIC src/ui_host/macos/macos_host.mm)
     target_compile_options(keel_ui_host_macos PRIVATE -fobjc-arc)
     target_link_libraries(keel_ui_host_macos PUBLIC keel_ui
-        PRIVATE "-framework Cocoa" "-framework QuartzCore" "-framework CoreText")
+        PRIVATE "-framework Cocoa" "-framework QuartzCore" "-framework CoreText" "-framework IOSurface")
 endif()
 
 add_executable(keel_ui_sim src/ui/sim_main.cpp)
