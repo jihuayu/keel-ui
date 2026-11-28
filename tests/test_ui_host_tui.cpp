@@ -311,6 +311,29 @@ void test_agent_policy_and_overlay() {
     check(snapshot.find("[redacted]") != std::string::npos && query.find("[redacted]") != std::string::npos);
     check(snapshot.find("private-token") == std::string::npos && query.find("private-token") == std::string::npos);
     check(snapshot.find("Ctrl-Y") == std::string::npos);
+
+    TuiNativeHost clipped(8, 3);
+    clipped.present(layout);
+    auto& clipped_bridge = clipped.install_agent_bridge(hir, sidecar, {.max_approval_age = 5s}, true);
+    const auto clipped_section = clipped_bridge.mount({.template_id = 1, .structural_slot_id = 1,
+        .read = [] { return AgentState{.is_open = true}; }});
+    clipped.mount_agent_node(save, {.template_id = 1, .structural_slot_id = 2, .parent = clipped_section,
+        .dispatch = [](const AgentInvocation&, std::stop_token) { return AgentDispatch{.committed = true}; }});
+    std::string clipped_receipt;
+    std::jthread clipped_worker([&](std::stop_token stop) {
+        clipped_receipt = clipped_bridge.act(action("Save", "press"), stop);
+    });
+    const auto clipped_deadline = std::chrono::steady_clock::now() + 2s;
+    while (clipped.confirmation() != "Save changes?" && std::chrono::steady_clock::now() < clipped_deadline)
+        std::this_thread::yield();
+    check(clipped.confirmation() == "Save changes?");
+    check(clipped.frame().plain_text().find("changes?") == std::string::npos);
+    check(clipped.handle({.key = TuiKey::Text, .text = "y", .ctrl = true}));
+    check(clipped.confirmation() == "Save changes?");
+    check(clipped.handle({.key = TuiKey::Text, .text = "n", .ctrl = true}));
+    clipped_worker.join();
+    check(JsonReader(clipped_receipt).read().at("failed_step").at("code").text() == "approval_denied");
+
     layout.remove_node(save);
     (void)layout.commit();
     host.present(layout);

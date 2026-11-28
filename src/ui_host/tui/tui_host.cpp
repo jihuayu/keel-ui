@@ -566,6 +566,7 @@ struct TuiNativeHost::Impl {
         AgentHost::Time deadline;
         std::optional<AgentDecision> decision;
         bool drawn = false;
+        bool complete = false;
     };
 
     static constexpr size_t no_parent = std::numeric_limits<size_t>::max();
@@ -819,8 +820,10 @@ struct TuiNativeHost::Impl {
         std::lock_guard lock(approval_mutex);
         if (!approval) return false;
         if (approval->drawn && !approval->decision && std::chrono::steady_clock::now() < approval->deadline) {
-            approval->decision = event.text == "y" ? AgentDecision::Allow : AgentDecision::Deny;
-            approval_changed.notify_all();
+            if (event.text == "n" || approval->complete) {
+                approval->decision = event.text == "y" ? AgentDecision::Allow : AgentDecision::Deny;
+                approval_changed.notify_all();
+            }
         }
         return true;
     }
@@ -949,11 +952,16 @@ CellGrid TuiNativeHost::frame() const {
         const CellRect banner{0, y, grid.columns(), grid.rows() - y};
         const CellStyle style{CellColor::indexed(0), CellColor::indexed(11), false};
         grid.fill(banner, style);
-        grid.text({0, y, banner.w, banner.h - int(room)}, banner,
-                  "Approve: " + safe_text(s.approval->prompt, false), style);
+        const auto message = "Approve: " + safe_text(s.approval->prompt, false);
+        const int prompt_rows = banner.h - int(room);
+        const auto metrics = CellGrid::measure(message, 0, 0, banner.w);
+        grid.text({0, y, banner.w, prompt_rows}, banner, message, style);
         if (room)
             grid.text({0, grid.rows() - 1, banner.w, 1}, banner, "Ctrl-Y allow  Ctrl-N deny", style);
         s.approval->drawn = true;
+        s.approval->complete = room && prompt_rows > 0 &&
+                               metrics.lines <= static_cast<size_t>(prompt_rows) &&
+                               metrics.w <= static_cast<float>(banner.w);
     }
     return grid;
 }
