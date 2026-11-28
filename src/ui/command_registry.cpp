@@ -104,6 +104,7 @@ bool CommandRegistry::dispatch_shortcut(std::string_view shortcut) {
         return true;
     }
 
+    const std::lock_guard dispatch_lock(dispatch_mutex_);
     std::optional<Candidate> best;
     bool ambiguous = false;
     for (const auto& item : candidates()) {
@@ -130,6 +131,7 @@ void CommandRegistry::close_palette() {
 }
 
 bool CommandRegistry::invoke_palette(CommandRegistration registration) {
+    const std::lock_guard dispatch_lock(dispatch_mutex_);
     if (!palette_open() || !invoke(registration, {ChangeSource::Keyboard, ChangeReason::CommandPalette}))
         return false;
     close_palette();

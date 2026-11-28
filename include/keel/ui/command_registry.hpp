@@ -29,6 +29,7 @@ struct CommandSpec {
     CommandScope scope = 0; // Global.
     // Pure live-state read shared by the human surfaces and the agent bridge.
     std::function<CommandState()> read;
+    // Enter the human controller synchronously on the calling UI thread.
     std::function<bool(const ChangeMeta&)> invoke;
 };
 

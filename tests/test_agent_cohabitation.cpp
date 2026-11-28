@@ -244,6 +244,45 @@ void focus_scoped_commands() {
     check(sim.unmount_agent(editor_handle) && !registry.active(registered_editor));
 }
 
+void shortcut_focus_stays_current_through_entry() {
+    for (const size_t blocked_read : {1, 2}) {
+        CommandRegistry registry;
+        size_t reads = 0, calls = 0;
+        std::promise<void> reading, release_read, changing_focus;
+        auto entered = reading.get_future();
+        auto released = release_read.get_future();
+        auto changing = changing_focus.get_future();
+        const auto registration = registry.add({.id = "save.scoped", .label = "Save in scope",
+            .shortcut = "Cmd+S", .scope = 7,
+            .read = [&] {
+                if (++reads == blocked_read) {
+                    reading.set_value();
+                    released.wait();
+                }
+                return CommandState{};
+            },
+            .invoke = [&](const ChangeMeta& change) {
+                check(change.source == ChangeSource::Shortcut);
+                ++calls;
+                return true;
+            }});
+        const std::array<CommandScope, 1> path{7};
+        registry.set_focus_path(path);
+        auto shortcut = std::async(std::launch::async, [&] { return registry.dispatch_shortcut("Cmd+S"); });
+        entered.wait();
+        auto focus = std::async(std::launch::async, [&] {
+            changing_focus.set_value();
+            registry.set_focus_path({});
+        });
+        changing.wait();
+        const auto focus_status = focus.wait_for(std::chrono::milliseconds(100));
+        release_read.set_value();
+        focus.get();
+        check(focus_status == std::future_status::timeout);
+        check(shortcut.get() && calls == 1 && !registry.active(registration));
+    }
+}
+
 void command_scope_is_rechecked_at_dispatch() {
     Fixture fixture;
     const auto slot = fixture.add("Button", "Save after validation");
@@ -632,6 +671,7 @@ int main() {
         surgical_undo();
         ghost_preview();
         focus_scoped_commands();
+        shortcut_focus_stays_current_through_entry();
         command_scope_is_rechecked_at_dispatch();
         command_entry_on_ui_thread();
         live_confirm_command_guards_expect();
