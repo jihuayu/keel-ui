@@ -287,6 +287,114 @@ bool step_win32_spring(Win32Spring& spring, float seconds) noexcept {
     return false;
 }
 
+namespace {
+
+using Affine = std::array<float, 6>;
+
+Affine concatenate(const Affine& local, const Affine& parent) noexcept {
+    const auto [a, b, c, d, x, y] = local;
+    const auto [p, q, r, s, u, v] = parent;
+    return {a*p + b*r, a*q + b*s, c*p + d*r, c*q + d*s, x*p + y*r + u, x*q + y*s + v};
+}
+
+Rect axis_aligned_bounds(const Affine& matrix, float w, float h) noexcept {
+    const auto [a, b, c, d, x, y] = matrix;
+    const float left = std::min({0.0f, a*w, c*h, a*w + c*h});
+    const float top = std::min({0.0f, b*w, d*h, b*w + d*h});
+    return {x + left, y + top, std::max({0.0f, a*w, c*h, a*w + c*h}) - left,
+            std::max({0.0f, b*w, d*h, b*w + d*h}) - top};
+}
+
+Rect intersect(Rect a, Rect b) noexcept {
+    const float left = std::max(a.x, b.x);
+    const float top = std::max(a.y, b.y);
+    return {left, top, std::max(0.0f, std::min(a.x + a.w, b.x + b.w) - left),
+            std::max(0.0f, std::min(a.y + a.h, b.y + b.h) - top)};
+}
+
+bool scroll_surface(Win32Surface surface) noexcept {
+    return surface == Win32Surface::Scroll || surface == Win32Surface::VirtualList;
+}
+
+} // namespace
+
+std::vector<Win32Layer> plan_win32_layers(std::span<const Win32ContractNode> nodes,
+                                        std::span<const Win32SurfaceBinding> surfaces,
+                                        float scale) {
+    struct Geometry {
+        Affine transform{1, 0, 0, 1, 0, 0};
+        std::optional<Rect> clip;
+        float opacity = 1;
+        bool overlay = false;
+    };
+    struct OverlayItem {
+        NodeId id;
+        std::optional<Win32Layer> external;
+    };
+    std::vector<Win32Layer> layers(1);
+    if (surfaces.empty()) {
+        for (const auto& node : nodes) layers.back().paint_nodes.push_back(node.id);
+        return layers;
+    }
+
+    std::unordered_map<NodeId, Win32LayerKind> external;
+    for (const auto& surface : surfaces) {
+        if (surface.kind != Win32LayerKind::Direct2D) external[surface.node_id] = surface.kind;
+    }
+    std::unordered_map<NodeId, Geometry> child_geometry;
+    child_geometry.reserve(nodes.size());
+    std::vector<OverlayItem> overlays;
+    const auto append_surface = [&](Win32Layer&& layer) {
+        layers.push_back(std::move(layer));
+        layers.emplace_back();
+    };
+    for (const auto& node : nodes) {
+        auto geometry = node.parent == kNoNode ? Geometry{} : child_geometry.at(node.parent);
+        const auto& bounds = node.bounds;
+        const auto& composite = node.composite;
+        geometry.transform = concatenate(
+            {composite.a, composite.b, composite.c, composite.d,
+             (bounds.x + composite.tx) * scale, (bounds.y + composite.ty) * scale},
+            geometry.transform);
+        geometry.opacity *= bounds.w > 0 && bounds.h > 0
+            ? std::clamp(composite.opacity, 0.0f, 1.0f) : 0.0f;
+        geometry.overlay |= node.surface == Win32Surface::Overlay;
+        if (geometry.overlay) overlays.push_back({node.id, std::nullopt});
+        else layers.back().paint_nodes.push_back(node.id);
+        const float width = bounds.w * scale;
+        const float height = bounds.h * scale;
+
+        if (const auto surface = external.find(node.id); surface != external.end()) {
+            Win32Layer layer;
+            layer.kind = surface->second;
+            layer.node_id = node.id;
+            layer.transform = geometry.transform;
+            layer.scroll_clip = geometry.clip;
+            layer.local_clip = {0, 0, width, height};
+            layer.radius = std::clamp(node.paint.radius * scale, 0.0f,
+                                      std::max(0.0f, std::min(width, height) / 2));
+            layer.opacity = geometry.opacity;
+            layer.viewport = ui::GpuViewport::from_logical(bounds.w, bounds.h, scale);
+            if (geometry.overlay) overlays.back().external = std::move(layer);
+            else append_surface(std::move(layer));
+        }
+
+        if (scroll_surface(node.surface)) {
+            const Rect clip = axis_aligned_bounds(geometry.transform, width, height);
+            geometry.clip = geometry.clip ? intersect(*geometry.clip, clip) : clip;
+            geometry.transform = concatenate(
+                {1, 0, 0, 1, -composite.scroll_x * scale, -composite.scroll_y * scale},
+                geometry.transform);
+        }
+        child_geometry.emplace(node.id, geometry);
+    }
+    for (auto& overlay : overlays) {
+        layers.back().overlay_nodes.push_back(overlay.id);
+        if (overlay.external) append_surface(std::move(*overlay.external));
+    }
+    return layers;
+}
+
 struct Win32NativeHost::Impl {
     explicit Impl(Win32HostOptions value)
         : options(std::move(value)),

@@ -1,4 +1,5 @@
 #include "keel/ui/gpu_view.hpp"
+#include "keel/ui_host/win32_host.hpp"
 
 #ifdef __APPLE__
 #include "keel/ui_host/macos_host.hpp"
@@ -159,6 +160,56 @@ void test_hatch() {
     check(!HatchRegistry::with_view(destroyed, [](auto) {}), "destroyed registry left a live key");
 }
 
+void test_win32_layer_plan() {
+    using namespace keel::ui_host;
+    Win32ContractNode scroll;
+    scroll.id = 1;
+    scroll.surface = Win32Surface::Scroll;
+    scroll.bounds = {10, 15, 100, 50};
+    scroll.composite.opacity = .5f;
+    scroll.composite.scroll_x = 5;
+
+    Win32ContractNode gpu;
+    gpu.id = 2;
+    gpu.parent = 1;
+    gpu.bounds = {12, 7, 90, 30};
+    gpu.composite.opacity = .5f;
+    gpu.paint.radius = 4;
+
+    Win32ContractNode popup;
+    popup.id = 3;
+    popup.parent = 1;
+    popup.surface = Win32Surface::Overlay;
+    Win32ContractNode web;
+    web.id = 4;
+    web.bounds = {0, 0, 100, 30};
+    Win32ContractNode approval;
+    approval.id = 5;
+    approval.surface = Win32Surface::Overlay;
+    const Win32ContractNode tree[]{scroll, gpu, popup, web, approval};
+    const Win32SurfaceBinding surfaces[]{{2, Win32LayerKind::GpuView}, {4, Win32LayerKind::WebView2}};
+
+    const auto plain = plan_win32_layers(tree, {}, 2);
+    check(plain.size() == 1 && plain[0].paint_nodes == std::vector<NodeId>{1, 2, 3, 4, 5},
+          "normal windows require a single paint band");
+
+    const auto layered = plan_win32_layers(tree, surfaces, 2);
+    check(layered.size() == 5 && layered[0].paint_nodes == std::vector<NodeId>{1, 2} &&
+              layered[1].kind == Win32LayerKind::GpuView && layered[1].node_id == 2 &&
+              layered[2].paint_nodes == std::vector<NodeId>{4} &&
+              layered[3].kind == Win32LayerKind::WebView2 &&
+              layered[4].overlay_nodes == std::vector<NodeId>{3, 5},
+          "GPU and WebView2 are not sandwiched between paint bands");
+
+    const auto& layer = layered[1];
+    const auto clip = layer.scroll_clip.value_or(keel::ui::Rect{});
+    check(layer.transform == std::array<float, 6>{1, 0, 0, 1, 34, 44} &&
+              layer.viewport == GpuViewport{180, 60, 2} && layer.opacity == .25f &&
+              layer.radius == 8 && layer.local_clip.w == 180 && layer.local_clip.h == 60 &&
+              clip.x == 20 && clip.y == 30 && clip.w == 200 && clip.h == 100,
+          "the external visual lost the paint band's DPI, clipping, or opacity");
+}
+
 #ifdef __APPLE__
 class SurfaceRenderer final : public GpuRenderer {
 public:
@@ -249,6 +300,7 @@ void test_macos_composition() {
 int main() {
     test_render_thread();
     test_hatch();
+    test_win32_layer_plan();
 #ifdef __APPLE__
     @autoreleasepool { test_macos_composition(); }
 #endif

@@ -2,6 +2,7 @@
 
 #include "keel/ui/agent_bridge.hpp"
 #include "keel/ui/layout_pipeline.hpp"
+#include "keel/ui/gpu_view.hpp"
 #include "keel/ui/mount_batch.hpp"
 
 #include <array>
@@ -148,6 +149,33 @@ struct Win32CompositionVisual {
     Rect device_bounds{};
     float opacity = 1;
 };
+
+enum class Win32LayerKind { Direct2D, GpuView, WebView2 };
+
+struct Win32SurfaceBinding {
+    NodeId node_id;
+    Win32LayerKind kind;
+};
+
+struct Win32Layer {
+    Win32LayerKind kind = Win32LayerKind::Direct2D;
+    NodeId node_id = keel::ui::kNoNode;
+    std::vector<NodeId> paint_nodes;
+    std::vector<NodeId> overlay_nodes;
+    // External content maps its local device pixels into window device pixels.
+    std::array<float, 6> transform{1, 0, 0, 1, 0, 0};
+    std::optional<Rect> scroll_clip;
+    Rect local_clip{};
+    float radius = 0;
+    float opacity = 1;
+    ui::GpuViewport viewport;
+};
+
+// Build a bottom-to-top composition tree from nodes in mount pre-order. The
+// background and subsequent Direct2D bands share the normal host draw order.
+[[nodiscard]] std::vector<Win32Layer> plan_win32_layers(
+    std::span<const Win32ContractNode> nodes, std::span<const Win32SurfaceBinding> surfaces,
+    float scale);
 
 struct Win32FrameStats {
     uint32_t operations = 0;
