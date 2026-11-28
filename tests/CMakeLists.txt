@@ -231,6 +231,10 @@ set_tests_properties(keelc_ui_fmt_lint_tests PROPERTIES WORKING_DIRECTORY "${PRO
         "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_workbench.keel")
     set_tests_properties(keelc_ui_workbench PROPERTIES
         ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
+    add_test(NAME keelc_ui_workbench_table COMMAND "${KEEL_UI_KEELC}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_workbench_table.keel")
+    set_tests_properties(keelc_ui_workbench_table PROPERTIES
+        ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
     add_test(NAME keelc_stage1_ui_rx_selector COMMAND "${CMAKE_COMMAND}" -E env "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache" "${KEEL_UI_KEELC}" run "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_rx_selector.keel")
     add_test(NAME keelc_stage1_ui_behaviors_base COMMAND "${KEEL_UI_KEELC}" run
         "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_behaviors_base.keel")
