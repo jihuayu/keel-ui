@@ -907,7 +907,7 @@ void lint_agent_surface(const Tokens& tokens, std::string_view source,
                     "add a semantic label or mark it `AgentPolicy.Hidden`.",
                     tokens[i]);
             }
-            if (label.present && label.literal && !in_keyed_rows) {
+            if (!hidden && label.present && label.literal && !in_keyed_rows) {
                 labelled.push_back({i, label.token, normalize_label(label.text), section});
             }
         }

@@ -290,6 +290,65 @@ import x.ui
           std::source_location::current());
 }
 
+void test_hidden_controls_do_not_compete_for_w1226(const fs::path& tool,
+                                                   const TempDirectory& fixture) {
+    constexpr std::string_view source = R"(
+package fixture.hidden_labels
+
+import x.ui
+
+enum AgentPolicy {
+    Allow,
+    Secret,
+    Hidden,
+}
+
+struct ButtonProps {
+    label: String = "",
+    agent: AgentPolicy = AgentPolicy.Allow,
+    on_click: Option[fn() -> void] = None,
+}
+
+fn Button(props: ButtonProps) -> UiNode {
+    return Container(ContainerProps { children: [] })
+}
+
+@view struct GroupProps {
+    agent: AgentPolicy = AgentPolicy.Allow,
+    children: []UiNode,
+}
+
+fn Group(props: GroupProps) -> UiNode {
+    return Container(ContainerProps { children: props.children })
+}
+
+@x.ui.view fn panel() -> UiNode {
+    return Column(ColumnProps {
+        children: [
+            Button(ButtonProps { label: "Archive", on_click: None }),
+            Button(ButtonProps {
+                label: "Archive",
+                agent: AgentPolicy.Hidden,
+                on_click: None,
+            }),
+            Group(GroupProps {
+                agent: AgentPolicy.Hidden,
+                children: [
+                    Button(ButtonProps { label: "Archive", on_click: None }),
+                ],
+            }),
+        ],
+    })
+}
+)";
+    const auto file = fixture.write("hidden_labels.keel", source);
+    const auto result = run_process(tool, {"lint", "--format=json", file.string()});
+    check(result.status == 0, std::source_location::current());
+    const auto report = JsonReader(result.out).read();
+    check(diagnostic_count(report, "warnings", "W1226") == 0,
+          std::source_location::current());
+}
+
 std::size_t token_count(std::string_view text) {
     std::size_t count = 0;
     bool word = false;
@@ -543,6 +602,7 @@ int main(int argc, char** argv) {
     test_agent_lint_spans(tool, fixture);
     test_sensitive_error_is_non_waivable(tool, fixture);
     test_accessibility_name_satisfies_w1225(tool, fixture);
+    test_hidden_controls_do_not_compete_for_w1226(tool, fixture);
     test_vocab(tool);
     test_formatter_canonical_order(tool, fixture);
     test_formatter_nested_order(tool, fixture);
