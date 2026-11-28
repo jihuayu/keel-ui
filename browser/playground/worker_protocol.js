@@ -167,7 +167,7 @@ function validatePayload(kind, payload, issues) {
         issues.push("payload.treeVersion: must be a positive integer");
       }
       if (
-        payload.baseVersion !== undefined &&
+        (payload.mode === "replace" || payload.baseVersion !== undefined) &&
         (!Number.isInteger(payload.baseVersion) || payload.baseVersion < 0)
       ) {
         issues.push("payload.baseVersion: must be a non-negative integer");

@@ -68,6 +68,22 @@ test("protocol rejects invalid revisions, versions, and payloads", () => {
   );
 });
 
+test("protocol requires a base version for replacement preview patches", () => {
+  assert.throws(
+    () =>
+      createPreviewPatch({
+        revision: 1,
+        requestId: "r1",
+        treeVersion: 1,
+        mode: "replace",
+        tree: { version: 1, root: { type: "text", text: "first preview" } },
+      }),
+    (error) =>
+      error instanceof ProtocolError &&
+      error.issues.includes("payload.baseVersion: must be a non-negative integer"),
+  );
+});
+
 test("revision gate increments monotonically and rejects stale output", () => {
   const gate = new RevisionGate();
   const first = gate.beginNext("request-one");
