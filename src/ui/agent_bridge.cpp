@@ -1409,7 +1409,11 @@ std::string AgentBridge::Impl::query(Turn& turn, const AgentQuery& request, std:
     if (!request.closed) return query_entries(request, root);
 
     const WordMatch match(request.text);
-    std::vector<std::string> entries;
+    struct CollectedEntry {
+        AgentHandle handle;
+        std::string json;
+    };
+    std::vector<CollectedEntry> entries;
     std::vector<NodePtr> containers;
     for (const auto& [generation, node] : view) {
         if (node->policy.hidden) continue;
@@ -1417,7 +1421,7 @@ std::string AgentBridge::Impl::query(Turn& turn, const AgentQuery& request, std:
         if ((node->descriptor().agent_flags & FLAG_REVEALS_CHILDREN) && state.is_open == false &&
             (within(*node, root) || (root && within(*root, node)))) containers.push_back(node);
         if (within(*node, root) && matches_query(*node, state, request, match))
-            entries.push_back(entry(*node, state));
+            entries.push_back({node->handle, entry(*node, state)});
     }
     Disclosures temporary;
     for (const auto& node : containers) {
@@ -1442,11 +1446,13 @@ std::string AgentBridge::Impl::query(Turn& turn, const AgentQuery& request, std:
             if (nearest == (path | std::views::reverse).end() || *nearest != node) continue;
             const auto state = child->read();
             if (!matches_query(*child, state, request, match)) continue;
-            entries.push_back(entry(*child, state));
+            entries.push_back({child->handle, entry(*child, state)});
             ++sampled;
         }
     }
-    return object_json({{"entries", array_json(entries, std::identity{})}});
+    temporary.rollback();
+    std::erase_if(entries, [&](const auto& item) { return !live(item.handle); });
+    return object_json({{"entries", array_json(entries, [](const auto& item) { return item.json; })}});
 }
 
 std::string AgentBridge::act(std::string_view request, std::stop_token cancel) {

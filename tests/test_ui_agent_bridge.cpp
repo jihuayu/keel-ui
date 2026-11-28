@@ -467,6 +467,34 @@ void a_pending_approval_is_single_flight() {
     check(approvals == 1 && approval_control.writes == 0 && field.writes == 1);
 }
 
+void closed_query_drops_retired_refs() {
+    ViewFixture view;
+    view.input("Input", "Visible entry", CodecId::GermanString24);
+    view.add("Accordion", "Advanced").agent_flags = FLAG_REVEALS_CHILDREN;
+    Controller field{.state = {.value = word("value")}};
+    AgentHandle target{};
+    AgentBridge* host_bridge = nullptr;
+    bool retired = false;
+    auto bridge = view.load({.allow = [&](const auto& call, auto, auto, auto) {
+        check(call.reveal && !retired);
+        check(host_bridge->unmount(target));
+        retired = true;
+        return AgentDecision::Allow;
+    }});
+    host_bridge = bridge.get();
+    target = bridge->mount(field.bind(1));
+    Panel panel;
+    bridge->mount(panel.bind(2));
+    const auto stale_ref = ref_at(*bridge, "Visible entry");
+
+    const Reply query(bridge->query(AgentQuery{.closed = true}));
+    check(retired && !panel.open);
+    check(query.wire.find(stale_ref) == std::string::npos);
+    check(std::ranges::none_of(query.at("entries").items(), [](const auto& entry) {
+        return entry.at("label").text() == "Visible entry";
+    }));
+}
+
 void cross_thread_commit_callback() {
     ViewFixture view;
     view.input("Input", "Remote field", CodecId::GermanString24);
@@ -801,6 +829,7 @@ int main(int argc, char** argv) {
         preflight_and_reveal();
         approval_drift_and_partial_turns();
         a_pending_approval_is_single_flight();
+        closed_query_drops_retired_refs();
         cross_thread_commit_callback();
         committed_postcondition_and_simulator();
         host_read_failures_are_contained();
