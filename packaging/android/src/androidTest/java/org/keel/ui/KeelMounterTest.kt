@@ -175,10 +175,25 @@ class KeelMounterTest {
             if (Build.VERSION.SDK_INT >= 29) {
                 HardwareBuffer.create(100, 100, HardwareBuffer.RGBA_8888, 1,
                     HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_COMPOSER_OVERLAY).use {
-                    assertTrue("native SurfaceControl accepted HardwareBuffer", gpu.present(it))
+                    val firstReleased = CountDownLatch(1)
+                    assertTrue("native SurfaceControl accepted first HardwareBuffer",
+                        gpu.present(it, -1, Runnable { firstReleased.countDown() }))
+                    HardwareBuffer.create(100, 100, HardwareBuffer.RGBA_8888, 1,
+                        HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or
+                            HardwareBuffer.USAGE_COMPOSER_OVERLAY).use { next ->
+                        val lastReleased = CountDownLatch(1)
+                        assertTrue("native SurfaceControl accepted next HardwareBuffer",
+                            gpu.present(next, -1, Runnable { lastReleased.countDown() }))
+                        assertTrue("replaced GPU buffer released",
+                            firstReleased.await(10, TimeUnit.SECONDS))
+                        extension(view, 10, 1) { put(0) }
+                        assertTrue("final GPU buffer released at teardown",
+                            lastReleased.await(10, TimeUnit.SECONDS))
+                    }
                 }
+            } else {
+                extension(view, 10, 1) { put(0) }
             }
-            extension(view, 10, 1) { put(0) }
             instrumentation.runOnMainSync { assertNull(view.gpuView(1)) }
         } finally {
             instrumentation.runOnMainSync { screen.finish() }
@@ -281,11 +296,17 @@ class KeelMounterTest {
             layout = PixelLayout(context)
             transformed = AffineFrameLayout(context).apply {
                 setBackgroundColor(Color.RED)
-                setOnTouchListener { _, _ -> ++transformedTouches; true }
+                setOnTouchListener { _, event ->
+                    if (event.actionMasked == MotionEvent.ACTION_DOWN) ++transformedTouches
+                    true
+                }
             }
             ordinary = FrameLayout(context).apply {
                 setBackgroundColor(Color.BLUE)
-                setOnTouchListener { _, _ -> ++ordinaryTouches; true }
+                setOnTouchListener { _, event ->
+                    if (event.actionMasked == MotionEvent.ACTION_DOWN) ++ordinaryTouches
+                    true
+                }
             }
             layout.addView(transformed, PixelLayout.Box(0, 0, 100, 100))
             layout.addView(ordinary, PixelLayout.Box(0, 0, 100, 100))

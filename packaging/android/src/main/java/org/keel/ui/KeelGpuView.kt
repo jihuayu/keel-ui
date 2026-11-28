@@ -36,15 +36,19 @@ class KeelGpuView internal constructor(context: Context) : SurfaceView(context),
         bufferHeight = 0
     }
 
-    /** Presents the producer's buffer on API 29+. The producer owns its buffer reference. */
+    /**
+     * Presents the producer's buffer on API 29+. The producer owns its buffer
+     * reference. [onReleased] runs on an arbitrary thread once the framework
+     * has released this submission, including the final buffer at teardown.
+     */
     @JvmOverloads
     @Synchronized
-    fun present(buffer: HardwareBuffer, acquireFenceFd: Int = -1): Boolean =
+    fun present(buffer: HardwareBuffer, acquireFenceFd: Int = -1, onReleased: Runnable? = null): Boolean =
         control != 0L && !buffer.isClosed && bufferWidth > 0 && bufferHeight > 0 &&
-            nativePresent(control, buffer, acquireFenceFd, bufferWidth, bufferHeight)
+            nativePresent(control, buffer, acquireFenceFd, bufferWidth, bufferHeight, onReleased)
 
     private external fun nativeCreateControl(surface: Surface): Long
     private external fun nativeDestroyControl(control: Long)
     private external fun nativePresent(control: Long, buffer: HardwareBuffer, fence: Int,
-                                       width: Int, height: Int): Boolean
+                                       width: Int, height: Int, onReleased: Runnable?): Boolean
 }

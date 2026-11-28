@@ -6,7 +6,13 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <deque>
 #include <exception>
+#include <memory>
+#include <mutex>
+#include <poll.h>
+#include <thread>
 
 namespace keel::ui_host {
 namespace {
@@ -105,6 +111,109 @@ struct UiCallback {
     const std::function<void()>* dispatch = nullptr;
     std::exception_ptr failure;
 };
+
+struct GpuBufferRelease {
+    JavaVM* vm = nullptr;
+    jobject callback = nullptr;
+    std::atomic<bool> completed{false};
+
+    void complete() {
+        if (completed.exchange(true)) return;
+        if (!callback) return;
+        try {
+            Env env(vm);
+            const auto type = required(env, env->FindClass("java/lang/Runnable"));
+            const auto run = required(env, env->GetMethodID(type, "run", "()V"));
+            env->CallVoidMethod(callback, run);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            env->DeleteGlobalRef(callback);
+        } catch (...) {
+            // The process may be shutting down; the producer cannot be notified.
+        }
+        callback = nullptr;
+    }
+};
+
+struct GpuControl {
+    JavaVM* vm = nullptr;
+    ASurfaceControl* control = nullptr;
+    std::mutex mutex;
+    std::deque<std::shared_ptr<GpuBufferRelease>> pending;
+    bool destroyed = false;
+
+    ~GpuControl() {
+        if (control) {
+            if (__builtin_available(android 29, *)) ASurfaceControl_release(control);
+        }
+    }
+};
+
+using GpuControlHandle = std::shared_ptr<GpuControl>;
+
+GpuControlHandle gpu_control(jlong handle) {
+    auto* stored = reinterpret_cast<GpuControlHandle*>(handle);
+    return stored ? *stored : GpuControlHandle{};
+}
+
+void complete_after_release(int fence, std::vector<std::shared_ptr<GpuBufferRelease>> releases) {
+    if (releases.empty()) return;
+    const auto complete = [releases = std::move(releases)] {
+        for (const auto& release : releases) release->complete();
+    };
+    if (fence < 0) {
+        complete();
+        return;
+    }
+    try {
+        std::thread([fence, complete] {
+            pollfd descriptor{fence, POLLIN, 0};
+            while (poll(&descriptor, 1, -1) < 0 && errno == EINTR) {
+            }
+            close(fence);
+            complete();
+        }).detach();
+    } catch (...) {
+        close(fence);
+        complete();
+    }
+}
+
+struct PresentCompletion {
+    GpuControlHandle state;
+    std::shared_ptr<GpuBufferRelease> previous;
+};
+
+void present_complete(void* context, ASurfaceTransactionStats* stats) {
+    std::unique_ptr<PresentCompletion> completion(static_cast<PresentCompletion*>(context));
+    if (!completion || !completion->previous) return;
+    int fence = -1;
+    if (__builtin_available(android 29, *))
+        fence = ASurfaceTransactionStats_getPreviousReleaseFenceFd(
+            stats, completion->state->control);
+    {
+        const std::lock_guard lock(completion->state->mutex);
+        auto& pending = completion->state->pending;
+        if (const auto found = std::find(pending.begin(), pending.end(), completion->previous);
+            found != pending.end())
+            pending.erase(found);
+    }
+    complete_after_release(fence, {completion->previous});
+}
+
+struct DestroyCompletion {
+    GpuControlHandle state;
+    std::vector<std::shared_ptr<GpuBufferRelease>> pending;
+};
+
+void destroy_complete(void* context, ASurfaceTransactionStats* stats) {
+    std::unique_ptr<DestroyCompletion> completion(static_cast<DestroyCompletion*>(context));
+    if (!completion) return;
+    int fence = -1;
+    if (__builtin_available(android 29, *))
+        fence = ASurfaceTransactionStats_getPreviousReleaseFenceFd(
+            stats, completion->state->control);
+    complete_after_release(fence, std::move(completion->pending));
+}
 
 } // namespace
 
@@ -229,32 +338,63 @@ extern "C" JNIEXPORT void JNICALL Java_org_keel_ui_KeelView_nativeMountBatch(
 
 extern "C" JNIEXPORT jlong JNICALL Java_org_keel_ui_KeelGpuView_nativeCreateControl(
     JNIEnv* env, jobject, jobject surface) {
+    using namespace keel::ui_host;
     if (__builtin_available(android 29, *)) {
         auto* window = ANativeWindow_fromSurface(env, surface);
         if (!window) return 0;
         auto* control = ASurfaceControl_createFromWindow(window, "Keel GpuView");
         ANativeWindow_release(window);
-        return reinterpret_cast<jlong>(control);
+        if (!control) return 0;
+        JavaVM* vm = nullptr;
+        if (env->GetJavaVM(&vm) != JNI_OK) {
+            ASurfaceControl_release(control);
+            return 0;
+        }
+        auto state = std::make_shared<GpuControl>();
+        state->vm = vm;
+        state->control = control;
+        return reinterpret_cast<jlong>(new GpuControlHandle(std::move(state)));
     }
     return 0;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_org_keel_ui_KeelGpuView_nativeDestroyControl(
     JNIEnv*, jobject, jlong handle) {
+    using namespace keel::ui_host;
     if (__builtin_available(android 29, *)) {
-        auto* control = reinterpret_cast<ASurfaceControl*>(handle);
+        auto* stored = reinterpret_cast<GpuControlHandle*>(handle);
+        if (!stored) return;
+        const auto state = *stored;
+        delete stored;
+        if (!state || !state->control) return;
+        std::vector<std::shared_ptr<GpuBufferRelease>> pending;
+        {
+            const std::lock_guard lock(state->mutex);
+            if (state->destroyed) return;
+            state->destroyed = true;
+            pending.assign(state->pending.begin(), state->pending.end());
+            state->pending.clear();
+        }
         auto* transaction = ASurfaceTransaction_create();
-        ASurfaceTransaction_reparent(transaction, control, nullptr);
+        if (!transaction) {
+            complete_after_release(-1, std::move(pending));
+            return;
+        }
+        auto* completion = new DestroyCompletion{state, std::move(pending)};
+        ASurfaceTransaction_setOnComplete(transaction, completion, destroy_complete);
+        ASurfaceTransaction_reparent(transaction, state->control, nullptr);
         ASurfaceTransaction_apply(transaction);
         ASurfaceTransaction_delete(transaction);
-        ASurfaceControl_release(control);
     }
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_org_keel_ui_KeelGpuView_nativePresent(
-    JNIEnv* env, jobject, jlong handle, jobject buffer, jint fence, jint width, jint height) {
+    JNIEnv* env, jobject, jlong handle, jobject buffer, jint fence, jint width, jint height,
+    jobject released) {
+    using namespace keel::ui_host;
     if (__builtin_available(android 29, *)) {
-        auto* control = reinterpret_cast<ASurfaceControl*>(handle);
+        const auto state = gpu_control(handle);
+        if (!state || !state->control || width <= 0 || height <= 0) return JNI_FALSE;
         auto* hardware = AHardwareBuffer_fromHardwareBuffer(env, buffer);
         if (!hardware) return JNI_FALSE;
         AHardwareBuffer_Desc description{};
@@ -266,12 +406,41 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_keel_ui_KeelGpuView_nativePresent
         const int owned_fence = fence < 0 ? -1 : dup(fence);
         if (fence >= 0 && owned_fence < 0) return JNI_FALSE;
         auto* transaction = ASurfaceTransaction_create();
-        ASurfaceTransaction_setGeometry(transaction, control,
-            ARect{0, 0, int32_t(description.width), int32_t(description.height)},
-            ARect{0, 0, width, height}, 0);
-        ASurfaceTransaction_setBuffer(transaction, control, hardware, owned_fence);
-        ASurfaceTransaction_setVisibility(transaction, control, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
-        ASurfaceTransaction_apply(transaction);
+        if (!transaction) {
+            if (owned_fence >= 0) close(owned_fence);
+            return JNI_FALSE;
+        }
+        auto release = std::make_shared<GpuBufferRelease>();
+        release->vm = state->vm;
+        if (released) {
+            release->callback = env->NewGlobalRef(released);
+            if (!release->callback) {
+                if (owned_fence >= 0) close(owned_fence);
+                ASurfaceTransaction_delete(transaction);
+                return JNI_FALSE;
+            }
+        }
+        PresentCompletion* completion = nullptr;
+        {
+            const std::lock_guard lock(state->mutex);
+            if (state->destroyed) {
+                if (owned_fence >= 0) close(owned_fence);
+                if (release->callback) env->DeleteGlobalRef(release->callback);
+                ASurfaceTransaction_delete(transaction);
+                return JNI_FALSE;
+            }
+            auto previous = state->pending.empty() ? nullptr : state->pending.back();
+            state->pending.push_back(release);
+            completion = new PresentCompletion{state, std::move(previous)};
+            ASurfaceTransaction_setGeometry(transaction, state->control,
+                ARect{0, 0, int32_t(description.width), int32_t(description.height)},
+                ARect{0, 0, width, height}, 0);
+            ASurfaceTransaction_setBuffer(transaction, state->control, hardware, owned_fence);
+            ASurfaceTransaction_setVisibility(transaction, state->control,
+                                              ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+            ASurfaceTransaction_setOnComplete(transaction, completion, present_complete);
+            ASurfaceTransaction_apply(transaction);
+        }
         ASurfaceTransaction_delete(transaction);
         return JNI_TRUE;
     }
