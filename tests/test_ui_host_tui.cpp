@@ -288,11 +288,24 @@ void test_agent_policy_and_overlay() {
         wait_for("Open this section?");
         check(host.frame().plain_text().find("Open this section?") != std::string::npos);
         check(host.handle({.key = TuiKey::Text, .text = "y", .ctrl = true}));
+        check(host.confirmation() == "Open this section?");
+        host.acknowledge_frame();
+        check(host.handle({.key = TuiKey::Text, .text = "y", .ctrl = true}));
         wait_for("Save changes?");
         // A queued repeated key cannot approve the next prompt before drawing.
         check(host.handle({.key = TuiKey::Text, .text = "y", .ctrl = true}));
         check(host.confirmation() == "Save changes?" && host.focused_node() == edit);
         check(host.frame().plain_text().find("Save changes?") != std::string::npos);
+        // Building a complete frame is not enough; the renderer must acknowledge it.
+        check(host.handle({.key = TuiKey::Text, .text = "y", .ctrl = true}));
+        check(host.confirmation() == "Save changes?" && host.focused_node() == edit);
+        host.acknowledge_frame();
+        // A resize invalidates the acknowledgment until a new frame is presented.
+        host.resize(40, 8);
+        check(host.handle({.key = TuiKey::Text, .text = "y", .ctrl = true}));
+        check(host.confirmation() == "Save changes?" && host.focused_node() == edit);
+        check(host.frame().plain_text().find("Save changes?") != std::string::npos);
+        host.acknowledge_frame();
         check(!host.handle({.kind = TuiEventKind::Paste, .text = "\x19"}));
         check(host.confirmation().has_value());
         check(host.handle({.key = TuiKey::Text, .text = allow ? "y" : "n", .ctrl = true}));
@@ -328,6 +341,7 @@ void test_agent_policy_and_overlay() {
         std::this_thread::yield();
     check(clipped.confirmation() == "Save changes?");
     check(clipped.frame().plain_text().find("changes?") == std::string::npos);
+    clipped.acknowledge_frame();
     check(clipped.handle({.key = TuiKey::Text, .text = "y", .ctrl = true}));
     check(clipped.confirmation() == "Save changes?");
     check(clipped.handle({.key = TuiKey::Text, .text = "n", .ctrl = true}));
@@ -352,6 +366,7 @@ void test_agent_policy_and_overlay() {
         std::this_thread::yield();
     check(clocked.confirmation() == "Save changes?");
     check(clocked.frame().plain_text().find("Save changes?") != std::string::npos);
+    clocked.acknowledge_frame();
     check(clocked.handle({.key = TuiKey::Text, .text = "y", .ctrl = true}));
     clocked_worker.join();
     check(JsonReader(clocked_receipt).read().at("ok").flag());

@@ -146,6 +146,9 @@ public:
     [[nodiscard]] bool focus(ui::NodeId node);
     [[nodiscard]] bool handle(const TuiEvent& event);
     [[nodiscard]] CellGrid frame() const;
+    // Call after the complete frame has been written to the terminal and
+    // flushed. Approval acceptance requires this acknowledgment.
+    void acknowledge_frame();
 
     // Without an allow callback, an interactive session can wait on the
     // terminal UI thread's Ctrl-Y/Ctrl-N response. Call act/query on a worker

@@ -120,6 +120,7 @@ public:
     }
 
     CellGrid frame() const { return host_.frame(); }
+    void acknowledge_frame() { host_.acknowledge_frame(); }
 
 private:
     bool dispatch(NodeId id, TuiAction action, const TuiEvent& event) {
@@ -223,6 +224,7 @@ int run_terminal(const LoadedViews& views, Size size) {
         const auto diff = emitter.emit(preview.frame());
         if (!diff.empty()) std::cout << diff << std::flush;
         if (!std::cout) return 1;
+        preview.acknowledge_frame();
         pollfd input{STDIN_FILENO, POLLIN, 0};
         const auto ready = poll(&input, 1, parser.escape_pending() ? 25 : 100);
         if (ready < 0 && errno == EINTR) continue;

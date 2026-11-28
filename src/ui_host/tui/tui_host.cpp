@@ -566,8 +566,8 @@ struct TuiNativeHost::Impl {
         std::string prompt;
         AgentHost::Time deadline;
         std::optional<AgentDecision> decision;
-        bool drawn = false;
         bool complete = false;
+        bool acknowledged = false;
     };
 
     static constexpr size_t no_parent = std::numeric_limits<size_t>::max();
@@ -825,7 +825,7 @@ struct TuiNativeHost::Impl {
         if (now >= approval->deadline) {
             approval_changed.notify_all();
         } else if (!approval->decision &&
-                   (event.text == "n" || (approval->drawn && approval->complete))) {
+                   (event.text == "n" || approval->acknowledged)) {
             approval->decision = event.text == "y" ? AgentDecision::Allow : AgentDecision::Deny;
             approval_changed.notify_all();
         }
@@ -854,6 +854,10 @@ void TuiNativeHost::present(const LayoutPipeline& layout) {
 }
 
 void TuiNativeHost::resize(int columns, int rows) {
+    {
+        std::lock_guard lock(impl_->approval_mutex);
+        if (impl_->approval) impl_->approval->complete = impl_->approval->acknowledged = false;
+    }
     impl_->grid = CellGrid(columns, rows);
     impl_->rebuild();
 }
@@ -962,11 +966,17 @@ CellGrid TuiNativeHost::frame() const {
         grid.text({0, y, banner.w, prompt_rows}, banner, message, style);
         if (room)
             grid.text({0, grid.rows() - 1, banner.w, 1}, banner, "Ctrl-Y allow  Ctrl-N deny", style);
-        s.approval->drawn = true;
         s.approval->complete = prompt_rows > 0 && metrics.lines <= static_cast<size_t>(prompt_rows) &&
                                metrics.w <= static_cast<float>(banner.w);
+        if (!s.approval->complete) s.approval->acknowledged = false;
     }
     return grid;
+}
+
+void TuiNativeHost::acknowledge_frame() {
+    auto& s = *impl_;
+    std::lock_guard lock(s.approval_mutex);
+    if (s.approval && s.approval->complete) s.approval->acknowledged = true;
 }
 
 TuiAgentBridge& TuiNativeHost::install_agent_bridge(std::string_view hir, std::string_view sidecar,
