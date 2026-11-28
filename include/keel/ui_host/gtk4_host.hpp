@@ -231,6 +231,15 @@ public:
                                                bool tabular_nums = false) const;
     [[nodiscard]] TextMeasurement text_measurement(NodeId id) const;
 
+    // The renderer can also report editing state during headless replay.
+    // GTK tracks real focus and preedit independently of this guard.
+    void set_human_editing(NodeId id, bool focused, bool composing = false);
+    [[nodiscard]] bool has_marked_text() const noexcept;
+    [[nodiscard]] std::optional<NodeId> focused_editing_node() const noexcept;
+    void end_human_editing();
+    void flush_deferred_text();
+    [[nodiscard]] size_t deferred_text_updates() const noexcept;
+
     // Springs advance only through this explicit clock, in fixed 120 Hz steps.
     // Composite scroll offsets apply immediately; transform/opacity animate.
     void advance_frame_clock(std::chrono::nanoseconds elapsed);

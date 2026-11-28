@@ -87,6 +87,16 @@ NodeSpec primitive_box(PrimitiveKind primitive, float width, float height,
     return spec;
 }
 
+void set_host_text(Gtk4NativeHost& host, NodeId id, std::string_view text) {
+    FrameArena batch(1024);
+    KeelMountOp op{};
+    op.opcode = KEEL_MOUNT_SET_TEXT;
+    op.node_id = id;
+    op.payload.text = {batch.copy_string(text), 0, 14};
+    batch.push(op);
+    host.apply(batch.seal());
+}
+
 constexpr std::array<Role, 13> all_roles{
     Role::None, Role::Group, Role::Heading, Role::Text, Role::Button, Role::Link,
     Role::Image, Role::List, Role::ListItem, Role::Option, Role::TextBox, Role::Dialog,
@@ -408,13 +418,8 @@ void test_all_primitives_and_parity() {
               "paint or bounds update disturbed the live GtkEntry");
         g_signal_handler_disconnect(entry_mount, handler);
 
-        FrameArena text_batch(1024);
-        KeelMountOp set_text{};
-        set_text.opcode = KEEL_MOUNT_SET_TEXT;
-        set_text.node_id = input;
-        set_text.payload.text = {text_batch.copy_string("from model"), 0, 14};
-        text_batch.push(set_text);
-        host.apply(text_batch.seal());
+        gtk_window_set_focus(GTK_WINDOW(host.native_window()), nullptr);
+        set_host_text(host, input, "from model");
         check(std::string_view(gtk_editable_get_text(entry)) == "from model",
               "SetText did not update the GtkEntry");
         const auto update_composite = [&](NodeId id, const Composite& composite) {
@@ -811,6 +816,111 @@ void test_prepared_text() {
 #endif
 }
 
+void test_ime_deferral() {
+    SimWindow sim({300, 160});
+    auto spec = primitive_box(Input, 220, 40, Role::TextBox);
+    spec.text = "initial";
+    const auto input = sim.create_node(kNoNode, std::move(spec));
+    (void)sim.commit();
+    Gtk4NativeHost host({300, 160});
+    host.apply(sim.last_batch());
+
+    host.set_human_editing(input, true, true);
+    check(host.focused_editing_node() == input && host.has_marked_text());
+    set_host_text(host, input, "outdated");
+    set_host_text(host, input, "latest");
+    check(host.deferred_text_updates() == 1 && host.node(input).text == "initial");
+    host.set_human_editing(input, false, true);
+    check(!host.focused_editing_node() && host.has_marked_text());
+    host.flush_deferred_text();
+    check(host.deferred_text_updates() == 1);
+    host.end_human_editing();
+    check(!host.has_marked_text() && host.deferred_text_updates() == 0 &&
+          host.node(input).text == "latest");
+
+#if defined(KEEL_HAVE_GTK4)
+    if (host.initialize_native()) {
+        host.present_native();
+        gtk_test_widget_wait_for_draw(host.native_window());
+        auto* window = GTK_WINDOW(host.native_window());
+        auto* entry = GTK_EDITABLE(host.native_widget(input));
+        auto* delegate = gtk_editable_get_delegate(entry);
+        check(GTK_IS_TEXT(delegate) && gtk_widget_grab_focus(GTK_WIDGET(delegate)));
+        gtk_editable_set_text(entry, "abé甲");
+        gtk_editable_select_region(entry, 2, 4);
+        g_signal_emit_by_name(delegate, "preedit-changed", "に");
+        check(host.has_marked_text() && host.focused_editing_node() == input);
+        set_host_text(host, input, "agent value");
+        int start = 0, end = 0;
+        check(gtk_editable_get_selection_bounds(entry, &start, &end) && start == 2 && end == 4);
+        check(std::string_view(gtk_editable_get_text(entry)) == "abé甲");
+
+        // The delegate reports its last preedit before the committed edit.
+        g_signal_emit_by_name(delegate, "preedit-changed", "");
+        gtk_editable_delete_selection(entry);
+        int cursor = 2;
+        gtk_editable_insert_text(entry, "日本", -1, &cursor);
+        check(!host.has_marked_text() && cursor == 4);
+        host.flush_deferred_text();
+        check(std::string_view(gtk_editable_get_text(entry)) == "ab日本" &&
+              host.deferred_text_updates() == 1);
+        gtk_window_set_focus(window, nullptr);
+        while (g_main_context_iteration(nullptr, FALSE)) {}
+        check(!host.focused_editing_node() && host.deferred_text_updates() == 0 &&
+              std::string_view(gtk_editable_get_text(entry)) == "agent value");
+    }
+#endif
+
+    host.set_human_editing(input, true, true);
+    set_host_text(host, input, "pending on removal");
+    FrameArena batch(1024);
+    KeelMountOp remove{};
+    remove.opcode = KEEL_MOUNT_REMOVE_NODE;
+    remove.node_id = input;
+    batch.push(remove);
+    host.apply(batch.seal());
+    check(host.deferred_text_updates() == 0 && !host.focused_editing_node() &&
+          !host.has_marked_text());
+}
+
+void test_scroll_offsets() {
+    SimWindow sim({220, 170});
+    const auto scroll = sim.create_node(kNoNode, primitive_box(Scroll, 220, 170));
+    sim.create_node(scroll, box(640, 720));
+    (void)sim.commit();
+    Gtk4NativeHost host({220, 170});
+    host.apply(sim.last_batch());
+    const auto move = [&](float x, float y) {
+        FrameArena batch(1024);
+        KeelMountOp op{};
+        op.opcode = KEEL_MOUNT_SET_COMPOSITE;
+        op.node_id = scroll;
+        op.payload.composite = {1, 0, 0, 1, 0, 0, 1, x, y};
+        batch.push(op);
+        host.apply(batch.seal());
+        const auto shown = host.presented_composite(scroll);
+        check(shown.scroll_x == x && shown.scroll_y == y);
+    };
+    move(24, 61);
+    check(!host.springs_animating());
+#if defined(KEEL_HAVE_GTK4)
+    if (host.initialize_native()) {
+        host.present_native();
+        gtk_test_widget_wait_for_draw(host.native_window());
+        auto* widget = GTK_SCROLLED_WINDOW(host.native_widget(scroll));
+        auto* x = gtk_scrolled_window_get_hadjustment(widget);
+        auto* y = gtk_scrolled_window_get_vadjustment(widget);
+        check(gtk_adjustment_get_value(x) == 24 && gtk_adjustment_get_value(y) == 61,
+              "GTK did not apply the initial offset after allocation");
+        move(32, 90);
+        check(gtk_adjustment_get_value(x) == 32 && gtk_adjustment_get_value(y) == 90,
+              "GTK offset did not update synchronously");
+        gtk_adjustment_set_value(y, 110);
+        check(host.presented_composite(scroll).scroll_y == 110);
+    }
+#endif
+}
+
 void test_agent_bridge() {
     using keel::common::JsonReader;
     const auto code = [](const std::string& reply) {
@@ -846,7 +956,11 @@ void test_agent_bridge() {
     guarded->confirmation_prompt = "Change guarded value?";
     const auto view = serialize_view_hir_json(hir);
 
-    Gtk4NativeHost host;
+    Gtk4NativeHost host({300, 150});
+    SimWindow sim({300, 150});
+    const auto input = sim.create_node(kNoNode, primitive_box(Input, 200, 40, Role::TextBox));
+    (void)sim.commit();
+    host.apply(sim.last_batch());
     Gtk4AgentBridge bridge(view, generate_view_hir_agent_sidecar(view));
     bridge.set_host(&host);
     const auto word = [](std::string text) { return Literal{GermanString24, 0, std::move(text)}; };
@@ -871,12 +985,13 @@ void test_agent_bridge() {
         return bridge.mount({
             .template_id = 1, .structural_slot_id = slot, .parent = parent,
             .read = [&state] { return state; },
-            .dispatch = [&](const AgentInvocation& call, std::stop_token) {
+            .dispatch = [&, slot](const AgentInvocation& call, std::stop_token) {
                 check(call.change.source == ChangeSource::Agent && call.change.turn_id > last_turn);
                 check(call.expected_version == state.version);
                 last_turn = call.change.turn_id;
                 state.value = call.args.front();
                 ++state.version;
+                if (slot == 5) set_host_text(host, input, state.value->text);
                 return AgentDispatch{.committed = true};
             },
         });
@@ -927,7 +1042,11 @@ void test_agent_bridge() {
     decision = AgentDecision::Cancel;
     check(code(bridge.act(write)) == "cancelled" && value.version == 0);
     decision = AgentDecision::Allow;
+    host.set_human_editing(input, true, true);
     check(JsonReader(bridge.act(write)).read().at("ok").flag() && value.value == word("new"));
+    check(host.deferred_text_updates() == 1 && host.node(input).text.empty());
+    host.end_human_editing();
+    check(host.node(input).text == "new");
     const auto old_ref = "c" + std::to_string(old.generation);
     check(bridge.is_live(old) && bridge.unmount(panel) && !bridge.is_live(old));
     check(!bridge.unmount(old) && bridge.is_live(guard));
@@ -945,10 +1064,6 @@ void test_agent_bridge() {
 
 #if defined(KEEL_HAVE_GTK4)
     if (host.initialize_native()) {
-        SimWindow sim({300, 150});
-        const auto input = sim.create_node(kNoNode, primitive_box(Input, 200, 40, Role::TextBox));
-        (void)sim.commit();
-        host.apply(sim.last_batch());
         host.present_native();
         gtk_test_widget_wait_for_draw(host.native_window());
         gtk_widget_grab_focus(host.native_widget(input));
@@ -981,7 +1096,7 @@ int main() {
     constexpr auto color = keel::ui::rgba8_from_rrggbbaa(0x1258b980);
     static_assert(color.r == 0x12 && color.g == 0x58 &&
                   color.b == 0xb9 && color.a == 0x80);
-    constexpr size_t test_count = 8;
+    constexpr size_t test_count = 10;
     test_all_primitives_and_parity();
     test_owned_batch_memory();
     test_dirty_tiers_and_repaint_isolation();
@@ -989,6 +1104,8 @@ int main() {
     test_spring_clock();
     test_invalid_operations();
     test_prepared_text();
+    test_ime_deferral();
+    test_scroll_offsets();
     test_agent_bridge();
     std::cout << "100% PASS (" << test_count << '/' << test_count << " tests)\n";
 }

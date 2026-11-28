@@ -579,12 +579,20 @@ struct Gtk4NativeHost::Impl {
         std::array<Spring, 9> springs;
         bool has_composite = false;
         std::shared_ptr<const Gtk4PreparedText> prepared;
+        bool native_focus = false;
+        bool native_marked = false;
 
         [[nodiscard]] Composite presented_composite() const {
             std::array<float, 9> fields{};
             for (size_t i = 0; i < fields.size(); ++i) fields[i] = springs[i].value;
             return composite_from_fields(fields);
         }
+    };
+
+    struct TextUpdate {
+        std::string text;
+        uint32_t font_token;
+        float font_size;
     };
 
     explicit Impl(Viewport initial) : view_size(initial) {
@@ -614,6 +622,9 @@ struct Gtk4NativeHost::Impl {
     mutable ui::ShapedTextCache text_cache{512};
 #endif
     std::unordered_set<NodeId> shape_dirty;
+    std::unordered_map<NodeId, TextUpdate> deferred_text;
+    std::optional<NodeId> explicit_focus;
+    std::optional<NodeId> explicit_marked;
     std::string confirmation_prompt;
     std::function<void(ui::AgentDecision)> confirmation_resolution;
 
@@ -829,6 +840,9 @@ struct Gtk4NativeHost::Impl {
 #endif
         for (const NodeId node : removed) layers.erase(node);
         for (const NodeId node : removed) {
+            deferred_text.erase(node);
+            if (explicit_focus == node) explicit_focus.reset();
+            if (explicit_marked == node) explicit_marked.reset();
             shape_dirty.erase(node);
             nodes.erase(node);
         }
@@ -975,16 +989,45 @@ struct Gtk4NativeHost::Impl {
             throw std::invalid_argument("invalid GTK4 host font size");
         }
         auto& state = require(op.node_id);
-        state.node.text = batch.string(text.text);
-        state.node.font_token = text.font_token;
-        state.node.font_size = text.font_size;
-        ++state.node.paint_revision;
-        shape_dirty.insert(op.node_id);
-        invalidate_effective_layer(op.node_id);
-#if defined(KEEL_HAVE_GTK4)
-        if (native_initialized) text_dirty.insert(op.node_id);
-#endif
+        TextUpdate update{std::string(batch.string(text.text)), text.font_token, text.font_size};
+        if (state.node.primitive == PrimitiveKind::Input && is_editing(state)) {
+            deferred_text.insert_or_assign(op.node_id, std::move(update));
+        } else {
+            deferred_text.erase(op.node_id);
+            set_text(state, std::move(update));
+        }
         ++stats.texts;
+    }
+
+    bool is_editing(const NodeState& state) const noexcept {
+        return state.native_focus || state.native_marked ||
+               explicit_focus == state.node.id || explicit_marked == state.node.id;
+    }
+
+    void set_text(NodeState& state, TextUpdate update) {
+        const auto id = state.node.id;
+        state.node.text = std::move(update.text);
+        state.node.font_token = update.font_token;
+        state.node.font_size = update.font_size;
+        ++state.node.paint_revision;
+        shape_dirty.insert(id);
+        invalidate_effective_layer(id);
+#if defined(KEEL_HAVE_GTK4)
+        if (native_initialized) text_dirty.insert(id);
+#endif
+    }
+
+    void flush_deferred_text() {
+        for (auto it = deferred_text.begin(); it != deferred_text.end();) {
+            auto& state = require(it->first);
+            if (is_editing(state)) {
+                ++it;
+                continue;
+            }
+            set_text(state, std::move(it->second));
+            it = deferred_text.erase(it);
+        }
+        finish_batch();
     }
 
     void apply_set_paint(const KeelMountOp& op) {
@@ -1069,6 +1112,10 @@ struct Gtk4NativeHost::Impl {
                 throw std::invalid_argument("unknown GTK4 host mount opcode");
             }
         }
+        finish_batch();
+    }
+
+    void finish_batch() {
         for (const auto id : shape_dirty) update_text_shape(require(id));
         shape_dirty.clear();
 #if defined(KEEL_HAVE_GTK4)
@@ -1105,6 +1152,12 @@ struct Gtk4NativeHost::Impl {
         std::string paint_class;
         std::string applied_css;
         ui::Hatch<ui::Gtk4View> hatch;
+        Impl* host = nullptr;
+        NodeId id = ui::kNoNode;
+        GtkEventController* focus_controller = nullptr;
+        bool setting_scroll = false;
+        bool pending_scroll[2]{};
+        double clamped_scroll[2]{};
     };
 
     GtkWidget* native_window_widget = nullptr;
@@ -1122,8 +1175,91 @@ struct Gtk4NativeHost::Impl {
     std::unordered_set<NodeId> paint_dirty;
     std::unordered_set<NodeId> composite_dirty;
     guint native_tick_id = 0;
+    guint flush_text_id = 0;
     int64_t last_tick_microseconds = 0;
     bool native_initialized = false;
+
+    void schedule_text_flush() {
+        if (deferred_text.empty() || flush_text_id) return;
+        // GTK can publish the final preedit and commit in the same event.
+        // Wait for the event to finish before reconciling queued model text.
+        flush_text_id = g_idle_add(+[](gpointer data) -> gboolean {
+            auto& host = *static_cast<Impl*>(data);
+            host.flush_text_id = 0;
+            host.flush_deferred_text();
+            return G_SOURCE_REMOVE;
+        }, this);
+    }
+
+    void native_connect_editor(NativeNode& native) {
+        auto* focus = gtk_event_controller_focus_new();
+        native.focus_controller = focus;
+        g_signal_connect(focus, "enter", G_CALLBACK(+[](GtkEventControllerFocus*, gpointer data) {
+            auto& native = *static_cast<NativeNode*>(data);
+            native.host->require(native.id).native_focus = true;
+        }), &native);
+        g_signal_connect(focus, "leave", G_CALLBACK(+[](GtkEventControllerFocus*, gpointer data) {
+            auto& native = *static_cast<NativeNode*>(data);
+            native.host->require(native.id).native_focus = false;
+            native.host->schedule_text_flush();
+        }), &native);
+        gtk_widget_add_controller(native.widget, focus);
+
+        // GtkEntry delegates to GtkText, which provides the GtkIMContext
+        // commit, cursor and surrounding-text handlers. GTK selects the
+        // Wayland text-input-v3 IM module when the compositor supports it.
+        auto* editor = gtk_editable_get_delegate(GTK_EDITABLE(native.widget));
+        g_signal_connect(editor, "preedit-changed", G_CALLBACK(+[](GtkText*, const char* preedit,
+                                                                  gpointer data) {
+            auto& native = *static_cast<NativeNode*>(data);
+            auto& state = native.host->require(native.id);
+            state.native_marked = preedit && *preedit;
+            if (!state.native_marked) native.host->schedule_text_flush();
+        }), &native);
+    }
+
+    static GtkAdjustment* scroll_adjustment(GtkWidget* widget, size_t axis) {
+        auto* scroll = GTK_SCROLLED_WINDOW(widget);
+        return axis == 0 ? gtk_scrolled_window_get_hadjustment(scroll)
+                         : gtk_scrolled_window_get_vadjustment(scroll);
+    }
+
+    void native_apply_scroll(NativeNode& native, size_t axis) {
+        auto* adjustment = scroll_adjustment(native.widget, axis);
+        const auto& spring = require(native.id).springs[7 + axis];
+        native.setting_scroll = true;
+        gtk_adjustment_set_value(adjustment, spring.value);
+        native.clamped_scroll[axis] = gtk_adjustment_get_value(adjustment);
+        native.pending_scroll[axis] = native.clamped_scroll[axis] != spring.value;
+        native.setting_scroll = false;
+    }
+
+    void native_connect_scroll(NativeNode& native) {
+        for (size_t axis = 0; axis < 2; ++axis) {
+            auto* adjustment = scroll_adjustment(native.widget, axis);
+            g_signal_connect(adjustment, "changed", G_CALLBACK(+[](GtkAdjustment* adjustment,
+                                                                   gpointer data) {
+                auto& native = *static_cast<NativeNode*>(data);
+                const size_t axis = adjustment != scroll_adjustment(native.widget, 0);
+                if (native.pending_scroll[axis]) native.host->native_apply_scroll(native, axis);
+            }), &native);
+            g_signal_connect(adjustment, "value-changed", G_CALLBACK(+[](GtkAdjustment* adjustment,
+                                                                         gpointer data) {
+                auto& native = *static_cast<NativeNode*>(data);
+                const size_t axis = adjustment != scroll_adjustment(native.widget, 0);
+                const auto value = gtk_adjustment_get_value(adjustment);
+                if (native.setting_scroll ||
+                    (native.pending_scroll[axis] && value == native.clamped_scroll[axis])) return;
+                native.pending_scroll[axis] = false;
+                auto& state = native.host->require(native.id);
+                const auto offset = static_cast<float>(value);
+                auto& spring = state.springs[7 + axis];
+                spring.value = spring.target = offset;
+                if (axis == 0) state.node.composite.scroll_x = offset;
+                else state.node.composite.scroll_y = offset;
+            }), &native);
+        }
+    }
 
     void native_show_confirmation() {
         auto* banner = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -1225,7 +1361,7 @@ struct Gtk4NativeHost::Impl {
         case PrimitiveKind::VirtualList:
             native.widget = gtk_scrolled_window_new();
             gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(native.widget),
-                                           GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+                                           GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
             native.surface = gtk_fixed_new();
             gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(native.widget), native.surface);
             break;
@@ -1251,7 +1387,11 @@ struct Gtk4NativeHost::Impl {
                      static_cast<int>(native_role(node.role)), nullptr);
         gtk_accessible_update_property(GTK_ACCESSIBLE(native.widget),
             GTK_ACCESSIBLE_PROPERTY_LABEL, node.name.empty() ? nullptr : node.name.c_str(), -1);
-        native_nodes.emplace(id, std::move(native));
+        native.host = this;
+        native.id = id;
+        auto& mounted = native_nodes.emplace(id, std::move(native)).first->second;
+        if (node.primitive == PrimitiveKind::Input) native_connect_editor(mounted);
+        if (GTK_IS_SCROLLED_WINDOW(mounted.widget)) native_connect_scroll(mounted);
         native_apply_css(id);
     }
 
@@ -1261,6 +1401,18 @@ struct Gtk4NativeHost::Impl {
         auto& native = found->second;
         hatches.revoke(native.hatch);
         gpu_mounts.erase(id);
+        if (native.focus_controller) {
+            g_signal_handlers_disconnect_by_data(native.focus_controller, &native);
+            g_signal_handlers_disconnect_by_data(
+                gtk_editable_get_delegate(GTK_EDITABLE(native.widget)), &native);
+            auto& state = require(id);
+            state.native_focus = state.native_marked = false;
+        }
+        if (GTK_IS_SCROLLED_WINDOW(native.widget)) {
+            for (size_t axis = 0; axis < 2; ++axis) {
+                g_signal_handlers_disconnect_by_data(scroll_adjustment(native.widget, axis), &native);
+            }
+        }
         native_remove_paint_provider(native);
         GtkWidget* mount = GTK_WIDGET(native.mount);
         if (auto* parent = gtk_widget_get_parent(mount)) {
@@ -1407,7 +1559,10 @@ struct Gtk4NativeHost::Impl {
                 gtk_accessible_update_property(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_PROPERTY_LABEL,
                     state.node.text.empty() ? nullptr : state.node.text.c_str(), -1);
             } else if (state.node.primitive == PrimitiveKind::Input) {
-                gtk_editable_set_text(GTK_EDITABLE(widget), state.node.text.c_str());
+                auto* editable = GTK_EDITABLE(widget);
+                if (state.node.text != gtk_editable_get_text(editable)) {
+                    gtk_editable_set_text(editable, state.node.text.c_str());
+                }
             }
         }
         if (bounds_dirty.contains(id)) {
@@ -1430,10 +1585,8 @@ struct Gtk4NativeHost::Impl {
         native_apply_presented_composite(id, presented);
         if (state.node.primitive == PrimitiveKind::Scroll ||
             state.node.primitive == PrimitiveKind::VirtualList) {
-            gtk_adjustment_set_value(gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(widget)),
-                                     presented.scroll_x);
-            gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(widget)),
-                                     presented.scroll_y);
+            native_apply_scroll(native, 0);
+            native_apply_scroll(native, 1);
         }
     }
 
@@ -1530,6 +1683,7 @@ struct Gtk4NativeHost::Impl {
         hatches.clear();
         root_hatch = {};
         native_clear_nodes();
+        if (flush_text_id) g_source_remove(std::exchange(flush_text_id, 0));
         native_clear_dirty();
         native_initialized = false;
         native_root_widget = nullptr;
@@ -1702,6 +1856,39 @@ TextMeasurement Gtk4NativeHost::text_measurement(NodeId id) const {
     return impl_->require(id).node.text_measurement;
 }
 
+void Gtk4NativeHost::set_human_editing(NodeId id, bool focused, bool composing) {
+    if (impl_->require(id).node.primitive != PrimitiveKind::Input) {
+        throw std::invalid_argument("GTK4 editing state requires an Input node");
+    }
+    if (focused) impl_->explicit_focus = id;
+    else if (impl_->explicit_focus == id) impl_->explicit_focus.reset();
+    if (composing) impl_->explicit_marked = id;
+    else if (impl_->explicit_marked == id) impl_->explicit_marked.reset();
+    flush_deferred_text();
+}
+
+bool Gtk4NativeHost::has_marked_text() const noexcept {
+    return impl_->explicit_marked.has_value() ||
+           std::ranges::any_of(impl_->nodes, [](const auto& pair) { return pair.second.native_marked; });
+}
+
+std::optional<NodeId> Gtk4NativeHost::focused_editing_node() const noexcept {
+    for (const auto& [id, state] : impl_->nodes) {
+        if (state.native_focus) return id;
+    }
+    return impl_->explicit_focus;
+}
+
+void Gtk4NativeHost::end_human_editing() {
+    impl_->explicit_focus.reset();
+    impl_->explicit_marked.reset();
+    flush_deferred_text();
+}
+
+void Gtk4NativeHost::flush_deferred_text() { impl_->flush_deferred_text(); }
+
+size_t Gtk4NativeHost::deferred_text_updates() const noexcept { return impl_->deferred_text.size(); }
+
 void Gtk4NativeHost::advance_frame_clock(std::chrono::nanoseconds elapsed) {
     impl_->advance_clock(elapsed.count());
 }
@@ -1767,6 +1954,9 @@ void Gtk4NativeHost::reset() noexcept {
 #endif
     impl_->nodes.clear();
     impl_->shape_dirty.clear();
+    impl_->deferred_text.clear();
+    impl_->explicit_focus.reset();
+    impl_->explicit_marked.reset();
     impl_->layers.clear();
     impl_->root_id = ui::kNoNode;
     impl_->stats = {};
