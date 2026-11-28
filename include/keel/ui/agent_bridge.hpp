@@ -2,7 +2,9 @@
 
 #include "keel/view_backend/agent_schema.hpp"
 
+#include <chrono>
 #include <functional>
+#include <stop_token>
 #include <memory>
 
 namespace keel::ui {
@@ -14,6 +16,54 @@ struct AgentHandle {
 };
 
 using AgentAddress = std::variant<std::string, AgentHandle>;
+
+enum class ChangeSource { Mouse, Touch, Pen, Keyboard, Shortcut, Virtual, Programmatic, Agent };
+
+enum class ChangeReason {
+    TriggerPress, TriggerHover, TriggerFocus, ItemPress, Press, ClosePress, ClearPress,
+    RemovePress, ListNavigation, InputChange, OutsidePress, EscapeKey, FocusOut, WindowBlur,
+    ParentClose, SubmenuSwitch, Swipe, Back, Shortcut, CommandPalette, FindInPage, ItemRemoved,
+    Reset, Restore, ActionResolved, Timeout, Unmount, Imperative,
+};
+
+struct ChangeMeta {
+    ChangeSource source = ChangeSource::Programmatic;
+    ChangeReason reason = ChangeReason::Imperative;
+    bool committed = true;
+    uint64_t turn_id = 0;
+};
+
+struct AgentInvocation {
+    AgentHandle target;
+    size_t index;
+    std::string_view action;
+    std::span<const view_backend::Literal> args;
+    ChangeMeta change;
+    uint64_t expected_version;
+    bool reveal = false;
+};
+
+struct AgentDispatch {
+    bool committed = false;
+    std::optional<std::string> error;
+    std::optional<AgentHandle> restored;
+};
+
+enum class AgentDecision { Deny, Allow, Cancel };
+
+struct AgentHost {
+    // Trusted human decision for this exact invocation. The renderer anchors
+    // the ghost banner without moving human focus and keeps it out of the mount
+    // registry. Prompt UI should honor the stop token and monotonic deadline.
+    using Time = std::chrono::steady_clock::time_point;
+    std::function<AgentDecision(const AgentInvocation&, std::string_view prompt, Time deadline,
+                                std::stop_token)> allow;
+    std::function<Time()> monotonic_now = std::chrono::steady_clock::now;
+    std::chrono::milliseconds max_approval_age = std::chrono::minutes(5);
+    bool require_approval = false;
+    // Pure check of existing authorization for a guarded, read-only assertion.
+    std::function<bool(const AgentInvocation&)> authorize_expect;
+};
 
 struct AgentState {
     std::optional<view_backend::Literal> value;
@@ -52,6 +102,16 @@ struct AgentMount {
     std::optional<bool> default_boolean;
     // A pure source read with a maximum row count, independent of the viewport.
     std::function<AgentVirtualPage(size_t from, size_t limit)> virtual_page;
+    std::optional<view_backend::CodecId> value_codec;
+    // Pure validation, followed by dispatch through the checked controller.
+    // Dispatch awaits the commit. The host enforces expected_version at commit
+    // time for controllers independently writable outside this bridge.
+    std::function<std::optional<std::string>(const AgentInvocation&)> validate;
+    std::function<AgentDispatch(const AgentInvocation&, std::stop_token)> dispatch;
+    // Open using the agent focus channel, preserving the human panel. Success
+    // returns an undo closure which restores temporary disclosure without
+    // overwriting subsequent human changes.
+    std::function<std::function<void()>(const AgentInvocation&)> disclose;
 };
 
 struct AgentQuery {
@@ -59,6 +119,7 @@ struct AgentQuery {
     std::string kind;
     std::optional<AgentAddress> within;
     size_t from = 0;
+    bool closed = false;
 };
 
 struct AgentToolHints {
@@ -73,10 +134,10 @@ public:
     static constexpr AgentToolHints query_hints{};
     static constexpr AgentToolHints act_hints{.consequentialHint = true};
 
-    AgentBridge(std::string_view trusted_view_hir, std::string_view sidecar);
+    AgentBridge(std::string_view trusted_view_hir, std::string_view sidecar, AgentHost host = {});
     AgentBridge(std::span<const uint8_t> trusted_kview,
                 const view_backend::ViewHostRegistry& registry,
-                bool sandbox_mode, std::string_view sidecar);
+                bool sandbox_mode, std::string_view sidecar, AgentHost host = {});
     ~AgentBridge();
 
     AgentBridge(const AgentBridge&) = delete;
@@ -86,7 +147,9 @@ public:
     bool unmount(AgentHandle handle);
 
     [[nodiscard]] std::string snapshot();
-    [[nodiscard]] std::string query(const AgentQuery& request);
+    [[nodiscard]] std::string query(const AgentQuery& request, std::stop_token cancel = {});
+    [[nodiscard]] std::string query(std::string_view request, std::stop_token cancel = {});
+    [[nodiscard]] std::string act(std::string_view request, std::stop_token cancel = {});
 
 private:
     struct Impl;

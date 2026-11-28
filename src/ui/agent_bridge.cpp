@@ -1,5 +1,6 @@
 #include "keel/ui/agent_bridge.hpp"
 
+#include "keel/common/json.hpp"
 #include "keel/obs/agent_stream.hpp"
 
 #include <unicode/brkiter.h>
@@ -10,7 +11,10 @@
 #include <bit>
 #include <charconv>
 #include <cmath>
+#include <condition_variable>
+#include <thread>
 #include <mutex>
+#include <ranges>
 #include <stdexcept>
 
 namespace keel::ui {
@@ -19,11 +23,13 @@ namespace {
 using namespace view_backend;
 using enum AgentPolicy;
 using obs::json_quote;
+using common::Json;
 using Fields = std::vector<std::pair<std::string, std::string>>;
 
 constexpr std::string_view redacted = "[redacted]";
 constexpr size_t snapshot_limit = 100;
 constexpr size_t virtual_limit = 50;
+constexpr size_t reveal_limit = 24;
 
 std::string array_json(const auto& items, auto encode) {
     std::string out = "[";
@@ -181,14 +187,8 @@ struct Node {
 
 using NodePtr = std::shared_ptr<Node>;
 
-struct Candidate {
-    NodePtr node;
-    // A collection option provides an implicit value when the action takes it.
-    const AgentItem* item = nullptr;
-};
-
 struct Resolution {
-    std::vector<Candidate> matches;
+    std::vector<NodePtr> matches;
     std::string_view code;
 };
 
@@ -227,6 +227,229 @@ std::vector<std::string> disclosure_path(const Node& node) {
     return path;
 }
 
+const AgentAction* declared_action(const Node& node, std::string_view name) {
+    const auto& actions = node.descriptor().actions;
+    const auto found = std::ranges::find(actions, name, &AgentAction::name);
+    return found == actions.end() ? nullptr : &*found;
+}
+
+std::optional<CodecId> value_codec(const Node& node) {
+    if (node.binding.value_codec) return node.binding.value_codec;
+    const auto* setter = declared_action(node, "set_value");
+    if (setter && setter->args.size() == 1) return setter->args.front();
+    if (node.descriptor().value_domain.kind == AgentDomainKind::Bool) return CodecId::Bool;
+    if (node.descriptor().value_domain.kind == AgentDomainKind::Text) return CodecId::GermanString24;
+    return {};
+}
+
+bool object_shape(const Json& json, std::initializer_list<std::string_view> keys, bool exact = true) {
+    const auto* object = std::get_if<Json::Object>(&json.value);
+    return object && (!exact || object->size() == keys.size()) &&
+        std::ranges::all_of(*object, [&](const auto& member) {
+            return std::ranges::find(keys, member.first) != keys.end();
+        });
+}
+
+bool utf8(std::string_view text) {
+    if (text.size() > INT32_MAX) return false;
+    for (int32_t offset = 0, end = int32_t(text.size()); offset < end;) {
+        UChar32 codepoint;
+        U8_NEXT(text.data(), offset, end, codepoint);
+        if (codepoint < 0) return false;
+    }
+    return true;
+}
+
+std::optional<AgentAddress> parse_address(const Json& json) {
+    if (const auto* text = std::get_if<std::string>(&json.value)) {
+        if (!trim(*text).empty() && utf8(*text)) return AgentAddress{*text};
+    } else if (object_shape(json, {"idx", "generation"})) {
+        const auto idx = json.at("idx").number<uint32_t>();
+        const auto generation = json.at("generation").number<uint64_t>();
+        if (idx && generation) return AgentAddress{AgentHandle{*idx, *generation}};
+    }
+    return {};
+}
+
+template<class T>
+std::optional<T> decimal_string(const Json& json) {
+    const auto* str = std::get_if<std::string>(&json.value);
+    if (!str) return {};
+    T value;
+    const auto result = std::from_chars(str->data(), str->data() + str->size(), value);
+    if (result.ec != std::errc{} || result.ptr != str->data() + str->size() ||
+        *str != std::to_string(value)) return {};
+    return value;
+}
+
+std::optional<Literal> codec_value(const Json& json, CodecId codec) {
+    switch (codec) {
+        case CodecId::Bool:
+            if (auto value = std::get_if<bool>(&json.value)) return Literal{codec, *value, {}};
+            break;
+        case CodecId::I32:
+            if (auto value = json.number<int32_t>()) return Literal{codec, uint32_t(*value), {}};
+            break;
+        case CodecId::U32:
+        case CodecId::EnumTag32:
+            if (auto value = json.number<uint32_t>()) return Literal{codec, *value, {}};
+            break;
+        case CodecId::I64:
+            if (auto value = decimal_string<int64_t>(json)) return Literal{codec, uint64_t(*value), {}};
+            break;
+        case CodecId::U64:
+            if (auto value = decimal_string<uint64_t>(json)) return Literal{codec, *value, {}};
+            break;
+        case CodecId::F32:
+            if (auto value = json.number<float>(); value && std::isfinite(*value))
+                return Literal{codec, std::bit_cast<uint32_t>(*value), {}};
+            break;
+        case CodecId::F64:
+            if (auto value = json.number<double>(); value && std::isfinite(*value))
+                return Literal{codec, std::bit_cast<uint64_t>(*value), {}};
+            break;
+        case CodecId::GermanString24:
+            if (const auto* value = std::get_if<std::string>(&json.value); value && utf8(*value))
+                return Literal{codec, 0, *value};
+            break;
+        case CodecId::SignalHandle8: break;
+    }
+    return {};
+}
+
+std::optional<long double> numeric_value(const Literal& value) {
+    switch (value.codec_id) {
+        case CodecId::I32: return std::bit_cast<int32_t>(uint32_t(value.bits));
+        case CodecId::I64: return std::bit_cast<int64_t>(value.bits);
+        case CodecId::U32:
+        case CodecId::EnumTag32: return uint32_t(value.bits);
+        case CodecId::U64: return value.bits;
+        case CodecId::F32: return std::bit_cast<float>(uint32_t(value.bits));
+        case CodecId::F64: return std::bit_cast<double>(value.bits);
+        default: return {};
+    }
+}
+
+bool equal_value(const std::optional<Literal>& actual, const Literal& expected) {
+    if (!actual || actual->codec_id != expected.codec_id) return false;
+    if (const auto numeric = numeric_value(expected)) return numeric_value(*actual) == numeric;
+    return *actual == expected;
+}
+
+bool in_domain(const Literal& value, const AgentValueDomain& domain) {
+    const auto numeric = numeric_value(value);
+    switch (domain.kind) {
+        case AgentDomainKind::None: return value.codec_id != CodecId::EnumTag32;
+        case AgentDomainKind::Bool: return value.codec_id == CodecId::Bool;
+        case AgentDomainKind::Text: return value.codec_id == CodecId::GermanString24;
+        case AgentDomainKind::ClosedItems:
+            return std::ranges::any_of(domain.items, [&](const auto& item) {
+                return std::visit([&](const auto& option) {
+                    using T = std::decay_t<decltype(option)>;
+                    if constexpr (std::is_same_v<T, std::string>)
+                        return value.codec_id == CodecId::GermanString24 && value.text == option;
+                    else if constexpr (std::is_same_v<T, bool>)
+                        return value.codec_id == CodecId::Bool && (value.bits != 0) == option;
+                    else return numeric && *numeric == static_cast<long double>(option);
+                }, item.value);
+            });
+        case AgentDomainKind::Number: {
+            if (!numeric || value.codec_id == CodecId::EnumTag32) return false;
+            const auto next = *numeric;
+            const long double min = domain.min, max = domain.max, step = domain.step;
+            const long double grid = min + std::round((next - min) / step) * step;
+            if (value.codec_id == CodecId::F32) {
+                return next >= static_cast<float>(min) && next <= static_cast<float>(max) &&
+                       next == static_cast<float>(grid);
+            }
+            if (value.codec_id == CodecId::F64) {
+                const auto grid_value = static_cast<double>(grid);
+                const auto tolerance = std::min(step / 4, 2 * std::numeric_limits<double>::epsilon() *
+                    std::max({std::fabs(next), std::fabs(grid), std::fabs(min)}));
+                return next >= min && next <= max && std::fabs(next - grid_value) <= tolerance;
+            }
+            return next >= min && next <= max && next == grid;
+        }
+    }
+    return false;
+}
+
+struct Failure {
+    std::string_view code;
+    Fields details;
+};
+
+Failure failed(std::string_view code, const Node& node, const std::optional<std::string>& detail = {}) {
+    if (node.policy.mask) return {code, {{"diagnostic", json_quote(redacted)}}};
+    return {code, detail ? Fields{{"diagnostic", json_quote(*detail)}} : Fields{}};
+}
+
+Failure invalid_args(const Node& node, std::span<const CodecId> codecs, bool check_domain) {
+    if (node.policy.mask) return failed("invalid_structure", node);
+    Fields details{{"expected_args", array_json(codecs, [](CodecId codec) {
+        return std::to_string(static_cast<unsigned>(codec));
+    })}};
+    const auto& domain = node.descriptor().value_domain;
+    if (check_domain && domain.kind == AgentDomainKind::ClosedItems)
+        details.emplace_back("permitted_values", array_json(domain.items, item_value_json));
+    if (check_domain && domain.kind == AgentDomainKind::Number) {
+        details.emplace_back("expected_range", object_json({{"min", float_json(domain.min)},
+            {"max", float_json(domain.max)}, {"step", float_json(domain.step)}}));
+    }
+    return {"invalid_structure", std::move(details)};
+}
+
+struct PreparedStep {
+    NodePtr node;
+    std::string action;
+    std::vector<Literal> args;
+};
+
+struct Receipt {
+    uint64_t id;
+    std::vector<std::string> steps;
+    std::vector<std::string> reveals;
+    std::vector<AgentHandle> values;
+
+    std::string json(const Fields& filtered_values, std::optional<size_t> index = {},
+                     std::optional<Failure> failure = {}) const {
+        Fields fields{{"turn_id", std::to_string(id)}, {"ok", boolean(!failure)},
+                      {"steps", array_json(steps, std::identity{})},
+                      {"reveals", array_json(reveals, std::identity{})}, {"values", object_json(filtered_values)}};
+        if (failure) {
+            auto details = std::move(failure->details);
+            details.insert(details.begin(), {{"index", index ? std::to_string(*index) : "null"},
+                                              {"code", json_quote(failure->code)}});
+            fields.emplace_back("failed_step", object_json(details));
+        }
+        return object_json(fields);
+    }
+
+    void step(size_t index, const PreparedStep& step, bool committed, bool add_value) {
+        steps.push_back(object_json({{"index", std::to_string(index)}, {"ref", json_quote(ref(step.node->handle))},
+            {"action", json_quote(step.action)}, {"committed", boolean(committed)}}));
+        if (add_value && std::ranges::find(values, step.node->handle) == values.end())
+            values.push_back(step.node->handle);
+    }
+};
+
+struct Disclosures {
+    struct Opened {
+        NodePtr node;
+        std::function<void()> restore;
+    };
+    std::vector<Opened> opened;
+    bool retain = false;
+
+    ~Disclosures() {
+        if (retain) return;
+        for (const auto& item : opened | std::views::reverse) {
+            try { item.restore(); }
+            catch (...) { /* Host cleanup is best effort if a controller has disappeared. */ }
+        }
+    }
+};
+
 AgentSidecar load_kview(std::span<const uint8_t> bytes, const ViewHostRegistry& registry,
                         bool sandbox_mode, std::string_view sidecar) {
     const auto verified = verify_kview_module(bytes, registry, sandbox_mode, sidecar);
@@ -243,10 +466,42 @@ AgentSidecar load_hir(std::string_view hir, std::string_view sidecar) {
 } // namespace
 
 struct AgentBridge::Impl {
-    explicit Impl(AgentSidecar sidecar) : schema(std::move(sidecar.nodes)) {}
+    Impl(AgentSidecar sidecar, AgentHost callbacks)
+        : schema(std::move(sidecar.nodes)), host(std::move(callbacks)) {
+        if (!host.monotonic_now) host.monotonic_now = std::chrono::steady_clock::now;
+        host.max_approval_age = std::clamp(host.max_approval_age, std::chrono::milliseconds(0),
+                                          std::chrono::milliseconds(std::chrono::minutes(5)));
+    }
 
     const std::vector<AgentSchemaNode> schema;
+    AgentHost host;
     std::recursive_mutex mutex;
+    std::condition_variable_any ready;
+    std::thread::id turn_owner;
+    uint64_t issued = 1;
+    uint64_t serving = 1;
+
+    struct Turn {
+        explicit Turn(Impl& state)
+            : state(state), lock(state.mutex) {
+            if (state.turn_owner == std::this_thread::get_id())
+                throw std::logic_error("agent tools cannot reenter an active turn");
+            id = state.issued++;
+            state.ready.wait(lock, [&] { return id == state.serving; });
+            state.turn_owner = std::this_thread::get_id();
+        }
+
+        ~Turn() {
+            state.turn_owner = {};
+            ++state.serving;
+            lock.unlock();
+            state.ready.notify_all();
+        }
+
+        Impl& state;
+        std::unique_lock<std::recursive_mutex> lock;
+        uint64_t id;
+    };
     std::vector<NodePtr> slots;
     std::vector<uint32_t> free_slots;
     std::map<uint64_t, NodePtr> view;
@@ -354,8 +609,8 @@ struct AgentBridge::Impl {
     }
 
     std::string candidates(const Resolution& result) const {
-        return array_json(result.matches, [&](const Candidate& candidate) {
-            const auto& node = *candidate.node;
+        return array_json(result.matches, [&](const NodePtr& candidate) {
+            const auto& node = *candidate;
             Fields fields{{"label", json_quote(node.descriptor().label)}};
             if (active(node, node.read())) fields.emplace_back("ref", json_quote(ref(node.handle)));
             const auto row_text = row(node);
@@ -368,7 +623,7 @@ struct AgentBridge::Impl {
         auto exact = [](const NodePtr& node) -> Resolution {
             if (!node) return {{}, "stale_ref"};
             if (node->policy.hidden) return {{}, "target_not_found"};
-            return {{{node}}, {}};
+            return {{node}, {}};
         };
         if (const auto* handle = std::get_if<AgentHandle>(&address)) return exact(live(*handle));
         const auto& text = std::get<std::string>(address);
@@ -386,8 +641,9 @@ struct AgentBridge::Impl {
             const auto state = node->read();
             if (state.is_open == true && active(*node, state)) dialogs.push_back(node);
         }
+        std::optional<Resolution> unsupported;
         for (int level = 2; level <= (label_only ? 2 : 5); ++level) {
-            std::vector<Candidate> matches;
+            std::vector<NodePtr> matches;
             for (const auto& [generation, node] : view) {
                 if (node->policy.hidden) continue;
                 const auto& d = node->descriptor();
@@ -400,44 +656,259 @@ struct AgentBridge::Impl {
                                     return fold(a) == fold(b);
                                 })) break;
                         }
-                        if (match.in(d.label) || (!label_only && match.in(row(*node)))) matches.push_back({node});
+                        if (match.in(d.label) || (!label_only && match.in(row(*node)))) matches.push_back(node);
                         break;
                     case 3:
                         if (!node->policy.mask && parts.size() == 1) {
-                            const AgentItem* selected = nullptr;
-                            bool multiple = false;
-                            for (const auto& item : d.value_domain.items) {
-                                if (!match.in(item.label)) continue;
-                                multiple |= selected != nullptr;
-                                selected = &item;
-                            }
-                            if (selected) matches.push_back({node, multiple ? nullptr : selected});
+                            if (std::ranges::any_of(d.value_domain.items, [&](const auto& item) {
+                                    return match.in(item.label);
+                                })) matches.push_back(node);
                         }
                         break;
                     case 4:
-                        if (kind_is(*node, text)) matches.push_back({node});
+                        if (kind_is(*node, text)) matches.push_back(node);
                         break;
                     case 5:
                         if (dialogs.size() == 1 && kind_is(*node, "Button") && !node->policy.mask &&
                             within(*node, dialogs[0])) {
                             const auto state = node->read();
                             if (active(*node, state) && state.button_text.value_or(d.label) == text)
-                                matches.push_back({node});
+                                matches.push_back(node);
                         }
                         break;
                 }
             }
             if (matches.empty()) continue;
-            std::vector<Candidate> supported;
+            std::vector<NodePtr> supported;
             std::ranges::copy_if(matches, std::back_inserter(supported),
-                [&](const auto& candidate) { return supports(*candidate.node, action); });
+                [&](const auto& candidate) { return supports(*candidate, action); });
             if (supported.size() == 1) return {std::move(supported), {}};
             if (supported.size() > 1) return {std::move(supported), "ambiguous_target"};
-            if (matches.size() == 1 && matches[0].node->policy.denied) return {std::move(matches), {}};
-            if (matches.size() == 1) return {std::move(matches), "invalid_structure"};
-            return {std::move(matches), "ambiguous_target"};
+            if (matches.size() == 1 && (matches[0]->policy.denied || matches[0]->policy.mask == Secret)) return {std::move(matches), {}};
+            const auto code = matches.size() == 1 ? "invalid_structure" : "ambiguous_target";
+            if (!unsupported) unsupported = Resolution{std::move(matches), code};
         }
-        return {{}, "target_not_found"};
+        return unsupported ? std::move(*unsupported) : Resolution{{}, "target_not_found"};
+    }
+
+    std::variant<PreparedStep, Failure> prepare(const Json& step) const {
+        if (!object_shape(step, {"ref", "action", "args"}))
+            return Failure{"invalid_structure", {{"expected", json_quote("{ref, action, args}")}}};
+        const auto address = parse_address(step.at("ref"));
+        const auto action = step.at("action").text();
+        const auto* args = std::get_if<Json::Array>(&step.at("args").value);
+        if (!address || action.empty() || !utf8(action) || !args)
+            return Failure{"invalid_structure", {{"expected", json_quote("{ref, action: string, args: array}")}}};
+        const auto resolved = resolve(*address, action);
+        if (resolved.code == "ambiguous_target")
+            return Failure{resolved.code, {{"candidates", candidates(resolved)}}};
+        if (resolved.matches.empty()) return Failure{resolved.code, {}};
+
+        const auto node = resolved.matches.front();
+        if (node->policy.denied || (node->policy.mask == Secret && !secret_action(action)))
+            return failed("policy_denied", *node);
+
+        std::vector<CodecId> codecs;
+        const auto codec = value_codec(*node);
+        const bool assertion = action == "expect";
+        const bool predicate = assertion && node->policy.mask == Redact;
+        if (assertion) {
+            if (!predicate && !codec) return failed("invalid_structure", *node);
+            codecs.push_back(predicate ? CodecId::GermanString24 : *codec);
+        } else if (const auto* declared = declared_action(*node, action)) {
+            codecs = declared->args;
+        } else {
+            return failed("invalid_structure", *node, "action must be declared by the target");
+        }
+        // A domain constrains the value being written, while a collection's
+        // restore/remove arguments identify items by key.
+        const bool check_domain = !assertion && action != "restore" && action != "remove" &&
+            (action == "set_value" || (codec && !codecs.empty() && codecs.front() == codec) ||
+             node->descriptor().value_domain.kind == AgentDomainKind::ClosedItems);
+        if (args->size() != codecs.size()) return invalid_args(*node, codecs, check_domain);
+
+        PreparedStep result{node, action, {}};
+        for (size_t i = 0; i < codecs.size(); ++i) {
+            auto value = codec_value((*args)[i], codecs[i]);
+            if (!value || (((i == 0 && check_domain) || codecs[i] == CodecId::EnumTag32) &&
+                           !in_domain(*value, node->descriptor().value_domain))) {
+                return invalid_args(*node, codecs, check_domain || codecs[i] == CodecId::EnumTag32);
+            }
+            if (predicate && value->text != "is_set" && value->text != "is_open")
+                return invalid_args(*node, codecs, false);
+            result.args.push_back(std::move(*value));
+        }
+        return result;
+    }
+
+    AgentInvocation invocation(const PreparedStep& step, const Turn& turn, size_t index,
+                               ChangeReason reason, bool reveal = false) const {
+        return {step.node->handle, index, step.action, step.args, {ChangeSource::Agent, reason, true, turn.id},
+                step.node->read().version, reveal};
+    }
+
+    struct Stamp {
+        AgentHandle handle;
+        uint64_t version;
+        std::optional<Literal> value;
+        std::optional<bool> open;
+        bool shown;
+        bool operator==(const Stamp&) const = default;
+    };
+
+    std::vector<Stamp> stamp(const NodePtr& node) const {
+        auto path = ancestors(*node);
+        path.push_back(node);
+        std::vector<Stamp> result;
+        for (const auto& current : path) {
+            auto state = current->read();
+            result.push_back({current->handle, state.version, current->policy.mask ? std::nullopt : std::move(state.value),
+                              state.is_open, state.shown});
+        }
+        return result;
+    }
+
+    std::optional<Failure> approve(Turn& turn, const NodePtr& node, const AgentInvocation& call,
+                                   std::stop_token cancel) {
+        if (cancel.stop_requested()) return failed("cancelled", *node);
+        if (!call.reveal && !host.require_approval && node->policy.prompt.empty()) return {};
+        if (!host.allow) return failed("approval_denied", *node);
+
+        const auto before = stamp(node);
+        const auto start = host.monotonic_now();
+        if (host.max_approval_age.count() == 0) return failed("approval_expired", *node);
+        auto decision = AgentDecision::Deny;
+        turn.lock.unlock();
+        try { decision = host.allow(call, node->policy.prompt, start + host.max_approval_age, cancel); }
+        catch (...) { /* An absent or interrupted host decision denies the operation. */ }
+        turn.lock.lock();
+
+        if (cancel.stop_requested() || decision == AgentDecision::Cancel) return failed("cancelled", *node);
+        if (host.monotonic_now() - start >= host.max_approval_age) return failed("approval_expired", *node);
+        if (decision != AgentDecision::Allow) return failed("approval_denied", *node);
+        if (!live(node->handle)) return failed("stale_ref", *node);
+        if (before != stamp(node)) return failed("validation_failed", *node, "target changed during approval");
+        return {};
+    }
+
+    std::optional<Failure> open(Turn& turn, size_t index, const NodePtr& node, Disclosures& changes,
+                                std::stop_token cancel) {
+        if (!(node->descriptor().agent_flags & FLAG_REVEALS_CHILDREN) || !node->binding.disclose)
+            return failed("target_not_found", *node);
+        if (node->policy.denied) return failed("policy_denied", *node);
+        if (changes.opened.size() == reveal_limit) return failed("reveal_limit", *node);
+        const auto before = node->read();
+        const AgentInvocation call{node->handle, index, "reveal", {},
+            {ChangeSource::Agent, ChangeReason::Imperative, true, turn.id}, before.version, true};
+        if (auto failure = approve(turn, node, call, cancel)) return failure;
+        try {
+            auto restore = node->binding.disclose(call);
+            if (restore) {
+                changes.opened.push_back({node, std::move(restore)});
+                if (live(node->handle) && node->read().is_open == true) return {};
+            }
+        } catch (...) { /* Host disclosure failure has a fixed public code. */ }
+        return failed("validation_failed", *node);
+    }
+
+    std::optional<Failure> reveal(Turn& turn, size_t index, const NodePtr& node, Disclosures& changes,
+                                  std::stop_token cancel) {
+        const auto path = ancestors(*node);
+        if (std::ranges::none_of(path, [](const auto& ancestor) { return ancestor->read().is_open == false; }))
+            return {};
+        const auto before = stamp(node).back();
+        for (const auto& parent : path) {
+            if (!live(parent->handle) || !active(*parent, parent->read()))
+                return failed("target_not_found", *node);
+            if (parent->read().is_open == false) {
+                if (auto failure = open(turn, index, parent, changes, cancel)) return failure;
+            }
+        }
+        if (!live(node->handle)) return failed("stale_ref", *node);
+        const auto after = stamp(node).back();
+        if (before.version != after.version || before.value != after.value)
+            return failed("validation_failed", *node, "target changed during disclosure");
+        return {};
+    }
+
+    struct Execution {
+        bool committed = false;
+        std::optional<Failure> failure;
+        std::optional<AgentHandle> restored;
+    };
+
+    Execution execute(Turn& turn, size_t index, const PreparedStep& step, Disclosures& changes,
+                      std::stop_token cancel, ChangeReason reason = ChangeReason::Imperative) {
+        const auto& node = *step.node;
+        if (!live(node.handle)) return {false, failed("stale_ref", node)};
+        if (cancel.stop_requested()) return {false, failed("cancelled", node)};
+        if (node.policy.denied) return {false, failed("policy_denied", node)};
+
+        if (step.action == "expect") {
+            if ((!node.policy.prompt.empty() || host.require_approval) &&
+                (!host.authorize_expect || !host.authorize_expect(invocation(step, turn, index, reason)))) {
+                return {false, failed("policy_denied", node)};
+            }
+            const auto state = node.read();
+            const auto& arg = step.args.front();
+            const bool matches = node.policy.mask == Redact
+                ? (arg.text == "is_set" ? state.is_set : state.is_open) == true
+                : equal_value(state.value, arg);
+            return {false, matches ? std::nullopt : std::optional(failed("expect_failed", node))};
+        }
+
+        if (auto failure = reveal(turn, index, step.node, changes, cancel)) return {false, failure};
+        if (!active(node, node.read())) return {false, failed("target_not_found", node)};
+        const auto call = invocation(step, turn, index, reason);
+        if (auto failure = approve(turn, step.node, call, cancel)) return {false, failure};
+        if (!node.binding.dispatch) return {false, failed("validation_failed", node)};
+
+        AgentDispatch result;
+        try {
+            if (node.binding.validate) result.error = node.binding.validate(call);
+            if (!result.error && !cancel.stop_requested()) result = node.binding.dispatch(call, cancel);
+        } catch (...) {
+            result.error = "controller rejected the action";
+        }
+
+        // Once authorized, acknowledge a blind write independently of its
+        // private validation result, commit notification and value readback.
+        if (node.policy.mask == Secret) return {true, {}};
+
+        if (!result.committed)
+            return {false, failed(cancel.stop_requested() ? "cancelled" : "validation_failed", node, result.error)};
+        if (result.error) return {true, failed("validation_failed", node, result.error)};
+        if (step.action == "set_value" || step.action == "clear" ||
+            (step.action.starts_with("set_") && step.args.size() == 1 && step.args[0].codec_id == value_codec(node))) {
+            if (!live(node.handle)) return {true, failed("stale_ref", node)};
+            const auto state = node.read();
+            const bool filled = state.value &&
+                (state.value->codec_id != CodecId::GermanString24 || !state.value->text.empty());
+            const bool applied = step.action == "clear" ? !state.is_set.value_or(filled)
+                : !step.args.empty() && equal_value(state.value, step.args.front());
+            if (!applied) return {true, failed("validation_failed", node, "write postcondition failed")};
+        }
+        return {true, {}, result.restored};
+    }
+
+    Fields receipt_values(const Receipt& result) const {
+        Fields values;
+        for (const auto handle : result.values) {
+            if (const auto node = live(handle)) {
+                values.emplace_back(ref(handle), node->policy.mask ? json_quote(redacted) : value_json(node->read().value));
+            }
+        }
+        return values;
+    }
+
+    bool matches_query(const Node& node, const AgentState& state, const AgentQuery& request,
+                       const WordMatch& match) const {
+        if (!include(node, state) || (!request.kind.empty() && !kind_is(node, request.kind))) return false;
+        const auto& d = node.descriptor();
+        return request.text.empty() || match.in(d.label) || match.in(row(node)) ||
+            (!node.policy.mask && std::ranges::any_of(d.value_domain.items, [&](const auto& item) {
+                return match.in(item.label);
+            }));
     }
 
     std::string query_entries(const AgentQuery& request, const NodePtr& root) const {
@@ -469,24 +940,19 @@ struct AgentBridge::Impl {
         for (const auto& [generation, node] : view) {
             if (node->policy.hidden || !within(*node, root)) continue;
             const auto state = node->read();
-            if (!include(*node, state) || (!request.kind.empty() && !kind_is(*node, request.kind))) continue;
-            const auto& d = node->descriptor();
-            if (!request.text.empty() && !match.in(d.label) && !match.in(row(*node)) &&
-                (node->policy.mask || !std::ranges::any_of(d.value_domain.items, [&](const auto& item) {
-                    return match.in(item.label);
-                }))) continue;
+            if (!matches_query(*node, state, request, match)) continue;
             entries.push_back(entry(*node, state));
         }
         return object_json({{"entries", array_json(entries, std::identity{})}});
     }
 };
 
-AgentBridge::AgentBridge(std::string_view hir, std::string_view sidecar)
-    : impl_(std::make_unique<Impl>(load_hir(hir, sidecar))) {}
+AgentBridge::AgentBridge(std::string_view hir, std::string_view sidecar, AgentHost host)
+    : impl_(std::make_unique<Impl>(load_hir(hir, sidecar), std::move(host))) {}
 
 AgentBridge::AgentBridge(std::span<const uint8_t> kview, const ViewHostRegistry& registry,
-                         bool sandbox_mode, std::string_view sidecar)
-    : impl_(std::make_unique<Impl>(load_kview(kview, registry, sandbox_mode, sidecar))) {}
+                         bool sandbox_mode, std::string_view sidecar, AgentHost host)
+    : impl_(std::make_unique<Impl>(load_kview(kview, registry, sandbox_mode, sidecar), std::move(host))) {}
 
 AgentBridge::~AgentBridge() = default;
 
@@ -533,7 +999,7 @@ bool AgentBridge::unmount(AgentHandle handle) {
 }
 
 std::string AgentBridge::snapshot() {
-    const std::lock_guard lock(impl_->mutex);
+    const Impl::Turn turn(*impl_);
     std::vector<std::pair<NodePtr, AgentState>> entries;
     std::vector<std::vector<std::string>> closed;
     for (const auto& [generation, node] : impl_->view) {
@@ -561,8 +1027,40 @@ std::string AgentBridge::snapshot() {
     return array_json(result, std::identity{});
 }
 
-std::string AgentBridge::query(const AgentQuery& request) {
-    const std::lock_guard lock(impl_->mutex);
+std::string AgentBridge::query(std::string_view request, std::stop_token cancel) {
+    AgentQuery query_request;
+    try {
+        const auto json = common::JsonReader(request).read();
+        if (!object_shape(json, {"text", "kind", "within", "from", "closed"}, false))
+            throw std::invalid_argument("query shape");
+        for (const auto& [key, value] : std::get<Json::Object>(json.value)) {
+            if (key == "within") {
+                query_request.within = parse_address(value);
+                if (!query_request.within) throw std::invalid_argument("query within");
+            } else if (key == "from") {
+                const auto from = value.number<size_t>();
+                if (!from) throw std::invalid_argument("query cursor");
+                query_request.from = *from;
+            } else if (key == "closed") {
+                const auto* closed = std::get_if<bool>(&value.value);
+                if (!closed) throw std::invalid_argument("query closed");
+                query_request.closed = *closed;
+            } else {
+                const auto* text = std::get_if<std::string>(&value.value);
+                if (!text || !utf8(*text)) throw std::invalid_argument("query text");
+                (key == "text" ? query_request.text : query_request.kind) = *text;
+            }
+        }
+    } catch (const std::runtime_error&) {
+        return object_json({{"code", json_quote("invalid_structure")}});
+    } catch (const std::invalid_argument&) {
+        return object_json({{"code", json_quote("invalid_structure")}});
+    }
+    return query(query_request, cancel);
+}
+
+std::string AgentBridge::query(const AgentQuery& request, std::stop_token cancel) {
+    Impl::Turn turn(*impl_);
     NodePtr root;
     if (request.within) {
         const auto resolved = impl_->resolve(*request.within, {}, true);
@@ -571,9 +1069,84 @@ std::string AgentBridge::query(const AgentQuery& request) {
             if (resolved.code == "ambiguous_target") fields.emplace_back("candidates", impl_->candidates(resolved));
             return object_json(fields);
         }
-        root = resolved.matches.front().node;
+        root = resolved.matches.front();
     }
-    return impl_->query_entries(request, root);
+    if (!request.closed) return impl_->query_entries(request, root);
+
+    const WordMatch match(request.text);
+    std::vector<std::string> entries;
+    std::vector<NodePtr> containers;
+    for (const auto& [generation, node] : impl_->view) {
+        if (node->policy.hidden) continue;
+        const auto state = node->read();
+        if ((node->descriptor().agent_flags & FLAG_REVEALS_CHILDREN) && state.is_open == false &&
+            (impl_->within(*node, root) || (root && impl_->within(*root, node)))) containers.push_back(node);
+        if (impl_->within(*node, root) && impl_->matches_query(*node, state, request, match))
+            entries.push_back(impl_->entry(*node, state));
+    }
+    Disclosures temporary;
+    for (const auto& node : containers) {
+        if (cancel.stop_requested()) return object_json({{"code", json_quote("cancelled")}});
+        if (temporary.opened.size() == reveal_limit) break;
+        if (!impl_->live(node->handle) || !impl_->active(*node, node->read())) continue;
+        if (const auto failure = impl_->open(turn, temporary.opened.size(), node, temporary, cancel)) {
+            auto details = failure->details;
+            details.emplace_back("code", json_quote(failure->code));
+            return object_json(details);
+        }
+        size_t sampled = 0;
+        for (const auto& [generation, child] : impl_->view) {
+            if (sampled == 3) break;
+            if (child->policy.hidden || child == node || !impl_->within(*child, node) ||
+                !impl_->within(*child, root)) continue;
+            // A nested closed container is sampled when it is opened.
+            const auto path = impl_->ancestors(*child);
+            const auto nearest = std::ranges::find_if(path | std::views::reverse, [&](const auto& parent) {
+                return std::ranges::find(containers, parent) != containers.end();
+            });
+            if (nearest == (path | std::views::reverse).end() || *nearest != node) continue;
+            const auto state = child->read();
+            if (!impl_->matches_query(*child, state, request, match)) continue;
+            entries.push_back(impl_->entry(*child, state));
+            ++sampled;
+        }
+    }
+    return object_json({{"entries", array_json(entries, std::identity{})}});
+}
+
+std::string AgentBridge::act(std::string_view request, std::stop_token cancel) {
+    Impl::Turn turn(*impl_);
+    Receipt result{turn.id};
+    Json json;
+    try { json = common::JsonReader(request).read(); }
+    catch (const std::runtime_error&) { return result.json({}, {}, Failure{"invalid_structure", {}}); }
+    const auto* steps = std::get_if<Json::Array>(&json.at("steps").value);
+    if (!object_shape(json, {"steps"}) || !steps)
+        return result.json({}, {}, Failure{"invalid_structure", {{"expected", json_quote("{steps: array}")}}});
+
+    std::vector<PreparedStep> preflight;
+    for (size_t i = 0; i < steps->size(); ++i) {
+        auto step = impl_->prepare((*steps)[i]);
+        if (const auto* failure = std::get_if<Failure>(&step)) return result.json({}, i, *failure);
+        preflight.push_back(std::get<PreparedStep>(std::move(step)));
+    }
+
+    for (size_t index = 0; index < preflight.size(); ++index) {
+        const auto& step = preflight[index];
+        Disclosures temporary;
+        const auto executed = impl_->execute(turn, index, step, temporary, cancel);
+        if (executed.failure) {
+            if (executed.committed) result.step(index, step, true, false);
+            return result.json(impl_->receipt_values(result), index, executed.failure);
+        }
+        temporary.retain = true;
+        for (const auto& item : temporary.opened) {
+            result.reveals.push_back(object_json({{"index", std::to_string(index)},
+                {"section_chain", array_json(disclosure_path(*item.node), json_quote)}}));
+        }
+        result.step(index, step, executed.committed, true);
+    }
+    return result.json(impl_->receipt_values(result));
 }
 
 } // namespace keel::ui
