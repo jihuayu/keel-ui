@@ -11,9 +11,11 @@ python3 benchmarks/bench_ui_b9.py --bench build/benchmarks/keel_ui_b9_bench \
 ```
 
 The native harness renders a 1,000-row keyed dynamic SSR view per sample and
-drives a 50-package `DevPatchEngine`. Fast Refresh samples measure the complete
-Path 0 save-to-publish step: watcher scan, one-view relower, SSR/CSS/KView
-cache update, atomic patch publication, and cache-hit validation. The Python
+drives a 50-package `DevPatchEngine`. Fast Refresh samples include the watcher
+scan, production ViewHIR lowering via `lower_analysis_json`, SSR/CSS/KView
+cache updates, and atomic publication. The harness supplies a small analysis
+fixture with the edited values, so the timing starts at the saved edit and
+excludes compiler analysis. The Python
 wrapper enforces the default 50 us SSR P95 and 10 ms refresh P95 budgets unless
 `--no-check` is supplied.
 

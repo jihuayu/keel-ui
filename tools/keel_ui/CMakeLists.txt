@@ -1,4 +1,5 @@
 add_library(keel_ui_lowerer STATIC view_hir_lowerer.cpp state_snap.cpp ui_check.cpp)
+target_include_directories(keel_ui_lowerer PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(keel_ui_lowerer PUBLIC keel_view_backend)
 
 add_library(keel_ui_compiler_client STATIC keelc_client.cpp)

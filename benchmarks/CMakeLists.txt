@@ -1,5 +1,5 @@
 add_executable(keel_ui_b9_bench bench_ui_b9.cpp)
-target_link_libraries(keel_ui_b9_bench PRIVATE keel_dev Threads::Threads)
+target_link_libraries(keel_ui_b9_bench PRIVATE keel_dev keel_ui_lowerer Threads::Threads)
 target_compile_features(keel_ui_b9_bench PRIVATE cxx_std_20)
 
 add_executable(keel_ui_runtime_bench bench_ui_runtime.cpp)

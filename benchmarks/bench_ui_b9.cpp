@@ -2,6 +2,7 @@
 #include "keel/view_backend/html_emitter.hpp"
 #include "keel/view_backend/kview_wire.hpp"
 #include "keel/view_backend/view_hir.hpp"
+#include "view_hir_lowerer.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,7 +18,6 @@
 #include <optional>
 #include <random>
 #include <source_location>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -224,30 +224,6 @@ SsrResult benchmark_ssr(const Options& options) {
     };
 }
 
-PropertyWrite property(PropertyId id, uint64_t bits, std::string text = {}) {
-    const auto* schema = property_schema(id);
-    return {id, schema->dirty_tier, {schema->codec_id, bits, std::move(text)}};
-}
-
-ViewHirUnit make_view(uint64_t id, std::string module, float padding, uint32_t color,
-                      std::string text) {
-    ViewHirUnit unit;
-    unit.view_id = id;
-    unit.module = std::move(module);
-    unit.fn_name = "card";
-    unit.target_abi_id = target_abi_id(8);
-    unit.state_layout_fingerprint = compute_state_layout_fingerprint(unit.target_abi_id, {});
-    unit.style_constants = {{{property(PropertyId::Color, color),
-                              property(PropertyId::Padding, std::bit_cast<uint32_t>(padding))}}};
-    ViewNode label;
-    label.structural_slot_id = 1;
-    label.primitive = PrimitiveKind::Text;
-    label.style_idx = 0;
-    label.props.push_back(property(PropertyId::Text, 0, std::move(text)));
-    unit.templates = {{0, {std::move(label)}}};
-    return unit;
-}
-
 void import_child(ViewHirUnit& parent, const ViewHirUnit& child, uint32_t slot) {
     parent.templates.front().nodes.front().children.push_back({
         ChildKind::View, static_cast<uint32_t>(parent.child_imports.size()), kNoIndex, slot, {},
@@ -282,12 +258,13 @@ public:
     }
 
     std::string source(std::string_view package, std::string_view padding,
-                       std::string_view color, std::string_view text) const {
+                       std::string_view text) const {
         return "package " + std::string(package) +
-            "\n@pure fn card_style() -> Style { return Style { padding: " +
-            std::string(padding) + ", color: " + std::string(color) + " } }\n"
-            "@x.ui.view fn card() -> View { return Text { style: card_style(), text: \"" +
-            std::string(text) + "\" } }\n"
+            "\nimport x.ui\n"
+            "@pure @no_suspend fn card_style() -> Style { return Style { padding: Edges.all(" +
+            std::string(padding) + ") } }\n"
+            "@x.ui.view pub fn card() -> UiNode { return Text(TextProps { style: card_style(), "
+            "text: Rx.const(\"" + std::string(text) + "\") }) }\n"
             "fn update() -> i32 { return 0 }\n";
     }
 
@@ -301,11 +278,45 @@ std::string_view after(std::string_view source, std::string_view prefix) {
     return source.substr(offset + prefix.size());
 }
 
-uint32_t read_unsigned(std::string_view source, int base) {
+ViewHirUnit lower_card(std::string_view package, std::string_view source) {
+    using keel::ui_tool::detail::quote;
+    const auto padding = after(source, "padding: Edges.all(");
     uint32_t result = 0;
-    const auto parsed = std::from_chars(source.data(), source.data() + source.size(), result, base);
-    check(parsed.ec == std::errc{}, "benchmark source field is not a number");
-    return result;
+    const auto parsed = std::from_chars(padding.data(), padding.data() + padding.size(), result);
+    check(parsed.ec == std::errc{} && parsed.ptr != padding.data() + padding.size() &&
+              *parsed.ptr == ')', "benchmark source padding is invalid");
+    const auto text = after(source, "text: Rx.const(\"");
+
+    // Minimal keel.analysis.v1 fixture for the card, with the edited literals
+    // substituted at save time. Use the same ViewHIR lowerer as keel-ui dev.
+    const auto document = R"json({
+        "schema":"keel.analysis.v1","pointer_bytes":8,"byte_order":"little",
+        "sources":[{"id":1,"from_bundled":true}],
+        "structs":[{"type_ref":"struct:Style","qualified_name":"x.ui.Style"}],
+        "enums":[{"type_ref":"enum:ColorToken","qualified_name":"x.ui.ColorToken"}],
+        "symbols":[
+            {"link_name":"Text","name":"Text","package":"x.ui","span":{"source_id":1}},
+            {"link_name":"$impl.Rx.const$str$","package":"x.ui"},
+            {"link_name":"card_style","return_type_ref":"struct:Style",
+             "effects":{"is_pure":true,"no_suspend":true},
+             "kir_body":[["FN","card_style","struct:Style"],["RET",
+                ["struct","Style","padding=",["call","$method.Edges.all",
+                    ["scalar","i32",)json" + quote(std::to_string(result)) + R"json(]]]]]}
+        ],
+        "functions":[{"name":"card","link_name":"card","package":)json" + quote(package) + R"json(,
+            "file":"card.keel","pub":true,"return_type_ref":"struct:UiNode",
+            "annotations":[{"name":"x.ui.view","qualified_name":"x.ui.view"}],
+            "kir_body":[["FN","card","struct:UiNode"],["RET",["call","Text",
+                ["struct","TextProps","style=",["call","card_style"],
+                 "color=",["enum","ColorToken","FgPrimary","1"],
+                 "font=",["enum","FontToken","Body","0"],
+                 "text=",["call","$impl.Rx.const$str$",["str",)json" +
+                    quote(quote(text.substr(0, text.find('"')))) + R"json(]]]]]]}]
+    })json";
+    auto lowered = keel::ui_tool::lower_analysis_json(document, {.emit_view_hir_jsonl = false});
+    if (!lowered.ok()) throw std::runtime_error(lowered.diagnostics.front().message);
+    check(lowered.views.size() == 1, "benchmark card did not lower to one view");
+    return std::move(lowered.views.front());
 }
 
 struct RefreshResult {
@@ -326,19 +337,17 @@ RefreshResult benchmark_fast_refresh(const Options& options) {
         const auto package = "ui.pkg" + std::to_string(i);
         roots.push_back({fs::path("packages") / ("pkg" + std::to_string(i)),
                          {package, package + ".cgu"}});
-        units.push_back(make_view(i + 1, package, 8, 0x123456ff,
-                                  "package " + std::to_string(i)));
+        const auto source = workspace.source(package, "8", "package " + std::to_string(i));
+        units.push_back(lower_card(package, source));
+        workspace.write(roots.back().root / "card.keel", source);
     }
     auto& parent = units.front();
-    parent.templates.front().nodes.front().primitive = PrimitiveKind::View;
+    if (units.size() > 1) parent.templates.front().nodes.front().primitive = PrimitiveKind::View;
     for (size_t i = 1; i < units.size(); ++i)
         import_child(parent, units[i], static_cast<uint32_t>(i + 1));
 
     for (size_t i = 0; i < units.size(); ++i) {
         const auto& package_root = roots[i].root;
-        workspace.write(package_root / "card.keel",
-                        workspace.source(units[i].module, "8", "0x123456ff",
-                                         "package " + std::to_string(i)));
         workspace.write(package_root / "card.view_hir.json",
                         serialize_view_hir_json(units[i]));
     }
@@ -351,14 +360,8 @@ RefreshResult benchmark_fast_refresh(const Options& options) {
               "fast refresh routed the wrong edit");
         check(edit.dirty_functions == std::vector<std::string>{"card", "card_style"},
               "fast refresh did not identify edited functions");
-        const auto padding = read_unsigned(after(*edit.contents, "padding: "), 10);
-        const auto color = read_unsigned(after(*edit.contents, "color: 0x"), 16);
-        const auto text = after(*edit.contents, "text: \"");
         return std::vector<DevViewInput>{{
-            make_view(units.back().view_id, edit.target.package,
-                      static_cast<float>(padding), color,
-                      std::string(text.substr(0, text.find('"')))),
-            edit.target,
+            lower_card(edit.target.package, *edit.contents), edit.target,
         }};
     };
 
@@ -375,12 +378,9 @@ RefreshResult benchmark_fast_refresh(const Options& options) {
 
     const auto save_and_refresh = [&](size_t iteration, bool measured, std::vector<double>& samples) {
         const auto padding = std::to_string(10 + iteration % 100);
-        std::ostringstream color_text;
-        color_text << std::hex << std::setw(2) << std::setfill('0') << (iteration % 256);
-        const auto color = "ab20" + color_text.str() + "ff";
         const auto text = "edited card " + std::to_string(1000 + iteration);
         workspace.write(leaf_file,
-                        workspace.source(units.back().module, padding, "0x" + color, text));
+                        workspace.source(units.back().module, padding, text));
         const auto start = Clock::now();
         const auto refresh = engine.refresh();
         const auto end = Clock::now();
@@ -402,7 +402,7 @@ RefreshResult benchmark_fast_refresh(const Options& options) {
               "Path 0 did not publish the edited CSS");
         cached.back() = output;
         for (size_t i = 0; i + 1 < cached.size(); ++i)
-            check(engine.cached_view(i + 1) == cached[i],
+            check(engine.cached_view(units[i].view_id) == cached[i],
                   "Path 0 invalidated an unrelated package cache");
         check(engine.cached_view(units.back().view_id) == output,
               "Path 0 did not commit the leaf cache");
@@ -443,6 +443,7 @@ void print_json(const Options& options, const SsrResult& ssr, const RefreshResul
               << ",\"max_us\":" << ssr.timings.maximum << '}'
               << ",\"fast_refresh\":{\"packages\":" << refresh.packages
               << ",\"path\":\"Path0\""
+              << ",\"lowering\":\"lower_analysis_json\""
               << ",\"iterations\":" << options.refresh_iterations
               << ",\"warmup\":" << options.refresh_warmup
               << ",\"views_rebuilt\":" << refresh.views_rebuilt
@@ -466,7 +467,7 @@ void print_text(const Options& options, const SsrResult& ssr, const RefreshResul
               << " bytes, " << ssr.timings.throughput << " renders/s, P50 "
               << ssr.timings.p50 << " us, P95 " << ssr.timings.p95 << " us, max "
               << ssr.timings.maximum << " us\n"
-              << "B9 fast refresh: " << refresh.packages << " packages Path 0, "
+              << "B9 fast refresh: " << refresh.packages << " packages Path 0 (ViewHIR lowering), "
               << refresh.timings.throughput << " refreshes/s, P50 " << refresh.timings.p50
               << " ms, P95 " << refresh.timings.p95 << " ms, max " << refresh.timings.maximum
               << " ms, rebuilt " << refresh.views_rebuilt << ", cache hits "
