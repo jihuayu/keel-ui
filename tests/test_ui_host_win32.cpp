@@ -574,7 +574,7 @@ void test_spring_and_host_animation() {
 }
 
 #ifdef _WIN32
-void test_repaint_layer_pixels() {
+void test_subtree_pixels() {
     Win32NativeHost host({.width = 100, .height = 80});
     check(host.create_window(), "could not create Win32 render test window");
     host.set_dpi(kWin32BaseDpi);
@@ -598,19 +598,23 @@ void test_repaint_layer_pixels() {
     check(previous != nullptr && previous != HGDI_ERROR);
 
     FrameArena arena(4096);
-    const auto add_view = [&](NodeId id, NodeId parent, Rect bounds, uint32_t color,
-                              uint8_t flags = 0) {
+    const auto add_node = [&](NodeId id, NodeId parent, Rect bounds, uint32_t color,
+                              uint8_t flags = 0, PrimitiveKind primitive = PrimitiveKind::View) {
         arena.push(make_create(arena, id, parent, kNoNode, id,
-                               PrimitiveKind::View, Role::Group, flags, ""));
+                               primitive, Role::Group, flags, ""));
         arena.push(make_bounds(id, bounds));
         auto paint = make_paint(id, color);
         paint.payload.paint.radius = 0;
         arena.push(paint);
     };
-    add_view(1, kNoNode, {0, 0, 100, 80}, 0x0000ffff);
-    add_view(2, 1, {10, 10, 20, 20}, 0xff0000ff, BOUNDARY_REPAINT_LAYER);
-    add_view(3, 2, {0, 0, 10, 10}, 0x00ff00ff);
-    add_view(4, 1, {72, 36, 12, 12}, 0x00ff0080);
+    add_node(1, kNoNode, {0, 0, 100, 80}, 0x0000ffff);
+    add_node(2, 1, {10, 10, 20, 20}, 0xff0000ff, BOUNDARY_REPAINT_LAYER);
+    add_node(3, 2, {0, 0, 10, 10}, 0x00ff00ff);
+    add_node(4, 1, {72, 36, 12, 12}, 0x00ff0080);
+    add_node(5, 1, {10, 52, 20, 20}, 0xff0000ff, BOUNDARY_REPAINT_LAYER, PrimitiveKind::Scroll);
+    add_node(6, 5, {5, 5, 22, 25}, 0x00ff00ff);
+    add_node(7, 1, {60, 52, 20, 20}, 0xff0000ff, BOUNDARY_REPAINT_LAYER, PrimitiveKind::VirtualList);
+    add_node(8, 7, {5, 5, 22, 25}, 0x00ff00ff);
     host.apply(arena.seal());
 
     const auto render = [&] {
@@ -643,6 +647,27 @@ void test_repaint_layer_pixels() {
     check(pixel(46, 38) == pixel(76, 40),
           "overlapping primitives did not blend as one group");
 
+    for (const int x : {10, 60}) {
+        check(pixel(x + 2, 54) == 0xff0000 && pixel(x + 7, 59) == 0x00ff00,
+              "unscrolled content and viewport pixels are incorrect");
+        check(pixel(x + 22, 59) == 0x0000ff, "unscrolled content escaped the viewport");
+    }
+    FrameArena scroll_update(1024);
+    for (const NodeId id : {5, 7}) {
+        auto op = make_composite(id, 1);
+        op.payload.composite.scroll_x = 10;
+        op.payload.composite.scroll_y = 8;
+        scroll_update.push(op);
+    }
+    host.apply(scroll_update.seal());
+    render();
+    for (const int x : {10, 60}) {
+        check(pixel(x + 2, 54) == 0x00ff00, "scroll offsets did not move the child on both axes");
+        check(pixel(x + 18, 54) == 0xff0000, "scroll offsets moved the viewport background");
+        check(pixel(x - 2, 54) == 0x0000ff && pixel(x + 7, 50) == 0x0000ff,
+              "scrolled content escaped the viewport");
+    }
+
     SelectObject(dc, previous);
     DeleteDC(dc);
     DeleteObject(bitmap);
@@ -673,7 +698,7 @@ int main() {
     test_spring_and_host_animation();
     test_empty_frames();
 #ifdef _WIN32
-    test_repaint_layer_pixels();
+    test_subtree_pixels();
 #endif
     std::cout << "test_ui_host_win32: PASS\n";
     return EXIT_SUCCESS;

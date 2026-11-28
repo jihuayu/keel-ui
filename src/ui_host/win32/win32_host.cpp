@@ -912,10 +912,19 @@ struct Win32NativeHost::Impl {
         if (node.surface == Win32Surface::Text || node.surface == Win32Surface::Input) {
             draw_text(target, brush, node);
         }
+        const bool scrolls = node.surface == Win32Surface::Scroll ||
+                             node.surface == Win32Surface::VirtualList;
+        auto child_transform = transform;
+        if (scrolls) {
+            target.PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_ALIASED);
+            child_transform = D2D1::Matrix3x2F::Translation(-composite.scroll_x, -composite.scroll_y) *
+                              transform;
+        }
         for (const auto child : node.children) {
             const auto found = nodes.find(child);
-            if (found != nodes.end()) draw_node(target, brush, found->second, transform);
+            if (found != nodes.end()) draw_node(target, brush, found->second, child_transform);
         }
+        if (scrolls) target.PopAxisAlignedClip();
         if (layer != nullptr) {
             target.SetTransform(transform);
             target.PopLayer();
