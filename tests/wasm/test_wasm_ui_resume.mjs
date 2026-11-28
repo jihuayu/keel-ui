@@ -10,7 +10,7 @@ import {
   DIRTY_COMPOSITE, DIRTY_LAYOUT, DIRTY_PAINT, DIRTY_TREE,
   OP_INSERT_NODE, OP_MOVE_NODE, OP_REMOVE_NODE, OP_REPLACE_SLOT,
   OP_SET_ATTR, OP_SET_COMPOSITE, OP_SET_PAINT, OP_SET_TEXT,
-  applyMountBatch, attachWebGpuCanvas, createAgent, createHtmlHatches, dispose, registerWebMcpTools, resumeKovarRoot,
+  applyMountBatch, attachWebGpuCanvas, createAgent, createHtmlHatches, dispose, registerWebMcpTools, createKovarRoot,
 } from "../../std/wasm/loader/kovar-ui-resume.mjs"
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
@@ -304,7 +304,7 @@ test("resume indexes SSR anchors and nodes without recreating the DOM", () => {
     <section data-kovar-node="detail"><button data-kovar-node="go">Go</button></section>
   </main>`)
   const before = allNodes(root)
-  const state = resumeKovarRoot(root, {loadChunk: async () => ({})})
+  const state = createKovarRoot(root, {loadChunk: async () => ({})})
 
   assert.equal(state.root, root)
   assert.equal(state.slots.get("10").start.nodeType, 8)
@@ -329,7 +329,7 @@ test("keyed rows and repeated templates resolve through their enclosing slots", 
     <!--k:10--><section><!--k:20-->${rowHTML(firstKey, "A")}${rowHTML("99", "B")}<!--/k:20--></section><!--/k:10-->
     <!--k:11--><section><!--k:20-->${rowHTML(firstKey, "C")}<!--/k:20--></section><!--/k:11-->
   </main>`)
-  const state = resumeKovarRoot(root)
+  const state = createKovarRoot(root)
   const first = ["10", "20", [firstKey]]
   const second = ["10", "20", ["99"]]
   const other = ["11", "20", [firstKey]]
@@ -382,7 +382,7 @@ test("template occurrences without row markers use the enclosing slot path", () 
     <!--k:1--><span data-kovar-node="same"></span><!--/k:1-->
     <!--k:2--><span data-kovar-node="same"></span><!--/k:2-->
   </main>`)
-  const state = resumeKovarRoot(root)
+  const state = createKovarRoot(root)
   assert.equal(state.nodes.get("same"), undefined)
   applyMountBatch(state, [{op: OP_SET_PAINT, nodeId: "same", scope: ["2"], prop: "className", value: "selected"}])
   assert.equal(state.nodes.get("same", ["1"]).className, "")
@@ -394,7 +394,7 @@ test("template occurrences without row markers use the enclosing slot path", () 
 test("move indices apply to the siblings remaining after removal", () => {
   const root = parseHTML(`<main><!--k:10--><i data-kovar-node="a"></i><i data-kovar-node="b"></i>
     <i data-kovar-node="c"></i><!--/k:10--><i data-kovar-node="outside"></i></main>`)
-  const state = resumeKovarRoot(root)
+  const state = createKovarRoot(root)
   const [a, b, c] = ["a", "b", "c"].map(id => state.nodes.get(id))
   const move = (key, index) => applyMountBatch(state, [{op: OP_MOVE_NODE, slot: 10, key, index}])
   move("a", 2)
@@ -417,7 +417,7 @@ test("first event lazily loads one chunk and invokes the resolved callback once 
   const gate = new Promise(resolve => { release = resolve })
   let loads = 0
   const calls = []
-  const state = resumeKovarRoot(root, {
+  const state = createKovarRoot(root, {
     async loadChunk(spec) {
       loads++
       assert.equal(spec, "kovar:ui_kit@03")
@@ -451,7 +451,7 @@ test("first event lazily loads one chunk and invokes the resolved callback once 
   const structured = parseHTML(`<main><button data-kovar-on-click="other:cb:payload">Other</button></main>`)
   const other = structured.childNodes.find(node => node.nodeType === 1)
   let otherLoads = 0
-  const structuredState = resumeKovarRoot(structured, {
+  const structuredState = createKovarRoot(structured, {
     async loadChunk(spec) {
       otherLoads++
       assert.equal(spec, "other")
@@ -474,7 +474,7 @@ test("exact events decode percent captures and register event types introduced b
     data-kovar-on-focus="named:focus:%E0%A4%A">Go</button><!--/k:1--></main>`)
   const calls = []
   const loads = []
-  const state = resumeKovarRoot(root, {
+  const state = createKovarRoot(root, {
     loadChunk(chunk) {
       loads.push(chunk)
       return Object.fromEntries(["click", "input", "blur", "change", "focus", "paint-ready"].map(type =>
@@ -518,7 +518,7 @@ test("C++ SSR output resumes scoped rows, text, and exact event callbacks", asyn
   const root = parseHTML(html)
   assert.ok(root.hasAttribute("data-kovar-agent"))
   const calls = []
-  const state = resumeKovarRoot(root, {
+  const state = createKovarRoot(root, {
     loadChunk(chunk) {
       return {
         4294967296: (capture, event) => calls.push([chunk, event.type, capture]),
@@ -562,7 +562,7 @@ test("all dirty tiers patch in place with exact counters and zero root remounts"
       <li data-kovar-node="outside">outside</li>
     </ul>
   </main>`)
-  const state = resumeKovarRoot(root, {loadChunk: async () => ({})})
+  const state = createKovarRoot(root, {loadChunk: async () => ({})})
   const box = state.nodes.get("box")
   const label = state.nodes.get("label")
   const link = state.nodes.get("link")
@@ -643,7 +643,7 @@ test("text, URL, and message decoding fail closed", async () => {
     <button data-kovar-node="bad5" data-kovar-on-click="kovar:ui@1:constructor:e30">5</button>
   </main>`)
   let loads = 0
-  const state = resumeKovarRoot(root, {
+  const state = createKovarRoot(root, {
     loadChunk() {
       loads++
       return Promise.resolve({})
@@ -687,7 +687,7 @@ test("text patches preserve inner anchors, siblings, and void-element text field
     <img data-kovar-node="image" src="/safe" alt="old">
     <input data-kovar-node="input" value="old">
   </main>`)
-  const state = resumeKovarRoot(root)
+  const state = createKovarRoot(root)
   const label = state.nodes.get(9, ["9"])
   const range = state.slots.get(9, ["9"])
   const sibling = state.nodes.get("sibling")
@@ -714,7 +714,7 @@ test("text patches preserve inner anchors, siblings, and void-element text field
 
 test("reactive patches cover SSR web attributes and CSS properties", () => {
   const root = parseHTML(`<main><a data-kovar-node="link"></a><img data-kovar-node="image"></main>`)
-  const state = resumeKovarRoot(root)
+  const state = createKovarRoot(root)
   const link = state.nodes.get("link")
   const image = state.nodes.get("image")
   const attributes = {href: "/docs", rel: "nofollow noopener", "aria-label": 'Read "docs"', "data-testid": "guide"}
@@ -761,7 +761,7 @@ test("reactive patches cover SSR web attributes and CSS properties", () => {
 test("dispose removes delegated listeners and resume remains zero-remount", async () => {
   const root = parseHTML(`<main><!--k:1--><button data-kovar-node="go" data-kovar-msg="chunk:cb:now">Go</button><!--/k:1--></main>`)
   let loads = 0
-  const state = resumeKovarRoot(root, {
+  const state = createKovarRoot(root, {
     loadChunk() {
       loads++
       return Promise.resolve({cb: () => {}})
@@ -786,7 +786,7 @@ test("agent reads and guarded writes preserve human focus, selection, and compos
     <!--k:panel--><section data-kovar-node="panel"><textarea data-kovar-node="draft"></textarea></section><!--/k:panel-->
     <input data-kovar-node="input"><button data-kovar-node="other">Other</button>
   </main>`)
-  const state = resumeKovarRoot(root)
+  const state = createKovarRoot(root)
   const document = root.ownerDocument
   const draft = state.nodes.get("draft")
   const input = state.nodes.get("input")
@@ -871,7 +871,7 @@ test("agent operations restore focus and selection for every human-focused contr
     <button data-kovar-node="steal">Steal</button>
     <!--k:panel--><section data-kovar-node="panel"></section><!--/k:panel-->
   </main>`)
-  const state = resumeKovarRoot(root)
+  const state = createKovarRoot(root)
   const document = root.ownerDocument
   const human = state.nodes.get("human")
   const link = state.nodes.get("link")
@@ -952,7 +952,7 @@ test("WebMCP requires explicit authorization and rechecks editing after approval
       signal.addEventListener("abort", () => tools.delete(tool.name))
     },
   }
-  const state = resumeKovarRoot(root)
+  const state = createKovarRoot(root)
   const edit = state.nodes.get("edit")
   const request = {steps: [{ref: "save", action: "press", args: []}]}
   let commits = 0, reads = 0
@@ -1041,7 +1041,7 @@ test("WebMCP requires explicit authorization and rechecks editing after approval
 })
 
 test("WebMCP accepts frozen closed queries after both approvals", async () => {
-  const state = resumeKovarRoot(parseHTML(`<main data-kovar-agent></main>`))
+  const state = createKovarRoot(parseHTML(`<main data-kovar-agent></main>`))
   const agent = await createAgent(state, {
     snapshot: () => [],
     query: request => request,
@@ -1071,7 +1071,7 @@ test("WebMCP accepts frozen closed queries after both approvals", async () => {
 
 test("Confirm leases time out or cancel, restore preparation, and release the queue", async () => {
   const root = parseHTML(`<main><button data-kovar-node="save">Save</button></main>`)
-  const state = resumeKovarRoot(root)
+  const state = createKovarRoot(root)
   const request = {steps: [{ref: "save", action: "press", args: []}]}
   let commits = 0, opened = false, restored = false, approvalSignal
   const prepare = (_, {signal}) => {
@@ -1142,7 +1142,7 @@ test("Confirm leases time out or cancel, restore preparation, and release the qu
 
 test("agent receipts reject stale refs and omit values for refs that expire", async () => {
   const root = parseHTML(`<main><button data-kovar-node="save">Save</button></main>`)
-  const state = resumeKovarRoot(root)
+  const state = createKovarRoot(root)
   const live = new Set(["first", "second"])
   let commits = 0
   const agent = await createAgent(state, {
@@ -1227,7 +1227,7 @@ test("WebGPU canvas follows backing size and the mount lifecycle", () => {
     assert.equal(kind, "webgpu")
     return context
   }
-  const state = resumeKovarRoot(root)
+  const state = createKovarRoot(root)
   const gpu = attachWebGpuCanvas(state, canvas, configuration)
   assert.equal(gpu.context, context)
   assert.equal(configured, configuration)
@@ -1263,8 +1263,8 @@ test("mount batches preserve WebGPU canvas ownership across resumed roots", () =
   const configuration = {device: {limits: {maxTextureDimension2D: 4096}}}
   let releases = 0
   canvas.getContext = () => ({configure() {}, unconfigure() { releases++ }})
-  const sourceState = resumeKovarRoot(source)
-  const targetState = resumeKovarRoot(target)
+  const sourceState = createKovarRoot(source)
+  const targetState = createKovarRoot(target)
   const gpu = attachWebGpuCanvas(sourceState, canvas, configuration)
 
   applyMountBatch(sourceState, [{op: OP_INSERT_NODE, slot: "same", node: wrapper}])
@@ -1307,7 +1307,7 @@ test("HTML Hatch validates kind, generation, and callback scope", () => {
   const root = parseHTML('<div><!--k:child--><div data-kovar-node="node"></div><!--/k:child--></div>')
   root.ownerDocument.defaultView = {HTMLElement: DOMElement}
   const node = root.childNodes[1]
-  const state = resumeKovarRoot(root)
+  const state = createKovarRoot(root)
   const hatches = createHtmlHatches(state)
   const key = hatches.publish(node)
   assert.notEqual(key, 0n)

@@ -1052,10 +1052,10 @@ void append_preview_html(std::string& page, const PreviewViews& views, uint64_t 
 constexpr std::string_view browser_hook = R"JS(
 <script type="module">
 import '/kovar-ui-shader.mjs';
-import { dispose, resumeKovarRoot } from '/kovar-ui-resume.mjs';
+import { createKovarRoot, dispose } from '/kovar-ui-resume.mjs';
 const root = document.getElementById('kovar-dev-root');
 const css = document.getElementById('kovar-dev-css');
-let resumed = resumeKovarRoot(root);
+let resumed = createKovarRoot(root);
 const events = new EventSource('/events?generation=' + root.dataset.generation);
 let pending;
 let refreshing = false;
@@ -1121,7 +1121,7 @@ async function refresh(event) {
                     if (selection && focused.selectionStart != null) focused.setSelectionRange(...selection);
                 }
                 dispose(resumed);
-                resumed = resumeKovarRoot(root);
+                resumed = createKovarRoot(root);
             }
             root.dispatchEvent(new CustomEvent('kovar:hot-patch', {detail}));
         }

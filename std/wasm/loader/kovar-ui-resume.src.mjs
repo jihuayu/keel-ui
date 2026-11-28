@@ -399,7 +399,7 @@ function unindexSubtree(state, node, removed = false) {
   for (const child of node.childNodes) unindexSubtree(state, child, removed)
 }
 
-export function resumeKovarRoot(root, options = {}) {
+export function createKovarRoot(root, options = {}) {
   if (!element(root)) throw new TypeError("kovar: root element required")
   const trace = {mountOps: 0, compositeOps: 0, paintOps: 0, layoutOps: 0, treeOps: 0, rootRemounts: 0}
   const state = {
@@ -412,6 +412,8 @@ export function resumeKovarRoot(root, options = {}) {
   resumedRoots.set(root, state)
   return state
 }
+
+export {createKovarRoot as resumeKovarRoot}
 
 const styles = new Map()
 for (const [tier, names] of [

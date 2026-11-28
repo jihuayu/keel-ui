@@ -632,11 +632,12 @@ void test_loopback_preview_and_agent_stream() {
     check(initial.body.find("initial card") != initial.body.npos);
     check(initial.body.find("<style id=\"kovar-dev-css\">") != initial.body.npos);
     check(initial.body.find("padding:8px") != initial.body.npos);
-    check(initial.body.find("from '/kovar-ui-resume.mjs'") != initial.body.npos);
+    check(initial.body.find("import { createKovarRoot, dispose } from '/kovar-ui-resume.mjs'") !=
+          initial.body.npos);
     check(initial.body.find("import '/kovar-ui-shader.mjs'") != initial.body.npos);
     const auto module = get(port, "/kovar-ui-resume.mjs");
     check(module.header.find("Content-Type: text/javascript") != module.header.npos);
-    check(module.body.find("export function resumeKovarRoot") != module.body.npos);
+    check(module.body.find("export function createKovarRoot") != module.body.npos);
     const auto shader = get(port, "/kovar-ui-shader.mjs");
     check(shader.header.find("Content-Type: text/javascript") != shader.header.npos);
     check(shader.body.find("new MutationObserver") != shader.body.npos &&
