@@ -80,8 +80,7 @@ internal class PixelLayout(context: Context) : ViewGroup(context) {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             for (index in childCount - 1 downTo 0) {
                 val child = getChildAt(index)
-                if (child.visibility != View.VISIBLE ||
-                    (child as? AffineFrameLayout)?.affine == null) continue
+                if (child.visibility != View.VISIBLE || !hasAffineTransform(child)) continue
                 if (!affineHit(child, event.x, event.y)) continue
                 if (dispatchAffineTouch(child, event)) {
                     affineTouchTarget = child
@@ -89,8 +88,18 @@ internal class PixelLayout(context: Context) : ViewGroup(context) {
                 }
             }
         }
+        if (hasAffineTransform()) return false
         return super.dispatchTouchEvent(event)
     }
+
+    private fun hasAffineTransform(): Boolean =
+        (0 until childCount).any {
+            val child = getChildAt(it)
+            child.visibility == View.VISIBLE && hasAffineTransform(child)
+        }
+
+    private fun hasAffineTransform(child: View): Boolean =
+        (child as? AffineFrameLayout)?.affine?.isIdentity == false
 
     private fun affineHit(child: View, x: Float, y: Float): Boolean {
         val affine = (child as? AffineFrameLayout)?.affine ?: return false
