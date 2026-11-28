@@ -672,6 +672,14 @@ class BidiTests(unittest.TestCase):
 
 
 class ImeAndUndoTests(unittest.TestCase):
+    def test_insert_maps_interior_endpoint_to_cluster_end(self):
+        field = TextField("field", "\u0301", Selection(0, 0))
+        change = field.insert("a")
+        self.assertEqual(field.text, "a\u0301")
+        self.assertEqual(change.selection, Selection(1, 1))
+        field.insert("b")
+        self.assertEqual(field.text, "a\u0301b")
+
     def test_lifecycle_errors_do_not_mutate(self):
         field = TextField("field", "abc", Selection(1, 1))
         with self.assertRaises(CompositionError):

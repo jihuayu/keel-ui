@@ -203,7 +203,7 @@ class TextField:
         caret = _caret_after_insertion(
             metrics.scalar_boundaries,
             raw_caret,
-            to_cluster_end=caret_to_cluster_end,
+            to_cluster_end=bool(text) or caret_to_cluster_end,
         )
         self._text = new_text
         self._metrics = metrics
