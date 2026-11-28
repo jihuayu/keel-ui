@@ -28,7 +28,8 @@ target_link_libraries(test_keel_ui_cli PRIVATE keel_ui_compiler_client keel_view
 add_dependencies(test_keel_ui_cli keel-ui keel_ui_sim)
 
 add_executable(keelc_ui_fmt_lint_tests test_ui_fmt_lint.cpp)
-target_link_libraries(keelc_ui_fmt_lint_tests PRIVATE keel_ui_compiler_client keel_view_backend)
+target_include_directories(keelc_ui_fmt_lint_tests PRIVATE "${PROJECT_SOURCE_DIR}/include")
+target_link_libraries(keelc_ui_fmt_lint_tests PRIVATE keel_ui_compiler_client)
 add_dependencies(keelc_ui_fmt_lint_tests keel-ui)
 
 add_executable(keel_stage1_state_snap_migration test_stage1_state_snap_migration.cpp)
@@ -39,20 +40,23 @@ if(KEEL_UI_KEELC)
     add_test(NAME test_keel_ui_cli COMMAND test_keel_ui_cli
         "$<TARGET_FILE:keel-ui>" "${KEEL_UI_KEELC}" "$<TARGET_FILE:keel_ui_sim>")
     set_tests_properties(test_keel_ui_cli PROPERTIES TIMEOUT 120)
-    add_test(NAME keelc_ui_fmt_lint_tests COMMAND keelc_ui_fmt_lint_tests "${KEEL_UI_KEELC}")
+    add_test(NAME keelc_ui_fmt_lint_tests COMMAND keelc_ui_fmt_lint_tests
+        "${KEEL_UI_KEELC}" "$<TARGET_FILE:keel-ui>")
     add_test(NAME keelc_stage1_ui_views COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/test_stage1_ui_views.py"
         "${KEEL_UI_KEELC}" "$<TARGET_FILE:keelc_view_wire_tests>"
         "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance" "$<TARGET_FILE:keel-ui>")
     add_test(NAME keelc_stage1_state_snap COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/test_stage1_state_snap.py"
-        "${KEEL_UI_KEELC}" "$<TARGET_FILE:keel_stage1_state_snap_migration>")
+        "${KEEL_UI_KEELC}" "$<TARGET_FILE:keel_stage1_state_snap_migration>" "$<TARGET_FILE:keel-ui>")
     add_test(NAME keelc_kview_runtime_link COMMAND "${KEEL_UI_KEELC}" run
         "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/kview_runtime_link.keel"
         "--link-lib=$<TARGET_FILE:keel_kview_rt>")
     set_tests_properties(test_keel_ui_cli keelc_ui_fmt_lint_tests keelc_stage1_ui_views
         keelc_stage1_state_snap keelc_kview_runtime_link PROPERTIES
-        ENVIRONMENT "KEEL_TOOL_PATH=$<TARGET_FILE_DIR:keel-ui>;KEELC_BIN=${KEEL_UI_KEELC};KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
+        ENVIRONMENT "KEELC_BIN=${KEEL_UI_KEELC};KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
+    set_property(TEST test_keel_ui_cli APPEND PROPERTY
+        ENVIRONMENT "KEEL_TOOL_PATH=$<TARGET_FILE_DIR:keel-ui>")
 endif()
 
 find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)

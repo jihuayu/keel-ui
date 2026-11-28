@@ -1,4 +1,5 @@
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -9,12 +10,20 @@ from tempfile import TemporaryDirectory
 COMPILER = Path(sys.argv[1]).resolve()
 MIGRATION = (Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else
              COMPILER.with_name("keel_stage1_state_snap_migration" + COMPILER.suffix))
+UI_TOOL = (Path(sys.argv[3]).resolve() if len(sys.argv) > 3 else
+           COMPILER.with_name("keel-ui" + COMPILER.suffix))
 FIXTURES = Path(__file__).resolve().with_name("stage1_conformance")
 LIB_SUFFIX = {"darwin": ".dylib", "win32": ".dll"}.get(sys.platform, ".so")
 
 
 def keel(*args, expected=0):
-    result = subprocess.run([COMPILER, *args], capture_output=True, text=True, encoding="utf-8")
+    if args[0] == "ui":
+        command = [UI_TOOL, *args[1:]]
+        env = {**os.environ, "KEELC_BIN": str(COMPILER)}
+    else:
+        command = [COMPILER, *args]
+        env = None
+    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", env=env)
     assert result.returncode == expected, (args, result.stdout, result.stderr)
     return result.stdout
 

@@ -65,19 +65,20 @@ public:
     fs::path path;
 };
 
-void test_ui_handler_lint(const fs::path& compiler, const TempDirectory& fixture) {
+void test_ui_handler_lint(const fs::path& compiler, const fs::path& tool,
+                          const TempDirectory& fixture) {
     constexpr std::string_view source = R"(
 struct PanelProps { on_click: fn() -> bool }
 )";
     const auto file = fixture.write("handlers.keel", source);
-    const auto core = run_process(compiler.string(), {"lint", "--format=json", file.string()});
+    const auto core = run_process(compiler, {"lint", "--format=json", file.string()});
     check(core.status == 0);
     const auto core_report = JsonReader(core.out).read();
     for (const auto& warning : core_report.at("warnings").items()) {
         check(!warning.at("code").text().starts_with("W122"));
     }
 
-    const auto ui = run_process(compiler.string(), {"ui", "lint", "--format=json", file.string()});
+    const auto ui = run_process(tool, {"lint", "--format=json", file.string()});
     check(ui.status == 0);
     const auto ui_report = JsonReader(ui.out).read();
     const auto& warnings = ui_report.at("warnings").items();
@@ -95,7 +96,7 @@ std::size_t position_of(const std::string& source, std::string_view needle) {
     return position;
 }
 
-void test_formatter_canonical_order(const fs::path& compiler, const TempDirectory& fixture) {
+void test_formatter_canonical_order(const fs::path& tool, const TempDirectory& fixture) {
     const auto file = fixture.write("format.keel", R"(
 @x.ui.view
 fn panel() -> UiNode {
@@ -108,8 +109,7 @@ fn panel() -> UiNode {
     })
 }
 )");
-    const auto first = run_process(compiler.string(),
-                                                 {"ui", "fmt", file.string()}, fixture.path.string());
+    const auto first = run_process(tool, {"fmt", file.string()}, fixture.path.string());
     check(first.status == 0, std::source_location::current());
     const auto formatted = TempDirectory::read(file);
     const auto text_at = position_of(formatted, "text:");
@@ -122,13 +122,12 @@ fn panel() -> UiNode {
     check(macos_at < click_at);
     check(click_at < children_at);
 
-    const auto second = run_process(compiler.string(),
-                                                  {"ui", "fmt", file.string()}, fixture.path.string());
+    const auto second = run_process(tool, {"fmt", file.string()}, fixture.path.string());
     check(second.status == 0, std::source_location::current());
     check(TempDirectory::read(file) == formatted);
 }
 
-void test_formatter_nested_order(const fs::path& compiler, const TempDirectory& fixture) {
+void test_formatter_nested_order(const fs::path& tool, const TempDirectory& fixture) {
     const auto file = fixture.write("nested.keel", R"(
 @x.ui.view
 fn panel() -> UiNode {
@@ -142,8 +141,7 @@ fn panel() -> UiNode {
     })
 }
 )");
-    const auto result = run_process(compiler.string(),
-                                                  {"ui", "fmt", file.string()}, fixture.path.string());
+    const auto result = run_process(tool, {"fmt", file.string()}, fixture.path.string());
     check(result.status == 0, std::source_location::current());
     const auto formatted = TempDirectory::read(file);
     const auto inner = formatted.find("text: \"hi\"");
@@ -152,7 +150,7 @@ fn panel() -> UiNode {
     check(formatted.find("children:", inner) > formatted.find("style:", inner));
 }
 
-void test_formatter_preserves_effectful_children(const fs::path& compiler, const TempDirectory& fixture) {
+void test_formatter_preserves_effectful_children(const fs::path& tool, const TempDirectory& fixture) {
     const auto file = fixture.write("effectful.keel", R"(
 fn panel(child: UiNode) -> UiNode {
     let mut gap = 0
@@ -166,7 +164,7 @@ fn panel(child: UiNode) -> UiNode {
     })
 }
 )");
-    const auto result = run_process(compiler.string(), {"ui", "fmt", file.string()}, fixture.path.string());
+    const auto result = run_process(tool, {"fmt", file.string()}, fixture.path.string());
     check(result.status == 0);
     const auto formatted = TempDirectory::read(file);
     const auto second = formatted.find("return Row");
@@ -175,7 +173,7 @@ fn panel(child: UiNode) -> UiNode {
         check(position_of(part, "children:") < position_of(part, "gap:"));
 }
 
-void test_formatter_spread_is_anchored(const fs::path& compiler,
+void test_formatter_spread_is_anchored(const fs::path& tool,
                                        const TempDirectory& fixture) {
     const auto source = R"(
 @x.ui.view
@@ -188,8 +186,7 @@ fn panel(base: ColumnProps) -> UiNode {
 }
 )";
     const auto file = fixture.write("spread.keel", source);
-    const auto result = run_process(compiler.string(),
-                                                  {"ui", "fmt", file.string()}, fixture.path.string());
+    const auto result = run_process(tool, {"fmt", file.string()}, fixture.path.string());
     check(result.status == 0, std::source_location::current());
     const auto formatted = TempDirectory::read(file);
     const auto children_at = position_of(formatted, "children:");
@@ -198,13 +195,12 @@ fn panel(base: ColumnProps) -> UiNode {
     check(children_at < spread_at);
     check(spread_at < style_at);
 
-    const auto second = run_process(compiler.string(),
-                                                  {"ui", "fmt", file.string()}, fixture.path.string());
+    const auto second = run_process(tool, {"fmt", file.string()}, fixture.path.string());
     check(second.status == 0, std::source_location::current());
     check(TempDirectory::read(file) == formatted);
 }
 
-void test_formatter_comments_disable_reorder(const fs::path& compiler,
+void test_formatter_comments_disable_reorder(const fs::path& tool,
                                              const TempDirectory& fixture) {
     const auto file = fixture.write("comment.keel", R"(
 @x.ui.view
@@ -216,8 +212,7 @@ fn panel() -> UiNode {
     })
 }
 )");
-    const auto result = run_process(compiler.string(),
-                                                  {"ui", "fmt", file.string()}, fixture.path.string());
+    const auto result = run_process(tool, {"fmt", file.string()}, fixture.path.string());
     check(result.status == 0, std::source_location::current());
     const auto formatted = TempDirectory::read(file);
     check(position_of(formatted, "children:") < position_of(formatted, "style:"));
@@ -226,16 +221,17 @@ fn panel() -> UiNode {
 }  // namespace
 
 int main(int argc, char** argv) {
-    check(argc == 2);
+    check(argc == 3);
     const fs::path compiler = fs::absolute(argv[1]);
+    const fs::path tool = fs::absolute(argv[2]);
     TempDirectory fixture;
 
-    test_ui_handler_lint(compiler, fixture);
-    test_formatter_canonical_order(compiler, fixture);
-    test_formatter_nested_order(compiler, fixture);
-    test_formatter_preserves_effectful_children(compiler, fixture);
-    test_formatter_spread_is_anchored(compiler, fixture);
-    test_formatter_comments_disable_reorder(compiler, fixture);
+    test_ui_handler_lint(compiler, tool, fixture);
+    test_formatter_canonical_order(tool, fixture);
+    test_formatter_nested_order(tool, fixture);
+    test_formatter_preserves_effectful_children(tool, fixture);
+    test_formatter_spread_is_anchored(tool, fixture);
+    test_formatter_comments_disable_reorder(tool, fixture);
     std::cout << "ui fmt/lint tests passed\n";
     return 0;
 }

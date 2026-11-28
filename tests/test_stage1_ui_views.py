@@ -21,8 +21,17 @@ else:
     UI_TOOL = Path(sys.argv[4]) if len(sys.argv) > 4 else COMPILER.with_name("keel-ui" + COMPILER.suffix)
 
 
-def compile_source(*args, expected=0, env=None, compiler=COMPILER):
-    result = subprocess.run([compiler, *args], capture_output=True, text=True, env=env)
+def ui_env(env=None):
+    return {**(os.environ if env is None else env), "KEELC_BIN": str(COMPILER)}
+
+
+def compile_source(*args, expected=0, env=None):
+    if args[0] == "ui":
+        command = [UI_TOOL, *args[1:]]
+        env = ui_env(env)
+    else:
+        command = [COMPILER, *args]
+    result = subprocess.run(command, capture_output=True, text=True, env=env)
     assert result.returncode == expected, (args, result.stdout, result.stderr)
     return result.stdout
 
@@ -420,7 +429,7 @@ def check_bare_view_refresh(temp):
     source.write_text(before)
     with subprocess.Popen([UI_TOOL, "dev", project, "--agent-stream"],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                          env={**os.environ, "KEELC_BIN": str(COMPILER)}) as process:
+                          env=ui_env()) as process:
         line = Queue()
         reader = Thread(target=lambda: line.put(process.stdout.readline()), daemon=True)
         reader.start()
@@ -472,8 +481,8 @@ def check_independent_preview_state(temp):
 }
 """)
     result = subprocess.run(
-        [COMPILER, "ui", "dev", project, "--once", "--agent-stream"],
-        capture_output=True, text=True, timeout=30)
+        [UI_TOOL, "dev", project, "--once", "--agent-stream"],
+        capture_output=True, text=True, timeout=30, env=ui_env())
     assert result.returncode == 1, (result.stdout, result.stderr)
     assert "E_UI_STATE_LAYOUT" in result.stderr and "unsupported" in result.stderr, result.stderr
     assert "dev_ready" not in result.stdout, result.stdout
