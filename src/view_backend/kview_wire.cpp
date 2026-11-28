@@ -497,7 +497,7 @@ KviewModuleView KviewModuleView::read(std::span<const uint8_t> bytes) {
     if (module.section(SectionTag::HTML).has_value() != bool(header.required_features & FEAT_SSR_SECTION))
         throw std::runtime_error("KVW1 HTML feature and section disagree");
     const bool has_agents = module.section(SectionTag::AGNT).has_value();
-    if (has_agents != (header.wire_minor == kKviewMinor) ||
+    if ((has_agents && header.wire_minor == 0) ||
         (!has_agents && (header.required_features & FEAT_AGENT_SCHEMA)))
         throw std::runtime_error("KVW1 AGNT version or feature mismatch");
     return module;

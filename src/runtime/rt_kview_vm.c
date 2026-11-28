@@ -10,6 +10,7 @@ enum {
     MODE_NATIVE = 1, MODE_PACKAGE = 2,
     HEADER_SIZE = 32, DIRECTORY_ENTRY_SIZE = 16,
     IMPORT_SIZE = 24, PROGRAM_ENTRY_SIZE = 12,
+    MAX_WIRE_MINOR = 1,
     FEATURE_SANDBOX_PKG = 1u << 1,
 };
 
@@ -25,7 +26,7 @@ static KeelKviewStatus prepare(KeelKviewModule* out, const uint8_t* bytes, size_
                                uint8_t mode, KeelKviewVerify verify, void* context) {
     const bool sandbox = mode == MODE_PACKAGE;
     if (length < HEADER_SIZE || u32(bytes) != UINT32_C(0x3157564b) ||
-        u16(bytes + 4) != 1 || u16(bytes + 6) != 0 || u32(bytes + 16) != length ||
+        u16(bytes + 4) != 1 || u16(bytes + 6) > MAX_WIRE_MINOR || u32(bytes + 16) != length ||
         (!sandbox && ((u32(bytes + 8) & FEATURE_SANDBOX_PKG) != 0 ||
                       u32(bytes + 12) != (UINT32_C(0x10000) | sizeof(void*)))))
         return KEEL_KVIEW_MODULE_REJECTED;
@@ -48,7 +49,7 @@ static KeelKviewStatus prepare(KeelKviewModule* out, const uint8_t* bytes, size_
             case 0x504d4943: module.callbacks = section; break; /* CIMP */
             case 0x444c4843: module.children = section; break;  /* CHLD */
             case 0x474f5250: module.programs = section; break;  /* PROG */
-            default: break; /* Optional SSR and source map sections. */
+            default: break; /* Optional sections validated by the host verifier. */
         }
     }
     if (!module.strings.bytes || !module.styles.bytes || !module.fields.bytes ||
