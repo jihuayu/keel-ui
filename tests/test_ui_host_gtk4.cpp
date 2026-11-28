@@ -881,6 +881,63 @@ void test_native_text_typography() {
     check_drawn_font(host.node(id).font_size, PANGO_WEIGHT_NORMAL);
     check(host.native_text_measurement(id).width == base.width);
 }
+
+void test_native_text_wraps_at_content_width() {
+    SimWindow sim({260, 180});
+    auto spec = primitive_box(Text, 260, 180);
+    spec.text = "alpha beta gamma delta";
+    const auto id = sim.create_node(kNoNode, std::move(spec));
+    Gtk4NativeHost host({260, 180});
+    host.apply(sim.commit());
+    if (!host.initialize_native()) return;
+
+    auto* widget = host.native_widget(id);
+    auto* mount = gtk_widget_get_parent(widget);
+    auto* display = gtk_widget_get_display(widget);
+    auto* provider = gtk_css_provider_new();
+    constexpr char css[] =
+        "label.wrap-test { font-family: monospace; font-size: 16px; padding: 0; }"
+        "label.wrap-test.padded { padding: 0 60px; }";
+#if GTK_CHECK_VERSION(4, 12, 0)
+    gtk_css_provider_load_from_string(provider, css);
+#else
+    gtk_css_provider_load_from_data(provider, css, -1);
+#endif
+    gtk_style_context_add_provider_for_display(display, GTK_STYLE_PROVIDER(provider),
+                                              GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    host.set_linux_props(id, {.gtk_css_class = "wrap-test"});
+    host.present_native();
+
+    const auto check_lines = [&](int content_width, uint32_t lines) {
+        gtk_test_widget_wait_for_draw(mount);
+        check(gtk_widget_get_width(widget) == content_width && host.node(id).bounds.w == 260);
+        auto* snapshot = gtk_snapshot_new();
+        gtk_widget_snapshot_child(mount, widget, snapshot);
+        auto* render = gtk_snapshot_free_to_node(snapshot);
+        std::vector<float> baselines;
+        render_tree_contains(render, [&](auto* node) {
+            if (gsk_render_node_get_node_type(node) == GSK_TEXT_NODE) {
+                const auto baseline = gsk_text_node_get_offset(node)->y;
+                if (std::ranges::find(baselines, baseline) == baselines.end()) baselines.push_back(baseline);
+            }
+            return false;
+        });
+        if (render) gsk_render_node_unref(render);
+        check(baselines.size() == lines, "native glyphs did not wrap to the allocated content width");
+        const auto measurement = host.native_text_measurement(id);
+        check(measurement.lines == lines && measurement.width <= content_width);
+    };
+
+    check_lines(260, 1);
+    gtk_widget_add_css_class(widget, "padded");
+    check_lines(140, 2);
+    gtk_widget_remove_css_class(widget, "padded");
+    check_lines(260, 1);
+    gtk_widget_set_margin_end(widget, 120);
+    check_lines(140, 2);
+    gtk_style_context_remove_provider_for_display(display, GTK_STYLE_PROVIDER(provider));
+    g_object_unref(provider);
+}
 #endif
 
 void test_ime_deferral() {
@@ -1736,6 +1793,7 @@ int main() {
         test_prepared_text,
 #if defined(KEEL_HAVE_GTK4)
         test_native_text_typography,
+        test_native_text_wraps_at_content_width,
         test_native_scroll_composite_updates,
 #endif
         test_ime_deferral,

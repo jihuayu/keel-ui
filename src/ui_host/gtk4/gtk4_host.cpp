@@ -214,11 +214,11 @@ bool text_font_semibold(uint32_t token) {
     return token == 2 || token == 3;
 }
 
-void configure_text_layout(PangoLayout* layout, std::string_view text, float width,
+void configure_text_layout(PangoLayout* layout, std::string_view text, int wrap_width,
                            bool tabular_nums) {
     if (text.size() > INT_MAX) throw std::length_error("GTK4 text exceeds Pango length limit");
     pango_layout_set_text(layout, text.empty() ? "" : text.data(), static_cast<int>(text.size()));
-    pango_layout_set_width(layout, width > 0 ? pango_units(width) : -1);
+    pango_layout_set_width(layout, wrap_width);
     pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
     if (tabular_nums) {
         auto* attrs = pango_attr_list_new();
@@ -248,7 +248,7 @@ Gtk4PreparedText pango_prepare(std::string_view text, uint32_t token, float size
     if (text_font_semibold(token)) pango_font_description_set_weight(font, PANGO_WEIGHT_SEMIBOLD);
     pango_layout_set_font_description(layout.get(), font);
     pango_font_description_free(font);
-    configure_text_layout(layout.get(), text, width, tabular_nums);
+    configure_text_layout(layout.get(), text, width > 0 ? pango_units(width) : -1, tabular_nums);
 
     Gtk4PreparedText prepared{.measurement = pango_text_measurement(layout.get())};
     constexpr float scale = PANGO_SCALE;
@@ -338,15 +338,22 @@ struct KeelGtkTextClass {
 G_DEFINE_TYPE(KeelGtkText, keel_gtk_text, GTK_TYPE_WIDGET)
 
 PangoLayout* keel_gtk_text_prepare(KeelGtkText& text) {
-    auto* context = gtk_widget_get_pango_context(GTK_WIDGET(&text));
+    auto* widget = GTK_WIDGET(&text);
+    auto* context = gtk_widget_get_pango_context(widget);
     const auto serial = pango_context_get_serial(context);
+    const auto& data = *text.layout;
+    const bool mapped = gtk_widget_get_mapped(widget);
+    const float width = mapped ? static_cast<float>(gtk_widget_get_width(widget)) : data.width;
+    const int wrap_width = mapped || width > 0 ? pango_units(width) : -1;
     if (!text.shaped || pango_layout_get_context(text.shaped) != context ||
         text.context_serial != serial) {
-        const auto& data = *text.layout;
         g_clear_object(&text.shaped);
         text.shaped = pango_layout_new(context);
-        configure_text_layout(text.shaped, data.source, data.width, data.tabular_nums);
+        configure_text_layout(text.shaped, data.source, wrap_width, data.tabular_nums);
         text.context_serial = serial;
+        g_clear_pointer(&text.glyph_node, gsk_render_node_unref);
+    } else if (pango_layout_get_width(text.shaped) != wrap_width) {
+        pango_layout_set_width(text.shaped, wrap_width);
         g_clear_pointer(&text.glyph_node, gsk_render_node_unref);
     }
     return text.shaped;
