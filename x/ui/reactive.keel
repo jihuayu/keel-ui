@@ -337,12 +337,10 @@ impl GraphStorage {
         let _ = self.owners.set(linked_slot(self.owners, index), owner)
     }
 
-    @no_suspend fn push_owner(self) -> OwnerHandle {
-        assert_msg(!self.is_in_compute_phase(), "cannot push an owner during compute")
-        let mut state = self.state.index_get(0)
-        let mut owner = OwnerScope { parent: state.owner }
-        if state.owner != NO_LINK {
-            owner.next_sibling = self.owner_at(state.owner).first_child
+    @no_suspend fn link_new_owner(self, parent: i32) -> OwnerHandle {
+        let mut owner = OwnerScope { parent: parent }
+        if parent != NO_LINK {
+            owner.next_sibling = self.owner_at(parent).first_child
         }
         let key = self.owners.insert(owner)
         let index = link_index(key)
@@ -358,9 +356,49 @@ impl GraphStorage {
             parent.first_child = index
             self.save_owner(owner.parent, parent)
         }
+        return OwnerHandle { idx: index as u32, generation: owner.generation }
+    }
+
+    @no_suspend fn push_owner(self) -> OwnerHandle {
+        assert_msg(!self.is_in_compute_phase(), "cannot push an owner during compute")
+        let mut state = self.state.index_get(0)
+        let owner = self.link_new_owner(state.owner)
+        let index = owner.idx as i32
         state.owner = index
         let _ = self.state.set(0, state)
-        return OwnerHandle { idx: index as u32, generation: owner.generation }
+        return owner
+    }
+
+    @no_suspend fn current_owner(self) -> Option[OwnerHandle] {
+        let index = self.state.index_get(0).owner
+        if index == NO_LINK { return None }
+        let owner = self.owner_at(index)
+        return Some(OwnerHandle { idx: index as u32, generation: owner.generation })
+    }
+
+    @no_suspend fn owner_is_live(self, handle: OwnerHandle) -> bool {
+        return self.owners.contains_key(graph_slot(handle.idx, handle.generation))
+    }
+
+    @no_suspend fn push_owner_under(self, parent: OwnerHandle) -> Option[OwnerHandle] {
+        if self.is_in_compute_phase() { return None }
+        let key = graph_slot(parent.idx, parent.generation)
+        if !self.owners.contains_key(key) { return None }
+        let mut state = self.state.index_get(0)
+        let owner = self.link_new_owner(link_index(key))
+        state.owner = owner.idx as i32
+        let _ = self.state.set(0, state)
+        return Some(owner)
+    }
+
+    @no_suspend fn restore_owner(self, previous: Option[OwnerHandle]) -> void {
+        if self.is_in_compute_phase() { return }
+        let mut state = self.state.index_get(0)
+        state.owner = match previous {
+            Some(handle) if self.owner_is_live(handle) => handle.idx as i32,
+            _ => NO_LINK,
+        }
+        let _ = self.state.set(0, state)
     }
 
     @no_suspend fn pop_owner(self) -> void {
@@ -1558,12 +1596,28 @@ impl ReadCtx {
 // Use named compute functions with explicit context to keep the update path
 // free of closure allocation. Refreshing a memo here adds no dependency.
 impl WriteCtx {
+    @no_suspend pub fn current_owner(self) -> Option[OwnerHandle] {
+        return self.graph.current_owner()
+    }
+
+    @no_suspend pub fn owner_is_live(self, handle: OwnerHandle) -> bool {
+        return self.graph.owner_is_live(handle)
+    }
+
     @no_suspend pub fn push_owner(mut self) -> OwnerHandle {
         return self.graph.push_owner()
     }
 
+    @no_suspend pub fn push_owner_under(mut self, parent: OwnerHandle) -> Option[OwnerHandle] {
+        return self.graph.push_owner_under(parent)
+    }
+
     @no_suspend pub fn pop_owner(mut self) -> void {
         return self.graph.pop_owner()
+    }
+
+    @no_suspend pub fn restore_owner(mut self, previous: Option[OwnerHandle]) -> void {
+        return self.graph.restore_owner(previous)
     }
 
     @no_suspend pub fn dispose_owner(mut self, handle: OwnerHandle) -> bool {

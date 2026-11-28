@@ -37,7 +37,9 @@ pub struct UiNode {
     pub linux: Option[LinuxProps] = None,
     pub web: Option[WebProps] = None,
     pub on_click: Option[fn() -> void] = None,
+    pub on_click_ctx: Option[fn(WriteCtx) -> void] = None,
     pub on_input: Option[fn(String) -> void] = None,
+    pub owner: Option[OwnerHandle] = None,
     pub children: UiChildren = UiChildren {},
     pub text: Option[Rx[String]] = None,
     pub font: FontToken = FontToken.Body,
@@ -278,6 +280,7 @@ pub fn Container(props: ContainerProps) -> UiNode {
         linux: props.linux,
         web: props.web,
         on_click: props.on_click,
+        on_click_ctx: props.on_click_ctx,
         children: copy_children(props.children),
     }
 }
