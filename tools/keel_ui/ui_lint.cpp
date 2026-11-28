@@ -1020,7 +1020,6 @@ void load_effects(const KeelcClient& client, const fs::path& file, const fs::pat
 
 std::vector<Warning> lint_source(const KeelcClient& client, const fs::path& file,
                                  const fs::path& analysis, std::string_view source) {
-    if (source.find("view") == npos && source.find("Props") == npos) return {};
     const auto scanned = scan_source(source);
     const auto& tokens = scanned.tokens;
     auto declarations = find_declarations(tokens);

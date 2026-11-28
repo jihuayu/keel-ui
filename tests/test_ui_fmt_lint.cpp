@@ -414,6 +414,43 @@ fn remove_label(text: String) -> String {
     }), std::source_location::current());
 }
 
+void test_standalone_agent_spec_is_linted(const fs::path& tool,
+                                          const TempDirectory& fixture) {
+    constexpr std::string_view source = R"(
+package fixture.standalone
+
+struct SettingsController {}
+
+impl SettingsController {
+    pub fn save(self) {}
+}
+
+struct SettingsAgentSpec {
+    actions: [1]String,
+    closed: bool = false,
+}
+
+fn spec() -> SettingsAgentSpec {
+    return SettingsAgentSpec { actions: ["missing"], closed: false }
+}
+)";
+    check(std::string_view(source).find("view") == std::string_view::npos);
+    check(std::string_view(source).find("Props") == std::string_view::npos);
+    const auto file = fixture.write("standalone_spec.keel", source);
+    const auto result = run_process(tool, {"lint", "--format=json", file.string()});
+    check(result.status == 0, std::source_location::current());
+    const auto report = JsonReader(result.out).read();
+    check(diagnostic_count(report, "warnings", "W1227") == 1,
+          std::source_location::current());
+    const auto* invalid = diagnostic(report, "warnings", "W1227");
+    check(invalid != nullptr, std::source_location::current());
+    check(invalid->at("offset").number<std::size_t>() ==
+          position_of(std::string(source), "\"missing\""),
+          std::source_location::current());
+    check(invalid->at("length").number<std::size_t>() ==
+          std::string_view("\"missing\"").size(), std::source_location::current());
+}
+
 std::size_t token_count(std::string_view text) {
     std::size_t count = 0;
     bool word = false;
@@ -669,6 +706,7 @@ int main(int argc, char** argv) {
     test_accessibility_name_satisfies_w1225(tool, fixture);
     test_hidden_controls_do_not_compete_for_w1226(tool, fixture);
     test_w1226_requires_literal_or_constant_label(tool, fixture);
+    test_standalone_agent_spec_is_linted(tool, fixture);
     test_vocab(tool);
     test_formatter_canonical_order(tool, fixture);
     test_formatter_nested_order(tool, fixture);
