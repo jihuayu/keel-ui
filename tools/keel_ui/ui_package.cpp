@@ -256,14 +256,25 @@ Build make_build(const Target& target, const Options& options, const fs::path& t
 }
 
 std::vector<Build> plan(const Options& options, const fs::path& tool_directory) {
+    const auto validate_artifacts = [&](std::vector<Build> builds) {
+        for (const auto& build : builds) {
+            std::error_code error;
+            const auto relative = fs::relative(options.input, build.artifact, error);
+            if (!error && std::ranges::none_of(relative, [](const auto& part) { return part == ".."; }))
+                throw std::invalid_argument("package artifact " + build.artifact.string() +
+                                            " would replace input " + options.input.string());
+        }
+        return builds;
+    };
     if (options.target == "all") {
         if (options.format != "auto") throw std::invalid_argument("target 'all' requires format 'auto'");
         std::vector<Build> builds;
         for (const auto& target : targets) builds.push_back(make_build(target, options, tool_directory));
-        return builds;
+        return validate_artifacts(std::move(builds));
     }
     for (const auto& target : targets) {
-        if (options.target == target.name) return {make_build(target, options, tool_directory)};
+        if (options.target == target.name)
+            return validate_artifacts({make_build(target, options, tool_directory)});
     }
     throw std::invalid_argument("unknown package target '" + options.target + "'");
 }

@@ -233,6 +233,17 @@ void package_cli(const fs::path& self, const fs::path& built_tool) {
                               "--out=" + output.string(), "--dry-run"}), 2);
     status(run_process(tool, {"package", "--target=web", "--input=" + source.string(),
                               "--out=" + source.string(), "--dry-run"}), 2);
+    const auto overlap = root / "overlap";
+    const auto exact_input = overlap / "web" / "keel-project";
+    const auto ancestor_input = overlap / "web" / "nested" / "nested";
+    make_file(exact_input / "keep.txt", "exact");
+    make_file(ancestor_input / "keep.txt", "ancestor");
+    for (const auto& input : {exact_input, ancestor_input}) {
+        status(run_process(tool, {"package", "--target=web", "--input=" + input.string(),
+                                  "--out=" + overlap.string()}), 2);
+        check(read_file(input / "keep.txt") == (input == exact_input ? "exact" : "ancestor"),
+              "overlapping package input is preserved");
+    }
 
     const auto built = package("all", {"--json"});
     status(built, 0);
