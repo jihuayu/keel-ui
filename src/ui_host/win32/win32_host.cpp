@@ -308,6 +308,12 @@ struct Win32NativeHost::Impl {
     WinBackdrop configured_backdrop;
     std::unordered_map<NodeId, Win32ContractNode> nodes;
     std::unordered_map<NodeId, Win32TextEditState> edit_states;
+    struct PendingText {
+        std::string text;
+        uint32_t font_token;
+        float font_size;
+    };
+    std::unordered_map<NodeId, PendingText> pending_text;
     std::unique_ptr<Win32AgentBridge> agent;
     std::unordered_map<NodeId, ui::AgentHandle> agent_nodes;
     std::vector<NodeId> roots;
@@ -390,6 +396,37 @@ struct Win32NativeHost::Impl {
         return state.focused || state.composing;
     }
 
+    static void set_text(Win32ContractNode& node, std::string text,
+                         uint32_t font_token, float font_size) {
+        node.text = std::move(text);
+        node.text_utf16 = utf8_to_utf16(node.text);
+        node.font_token = font_token;
+        node.font_size = font_size;
+    }
+
+    void reconcile_pending_text(NodeId id) {
+        if (human_editing(id)) return;
+        const auto pending = pending_text.find(id);
+        if (pending == pending_text.end()) return;
+        const auto found = nodes.find(id);
+        if (found == nodes.end()) {
+            pending_text.erase(pending);
+            return;
+        }
+        auto& node = found->second;
+        set_text(node, pending->second.text, pending->second.font_token,
+                 pending->second.font_size);
+        pending_text.erase(pending);
+#ifdef _WIN32
+        const auto editor = editors.find(id);
+        if (editor != editors.end()) {
+            SetWindowTextW(editor->second.window,
+                           reinterpret_cast<LPCWSTR>(node.text_utf16.c_str()));
+        }
+        if (hwnd != nullptr) InvalidateRect(hwnd, nullptr, FALSE);
+#endif
+    }
+
     bool unmount_agent_node(NodeId id) {
         const auto found = agent_nodes.find(id);
         if (found == agent_nodes.end()) return false;
@@ -451,6 +488,7 @@ struct Win32NativeHost::Impl {
         for (const auto removed_id : removed) {
             unmount_agent_node(removed_id);
             edit_states.erase(removed_id);
+            pending_text.erase(removed_id);
 #ifdef _WIN32
             editors.erase(removed_id);
 #endif
@@ -1319,11 +1357,14 @@ struct Win32NativeHost::Impl {
             const std::string text(batch.string(op.payload.text.text));
             require(std::isfinite(op.payload.text.font_size) && op.payload.text.font_size > 0,
                     "invalid Win32 text");
-            if (node.surface == Win32Surface::Input && human_editing(node.id)) break;
-            node.text = text;
-            node.text_utf16 = utf8_to_utf16(node.text);
-            node.font_token = op.payload.text.font_token;
-            node.font_size = op.payload.text.font_size;
+            if (node.surface == Win32Surface::Input && human_editing(node.id)) {
+                pending_text.insert_or_assign(
+                    node.id, PendingText{text, op.payload.text.font_token,
+                                         op.payload.text.font_size});
+                break;
+            }
+            pending_text.erase(node.id);
+            set_text(node, text, op.payload.text.font_token, op.payload.text.font_size);
             ++frame.text_updates;
             break;
         }
@@ -1385,6 +1426,7 @@ void Win32NativeHost::apply(std::span<const std::byte> bytes) {
 void Win32NativeHost::reset() {
     while (!impl_->agent_nodes.empty()) impl_->unmount_agent_node(impl_->agent_nodes.begin()->first);
     impl_->edit_states.clear();
+    impl_->pending_text.clear();
 #ifdef _WIN32
     impl_->editors.clear();
 #endif
@@ -1497,6 +1539,7 @@ void Win32NativeHost::set_text_edit_state(NodeId id, Win32TextEditState state) {
     require(impl_->require_node(id).surface == Win32Surface::Input, "node is not an input");
     if (state == Win32TextEditState{}) impl_->edit_states.erase(id);
     else impl_->edit_states.insert_or_assign(id, state);
+    impl_->reconcile_pending_text(id);
 }
 
 Win32TextEditState Win32NativeHost::text_edit_state(NodeId id) const {

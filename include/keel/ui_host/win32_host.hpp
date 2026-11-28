@@ -236,8 +236,9 @@ public:
     [[nodiscard]] std::string accessibility_tree_json() const;
 
     // Renderer input events and headless replay use the same edit guard. A
-    // guarded SetText leaves the human draft intact. Publish fresh controller
-    // state after editing ends to reconcile the rendered value.
+    // guarded SetText leaves the human draft intact and retains the latest
+    // controller value. That value is reconciled when editing ends, unless a
+    // newer committed SetText arrived in the meantime.
     void set_text_edit_state(NodeId node, Win32TextEditState state);
     [[nodiscard]] Win32TextEditState text_edit_state(NodeId node) const;
     [[nodiscard]] bool human_editing(NodeId node) const;

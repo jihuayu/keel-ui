@@ -744,19 +744,35 @@ void test_human_editing_guard() {
     auto selection = draft;
     selection.composing = false;
     host.set_text_edit_state(name, selection);
-    sim.set_text(name, "selection must survive");
+    sim.set_text(name, "latest controller update");
     host.apply(sim.commit());
     check(host.node(name)->text == "Keel UI" && host.text_edit_state(name) == selection);
 
     host.set_text_edit_state(name, {});
+    check(!host.human_editing(name));
+    check(host.node(name)->text == "latest controller update",
+          "guarded SetText was not reconciled when editing ended");
+
     sim.set_text(name, "human commit");
     host.apply(sim.commit());
-    check(!host.human_editing(name) && host.node(name)->text == "human commit");
+    check(host.node(name)->text == "human commit");
+
+    host.set_text_edit_state(name, {.focused = true});
+    sim.set_text(name, "stale controller update");
+    host.apply(sim.commit());
+    check(host.node(name)->text == "human commit");
+    sim.set_text(name, "newer human commit");
+    host.apply(sim.commit());
+    check(host.node(name)->text == "human commit");
+    host.set_text_edit_state(name, {});
+    check(host.node(name)->text == "newer human commit",
+          "latest human commit did not take precedence");
+    check(!host.human_editing(name));
 
     host.set_text_edit_state(name, {.composing = true});
     sim.set_text(name, "composition without focus");
     host.apply(sim.commit());
-    check(host.node(name)->text == "human commit");
+    check(host.node(name)->text == "newer human commit");
     sim.remove_node(name);
     host.apply(sim.commit());
     check(!host.human_editing(name));
@@ -781,7 +797,18 @@ void test_human_editing_guard() {
     GetWindowTextW(edit, buffer, 32);
     check(std::wstring_view(buffer) == L"human draft");
     check(GetFocus() == edit && host.text_edit_state(native_input) == native_selection);
+
+    sim.set_text(native_input, "pending native update");
+    host.apply(sim.commit());
+    GetWindowTextW(edit, buffer, 32);
+    check(std::wstring_view(buffer) == L"human draft");
     SetFocus(parent);
+    host.set_text_edit_state(native_input, {});
+    GetWindowTextW(edit, buffer, 32);
+    check(std::wstring_view(buffer) == L"pending native update",
+          "pending text was not sent to the native editor");
+    check(host.node(native_input)->text == "pending native update");
+
     sim.set_text(native_input, "new committed value");
     host.apply(sim.commit());
     GetWindowTextW(edit, buffer, 32);
