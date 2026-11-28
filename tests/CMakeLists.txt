@@ -83,7 +83,11 @@ keel_ui_test(keel_ui_host_win32_tests test_ui_host_win32.cpp keel_ui_host_win32)
 target_compile_definitions(keel_ui_host_win32_tests PRIVATE
     KEEL_UI_FIXTURES_DIR="${PROJECT_SOURCE_DIR}/conformance/fixtures")
 if(APPLE)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
     keel_ui_test(keel_ui_host_macos_tests test_ui_host_macos.mm keel_ui_host_macos)
+    add_test(NAME inspect-public-api COMMAND "${Python3_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/scripts/inspect-public-api"
+        "$<TARGET_FILE:keel_ui_host_macos>" "$<TARGET_FILE:keel_ui>" "$<TARGET_FILE:keel_ui_host_macos_tests>")
     target_compile_options(keel_ui_host_macos_tests PRIVATE -fobjc-arc)
     target_compile_definitions(keel_ui_host_macos_tests PRIVATE
         KEEL_UI_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
@@ -109,7 +113,9 @@ if(KEEL_UI_KEELC)
         "${PROJECT_SOURCE_DIR}" "${KEEL_UI_KEELC}")
     set_tests_properties(keel_ui_agent_keel_tests PROPERTIES
         TIMEOUT 60 ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    if(NOT APPLE)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    endif()
     add_test(NAME test_keel_ui_cli COMMAND test_keel_ui_cli
         "$<TARGET_FILE:keel-ui>" "${KEEL_UI_KEELC}" "$<TARGET_FILE:keel_ui_sim>")
     set_tests_properties(test_keel_ui_cli PROPERTIES TIMEOUT 120)
