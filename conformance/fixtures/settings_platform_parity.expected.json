@@ -1,0 +1,97 @@
+{
+  "fixture": "settings_page",
+  "view": "settings_page.view.json",
+  "manifest": "settings_page.agent.v1.json",
+  "reference_host": "sim",
+  "shared": {
+    "expectations": [
+      {
+        "file": "settings_snapshot.expected.json",
+        "case_ids": ["settings_page.snapshot"]
+      },
+      {
+        "file": "settings_trajectory.expected.json",
+        "case_ids": [
+          "settings_page.approve_and_undo",
+          "settings_page.invalid_batch",
+          "settings_page.reject_after_commit",
+          "settings_page.policy_projection"
+        ]
+      }
+    ],
+    "match": ["snapshot_entries", "act_receipts", "change_history", "undo_outcomes"],
+    "normalize_live_refs_by": ["template_id", "structural_slot_id", "row_key", "mount_lifetime"],
+    "human_input": {
+      "focus_preserved_during_agent_drive": true,
+      "selection_preserved_during_agent_drive": true,
+      "ime_composition_preserved_during_agent_drive": true,
+      "approval_controls_agent_addressable": false
+    },
+    "clock": {
+      "physical_sleep_calls": 0,
+      "approval_leases_use_monotonic_time": true
+    }
+  },
+  "trace_case": {
+    "case_id": "settings_page.switch_trace",
+    "setup": {
+      "active_tab": "notifications",
+      "open_sections": [
+        ["Notifications", "Delivery", "Email"],
+        ["Notifications", "Delivery", "Email", "Digest"]
+      ],
+      "weekly_digest": false
+    },
+    "request": {
+      "steps": [
+        {
+          "ref": "Notifications > Delivery > Email > Digest > Weekly digest",
+          "action": "set_value",
+          "args": [true]
+        }
+      ]
+    },
+    "expected": {
+      "weekly_digest": true,
+      "mount_ops": { "maximum": 2 },
+      "relayout_nodes": { "exact": 0 }
+    },
+    "measure": "switch value commit after the open panel has settled"
+  },
+  "hosts": {
+    "sim": {
+      "host": "SimWindow",
+      "bridge": "in_process",
+      "ui_clock": "SeekableClock",
+      "ime": "simulated_composition",
+      "trace": "MountBatch"
+    },
+    "web": {
+      "host": "DOM",
+      "bridge": "WebMCP",
+      "ime": "native_DOM",
+      "native_input_elements": true,
+      "ssr_first_paint_before_resume": true,
+      "ssr_blocking_javascript_bytes": 0,
+      "ssr_blocking_wasm_bytes": 0,
+      "webmcp_registration": "lazy",
+      "webmcp_explicit_allow_required": true
+    },
+    "macos": {
+      "host": "AppKit",
+      "bridge": "authenticated_local_MCP",
+      "ime": "native_AppKit",
+      "public_sdk_only": true,
+      "activation_policy": "NSApplicationActivationPolicyAccessory",
+      "foreground_window_preserved": true
+    },
+    "windows": {
+      "host": "Win32",
+      "rendering": ["Direct2D", "DirectComposition"],
+      "bridge": "authenticated_local_MCP",
+      "ime": "TSF_or_Imm32",
+      "extended_window_style": "WS_EX_NOACTIVATE",
+      "foreground_window_preserved": true
+    }
+  }
+}

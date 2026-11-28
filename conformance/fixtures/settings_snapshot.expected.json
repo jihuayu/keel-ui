@@ -1,0 +1,62 @@
+{
+  "case_id": "settings_page.snapshot",
+  "view": "settings_page.view.json",
+  "manifest": "settings_page.agent.v1.json",
+  "entries": [
+    {
+      "ref": "c1",
+      "component": "tabs",
+      "label": "Settings",
+      "policy_kind": "Allow",
+      "value": "general",
+      "items": [
+        { "value": "general", "label": "General" },
+        { "value": "members", "label": "Members" },
+        { "value": "notifications", "label": "Notifications" }
+      ],
+      "actions": ["set_value"]
+    },
+    {
+      "ref": "c2",
+      "component": "input",
+      "label": "Project name",
+      "section_chain": ["General"],
+      "policy_kind": "Allow",
+      "value": "Keel UI",
+      "actions": ["set_value"]
+    },
+    {
+      "ref": "c3",
+      "component": "input",
+      "label": "API token",
+      "section_chain": ["General"],
+      "policy_kind": "Secret",
+      "value": "[redacted]",
+      "filled": true,
+      "actions": ["set_value", "clear"]
+    },
+    {
+      "ref": "c4",
+      "component": "input",
+      "label": "Billing email",
+      "section_chain": ["General"],
+      "policy_kind": "Redact",
+      "value": "[redacted]",
+      "is_set": true,
+      "actions": ["set_value"]
+    },
+    {
+      "ref": "c5",
+      "component": "button",
+      "label": "Reset project",
+      "section_chain": ["General"],
+      "policy_kind": "Deny",
+      "actions": []
+    },
+    {
+      "ref": "closed",
+      "component": "closed",
+      "closed": [["Members"], ["Notifications"]]
+    }
+  ]
+}

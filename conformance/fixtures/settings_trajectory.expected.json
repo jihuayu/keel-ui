@@ -1,0 +1,284 @@
+{
+  "view": "settings_page.view.json",
+  "manifest": "settings_page.agent.v1.json",
+  "reset_before_each_case": true,
+  "cases": [
+    {
+      "case_id": "settings_page.approve_and_undo",
+      "reveal_decision": "allow",
+      "initial_human_focus": { "ref": "c2", "selection_utf16": [7, 7], "composition": null },
+      "events": [
+        {
+          "op": "human_ime_start",
+          "ref": "c2",
+          "composition": { "text": "設定", "selection_utf16": [2, 2] }
+        },
+        {
+          "op": "act",
+          "request": {
+            "steps": [
+              { "ref": "General > Project name", "action": "set_value", "args": ["Agent project"] },
+              { "ref": "Priya Shah", "action": "set_value", "args": ["admin"] },
+              { "ref": "Priya Shah", "action": "expect", "args": ["admin"] },
+              { "ref": "Mateo Cruz", "action": "press", "args": [] },
+              { "ref": "Notifications > Delivery > Email > Digest > Weekly digest", "action": "set_value", "args": [true] },
+              { "ref": "Notifications > Save settings", "action": "press", "args": [] }
+            ]
+          }
+        },
+        {
+          "expect": "approval_requested",
+          "turn_id": 1,
+          "index": 3,
+          "ref": "c8",
+          "row": "Mateo Cruz",
+          "prompt": "Delete this project member?",
+          "agent_addressable": false,
+          "committed_indices": [0, 1],
+          "member_count": 24,
+          "temporary_disclosure": {
+            "section_chain": ["Members", "Member actions"],
+            "row_key": "m24"
+          },
+          "human_focus": {
+            "ref": "c2",
+            "selection_utf16": [7, 7],
+            "composition": { "text": "設定", "selection_utf16": [2, 2] }
+          }
+        },
+        {
+          "op": "advance",
+          "ms": 300001,
+          "expect": { "approval_pending": true, "monotonic_elapsed_ms": 0 }
+        },
+        {
+          "op": "human_edit",
+          "ref": "c2",
+          "value": "Keel UI workspace",
+          "end_composition": true,
+          "meta": { "source": "Keyboard", "reason": "InputChange", "committed": true },
+          "selection_utf16": [17, 17]
+        },
+        { "op": "approve", "source": "human", "turn_id": 1, "index": 3 },
+        {
+          "expect": "act_result",
+          "receipt": {
+            "turn_id": 1,
+            "ok": true,
+            "steps": [
+              { "index": 0, "ref": "c2", "action": "set_value", "committed": true },
+              { "index": 1, "ref": "c7", "action": "set_value", "committed": true },
+              { "index": 2, "ref": "c7", "action": "expect", "committed": false },
+              { "index": 3, "ref": "c8", "action": "press", "committed": true },
+              { "index": 4, "ref": "c9", "action": "set_value", "committed": true },
+              { "index": 5, "ref": "c10", "action": "press", "committed": true }
+            ],
+            "reveals": [
+              { "index": 1, "section_chain": ["Members"] },
+              { "index": 4, "section_chain": ["Notifications"] },
+              { "index": 4, "section_chain": ["Notifications", "Delivery", "Email"] },
+              { "index": 4, "section_chain": ["Notifications", "Delivery", "Email", "Digest"] }
+            ],
+            "values": { "c2": "Keel UI workspace", "c7": "admin", "c9": true }
+          },
+          "state": {
+            "active_tab": "notifications",
+            "project_name": "Keel UI workspace",
+            "priya_role": "admin",
+            "mateo_present": false,
+            "member_count": 23,
+            "weekly_digest": true,
+            "human_focus": { "ref": "c2", "selection_utf16": [17, 17], "composition": null }
+          }
+        },
+        {
+          "op": "undo_source",
+          "source": "Agent",
+          "expect": {
+            "reverted_entry_ids": [1, 2, 4, 5],
+            "skipped": [],
+            "state": {
+              "active_tab": "notifications",
+              "project_name": "Keel UI workspace",
+              "priya_role": "member",
+              "mateo_present": true,
+              "member_count": 24,
+              "weekly_digest": false,
+              "human_focus": { "ref": "c2", "selection_utf16": [17, 17], "composition": null }
+            }
+          }
+        },
+        {
+          "op": "act",
+          "request": { "steps": [{ "ref": "c8", "action": "press", "args": [] }] },
+          "expect": {
+            "turn_id": 2,
+            "ok": false,
+            "steps": [],
+            "reveals": [],
+            "values": {},
+            "failed_step": { "index": 0, "code": "stale_ref" }
+          }
+        }
+      ],
+      "history_after_undo": [
+        {
+          "id": 1, "ref_id": "c2", "label": "Project name", "key": "value",
+          "previous": "Keel UI", "value": "Agent project",
+          "source": { "kind": "Agent", "turn_id": 1 }, "reason": "InputChange",
+          "reverted": true, "redacted": false
+        },
+        {
+          "id": 2, "ref_id": "c7", "label": "Member role", "key": "value",
+          "previous": "member", "value": "admin",
+          "source": { "kind": "Agent", "turn_id": 1 }, "reason": "ItemPress",
+          "reverted": true, "redacted": false
+        },
+        {
+          "id": 3, "ref_id": "c2", "label": "Project name", "key": "value",
+          "previous": "Agent project", "value": "Keel UI workspace",
+          "source": "Keyboard", "reason": "InputChange",
+          "reverted": false, "redacted": false
+        },
+        {
+          "id": 4, "ref_id": "c6", "label": "Member list", "key": "m24.present",
+          "previous": true, "value": false,
+          "source": { "kind": "Agent", "turn_id": 1 }, "reason": "ItemRemoved",
+          "reverted": true, "redacted": false
+        },
+        {
+          "id": 5, "ref_id": "c9", "label": "Weekly digest", "key": "checked",
+          "previous": false, "value": true,
+          "source": { "kind": "Agent", "turn_id": 1 }, "reason": "Press",
+          "reverted": true, "redacted": false
+        },
+        {
+          "id": 6, "ref_id": "c7", "label": "Member role", "key": "value",
+          "previous": "admin", "value": "member",
+          "source": "Programmatic", "reason": "Restore",
+          "reverted": false, "redacted": false
+        },
+        {
+          "id": 7, "ref_id": "c6", "label": "Member list", "key": "m24.present",
+          "previous": false, "value": true,
+          "source": "Programmatic", "reason": "Restore",
+          "reverted": false, "redacted": false
+        },
+        {
+          "id": 8, "ref_id": "c9", "label": "Weekly digest", "key": "checked",
+          "previous": true, "value": false,
+          "source": "Programmatic", "reason": "Restore",
+          "reverted": false, "redacted": false
+        }
+      ]
+    },
+    {
+      "case_id": "settings_page.invalid_batch",
+      "events": [
+        {
+          "op": "act",
+          "request": {
+            "steps": [
+              { "ref": "General > Project name", "action": "set_value", "args": ["Would otherwise apply"] },
+              { "ref": "Priya Shah", "action": "set_value", "args": ["superuser"] }
+            ]
+          },
+          "expect": {
+            "turn_id": 1,
+            "ok": false,
+            "steps": [],
+            "reveals": [],
+            "values": {},
+            "failed_step": { "index": 1, "code": "invalid_structure", "allowed_values": ["owner", "admin", "member"] }
+          }
+        }
+      ],
+      "state": { "active_tab": "general", "project_name": "Keel UI", "priya_role": "member", "history_entries": 0 }
+    },
+    {
+      "case_id": "settings_page.reject_after_commit",
+      "reveal_decision": "allow",
+      "events": [
+        {
+          "op": "act",
+          "request": {
+            "steps": [
+              { "ref": "General > Project name", "action": "set_value", "args": ["Agent project"] },
+              { "ref": "Mateo Cruz", "action": "press", "args": [] }
+            ]
+          }
+        },
+        { "expect": "approval_requested", "turn_id": 1, "index": 1 },
+        { "op": "reject", "source": "human", "turn_id": 1, "index": 1 },
+        {
+          "expect": "act_result",
+          "receipt": {
+            "turn_id": 1,
+            "ok": false,
+            "steps": [{ "index": 0, "ref": "c2", "action": "set_value", "committed": true }],
+            "reveals": [],
+            "values": { "c2": "Agent project" },
+            "failed_step": { "index": 1, "code": "approval_denied" }
+          },
+          "state": {
+            "active_tab": "general",
+            "project_name": "Agent project",
+            "mateo_present": true,
+            "member_count": 24,
+            "open_row_menus": [],
+            "history_entries": 1
+          }
+        }
+      ]
+    },
+    {
+      "case_id": "settings_page.policy_projection",
+      "events": [
+        { "op": "query", "request": { "text": "Recovery codes" }, "expect": [] },
+        {
+          "op": "act",
+          "request": { "steps": [{ "ref": "General > Recovery codes", "action": "press", "args": [] }] },
+          "expect": { "turn_id": 1, "ok": false, "steps": [], "reveals": [], "values": {},
+                      "failed_step": { "index": 0, "code": "target_not_found" } }
+        },
+        {
+          "op": "act",
+          "request": { "steps": [{ "ref": "c5", "action": "press", "args": [] }] },
+          "expect": { "turn_id": 2, "ok": false, "steps": [], "reveals": [], "values": {},
+                      "failed_step": { "index": 0, "code": "policy_denied" } }
+        },
+        {
+          "op": "act",
+          "request": { "steps": [{ "ref": "c3", "action": "expect", "args": ["guess"] }] },
+          "expect": { "turn_id": 3, "ok": false, "steps": [], "reveals": [], "values": {},
+                      "failed_step": { "index": 0, "code": "policy_denied" } }
+        },
+        {
+          "op": "act",
+          "request": { "steps": [{ "ref": "c4", "action": "expect", "args": ["is_set"] }] },
+          "expect": { "turn_id": 4, "ok": true, "reveals": [], "values": { "c4": "[redacted]" },
+                      "steps": [{ "index": 0, "ref": "c4", "action": "expect", "committed": false }] }
+        },
+        {
+          "op": "act",
+          "request": { "steps": [{ "ref": "c3", "action": "clear", "args": [] }] },
+          "expect": { "turn_id": 5, "ok": true, "reveals": [], "values": { "c3": "[redacted]" },
+                      "steps": [{ "index": 0, "ref": "c3", "action": "clear", "committed": true }] }
+        },
+        {
+          "op": "undo_source",
+          "source": "Agent",
+          "expect": { "reverted_entry_ids": [], "skipped": [{ "entry_id": 1, "code": "redacted" }] }
+        }
+      ],
+      "history_after_undo": [
+        {
+          "id": 1, "ref_id": "c3", "label": "API token", "key": "value",
+          "previous": "[redacted]", "value": "[redacted]",
+          "source": { "kind": "Agent", "turn_id": 5 }, "reason": "ClearPress",
+          "reverted": false, "redacted": true
+        }
+      ]
+    }
+  ]
+}

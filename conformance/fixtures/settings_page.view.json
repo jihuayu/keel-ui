@@ -1,0 +1,96 @@
+{
+  "fixture": "settings_page",
+  "root_template_id": 1,
+  "templates": [
+    {
+      "template_id": 1,
+      "nodes": [
+        {"slot": 1, "kind": "tabs", "label": "Settings", "active_key": "general", "keep_mounted": true, "bindings": {"set_value": 0}, "panels": [
+          {"key": "general", "label": "General", "template_id": 2},
+          {"key": "members", "label": "Members", "template_id": 3},
+          {"key": "notifications", "label": "Notifications", "template_id": 5}
+        ]}
+      ]
+    },
+    {
+      "template_id": 2,
+      "nodes": [
+        {"slot": 1, "kind": "input", "label": "Project name", "value": "Keel UI", "bindings": {"set_value": 1}},
+        {"slot": 2, "kind": "input", "label": "API token", "sensitive": true, "policy": "Secret", "value": "fixture-token-initial", "bindings": {"set_value": 2, "clear": 3}},
+        {"slot": 3, "kind": "input", "label": "Billing email", "policy": "Redact", "value": "billing@example.invalid", "bindings": {"set_value": 4}},
+        {"slot": 4, "kind": "button", "label": "Reset project", "policy": "Deny", "bindings": {"press": 5}},
+        {"slot": 5, "kind": "section", "label": "Recovery codes", "policy": "Hidden"},
+        {"slot": 6, "kind": "text", "label": "Recovery code", "parent_slot": 5, "value": "fixture-recovery-code"}
+      ]
+    },
+    {
+      "template_id": 3,
+      "nodes": [
+        {"slot": 1, "kind": "list", "label": "Member list", "key_field": "id", "row_template_id": 4, "virtual": true, "viewport_rows": 8, "rows": [
+          {"id": "m01", "name": "Ada Li", "role": "owner"},
+          {"id": "m02", "name": "Rafael Kim", "role": "member"},
+          {"id": "m03", "name": "Leila Chen", "role": "member"},
+          {"id": "m04", "name": "Omar Ali", "role": "member"},
+          {"id": "m05", "name": "Mia Tan", "role": "member"},
+          {"id": "m06", "name": "Noah Singh", "role": "admin"},
+          {"id": "m07", "name": "Elena Park", "role": "member"},
+          {"id": "m08", "name": "Jules Martin", "role": "member"},
+          {"id": "m09", "name": "Inez Wu", "role": "member"},
+          {"id": "m10", "name": "Dario Costa", "role": "member"},
+          {"id": "m11", "name": "Priya Shah", "role": "member"},
+          {"id": "m12", "name": "Nia Jones", "role": "member"},
+          {"id": "m13", "name": "Arun Mehta", "role": "member"},
+          {"id": "m14", "name": "Sofia Reed", "role": "member"},
+          {"id": "m15", "name": "Amir Khan", "role": "member"},
+          {"id": "m16", "name": "Luz Vega", "role": "member"},
+          {"id": "m17", "name": "Zoe Lin", "role": "member"},
+          {"id": "m18", "name": "Tess Novak", "role": "member"},
+          {"id": "m19", "name": "Ken Ito", "role": "member"},
+          {"id": "m20", "name": "Hana Mori", "role": "member"},
+          {"id": "m21", "name": "Idris Cole", "role": "member"},
+          {"id": "m22", "name": "Sam Rivera", "role": "member"},
+          {"id": "m23", "name": "Lena Silva", "role": "member"},
+          {"id": "m24", "name": "Mateo Cruz", "role": "member"}
+        ]}
+      ]
+    },
+    {
+      "template_id": 4,
+      "nodes": [
+        {"slot": 1, "kind": "text", "bind": "name"},
+        {"slot": 2, "kind": "select", "label": "Member role", "bind": "role", "items": [{"value": "owner", "label": "Owner"}, {"value": "admin", "label": "Admin"}, {"value": "member", "label": "Member"}], "bindings": {"set_value": 6}},
+        {"slot": 3, "kind": "menu", "label": "Member actions", "open": false, "bindings": {"open": 7}},
+        {"slot": 4, "kind": "button", "label": "Delete member", "parent_slot": 3, "policy": "Confirm", "confirmation_prompt": "Delete this project member?", "bindings": {"press": 8}}
+      ]
+    },
+    {
+      "template_id": 5,
+      "nodes": [
+        {"slot": 1, "kind": "accordion", "label": "Delivery", "open_keys": [], "multiple": true, "bindings": {"open": 9}, "groups": [
+          {"key": "email", "label": "Email", "template_id": 6},
+          {"key": "in_app", "label": "In-app", "template_id": 7}
+        ]},
+        {"slot": 2, "kind": "button", "label": "Save settings", "bindings": {"press": 10}}
+      ]
+    },
+    {
+      "template_id": 6,
+      "nodes": [
+        {"slot": 1, "kind": "switch", "label": "Deployment alerts", "value": true, "default": true, "bindings": {"set_value": 11}},
+        {"slot": 2, "kind": "collapsible", "label": "Digest", "open": false, "content_template_id": 8, "bindings": {"open": 12}}
+      ]
+    },
+    {
+      "template_id": 7,
+      "nodes": [
+        {"slot": 1, "kind": "switch", "label": "Deployment alerts", "value": false, "default": false, "bindings": {"set_value": 13}}
+      ]
+    },
+    {
+      "template_id": 8,
+      "nodes": [
+        {"slot": 1, "kind": "switch", "label": "Weekly digest", "value": false, "default": false, "bindings": {"set_value": 14}}
+      ]
+    }
+  ]
+}
