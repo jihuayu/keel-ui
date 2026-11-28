@@ -82,9 +82,9 @@ impl[K] DisclosureGroup[K] {
     pub fn close(self, graph: WriteCtx, key: K, change: ChangeMeta, human_key: Option[K]) -> bool {
         if !change.committed { return false }
         let panel = self.open_panels.remove(self.find(self.open_panels, key)) orelse { return false }
-        let protect = match (change.source, human_key) {
-            (.Agent(_), Some(human)) => self.equal(human, key),
-            _ => false,
+        let mut protect = false
+        if let .Agent(_) = change.source {
+            if let Some(human) = human_key { protect = self.equal(human, key) }
         }
         self.hide(graph, panel, protect)
         return true
