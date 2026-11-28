@@ -1,0 +1,206 @@
+import std.mem
+
+extern "c" fn atexit(callback: fn() -> void) -> i32
+
+trait Number {
+    fn value(self) -> i64
+}
+
+struct Low { n: i64 }
+struct High { n: i64 }
+
+impl Number for Low { fn value(self) -> i64 { self.n } }
+impl Number for High { fn value(self) -> i64 { self.n } }
+
+fn boxed(cond: bool, low: Low, high: High) -> dyn Number {
+    return if cond { low } else { high }
+}
+
+enum InputError { Number(i64) }
+enum ConvertedError { Adjusted(i64) }
+enum WrappedError { Input(InputError) }
+
+impl ConvertedError {
+    pub fn from(err: InputError) -> ConvertedError {
+        match err { InputError.Number(n) => ConvertedError.Adjusted(n + 1) }
+    }
+}
+
+fn read(ok: bool) -> Result[void, InputError] {
+    if ok { return Ok() }
+    return Err(InputError.Number(41))
+}
+
+fn convert(ok: bool, log: []mut i64) -> Result[void, ConvertedError] {
+    defer { log[0] += 1 }
+    try read(ok)
+    Ok(void)
+}
+
+fn wrap() -> Result[void, WrappedError] {
+    try read(false)
+    Ok()
+}
+
+enum SlotKey { Value }
+
+struct Box[T] { value: T }
+
+impl[T] Box[T] {
+    fn index_get(self, key: SlotKey) -> T { self.value }
+    fn index_set(mut self, key: SlotKey, next: T) { self.value = next }
+}
+
+@view struct Alias { data: []mut i64 }
+
+impl Alias {
+    fn index_get(self, key: i64) -> i64 { self.data[key] }
+    fn index_set(self, key: i64, next: i64) { self.data[key] = next }
+}
+
+fn order(log: []mut i64, expected: i64) -> i64 {
+    assert(log[0] == expected)
+    log[0] += 1
+    expected
+}
+
+fn indexing() {
+    let mut box = Box[i64] { value: 1 }
+    box[.Value] = 42
+    assert(box[SlotKey.Value] == 42)
+
+    let data: []mut i64 = [1, 2, 3]
+    let log: []mut i64 = [0]
+    let alias = Alias { data: data }
+    alias[order(log, 0)] = if order(log, 1) == 1 { 42 } else { 0 }
+    assert(alias[0] == 42 && data[0] == 42 && log[0] == 2)
+}
+
+struct Entry { key: String, value: i64 }
+@view struct Rows { entries: []Entry, calls: []mut i64 }
+
+impl Rows {
+    fn iter_len(self) -> i64 {
+        self.calls[0] += 1
+        self.entries.len
+    }
+
+    fn iter_get(self, index: i64) -> Entry { self.entries[index] }
+}
+
+struct Counter { position: i64 }
+
+impl Counter {
+    fn next(mut self) -> Option[(String, i64)] {
+        if self.position == 3 { return None }
+        self.position += 1
+        Some(("value", self.position))
+    }
+}
+
+fn looping() {
+    let entries: []Entry = [Entry { key: "first", value: 39 }, Entry { key: "second", value: 3 }]
+    let calls: []mut i64 = [0]
+    let mut total = 0
+    for (key, value) in Rows { entries: entries, calls: calls } {
+        assert(key.len() >= 5)
+        total += value
+    }
+    assert(total == 42 && calls[0] == 1)
+
+    let counter = Counter { position: 0 }
+    let mut sum = 0
+    for (key, value) in counter {
+        assert(key == "value")
+        if value == 2 { continue }
+        sum += value
+    }
+    assert(sum == 4)
+
+    for item in Rows { entries: entries, calls: calls } {
+        assert(item.value == 39)
+        break
+    }
+    assert(calls[0] == 2)
+}
+
+struct Operation { apply: fn(i64) -> i64 }
+
+fn add(base: i64) -> fn(i64) -> i64 {
+    return |x: i64| -> i64 {
+        return base + x
+    }
+}
+
+fn double(value: i64) -> i64 { value * 2 }
+
+fn invoke(apply: fn(i64) -> i64, value: i64) -> i64 {
+    apply(value)
+}
+
+fn closures() {
+    let first = add(20)
+    let second = add(30)
+    let stored = Operation { apply: first }
+    assert(sizeof[fn(i64) -> i64]() == 16)
+    assert(sizeof[Operation]() == 16)
+    assert(stored.apply(22) == 42 && second(12) == 42)
+    assert(invoke(double, 21) == 42)
+    assert(invoke(|number| number * 2, 21) == 42)
+    let inferred = |number: i64| number * 2
+    assert(inferred(21) == 42)
+    let explicit = |x: i64| {
+        if x > 0 { return x + 1 }
+        return 0
+    }
+    assert(explicit(41) == 42)
+
+    let mut base = 7
+    let snapshot = move |a: i64, b: i64| -> i64 { a + b + base }
+    base = 100
+    assert(snapshot(15, 20) == 42)
+    let nested = || -> fn(i64) -> i64 { |value| first(value) }
+    assert(nested()(22) == 42)
+
+    let thin: extern "c" fn(i64) -> i64 = double
+    assert(sizeof[extern "c" fn(i64) -> i64]() == 8)
+    assert(unsafe { thin(21) } == 42)
+    assert(unsafe { atexit(|| { assert(6 * 7 == 42) }) } == 0)
+
+    let arena = ArenaMgr.create(4096)
+    defer arena.destroy()
+    with (mem: arena) {
+        let before = arena.used()
+        let scoped = add(21)
+        assert(scoped(21) == 42 && arena.used() > before)
+    }
+}
+
+fn main() {
+    indexing()
+    looping()
+    closures()
+    let low = Low { n: 12 }
+    let high = High { n: 42 }
+    let yes = true
+    let selected: dyn Number = if yes { low } else { high }
+    assert(selected.value() == 12)
+    assert(boxed(false, low, high).value() == 42)
+    let matched: dyn Number = match yes {
+        true => high,
+        false => { low },
+    }
+    assert_msg(matched.value() == 42, "match must box only the selected arm")
+
+    let log: []mut i64 = [0]
+    match convert(true, log) { Ok(_) => {}, Err(_) => { assert(false) } }
+    match convert(false, log) {
+        Ok(_) => { assert(false) },
+        Err(ConvertedError.Adjusted(n)) => { assert(n == 42) },
+    }
+    assert(log[0] == 2)
+    match wrap() {
+        Ok(_) => { assert(false) },
+        Err(WrappedError.Input(InputError.Number(n))) => { assert(n == 41) },
+    }
+}
