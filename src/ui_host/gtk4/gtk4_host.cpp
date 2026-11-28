@@ -2145,7 +2145,10 @@ bool Gtk4NativeHost::initialize_native(std::string* error) {
     return impl_->native_initialize(error);
 }
 
-void Gtk4NativeHost::shutdown_native() noexcept { impl_->native_shutdown(); }
+void Gtk4NativeHost::shutdown_native() noexcept {
+    impl_->native_shutdown();
+    if (!impl_->deferred_text.empty()) impl_->flush_deferred_text();
+}
 
 void Gtk4NativeHost::present_native() {
     if (!impl_->native_initialized || !impl_->native_window_widget) {

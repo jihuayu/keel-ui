@@ -874,6 +874,29 @@ void test_ime_deferral() {
         while (g_main_context_iteration(nullptr, FALSE)) {}
         check(!host.focused_editing_node() && host.deferred_text_updates() == 0 &&
               std::string_view(gtk_editable_get_text(entry)) == "agent value");
+
+        check(gtk_widget_grab_focus(GTK_WIDGET(delegate)));
+        g_signal_emit_by_name(delegate, "preedit-changed", "に");
+        set_host_text(host, input, "deferred across restart");
+        g_signal_emit_by_name(delegate, "preedit-changed", "");
+        check(host.deferred_text_updates() == 1);
+        host.shutdown_native();
+        check(!host.focused_editing_node() && !host.has_marked_text() &&
+              host.deferred_text_updates() == 0 && host.node(input).text == "deferred across restart");
+        check(host.initialize_native());
+        entry = GTK_EDITABLE(host.native_widget(input));
+        check(std::string_view(gtk_editable_get_text(entry)) == "deferred across restart");
+
+        host.set_human_editing(input, false, true);
+        set_host_text(host, input, "explicitly guarded across restart");
+        host.shutdown_native();
+        check(host.has_marked_text() && host.deferred_text_updates() == 1 &&
+              host.node(input).text == "deferred across restart");
+        check(host.initialize_native());
+        host.end_human_editing();
+        entry = GTK_EDITABLE(host.native_widget(input));
+        check(host.deferred_text_updates() == 0 &&
+              std::string_view(gtk_editable_get_text(entry)) == "explicitly guarded across restart");
     }
 #endif
 
