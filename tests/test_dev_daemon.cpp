@@ -163,6 +163,24 @@ ViewHirUnit make_view(uint64_t id, std::string module, float padding, uint32_t c
     return unit;
 }
 
+void test_initialize_accepts_pending_scan() {
+    TempWorkspace workspace;
+    const fs::path path = "card.view_hir.json";
+    const auto save = [&](std::string text) {
+        workspace.write(path, serialize_view_hir_json(make_view(1, "card", 8, 0x123456ff, std::move(text))));
+    };
+    save("initial scan");
+    WorkspaceWatcher watcher(workspace.root, {{".", {"card", "main"}}});
+    check(watcher.scan().size() == 1);
+    save("later save");
+
+    DevPatchEngine engine(std::move(watcher));
+    engine.initialize();
+    check(engine.cached_view(1)->ssr_html.find("initial scan") != std::string::npos);
+    check(bool(engine.refresh().patch));
+    check(engine.cached_view(1)->ssr_html.find("later save") != std::string::npos);
+}
+
 void import_child(ViewHirUnit& parent, const ViewHirUnit& child, uint32_t slot) {
     parent.templates.front().nodes.front().children.push_back({
         ChildKind::View, static_cast<uint32_t>(parent.child_imports.size()), kNoIndex, slot, {},
@@ -738,6 +756,7 @@ void test_watch_stop_wakes_poll() {
 
 int main() {
     test_workspace_watcher();
+    test_initialize_accepts_pending_scan();
     test_fifty_package_path0_latency();
     test_refresh_routing_and_retry();
     test_multi_view_artifact_refresh_and_deletion();

@@ -10,6 +10,7 @@
 #include <charconv>
 #include <chrono>
 #include <csignal>
+#include <exception>
 #include <iostream>
 #include <set>
 #include <thread>
@@ -117,26 +118,48 @@ int run_preview(const KeelcClient& client, const fs::path& root, uint16_t port, 
     const dev::DevCompileTarget target{
         workspace.filename().empty() ? "workspace" : workspace.filename().string(), "main"};
     dev::WorkspaceWatcher watcher(workspace, {{".", target}});
-    const auto& edits = watcher.scan();
-    const bool has_artifacts = std::ranges::any_of(edits, [](const auto& edit) {
-        return edit.kind == dev::WorkspaceEditKind::ViewHir;
-    });
     const ScratchDirectory scratch;
     const auto analysis = scratch.path() / "analysis.json";
     const bool project = fs::is_regular_file(workspace / "keel.mod");
     std::set<fs::path> entries;
-    if (project) entries.insert(project_entry(client, workspace, analysis, edits));
-    else {
-        for (const auto& edit : edits) {
-            if (edit.path.extension() == ".keel") entries.insert(workspace / edit.path);
+    std::optional<KeelcAnalysisWorker> worker;
+    std::vector<dev::DevViewInput> initial_views;
+    auto edits = watcher.scan();
+    for (;;) {
+        if (stop_requested) return 0;
+        worker.emplace(client);
+        entries.clear();
+        dev::WorkspaceWatcher::ResolvedViews resolved;
+        std::exception_ptr error;
+        try {
+            if (project) entries.insert(project_entry(client, workspace, analysis, edits));
+            else {
+                for (const auto& edit : edits) {
+                    if (edit.path.extension() == ".keel") entries.insert(workspace / edit.path);
+                }
+            }
+            const bool has_artifacts = std::ranges::any_of(edits, [](const auto& edit) {
+                return edit.kind == dev::WorkspaceEditKind::ViewHir;
+            });
+            initial_views = has_artifacts ? std::vector<dev::DevViewInput>{}
+                : lower_views(*worker, entries, analysis, target, {}, {}, &resolved, workspace);
+        } catch (const std::runtime_error&) {
+            error = std::current_exception();
         }
-    }
 
-    KeelcAnalysisWorker worker(client);
-    dev::WorkspaceWatcher::ResolvedViews resolved;
-    const auto initial_views = has_artifacts ? std::vector<dev::DevViewInput>{}
-        : lower_views(worker, entries, analysis, target, {}, {}, &resolved, workspace);
-    watcher.set_resolved_views(std::move(resolved));
+        // One-shot analysis can read from disk. Verify its inputs stayed stable
+        // and leave this scan pending for initialize() to accept.
+        const auto& observed = watcher.scan();
+        if (!std::ranges::equal(edits, observed, [](const auto& before, const auto& after) {
+            return before.path == after.path && before.contents == after.contents;
+        })) {
+            edits = observed;
+            continue;
+        }
+        if (error) std::rethrow_exception(error);
+        watcher.set_resolved_views(std::move(resolved));
+        break;
+    }
 
     using dev::JsonValue;
     dev::AgentStreamSink stream(1);
@@ -152,7 +175,7 @@ int run_preview(const KeelcClient& client, const fs::path& root, uint16_t port, 
         }
         SourceOverlays overlays;
         if (edit.contents) overlays.emplace(path.string(), *edit.contents);
-        return lower_views(worker, sources, analysis, edit.target, overlays, {path});
+        return lower_views(*worker, sources, analysis, edit.target, overlays, {path});
     };
 
     dev::DevPatchEngine engine(std::move(watcher), std::move(options));

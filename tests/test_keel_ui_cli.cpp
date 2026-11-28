@@ -79,6 +79,11 @@ int mock_keelc(std::string_view command, const Arguments& args) {
         for (const auto& arg : args) {
             if (arg.starts_with("--emit-analysis=")) {
                 write_file(arg.substr(16), read_file(analysis));
+                if (const auto* marker = std::getenv("KEEL_UI_TEST_STARTUP_SAVE")) {
+                    const auto contents = read_file(args.front());
+                    if (contents == "// before\n") write_file(args.front(), "// after startup save\n");
+                    else write_file(marker, contents);
+                }
                 return 0;
             }
         }
@@ -629,11 +634,7 @@ void test_sim_and_dev(const fs::path& tool, const fs::path& simulator, const fs:
             ready.at("port").number<unsigned>().value_or(0) != 0, dev.out);
 }
 
-void test_ssr_events(const fs::path& tool, const fs::path& fixture) {
-    const auto directory = fixture / "event-preview";
-    fs::create_directory(directory);
-    const auto source = directory / "main.keel";
-    write_file(source, "// See the compiler analysis fixture.\n");
+fs::path write_event_analysis(const fs::path& fixture) {
     const auto analysis = fixture / "events.analysis.json";
     write_file(analysis, R"json({
       "schema":"keel.analysis.v1","pointer_bytes":8,
@@ -655,8 +656,16 @@ void test_ssr_events(const fs::path& tool, const fs::path& fixture) {
          "params":[{"type":"String","type_ref":"str"}]}
       ]
     })json");
+    return analysis;
+}
+
+void test_ssr_events(const fs::path& tool, const fs::path& fixture) {
+    const auto directory = fixture / "event-preview";
+    fs::create_directory(directory);
+    const auto source = directory / "main.keel";
+    write_file(source, "// See the compiler analysis fixture.\n");
     const Environment analysis_override("KEEL_UI_TEST_ANALYSIS");
-    analysis_override.set(analysis.string());
+    analysis_override.set(write_event_analysis(fixture).string());
     const auto web = fixture / "event-web";
     const auto hir = fixture / "events.view_hir.json";
     status(run_process(tool, {"build", source.string(), "--target=web", "-o", web.string(),
@@ -675,6 +684,22 @@ void test_ssr_events(const fs::path& tool, const fs::path& fixture) {
     require(JsonReader(dev.out).read().at("event").text() == "dev_ready", dev.out);
 }
 
+void test_preview_startup_save(const fs::path& tool, const fs::path& fixture) {
+    const auto directory = fixture / "startup-preview";
+    fs::create_directory(directory);
+    write_file(directory / "main.keel", "// before\n");
+    const auto marker = fixture / "startup-reanalyzed.txt";
+    const Environment analysis_override("KEEL_UI_TEST_ANALYSIS");
+    const Environment startup_save("KEEL_UI_TEST_STARTUP_SAVE");
+    analysis_override.set(write_event_analysis(fixture).string());
+    startup_save.set(marker.string());
+    const auto dev = run_process(tool, {"dev", directory.string(), "--once", "--agent-stream"});
+    status(dev, 0);
+    require(JsonReader(dev.out).read().at("event").text() == "dev_ready", dev.out);
+    require(fs::is_regular_file(marker) && read_file(marker) == "// after startup save\n",
+            "preview became ready without analyzing the startup save");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -688,6 +713,7 @@ int main(int argc, char** argv) {
                 const Environment compiler_override("KEELC_BIN");
                 compiler_override.set(fs::absolute(argv[0]).string());
                 test_ssr_events(fs::absolute(argv[2]), fixture.path());
+                test_preview_startup_save(fs::absolute(argv[2]), fixture.path());
                 return 0;
             }
         }

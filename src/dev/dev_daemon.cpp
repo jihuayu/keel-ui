@@ -430,6 +430,11 @@ const std::vector<WorkspaceEdit>& WorkspaceWatcher::scan() {
     return state.edits;
 }
 
+std::optional<std::span<const WorkspaceEdit>> WorkspaceWatcher::pending_edits() const noexcept {
+    if (!impl_->pending) return std::nullopt;
+    return std::span<const WorkspaceEdit>(impl_->edits);
+}
+
 void WorkspaceWatcher::accept() noexcept {
     auto& state = *impl_;
     if (state.pending) {
@@ -661,7 +666,9 @@ void DevPatchEngine::initialize(std::span<const DevViewInput> initial_views) {
     if (state.initialized) throw std::logic_error("dev patch engine already initialized");
     ArtifactIds artifacts;
     Candidates candidates;
-    for (const auto& edit : state.watcher.scan()) {
+    auto edits = state.watcher.pending_edits();
+    if (!edits) edits = std::span<const WorkspaceEdit>(state.watcher.scan());
+    for (const auto& edit : *edits) {
         if (edit.kind == WorkspaceEditKind::ViewHir) read_artifact(candidates, artifacts, edit);
     }
     validate_artifacts(artifacts);

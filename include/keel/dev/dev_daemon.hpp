@@ -54,6 +54,7 @@ public:
     // Paths are workspace-relative. Identities come from the accepted analysis.
     void set_resolved_views(ResolvedViews views);
     [[nodiscard]] const std::vector<WorkspaceEdit>& scan();
+    [[nodiscard]] std::optional<std::span<const WorkspaceEdit>> pending_edits() const noexcept;
     void accept() noexcept;
 
 private:
@@ -147,6 +148,7 @@ public:
     DevPatchEngine& operator=(const DevPatchEngine&) = delete;
 
     // Seed from watched .view_hir.json files and any caller-supplied units.
+    // Use a pending scan when the caller has already analyzed that snapshot.
     void initialize(std::span<const DevViewInput> initial_views = {});
 
     // Call initialization and refresh methods from one thread.
