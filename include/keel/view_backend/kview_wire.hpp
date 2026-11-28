@@ -12,28 +12,31 @@ namespace keel::view_backend {
 
 inline constexpr uint32_t kKviewMagic = 0x3157564b;
 inline constexpr uint16_t kKviewMajor = 1;
-inline constexpr uint16_t kKviewMinor = 0;
+inline constexpr uint16_t kKviewMinor = 1;
 inline constexpr uint32_t kKviewHeaderSize = 32;
 inline constexpr uint32_t kKviewDirectoryEntrySize = 16;
 inline constexpr uint32_t kKviewSectionAlignment = 4;
 inline constexpr uint32_t kKviewImportSize = 24;
 inline constexpr uint32_t kKviewProgramEntrySize = 12;
 inline constexpr uint32_t kKviewSourceMapEntrySize = 16;
+inline constexpr uint32_t kKviewAgentRecordSize = 32;
 
 enum RequiredFeature : uint32_t {
     FEAT_SSR_SECTION = 1u << 0,
     FEAT_SANDBOX_PKG = 1u << 1,
     FEAT_ED25519_SIGNED = 1u << 2,
     FEAT_EXPR_BYTECODE = 1u << 3,
+    FEAT_AGENT_SCHEMA = 1u << 4,
 };
 
 // The package envelope owns signature verification. KVW1 has no signature payload.
 inline constexpr uint32_t kSupportedKviewFeatures =
-    FEAT_SSR_SECTION | FEAT_SANDBOX_PKG | FEAT_EXPR_BYTECODE;
+    FEAT_SSR_SECTION | FEAT_SANDBOX_PKG | FEAT_EXPR_BYTECODE | FEAT_AGENT_SCHEMA;
 
 enum class SectionTag : uint32_t {
     STRP = 0x50525453, STYL = 0x4c595453, FIMP = 0x504d4946, CIMP = 0x504d4943,
     CHLD = 0x444c4843, PROG = 0x474f5250, HTML = 0x4c4d5448, SMAP = 0x50414d53,
+    AGNT = 0x544e4741,
 };
 
 struct KviewHeader {
@@ -150,7 +153,7 @@ public:
 private:
     KviewModuleView() = default;
     KviewHeader header_{};
-    std::array<KviewSection, 8> sections_{};
+    std::array<KviewSection, 9> sections_{};
 };
 
 struct KviewProgram {
@@ -177,8 +180,29 @@ struct KviewChildRecord {
     uint32_t name_str_idx;
 };
 
+// AGNT starts with count records, sorted by (template_id, structural_slot_id),
+// followed by the raw 32-byte schema and policy SHA-256 digests in that order.
+// The remaining bytes hold each record's section list and action table in
+// record order with no padding. Offsets are relative to the start of AGNT.
+// A section list is {count:u32, str_idxs:u32[count]}. Each action is
+// {name_str_idx:u32, callback_import:u32, arg_count:u32, args:u32[arg_count]}.
+// Hidden records use kNoIndex for kind, label and row slot, and empty lists.
+struct KviewAgentRecord {
+    uint32_t template_id;
+    uint32_t structural_slot_id;
+    uint32_t kind_str_idx;
+    uint32_t label_prog_or_str; // v1 uses a STRP index.
+    uint32_t section_list_idx;  // Byte offset of the section list.
+    uint32_t row_slot_id;       // kNoIndex for no row text.
+    uint16_t policy_and_flags;  // Policy in the low byte, flags in the high byte.
+    uint16_t action_count;
+    uint32_t action_table_offset;
+};
+static_assert(sizeof(KviewAgentRecord) == kKviewAgentRecordSize);
+
 [[nodiscard]] FieldImport read_kview_field(KviewCursor& cursor);
 [[nodiscard]] KviewCallbackRecord read_kview_callback(KviewCursor& cursor);
 [[nodiscard]] KviewChildRecord read_kview_child(KviewCursor& cursor);
+[[nodiscard]] KviewAgentRecord read_kview_agent(KviewCursor& cursor);
 
 } // namespace keel::view_backend

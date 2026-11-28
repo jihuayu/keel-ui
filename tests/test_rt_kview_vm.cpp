@@ -1,6 +1,6 @@
 #include "keel/runtime/rt_kview_vm.h"
 #include "keel/runtime/rt_types.h"
-#include "keel/view_backend/kview_verifier.hpp"
+#include "keel/view_backend/agent_schema.hpp"
 
 #include <algorithm>
 #include <array>
@@ -63,6 +63,7 @@ struct Verification {
     const uint8_t* bytes = nullptr;
     size_t size = 0;
     std::string diagnostic;
+    std::string_view sidecar;
 };
 
 bool verify(void* context, const uint8_t* bytes, size_t size, bool sandbox) {
@@ -71,7 +72,7 @@ bool verify(void* context, const uint8_t* bytes, size_t size, bool sandbox) {
     verification.sandbox = sandbox;
     verification.bytes = bytes;
     verification.size = size;
-    auto result = verify_kview_module({bytes, size}, verification.registry, sandbox);
+    auto result = verify_kview_module({bytes, size}, verification.registry, sandbox, verification.sidecar);
     verification.diagnostic = std::move(result.diagnostic);
     return bool(result);
 }
@@ -108,6 +109,41 @@ ViewNode node(uint32_t slot, PrimitiveKind kind) {
     result.structural_slot_id = slot;
     result.primitive = kind;
     return result;
+}
+
+void test_agent_module_admission() {
+    auto hir = unit();
+    hir.templates = {{1, {node(1, Input)}}};
+    const auto legacy = encode_kview_module(hir);
+    auto verification = verifier_for(hir);
+    (void)native_module(legacy, verification);
+    auto minor_one = legacy;
+    minor_one[6] = 1;
+    (void)native_module(minor_one, verification);
+
+    hir.agent_descriptors.push_back({
+        .template_id = 1, .structural_slot_id = 1, .component_kind = "input",
+        .label = "Project name", .origin = AgentValueOrigin::Public,
+    });
+    const auto artifact = encode_kview_agent_artifact(hir);
+    check(KviewModuleView::read(artifact.view).section(SectionTag::AGNT).has_value(), "AGNT fixture");
+    verification.sidecar = artifact.sidecar;
+    const auto module = native_module(artifact.view, verification);
+    check(verification.calls == 3 && module.programs.count == 1,
+          "native prepare admits KVW1 1.1 with a verified AGNT sidecar");
+
+    KeelKviewModule rejected{};
+    verification.sidecar = {};
+    check(keel_kview_prepare_native(&rejected, artifact.view.data(), artifact.view.size(),
+                                   verify, &verification) == KEEL_KVIEW_MODULE_REJECTED &&
+          verification.calls == 4 && !rejected.programs.bytes,
+          "native prepare rejects AGNT when the verifier has no sidecar");
+
+    auto unsupported = artifact.view;
+    unsupported[6] = kKviewMinor + 1;
+    check(keel_kview_prepare_native(&rejected, unsupported.data(), unsupported.size(),
+                                   verify, &verification) == KEEL_KVIEW_MODULE_REJECTED &&
+          verification.calls == 4, "native prepare rejects unsupported minor before verification");
 }
 
 PropertyWrite text_prop(std::string text) {
@@ -836,6 +872,7 @@ int main() {
               "install ASan allocation hooks");
 #endif
         test_native_fields();
+        test_agent_module_admission();
         test_arithmetic_errors();
         std::puts("PASS native offsets, German Strings, frame ownership and zero heap allocations");
         test_control_flow();

@@ -5,6 +5,7 @@
 #include "utf8.hpp"
 
 #include <array>
+#include <cmath>
 #include <type_traits>
 
 namespace keel::view_backend {
@@ -89,6 +90,13 @@ OBJECT(ViewNode,
     MEMBER(boundary_flags); MEMBER(style_idx); MEMBER(props); MEMBER(rx_bindings);
     MEMBER(event_bindings); MEMBER(platform_bags); MEMBER(children); MEMBER(source_span);)
 OBJECT(ViewTemplate, MEMBER(template_id); MEMBER(nodes);)
+OBJECT(AgentItem, MEMBER(value); MEMBER(label);)
+OBJECT(AgentValueDomain, MEMBER(kind); MEMBER(min); MEMBER(max); MEMBER(step); MEMBER(items);)
+OBJECT(AgentAction, MEMBER(name); MEMBER(callback_import); MEMBER(args);)
+OBJECT(AgentNodeDescriptor,
+    MEMBER(template_id); MEMBER(structural_slot_id); MEMBER(component_kind); MEMBER(label);
+    MEMBER(section_chain); MEMBER(row_text_slot); MEMBER(value_domain); MEMBER(policy_kind);
+    MEMBER(confirmation_prompt); MEMBER(origin); MEMBER(agent_flags); MEMBER(actions);)
 OBJECT(ViewHirUnit,
     MEMBER(schema); MEMBER(view_id); MEMBER(module); MEMBER(fn_name);
     MEMBER(target_abi_id); MEMBER(state_layout_fingerprint); MEMBER(field_imports);
@@ -124,6 +132,17 @@ void write_json(std::string& out, const T& value) {
         write_json(out, static_cast<std::underlying_type_t<T>>(value));
     } else if constexpr (std::is_integral_v<T>) {
         out += std::to_string(value);
+    } else if constexpr (std::is_same_v<T, double>) {
+        char buffer[64];
+        const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value);
+        if (!std::isfinite(value) || result.ec != std::errc{})
+            throw std::runtime_error("invalid ViewHIR number");
+        out.append(buffer, result.ptr);
+    } else if constexpr (requires { value.has_value(); }) {
+        if (value) write_json(out, *value);
+        else out += "null";
+    } else if constexpr (std::is_same_v<T, decltype(AgentItem::value)>) {
+        std::visit([&](const auto& item) { write_json(out, item); }, value);
     } else if constexpr (requires { value.begin(); value.end(); }) {
         out += '[';
         bool first = true;
@@ -159,11 +178,21 @@ void read_json(const Json& json, T& value) {
         read_json(json, parsed);
         value = static_cast<T>(parsed);
         return;
-    } else if constexpr (std::is_integral_v<T>) {
+    } else if constexpr (std::is_arithmetic_v<T>) {
         if (const auto parsed = json.number<T>()) {
             value = *parsed;
             return;
         }
+    } else if constexpr (requires { value.has_value(); }) {
+        if (std::holds_alternative<std::monostate>(json.value)) value.reset();
+        else read_json(json, value.emplace());
+        return;
+    } else if constexpr (std::is_same_v<T, decltype(AgentItem::value)>) {
+        if (const auto* str = std::get_if<std::string>(&json.value)) value = *str;
+        else if (const auto* flag = std::get_if<bool>(&json.value)) value = *flag;
+        else if (const auto number = json.number<int64_t>()) value = *number;
+        else throw std::runtime_error("invalid ViewHIR agent item value");
+        return;
     } else if constexpr (requires { value.emplace_back(); }) {
         if (const auto* array = std::get_if<Json::Array>(&json.value)) {
             value.reserve(array->size());
@@ -194,6 +223,7 @@ void validate_json_bytes(std::string_view json) {
 }
 
 ViewHirUnit read_view_hir(Json root) {
+    ViewHirUnit unit;
     if (auto* object = std::get_if<Json::Object>(&root.value)) {
         // The compiler includes a state catalog for the migration host.
         // View compilation only needs its state_layout_fingerprint.
@@ -203,8 +233,11 @@ ViewHirUnit read_view_hir(Json root) {
                 throw std::runtime_error("invalid ViewHIR state catalog");
             object->erase(catalog);
         }
+        if (const auto agents = object->find("agent_descriptors"); agents != object->end()) {
+            read_json(agents->second, unit.agent_descriptors);
+            object->erase(agents);
+        }
     }
-    ViewHirUnit unit;
     read_json(root, unit);
     if (unit.schema != kViewHirSchema) throw std::runtime_error("unsupported ViewHIR schema");
     return unit;
@@ -264,6 +297,12 @@ std::string serialize_view_hir_json(const ViewHirUnit& unit) {
     if (unit.schema != kViewHirSchema) throw std::runtime_error("unsupported ViewHIR schema");
     std::string json;
     write_json(json, unit);
+    if (!unit.agent_descriptors.empty()) {
+        json.pop_back();
+        json += ",\"agent_descriptors\":";
+        write_json(json, unit.agent_descriptors);
+        json += '}';
+    }
     return json;
 }
 

@@ -1,6 +1,7 @@
 #include "keel/view_backend/kview_wire.hpp"
 
 #include "keel/common/sha256.hpp"
+#include "keel/view_backend/agent_schema.hpp"
 #include "utf8.hpp"
 
 #include <algorithm>
@@ -12,7 +13,7 @@ namespace {
 
 constexpr std::array kTags{
     SectionTag::STRP, SectionTag::STYL, SectionTag::FIMP, SectionTag::CIMP,
-    SectionTag::CHLD, SectionTag::PROG, SectionTag::HTML, SectionTag::SMAP,
+    SectionTag::CHLD, SectionTag::PROG, SectionTag::HTML, SectionTag::SMAP, SectionTag::AGNT,
 };
 constexpr size_t kRequiredSectionCount = 6;
 using Bytes = std::vector<uint8_t>;
@@ -286,6 +287,46 @@ SectionData encode_html(StringPool& strings, const KviewHtml& html) {
     return data;
 }
 
+SectionData encode_agents(StringPool& strings, std::span<const AgentSchemaNode> nodes) {
+    SectionData data;
+    data.count = wire_size(nodes.size());
+    data.bytes.resize(wire_size(uint64_t{data.count} * kKviewAgentRecordSize));
+    const auto digests = compute_agent_schema_digests(nodes);
+    data.bytes.insert(data.bytes.end(), digests.schema.begin(), digests.schema.end());
+    data.bytes.insert(data.bytes.end(), digests.policy.begin(), digests.policy.end());
+
+    size_t offset = 0;
+    for (const auto& node : nodes) {
+        const auto& d = node.descriptor;
+        const bool hidden = d.policy_kind == AgentPolicy::Hidden;
+        if (d.actions.size() > std::numeric_limits<uint16_t>::max())
+            throw std::runtime_error("too many KVW1 agent actions");
+        const auto section_list = wire_size(data.bytes.size());
+        const auto sections = hidden ? std::span<const std::string>{} : std::span(d.section_chain);
+        write(data.bytes, wire_size(sections.size()));
+        for (const auto& section : sections) write(data.bytes, strings.intern(section));
+        const auto actions = wire_size(data.bytes.size());
+        for (const auto& action : d.actions) {
+            write(data.bytes, strings.intern(action.name));
+            write(data.bytes, action.callback_import);
+            write(data.bytes, wire_size(action.args.size()));
+            for (const auto codec : action.args) write(data.bytes, static_cast<uint32_t>(codec));
+        }
+        const uint32_t policy_and_flags =
+            static_cast<uint8_t>(*d.policy_kind) | (uint32_t{d.agent_flags} << 8);
+        patch_u32(data.bytes, offset, d.template_id);
+        patch_u32(data.bytes, offset + 4, d.structural_slot_id);
+        patch_u32(data.bytes, offset + 8, hidden ? kNoIndex : strings.intern(d.component_kind));
+        patch_u32(data.bytes, offset + 12, hidden ? kNoIndex : strings.intern(d.label));
+        patch_u32(data.bytes, offset + 16, section_list);
+        patch_u32(data.bytes, offset + 20, d.row_text_slot.value_or(kNoIndex));
+        patch_u32(data.bytes, offset + 24, policy_and_flags | (static_cast<uint32_t>(d.actions.size()) << 16));
+        patch_u32(data.bytes, offset + 28, actions);
+        offset += kKviewAgentRecordSize;
+    }
+    return data;
+}
+
 } // namespace
 
 uint64_t compute_state_layout_fingerprint(uint32_t abi, std::span<const FieldImport> fields) {
@@ -305,7 +346,10 @@ uint64_t compute_state_layout_fingerprint(uint32_t abi, std::span<const FieldImp
     return KviewCursor(hash).read<uint64_t>();
 }
 
-std::vector<uint8_t> encode_kview_module(const ViewHirUnit& unit, const KviewEncodeOptions& options) {
+namespace {
+
+std::vector<uint8_t> encode_module(const ViewHirUnit& unit, const KviewEncodeOptions& options,
+                                   std::span<const AgentSchemaNode> agents) {
     if (unit.schema != kViewHirSchema) throw std::runtime_error("unsupported ViewHIR schema");
     if (!valid_target_abi_id(unit.target_abi_id)) throw std::runtime_error("invalid KVW1 target ABI");
     auto features = options.required_features;
@@ -313,6 +357,8 @@ std::vector<uint8_t> encode_kview_module(const ViewHirUnit& unit, const KviewEnc
         throw std::runtime_error("unsupported KVW1 required features");
     if (!options.html && (features & FEAT_SSR_SECTION))
         throw std::runtime_error("missing KVW1 HTML section");
+    if (agents.empty() && (features & FEAT_AGENT_SCHEMA))
+        throw std::runtime_error("missing KVW1 AGNT section");
 
     StringPool strings;
     std::array<SectionData, kTags.size()> sections;
@@ -349,14 +395,15 @@ std::vector<uint8_t> encode_kview_module(const ViewHirUnit& unit, const KviewEnc
         features |= FEAT_SSR_SECTION;
         sections[6] = encode_html(strings, *options.html);
     }
+    if (!agents.empty()) sections[8] = encode_agents(strings, agents);
     sections[0] = strings.release();
 
     const auto count = static_cast<uint16_t>(
-        kRequiredSectionCount + options.html.has_value() + options.include_source_map);
+        kRequiredSectionCount + options.html.has_value() + options.include_source_map + !agents.empty());
     Bytes out;
     write(out, kKviewMagic);
     write(out, kKviewMajor);
-    write(out, kKviewMinor);
+    write(out, agents.empty() ? uint16_t{0} : kKviewMinor);
     write(out, features);
     write(out, unit.target_abi_id);
     write(out, uint32_t{0}); // Patched total_byte_len.
@@ -367,7 +414,8 @@ std::vector<uint8_t> encode_kview_module(const ViewHirUnit& unit, const KviewEnc
     size_t directory_offset = kKviewHeaderSize;
     for (size_t i = 0; i < sections.size(); ++i) {
         if ((kTags[i] == SectionTag::HTML && !options.html) ||
-            (kTags[i] == SectionTag::SMAP && !options.include_source_map)) continue;
+            (kTags[i] == SectionTag::SMAP && !options.include_source_map) ||
+            (kTags[i] == SectionTag::AGNT && agents.empty())) continue;
         const auto& section = sections[i];
         const auto offset = pad_section(out);
         patch_u32(out, directory_offset, static_cast<uint32_t>(kTags[i]));
@@ -379,6 +427,19 @@ std::vector<uint8_t> encode_kview_module(const ViewHirUnit& unit, const KviewEnc
     }
     patch_u32(out, 16, wire_size(out.size()));
     return out;
+}
+
+} // namespace
+
+std::vector<uint8_t> encode_kview_module(const ViewHirUnit& unit, const KviewEncodeOptions& options) {
+    return encode_module(unit, options, project_agent_schema(unit));
+}
+
+KviewAgentArtifact encode_kview_agent_artifact(const ViewHirUnit& unit, const KviewEncodeOptions& options) {
+    const auto agents = project_agent_schema(unit, options.include_source_map);
+    auto view = encode_module(unit, options, agents);
+    auto sidecar = serialize_agent_sidecar(agents, {reinterpret_cast<const char*>(view.data()), view.size()});
+    return {std::move(view), std::move(sidecar)};
 }
 
 std::span<const uint8_t> KviewCursor::take(size_t length) {
@@ -401,7 +462,7 @@ KviewModuleView KviewModuleView::read(std::span<const uint8_t> bytes) {
               cursor.read<uint32_t>(), cursor.read<uint32_t>(), cursor.read<uint32_t>(),
               cursor.read<uint64_t>(), cursor.read<uint16_t>(), cursor.read<uint16_t>()};
     if (header.magic != kKviewMagic || header.wire_major != kKviewMajor ||
-        header.wire_minor != kKviewMinor || header.reserved != 0)
+        header.wire_minor > kKviewMinor || header.reserved != 0)
         throw std::runtime_error("invalid KVW1 magic, version or reserved bits");
     if ((header.required_features & ~kSupportedKviewFeatures) != 0)
         throw std::runtime_error("unsupported KVW1 required features");
@@ -437,6 +498,10 @@ KviewModuleView KviewModuleView::read(std::span<const uint8_t> bytes) {
     }
     if (module.section(SectionTag::HTML).has_value() != bool(header.required_features & FEAT_SSR_SECTION))
         throw std::runtime_error("KVW1 HTML feature and section disagree");
+    const bool has_agents = module.section(SectionTag::AGNT).has_value();
+    if ((has_agents && header.wire_minor == 0) ||
+        (!has_agents && (header.required_features & FEAT_AGENT_SCHEMA)))
+        throw std::runtime_error("KVW1 AGNT version or feature mismatch");
     return module;
 }
 
@@ -482,6 +547,12 @@ KviewChildRecord read_kview_child(KviewCursor& cursor) {
     const KviewChildRecord child{cursor.read<uint64_t>(), cursor.read<uint64_t>(), cursor.read<uint32_t>()};
     if (cursor.read<uint32_t>() != 0) throw std::runtime_error("nonzero KVW1 child reserved bits");
     return child;
+}
+
+KviewAgentRecord read_kview_agent(KviewCursor& cursor) {
+    return {cursor.read<uint32_t>(), cursor.read<uint32_t>(), cursor.read<uint32_t>(),
+            cursor.read<uint32_t>(), cursor.read<uint32_t>(), cursor.read<uint32_t>(),
+            cursor.read<uint16_t>(), cursor.read<uint16_t>(), cursor.read<uint32_t>()};
 }
 
 } // namespace keel::view_backend

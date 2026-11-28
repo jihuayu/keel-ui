@@ -356,6 +356,8 @@ void test_header_and_directory() {
     rejects(bad, registry, "version");
     bad = original;
     bad[6] = 1;
+    accepts(bad, registry);
+    bad[6] = kKviewMinor + 1;
     rejects(bad, registry, "version");
     bad = original;
     bad[31] = 1;

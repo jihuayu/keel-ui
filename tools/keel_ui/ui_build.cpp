@@ -1,9 +1,10 @@
 #include "ui_build.hpp"
 #include "ssr_initial_state.hpp"
+#include "web_publish.hpp"
 
 #include "keel/obs/agent_stream.hpp"
+#include "keel/view_backend/agent_schema.hpp"
 #include "keel/view_backend/html_emitter.hpp"
-#include "keel/view_backend/kview_wire.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -205,7 +206,7 @@ void emit_web(const LowerResult& lowered, const fs::path& output, const fs::path
     }
     std::string html, css;
     std::set<uint64_t> active;
-    std::vector<std::pair<std::string, std::vector<uint8_t>>> modules;
+    std::vector<std::pair<std::string, view_backend::KviewAgentArtifact>> modules;
     for (auto& [id, view] : views) {
         if (render_web_view(views, view, active) != SsrRenderResult::Ok)
             throw std::runtime_error("cannot render SSR for " + view.unit.fn_name);
@@ -213,12 +214,29 @@ void emit_web(const LowerResult& lowered, const fs::path& output, const fs::path
         css += view.ssr.css();
         view_backend::KviewEncodeOptions options;
         options.html = view_backend::KviewHtml{{view.html}, {std::string(view.ssr.css())}};
-        modules.emplace_back(std::to_string(id) + ".kview", encode_kview_module(view.unit, options));
+        view_backend::KviewAgentArtifact artifact;
+        if (view.unit.agent_descriptors.empty()) {
+            artifact.view = encode_kview_module(view.unit, options);
+        } else {
+            artifact = encode_kview_agent_artifact(view.unit, options);
+        }
+        modules.emplace_back(std::to_string(id), std::move(artifact));
     }
 
     fs::create_directories(output);
-    for (const auto& [name, bytes] : modules)
-        write_file(output / name, {reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+    const ScratchDirectory staged(output);
+    for (const auto& [id, artifact] : modules) {
+        const auto module = id + ".kview";
+        const auto sidecar = id + ".agent.v1.json";
+        write_file(staged.path() / module,
+                   {reinterpret_cast<const char*>(artifact.view.data()), artifact.view.size()});
+        if (!artifact.sidecar.empty()) write_file(staged.path() / sidecar, artifact.sidecar);
+    }
+    std::vector<WebPublishArtifact> artifacts;
+    artifacts.reserve(modules.size());
+    for (const auto& [id, artifact] : modules)
+        artifacts.push_back({id + ".kview", id + ".agent.v1.json", !artifact.sidecar.empty()});
+    publish_web_artifacts(staged.path(), output, artifacts);
     write_file(output / "app.css", css);
     write_file(output / "index.html",
         "<!doctype html><html><head><meta charset=\"utf-8\">"
