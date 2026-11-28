@@ -1,0 +1,253 @@
+//! UI-thread timers driven by host frames or explicit virtual time.
+
+package x.ui
+
+import std.collections.{Vec}
+import std.time.{Instant}
+
+// A handle belongs to the clock that scheduled it.
+pub struct TimerHandle {
+    id: u64,
+}
+
+pub type TimerCallback = @no_suspend fn() -> void
+pub type FilmSample = @no_suspend fn(u64) -> void
+
+pub trait UiClock {
+    @no_suspend fn now_ms(self) -> u64
+    @no_suspend fn schedule(self, delay_ms: u64, cb: TimerCallback) -> TimerHandle
+    @no_suspend fn cancel(self, handle: TimerHandle) -> void
+}
+
+struct Timer {
+    handle: TimerHandle,
+    deadline: u64,
+    callback: TimerCallback,
+}
+
+struct ClockState {
+    now: u64,
+    next_id: u64 = 0,
+    driving: bool = false,
+}
+
+struct TimerQueue {
+    timers: Vec[Timer],
+    state: Vec[ClockState],
+}
+
+@no_suspend fn time_after(now: u64, delay: u64) -> u64 {
+    return now.checked_add(delay) orelse ~(0 as u64)
+}
+
+impl TimerQueue {
+    fn create(start_ms: u64) -> TimerQueue {
+        let state = Vec[ClockState].with_capacity(1)
+        state.push(ClockState { now: start_ms })
+        return TimerQueue { timers: Vec[Timer].create(), state: state }
+    }
+
+    @no_suspend fn now_ms(self) -> u64 {
+        return self.state.index_get(0).now
+    }
+
+    fn set_time(self, time: u64) -> void {
+        let mut state = self.state.index_get(0)
+        state.now = time
+        let _ = self.state.set(0, state)
+    }
+
+    fn set_driving(self, driving: bool) -> void {
+        let mut state = self.state.index_get(0)
+        assert_msg(state.driving != driving, "a clock callback cannot drive its own clock")
+        state.driving = driving
+        let _ = self.state.set(0, state)
+    }
+
+    @no_suspend fn schedule(self, delay_ms: u64, cb: TimerCallback) -> TimerHandle {
+        let mut state = self.state.index_get(0)
+        let handle = TimerHandle { id: state.next_id }
+        state.next_id += 1
+        let _ = self.state.set(0, state)
+        let deadline = time_after(state.now, delay_ms)
+        let timer = Timer { handle: handle, deadline: deadline, callback: cb }
+
+        // Keep the earliest deadline at the back for a constant-time pop.
+        // Insert new ties before existing ones so the oldest fires first.
+        let mut index = self.timers.len()
+        self.timers.push(timer)
+        while index > 0 {
+            let previous = self.timers.index_get(index - 1)
+            if previous.deadline > deadline {
+                break
+            }
+            let _ = self.timers.set(index, previous)
+            index -= 1
+        }
+        let _ = self.timers.set(index, timer)
+        return handle
+    }
+
+    @no_suspend fn cancel(self, handle: TimerHandle) -> void {
+        let mut index = 0
+        let count = self.timers.len()
+        while index < count {
+            if self.timers.index_get(index).handle.id == handle.id {
+                while index + 1 < count {
+                    let _ = self.timers.set(index, self.timers.index_get(index + 1))
+                    index += 1
+                }
+                let _ = self.timers.pop()
+                return
+            }
+            index += 1
+        }
+    }
+
+    // Pop before invoking so the callback can schedule or cancel other timers.
+    fn drain(self, until: u64, seek: bool) -> void {
+        while true {
+            let timer = self.timers.last() orelse { return }
+            if timer.deadline > until {
+                return
+            }
+            let _ = self.timers.pop()
+            if seek {
+                self.set_time(timer.deadline)
+            }
+            let callback = timer.callback
+            callback()
+        }
+    }
+
+    fn advance_to(self, target: u64) -> void {
+        self.drain(target, true)
+        self.set_time(target)
+    }
+
+    fn destroy(self) -> void {
+        assert_msg(!self.state.index_get(0).driving, "cannot destroy a clock from its callback")
+        let state = self.state
+        let timers = self.timers
+        timers.destroy()
+        state.destroy()
+    }
+}
+
+// Create, drive and dispose on the UI thread. Copies share the queue, so
+// dispose once after every timer user has stopped.
+pub struct SystemFrameClock {
+    queue: TimerQueue,
+}
+
+impl SystemFrameClock {
+    pub fn create(start_ms: u64) -> SystemFrameClock {
+        return SystemFrameClock { queue: TimerQueue.create(start_ms) }
+    }
+
+    // The host supplies VSync timestamps in the same timebase as start_ms.
+    // Overdue callbacks observe the current frame timestamp.
+    pub fn on_frame(self, timestamp_ms: u64) -> void {
+        self.queue.set_driving(true)
+        defer self.queue.set_driving(false)
+        let now = self.queue.now_ms()
+        let frame = if timestamp_ms >= now { timestamp_ms } else { now }
+        self.queue.set_time(frame)
+        self.queue.drain(frame, false)
+    }
+
+    pub fn destroy(self) -> void { self.queue.destroy() }
+}
+
+impl UiClock for SystemFrameClock {
+    @no_suspend pub fn now_ms(self) -> u64 { return self.queue.now_ms() }
+    @no_suspend pub fn schedule(self, delay_ms: u64, cb: TimerCallback) -> TimerHandle {
+        return self.queue.schedule(delay_ms, cb)
+    }
+    @no_suspend pub fn cancel(self, handle: TimerHandle) -> void { self.queue.cancel(handle) }
+}
+
+// Like SystemFrameClock, a SeekableClock is shared by its UI-thread users.
+// Repeating work must progress to a later timestamp to consume settle budget.
+pub struct SeekableClock {
+    queue: TimerQueue,
+}
+
+impl SeekableClock {
+    pub fn create(start_ms: u64) -> SeekableClock {
+        return SeekableClock { queue: TimerQueue.create(start_ms) }
+    }
+
+    pub fn advance(self, delta_ms: u64) -> void {
+        self.queue.set_driving(true)
+        defer self.queue.set_driving(false)
+        self.queue.advance_to(time_after(self.queue.now_ms(), delta_ms))
+    }
+
+    // Return elapsed virtual milliseconds. is_quiescent() distinguishes a
+    // drained queue from pending work when the full budget was spent.
+    pub fn settle(self, max_budget_ms: u64) -> u64 {
+        self.queue.set_driving(true)
+        defer self.queue.set_driving(false)
+        let start = self.queue.now_ms()
+        let limit = time_after(start, max_budget_ms)
+        self.queue.drain(limit, true)
+        if !self.is_quiescent() {
+            self.queue.set_time(limit)
+        }
+        return self.queue.now_ms() - start
+    }
+
+    pub fn is_quiescent(self) -> bool { return self.queue.timers.is_empty() }
+
+    // Pass relative times to sample, including both zero and duration_ms.
+    pub fn film(self, duration_ms: u64, step_ms: u64, sample: FilmSample) -> void {
+        assert_msg(step_ms > 0, "film step must be positive")
+        self.queue.set_driving(true)
+        defer self.queue.set_driving(false)
+        self.queue.advance_to(self.queue.now_ms())
+        sample(0)
+        let mut elapsed: u64 = 0
+        while elapsed < duration_ms {
+            let remaining = duration_ms - elapsed
+            let step = if step_ms < remaining { step_ms } else { remaining }
+            self.queue.advance_to(time_after(self.queue.now_ms(), step))
+            elapsed += step
+            sample(elapsed)
+        }
+    }
+
+    pub fn destroy(self) -> void { self.queue.destroy() }
+}
+
+impl UiClock for SeekableClock {
+    @no_suspend pub fn now_ms(self) -> u64 { return self.queue.now_ms() }
+    @no_suspend pub fn schedule(self, delay_ms: u64, cb: TimerCallback) -> TimerHandle {
+        return self.queue.schedule(delay_ms, cb)
+    }
+    @no_suspend pub fn cancel(self, handle: TimerHandle) -> void { self.queue.cancel(handle) }
+}
+
+// Approval expiry is checked against host monotonic time, including while the
+// UI clock is paused or being driven by a test.
+pub struct ApprovalLease {
+    started: Instant,
+    duration_ns: u64,
+}
+
+const MAX_APPROVAL_LEASE_MS: u64 = 300000
+
+impl ApprovalLease {
+    pub fn start() -> ApprovalLease {
+        return ApprovalLease.with_max_age(MAX_APPROVAL_LEASE_MS)
+    }
+
+    pub fn with_max_age(max_age_ms: u64) -> ApprovalLease {
+        let duration = if max_age_ms < MAX_APPROVAL_LEASE_MS { max_age_ms } else { MAX_APPROVAL_LEASE_MS }
+        return ApprovalLease { started: Instant.now(), duration_ns: duration * 1000000 }
+    }
+
+    pub fn is_expired(self) -> bool {
+        return self.started.elapsed_ns() >= self.duration_ns
+    }
+}
