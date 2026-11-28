@@ -1019,4 +1019,31 @@ LowerResult lower_analysis_file(const std::filesystem::path& analysis_path, cons
     return lower_analysis_json(bytes, opts);
 }
 
+std::vector<Diagnostic> check_ui_shader_uniforms(
+    std::string_view analysis_json, std::span<const int64_t> verified_ui_sources) {
+    const auto document = sema::JsonReader(analysis_json).read();
+    bool has_shader = false;
+    for (const auto& function : document.at("functions").items()) {
+        for (const auto& call : function.at("calls").items()) {
+            if (call.at("callee").text() == "x.ui.ShaderView") {
+                has_shader = true;
+                break;
+            }
+        }
+        if (has_shader) break;
+    }
+    if (!has_shader) return {};
+
+    auto lowered = lower_analysis_json(analysis_json, {
+        .emit_state_schemas = false,
+        .check_policy = false,
+        .emit_view_hir_jsonl = false,
+        .verified_ui_sources = verified_ui_sources,
+    });
+    std::erase_if(lowered.diagnostics, [](const auto& diagnostic) {
+        return diagnostic.code != "E_UI_WGSL_INVALID";
+    });
+    return std::move(lowered.diagnostics);
+}
+
 } // namespace keel::ui_tool

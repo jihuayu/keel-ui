@@ -290,6 +290,19 @@ void cli(const std::filesystem::path& tool) {
         require(rejected.status == 1 && rejected.err.find("E_UI_WGSL_INVALID") != std::string::npos,
                 rejected.err);
     }
+
+    auto invalid_uniform = valid;
+    const auto uniform_name = invalid_uniform.find("name: \"color\"");
+    require(uniform_name != std::string::npos, "missing shader uniform fixture");
+    invalid_uniform.replace(uniform_name, 13, "name: \"missing\"");
+    write_file(source, invalid_uniform);
+    for (const auto& target : {Arguments{}, Arguments{"--target=web"}}) {
+        Arguments build{"build", source.string()};
+        build.insert(build.end(), target.begin(), target.end());
+        const auto rejected = run_process(tool, build);
+        require(rejected.status == 1 && rejected.err.find("E_UI_WGSL_INVALID") != std::string::npos,
+                rejected.err);
+    }
 }
 
 } // namespace

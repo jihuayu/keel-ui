@@ -342,6 +342,14 @@ int run_build(const KeelcClient& client, const Arguments& args, const fs::path& 
         if (!opts.view_hir.empty()) write_file(opts.view_hir, lowered.view_hir_jsonl);
         if (web) return 0;
     }
+    if (opts.view_hir.empty()) {
+        const auto verified = client.verified_ui_sources(opts.input, document);
+        const auto uniforms = check_ui_shader_uniforms(document, verified);
+        if (!uniforms.empty()) {
+            print_diagnostics(uniforms, false);
+            return 1;
+        }
+    }
 
     Arguments build{"build", opts.input.string()};
     if (!target.empty()) build.push_back("--target=" + target);
