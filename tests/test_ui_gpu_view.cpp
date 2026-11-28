@@ -208,6 +208,36 @@ void test_win32_layer_plan() {
               layer.radius == 8 && layer.local_clip.w == 180 && layer.local_clip.h == 60 &&
               clip.x == 20 && clip.y == 30 && clip.w == 200 && clip.h == 100,
           "the external visual lost the paint band's DPI, clipping, or opacity");
+
+    Win32NativeHost host;
+    FrameArena arena;
+    for (const auto& node : tree) {
+        KeelMountOp create{};
+        create.opcode = static_cast<uint8_t>(MountOpcode::CreateNode);
+        create.node_id = node.id;
+        create.payload.create.placement.parent = node.parent;
+        create.payload.create.primitive = static_cast<uint8_t>(
+            node.surface == Win32Surface::Overlay ? PrimitiveKind::Overlay : PrimitiveKind::View);
+        arena.push(create);
+    }
+    host.apply(arena.seal());
+    RenderProbe probe;
+    auto renderer = std::make_shared<GpuViewHost>(std::make_unique<Renderer>(probe));
+    host.set_gpu_view(2, renderer);
+    host.set_webview2_visual(4, [](IDCompositionVisual*, GpuViewport) { return true; });
+    const auto mounted = host.composition_layers();
+    check(mounted.size() == layered.size() && mounted[1].node_id == 2 && mounted[3].node_id == 4 &&
+              mounted.back().overlay_nodes == layered.back().overlay_nodes,
+          "the host did not use the layered paint plan");
+    KeelMountOp remove{};
+    remove.opcode = static_cast<uint8_t>(MountOpcode::RemoveNode);
+    remove.node_id = 1;
+    arena.push(remove);
+    host.apply(arena.seal());
+    check(probe.destroyed && host.composition_layers().size() == 3,
+          "node removal left a GPU renderer mounted");
+    host.set_webview2_visual(4, {});
+    check(host.composition_layers().size() == 1, "detached window retained its foreground swap chain plan");
 }
 
 #ifdef __APPLE__
