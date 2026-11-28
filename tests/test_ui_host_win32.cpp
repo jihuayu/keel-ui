@@ -10,9 +10,11 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <list>
+#include <map>
 #include <set>
 #include <source_location>
 #include <string>
@@ -972,8 +974,14 @@ ViewHirUnit settings_hir(const Json& view, const Json& manifest) {
             .origin = AgentValueOrigin::Public, .agent_flags = FLAG_REVEALS_CHILDREN});
     }
     link(3, 1, ChildKind::Each, 4);
-    for (const auto& group : settings_node(view, 5, 1).at("groups").items())
-        link(5, 1, ChildKind::When, *group.at("template_id").number<uint32_t>());
+    auto& delivery = unit.templates.at(4).nodes;
+    delivery.push_back({.structural_slot_id = 3});
+    delivery.front().children.push_back({ChildKind::Node, 2});
+    unit.agent_descriptors.push_back({.template_id = 5, .structural_slot_id = 3,
+        .component_kind = "tooltip", .label = "Email", .section_chain = {"Notifications", "Delivery"},
+        .origin = AgentValueOrigin::Public, .agent_flags = FLAG_REVEALS_CHILDREN});
+    link(5, 3, ChildKind::When, 6);
+    link(5, 1, ChildKind::When, 7);
     link(6, 2, ChildKind::When, 8);
     // The denied reset callback exists in the view even though the sidecar
     // projects no action for it.
@@ -981,15 +989,21 @@ ViewHirUnit settings_hir(const Json& view, const Json& manifest) {
     return unit;
 }
 
-void check_fixture_json(const Json& actual, const Json& expected) {
+using FixtureRefs = std::map<std::string, std::string, std::less<>>;
+
+void check_fixture_json(const Json& actual, const Json& expected, const FixtureRefs& refs = {}) {
+    const auto resolve = [&](std::string_view key) -> std::string_view {
+        const auto found = refs.find(key);
+        return found == refs.end() ? key : std::string_view(found->second);
+    };
     if (const auto* array = std::get_if<Json::Array>(&expected.value)) {
         check(std::holds_alternative<Json::Array>(actual.value) && actual.items().size() == array->size());
-        for (size_t i = 0; i < array->size(); ++i) check_fixture_json(actual.items()[i], (*array)[i]);
+        for (size_t i = 0; i < array->size(); ++i) check_fixture_json(actual.items()[i], (*array)[i], refs);
     } else if (const auto* object = std::get_if<Json::Object>(&expected.value)) {
         check(std::holds_alternative<Json::Object>(actual.value));
-        for (const auto& [key, member] : *object) check_fixture_json(actual.at(key), member);
+        for (const auto& [key, member] : *object) check_fixture_json(actual.at(resolve(key)), member, refs);
     } else if (const auto* value = std::get_if<std::string>(&expected.value)) {
-        check(actual.text() == *value, expected.source);
+        check(actual.text() == resolve(*value), expected.source);
     } else {
         check(actual.source == expected.source, expected.source);
     }
@@ -1003,8 +1017,14 @@ struct SettingsHost {
     NodeId project = kNoNode;
     int prompts = 0;
     int deletes = 0;
-    bool approve = false;
     AgentState* tab = nullptr;
+    AgentState* project_state = nullptr;
+    AgentState* weekly = nullptr;
+    AgentHandle project_handle{};
+    AgentHandle list{};
+    std::vector<AgentHandle> mateo;
+    const Json* mateo_row = nullptr;
+    std::function<AgentDecision()> confirm;
 
     SettingsHost(const Json& view, std::string_view hir, std::string_view sidecar)
         : bridge(host.install_agent_bridge(hir, sidecar, {.allow = [this](
@@ -1014,7 +1034,7 @@ struct SettingsHost {
             check(host.human_editing(project) && host.text_edit_state(project).selection_end == 7);
             check(host.accessibility_tree_json().find("Approve") == std::string::npos);
             ++prompts;
-            return approve ? AgentDecision::Allow : AgentDecision::Deny;
+            return confirm ? confirm() : AgentDecision::Deny;
         }})) {
         auto tabs = box(480, 300);
         tabs.name = "Settings";
@@ -1045,39 +1065,52 @@ struct SettingsHost {
             if (slot < 4) state.value = text(settings_node(view, 2, slot).at("value").text());
             if (slot == 2 || slot == 3) state.is_set = true;
             auto mount = binding(2, slot, settings, std::move(state), {}, nodes[slot - 1]);
-            host.mount_agent_node(nodes[slot - 1], std::move(mount));
+            const auto handle = host.mount_agent_node(nodes[slot - 1], std::move(mount));
+            if (slot == 1) {
+                project_handle = handle;
+                project_state = &states.back();
+            }
         }
         const auto hidden = bridge.mount(binding(2, 5, settings, {}));
         bridge.mount(binding(2, 6, hidden, {.value = text(settings_node(view, 2, 6).at("value").text())}));
         const auto members = section(1, 2, settings, "members");
-        section(1, 3, settings, "notifications");
-        const auto list = bridge.mount(binding(3, 1, members, {}));
+        const auto notifications = section(1, 3, settings, "notifications");
+        auto collection = binding(3, 1, members, {});
+        collection.dispatch = [this](const AgentInvocation& call, std::stop_token) {
+            if (call.action != "restore" || !mateo.empty() || call.args.front().text != "m24")
+                return AgentDispatch{};
+            return AgentDispatch{.committed = true, .restored = mount_member(*mateo_row)};
+        };
+        list = bridge.mount(std::move(collection));
         for (const auto& row : settings_node(view, 3, 1).at("rows").items()) {
             const auto key = row.at("id").text();
             if (key != "m11" && key != "m24") continue;
-            const AgentState name{.value = text(row.at("name").text()), .shown = false};
-            bridge.mount(binding(4, 1, list, name, key));
-            bridge.mount(binding(4, 2, list, {.value = text(row.at("role").text())}, key));
-            const auto menu = section(4, 3, list, {}, key);
-            bridge.mount(binding(4, 1, menu, name, key));
-            auto del = binding(4, 4, menu, {}, key);
-            del.dispatch = [this](const AgentInvocation&, std::stop_token) {
-                ++deletes;
-                return AgentDispatch{.committed = true};
-            };
-            bridge.mount(std::move(del));
+            if (key == "m24") mateo_row = &row;
+            mount_member(row);
         }
+        const auto email = section(5, 3, notifications, {});
+        const auto digest = section(6, 2, email, {});
+        const auto initial = settings_node(view, 8, 1).at("value").flag();
+        auto toggle = binding(8, 1, digest, {.value = Literal{Bool, initial, {}}},
+                              {}, kNoNode, ChangeReason::Press);
+        weekly = &states.back();
+        toggle.default_boolean = initial;
+        toggle.history_key = "checked";
+        bridge.mount(std::move(toggle));
+        bridge.mount(binding(5, 2, notifications, {}));
     }
 
     static Literal text(std::string value) { return {GermanString24, 0, std::move(value)}; }
 
     AgentMount binding(uint32_t tid, uint32_t slot, std::optional<AgentHandle> parent,
-                       AgentState value, std::string key = {}, NodeId native = kNoNode) {
+                       AgentState value, std::string key = {}, NodeId native = kNoNode,
+                       std::optional<ChangeReason> reason = {}) {
         auto& state = states.emplace_back(std::move(value));
         return {.template_id = tid, .structural_slot_id = slot, .parent = parent, .key = std::move(key),
                 .read = [&state] { return state; },
-                .dispatch = [this, &state, native](const AgentInvocation& call, std::stop_token cancel) {
+                .dispatch = [this, &state, native, reason](const AgentInvocation& call, std::stop_token cancel) {
                     if (cancel.stop_requested() || call.expected_version != state.version) return AgentDispatch{};
+                    const auto previous = state.value;
                     if (call.action == "set_value") state.value = call.args.front();
                     if (call.action == "clear") state.value = text("");
                     if (state.is_set) state.is_set = !state.value->text.empty();
@@ -1086,8 +1119,35 @@ struct SettingsHost {
                         host.apply(sim.commit());
                     }
                     ++state.version;
+                    if (reason && call.change.reason != ChangeReason::Restore && previous != state.value) {
+                        auto change = call.change;
+                        change.reason = *reason;
+                        bridge.record_change(call.target, previous, state.value, change);
+                    }
                     return AgentDispatch{.committed = true};
                 }};
+    }
+
+    AgentHandle mount_member(const Json& row) {
+        const auto key = row.at("id").text();
+        const AgentState name{.value = text(row.at("name").text()), .shown = false};
+        const auto label = bridge.mount(binding(4, 1, list, name, key));
+        const auto role = bridge.mount(binding(4, 2, list, {.value = text(row.at("role").text())},
+                                               key, kNoNode, ChangeReason::ItemPress));
+        if (key != "m24") return role;
+        const auto menu = section(4, 3, list, {}, key);
+        auto& menu_state = states.back();
+        bridge.mount(binding(4, 1, menu, name, key));
+        auto del = binding(4, 4, menu, {}, key);
+        del.dispatch = [this, &menu_state](const AgentInvocation& call, std::stop_token) {
+            ++deletes;
+            bridge.record_removal(call.target, list, call.change);
+            menu_state.is_open = false;
+            return AgentDispatch{.committed = true};
+        };
+        const auto button = bridge.mount(std::move(del));
+        mateo = {label, role, menu, button};
+        return button;
     }
 
     AgentHandle section(uint32_t tid, uint32_t slot, AgentHandle parent, std::string panel,
@@ -1107,6 +1167,78 @@ struct SettingsHost {
         return bridge.mount(std::move(mount));
     }
 };
+
+void test_settings_approval(const Json& view, std::string_view hir, std::string_view sidecar,
+                            const Json& scenario) {
+    SettingsHost settings(view, hir, sidecar);
+    const auto& events = scenario.at("events").items();
+    settings.host.set_text_edit_state(settings.project, {.focused = true, .composing = true, .selection_end = 7});
+    settings.confirm = [&] {
+        const auto& edit = events.at(4);
+        const auto before = settings.project_state->value;
+        settings.project_state->value = SettingsHost::text(edit.at("value").text());
+        ++settings.project_state->version;
+        settings.bridge.record_change(settings.project_handle, before, settings.project_state->value,
+                                      {ChangeSource::Keyboard, ChangeReason::InputChange});
+        const auto selection = *edit.at("selection_utf16").items().back().number<uint32_t>();
+        settings.host.set_text_edit_state(settings.project, {.focused = true, .selection_start = selection,
+                                                            .selection_end = selection});
+        return AgentDecision::Allow;
+    };
+    const AgentReply receipt(settings.bridge.act(events.at(1).at("request").source));
+    check(receipt.root.at("ok").flag(), receipt.wire);
+    check(settings.prompts == 1 && settings.deletes == 1 && settings.tab->value->text == "notifications");
+    check(settings.host.node(settings.project)->text == "Keel UI" && settings.weekly->value->bits == 1);
+    check(settings.host.text_edit_state(settings.project) ==
+          Win32TextEditState{.focused = true, .selection_start = 17, .selection_end = 17});
+
+    const auto& expected = events.at(6).at("receipt");
+    FixtureRefs refs{{"c6", "c" + std::to_string(settings.list.generation)}};
+    const auto& actual_steps = receipt.root.at("steps").items();
+    const auto& expected_steps = expected.at("steps").items();
+    check(actual_steps.size() == expected_steps.size());
+    for (size_t i = 0; i < expected_steps.size(); ++i)
+        refs.try_emplace(expected_steps[i].at("ref").text(), actual_steps[i].at("ref").text());
+    check_fixture_json(receipt.root, expected, refs);
+
+    // The renderer can retire the unmounted row as soon as the dispatch
+    // completes. Keep its old ref to test the restored row's new lifetime.
+    const auto old_button = settings.mateo.back();
+    for (const auto handle : std::span(settings.mateo).first(3)) check(settings.bridge.unmount(handle));
+    settings.mateo.clear();
+    const AgentReply undo(settings.bridge.undo_source(UndoSource::Agent));
+    const auto& expected_undo = events.at(7).at("expect");
+    for (const auto field : {"reverted_entry_ids", "skipped"})
+        check_fixture_json(undo.root.at(field), expected_undo.at(field));
+    const auto& restored = undo.root.at("restored_keyed_items").items();
+    check(restored.size() == 1, undo.wire);
+    const auto& expected_item = expected_undo.at("restored_keyed_items").items().front();
+    for (const auto field : {"entry_id", "ref_id", "key", "action"})
+        check_fixture_json(restored.front().at(field), expected_item.at(field), refs);
+    check(settings.mateo.back().generation != old_button.generation);
+    check(restored.front().at("generation").number<uint64_t>() == settings.mateo.back().generation);
+    check(settings.project_state->value->text == "Keel UI workspace" && settings.weekly->value->bits == 0);
+    check(settings.host.human_editing(settings.project));
+
+    const AgentReply history(settings.bridge.history());
+    const auto& actual_history = history.root.items();
+    const auto& expected_history = scenario.at("history_after_undo").items();
+    check(actual_history.size() == expected_history.size(), history.wire);
+    for (size_t i = 0; i < 5; ++i) check_fixture_json(actual_history[i], expected_history[i], refs);
+    // The shared bridge restores fields in reverse commit order. Validate
+    // each Restore record by live field identity and its ordered values.
+    const auto restores = std::span(actual_history).subspan(5);
+    for (const auto& entry : std::span(expected_history).subspan(5)) {
+        const auto actual = std::ranges::find_if(restores, [&](const Json& candidate) {
+            return candidate.at("ref_id").text() == refs.at(entry.at("ref_id").text());
+        });
+        check(actual != restores.end());
+        for (const auto& [field, member] : std::get<Json::Object>(entry.value))
+            if (field != "id") check_fixture_json(actual->at(field), member, refs);
+    }
+    const auto stale_request = R"({"steps":[{"ref":")" + refs.at("c8") + R"(","action":"press","args":[]}]})";
+    check_fixture_json(AgentReply(settings.bridge.act(stale_request)).root, events.back().at("expect"), refs);
+}
 
 void test_settings_fixture() {
     const auto view = read_settings_fixture("settings_page.view.json");
@@ -1129,7 +1261,10 @@ void test_settings_fixture() {
 
     const AgentReply trajectory(read_settings_fixture("settings_trajectory.expected.json"));
     for (const auto& scenario : trajectory.root.at("cases").items()) {
-        if (scenario.at("case_id").text() == "settings_page.approve_and_undo") continue;
+        if (scenario.at("case_id").text() == "settings_page.approve_and_undo") {
+            test_settings_approval(fixture.root, hir, sidecar, scenario);
+            continue;
+        }
         SettingsHost settings(fixture.root, hir, sidecar);
         const Win32TextEditState draft{.focused = true, .composing = true, .selection_start = 4, .selection_end = 7};
         settings.host.set_text_edit_state(settings.project, draft);
@@ -1166,20 +1301,6 @@ void test_settings_fixture() {
         check(settings.host.node(settings.project)->text == "Keel UI");
         check(settings.host.text_edit_state(settings.project) == draft);
     }
-
-    SettingsHost approved(fixture.root, hir, sidecar);
-    approved.approve = true;
-    approved.host.set_text_edit_state(approved.project, {.focused = true, .composing = true, .selection_end = 7});
-    const AgentReply receipt(approved.bridge.act(R"({"steps":[
-        {"ref":"General > Project name","action":"set_value","args":["Agent project"]},
-        {"ref":"Priya Shah","action":"set_value","args":["admin"]},
-        {"ref":"Mateo Cruz","action":"press","args":[]}
-    ]})"));
-    check(receipt.root.at("ok").flag() && approved.prompts == 1 && approved.deletes == 1);
-    check(approved.host.node(approved.project)->text == "Keel UI");
-    const AgentReply undo(approved.bridge.undo_source(UndoSource::Agent));
-    check(undo.root.at("reverted_entry_ids").items().size() == 2);
-    check(approved.host.human_editing(approved.project));
 
     // A hash-consistent sidecar for a different view still cannot authorize
     // Allow on the trusted fixture's sensitive input.
