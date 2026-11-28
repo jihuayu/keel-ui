@@ -198,4 +198,60 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+enum class DiffMode { Unified, SideBySide };
+enum class DiffRowKind { HunkHeader, Context, Removed, Added, Modified };
+
+struct DiffHunk {
+    WorkbenchRange before, after;
+    WorkbenchRange unified, side_by_side;
+};
+
+struct DiffLine {
+    size_t number; // One-based source line number.
+    std::string_view text; // Borrowed from the DiffModel.
+    std::vector<TextRange> changed_words;
+};
+
+struct DiffRow {
+    DiffRowKind kind;
+    size_t hunk;
+    std::optional<DiffLine> before, after;
+    std::string_view heading;
+};
+
+// Construct once per document revision. Copies share immutable data.
+class DiffModel {
+public:
+    DiffModel(std::string_view before, std::string_view after, size_t context_lines = 3);
+    [[nodiscard]] std::span<const DiffHunk> hunks() const noexcept;
+    [[nodiscard]] size_t row_count(DiffMode mode) const noexcept;
+    // Inline spans are calculated on demand for the requested row.
+    [[nodiscard]] DiffRow row(DiffMode mode, size_t index) const;
+
+private:
+    struct Impl;
+    std::shared_ptr<const Impl> impl_;
+};
+
+class DiffView {
+public:
+    DiffView(SimWindow& window, NodeId parent, Viewport viewport, DiffModel model,
+             DiffMode mode = DiffMode::Unified, float line_height = 20);
+    ~DiffView();
+    DiffView(const DiffView&) = delete;
+    DiffView& operator=(const DiffView&) = delete;
+
+    void resize(Viewport viewport);
+    void set_model(DiffModel model);
+    void set_mode(DiffMode mode);
+    void scroll_to(double y, double x = 0);
+    [[nodiscard]] DiffMode mode() const noexcept;
+    [[nodiscard]] WorkbenchRange visible_rows() const noexcept;
+    [[nodiscard]] NodeId node() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 } // namespace keel::ui

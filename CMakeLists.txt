@@ -150,8 +150,8 @@ find_package(ICU REQUIRED COMPONENTS uc i18n)
 add_library(keel_ui STATIC src/ui/gpu_view.cpp src/ui/hatch.cpp src/ui/agent_bridge.cpp src/ui/layout_pipeline.cpp src/ui/sim_window.cpp)
 target_link_libraries(keel_ui PUBLIC keel_view_backend PRIVATE keel_obs ICU::uc ICU::i18n Threads::Threads)
 
-add_library(keel_ui_workbench STATIC src/ui/data_table.cpp src/ui/dock_area.cpp src/ui/code_editor.cpp)
-target_link_libraries(keel_ui_workbench PUBLIC keel_ui)
+add_library(keel_ui_workbench STATIC src/ui/data_table.cpp src/ui/dock_area.cpp src/ui/code_editor.cpp src/ui/diff_view.cpp)
+target_link_libraries(keel_ui_workbench PUBLIC keel_ui PRIVATE ICU::uc)
 
 add_library(keel_ui_host_gtk4 STATIC src/ui_host/gtk4/gtk4_host.cpp)
 target_link_libraries(keel_ui_host_gtk4 PUBLIC keel_ui)

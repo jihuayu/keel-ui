@@ -9,8 +9,11 @@ import x.ui.workbench.dock_area.{DockArea, DockGroup, DockGroupProps, DockSplitP
 
 import x.ui.workbench.code_editor.{CodeEditor, CodeEditorProps, EditorLine}
 
+import x.ui.workbench.diff_view.{DiffMode, DiffRow, DiffView, DiffViewProps}
+
 fn main() -> void {
     dock_area()
+    diff_view()
     code_editor()
     let cells = ListItems[String] { len: 3, at: |_| "cell" }
     let source = VirtualDataSource[TableRow, i64] {
@@ -57,6 +60,20 @@ fn code_editor() -> void {
             assert(gutter.font == FontToken.TabularNums)
             let text = gutter.text orelse { assert(false); return }
             assert(text.initial == "100000")
+        },
+        _ => assert(false),
+    }
+}
+
+fn diff_view() -> void {
+    let unified = ListItems[DiffRow] { len: 100000, at: |i| DiffRow { index: i, heading: Some("@@") } }
+    let side_by_side = ListItems[DiffRow] { len: 90000, at: |i| DiffRow { index: i } }
+    let diff = DiffView(DiffViewProps { unified: unified, side_by_side: side_by_side, mode: DiffMode.SideBySide })
+    match diff.control {
+        .Keyed(window) => {
+            assert(window.len == 90000)
+            let row = window.row_at(80000)
+            assert(row.children.len() == 2)
         },
         _ => assert(false),
     }

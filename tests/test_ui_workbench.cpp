@@ -235,6 +235,85 @@ void code_editor() {
     (void)window.commit();
 }
 
+bool has_text(const LayoutPipeline& layout, NodeId node, std::string_view text, uint32_t background) {
+    const auto& n = layout.node(node);
+    if (n.text == text && n.style.paint.bg == background) return true;
+    for (auto child = n.first_child; child; child = layout.node(child).next_sibling)
+        if (has_text(layout, child, text, background)) return true;
+    return false;
+}
+
+void diff_view() {
+    const DiffModel sample("same\nlet café = warm + 1;\ndone\n",
+                           "same\nlet thé = cold + 1;\ndone\n");
+    check(sample.hunks().size() == 1);
+    check(sample.row_count(DiffMode::Unified) == 5 && sample.row_count(DiffMode::SideBySide) == 4);
+    check(sample.row(DiffMode::Unified, 0).heading == "@@ -1,3 +1,3 @@");
+    const auto removed = sample.row(DiffMode::Unified, 2);
+    const auto added = sample.row(DiffMode::Unified, 3);
+    const auto paired = sample.row(DiffMode::SideBySide, 2);
+    check(removed.kind == DiffRowKind::Removed && !removed.after);
+    check(added.kind == DiffRowKind::Added && !added.before);
+    check(paired.kind == DiffRowKind::Modified && paired.before->number == 2 && paired.after->number == 2);
+    check(paired.before->changed_words == std::vector<TextRange>{{4, 9}, {12, 16}});
+    check(paired.after->changed_words == std::vector<TextRange>{{4, 8}, {11, 15}});
+    check(removed.before->changed_words == paired.before->changed_words);
+    check(added.after->changed_words == paired.after->changed_words);
+    check(DiffModel("one\n", "one").row_count(DiffMode::Unified) == 3);
+    check(DiffModel("one\n", "one\n").hunks().empty());
+    check(DiffModel("", "one\n").row(DiffMode::Unified, 0).heading == "@@ -0,0 +1,1 @@");
+    const DiffModel insert("a\nb\nd\n", "a\nb\nc\nd\n", 0);
+    const auto extra = insert.row(DiffMode::SideBySide, 1);
+    check(extra.kind == DiffRowKind::Added && !extra.before && extra.after->number == 3);
+
+    std::string before, after;
+    for (size_t i = 0; i < 120'000; ++i) {
+        const auto prefix = "let item" + std::to_string(i) + " = ";
+        before += prefix + "north + 1;\n";
+        after += prefix + (i % 8 == 4 ? "south + 1;\n" : "north + 1;\n");
+    }
+    const DiffModel model(before, after);
+    check(model.hunks().size() == 15'000 && model.row_count(DiffMode::Unified) == 135'000);
+    SimWindow window({740, 400});
+    DiffView view(window, kNoNode, {740, 400}, sample);
+    (void)window.commit();
+    check(has_text(window.layout(), view.node(), "warm", 0xffbfc4ff));
+    check(has_text(window.layout(), view.node(), "cold", 0xb8edc8ff));
+    (void)window.frame([&] { view.set_model(model); });
+    check_budget(window);
+    double peak = window.frame_ms();
+    for (const auto mode : {DiffMode::Unified, DiffMode::SideBySide}) {
+        (void)window.frame([&] { view.set_mode(mode); });
+        check_budget(window);
+        peak = std::max(peak, window.frame_ms());
+        size_t relayout = 0;
+        for (size_t i = 0; i < 45; ++i) {
+            const double target = (model.row_count(mode) - 800 - 131 * i) * 20.0 + 7;
+            (void)window.frame([&] { view.scroll_to(target, i); });
+            check_budget(window);
+            peak = std::max(peak, window.frame_ms());
+            relayout = std::max(relayout, window.last_commit_relayout_nodes());
+            const auto visible = view.visible_rows();
+            check(visible.begin == static_cast<size_t>(target / 20) && visible.size() == 21);
+            auto node = window.layout().node(view.node()).first_child;
+            for (size_t index = visible.begin; index < visible.end; ++index) {
+                const auto left = window.layout().node(node).first_child;
+                const auto right = window.layout().node(left).next_sibling;
+                if (mode == DiffMode::SideBySide && model.row(mode, index).kind != DiffRowKind::HunkHeader) {
+                    check(right && window.layout().node(left).hitbox.rect.y == window.layout().node(right).hitbox.rect.y);
+                    check(window.layout().node(left).bounds.w == 370 && window.layout().node(right).bounds.x == 370);
+                } else {
+                    check(right == kNoNode && window.layout().node(left).bounds.w == 740);
+                }
+                node = window.layout().node(node).next_sibling;
+            }
+            check(node == kNoNode && subtree_size(window.layout(), view.node()) < 240);
+        }
+        check(relayout < 240);
+    }
+    std::cout << "DiffView peak frame " << peak << " ms\n";
+}
+
 } // namespace
 
 int main() {
@@ -242,6 +321,7 @@ int main() {
         data_table();
         dock_area();
         code_editor();
+        diff_view();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
