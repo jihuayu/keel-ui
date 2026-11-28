@@ -397,6 +397,136 @@ void test_agent_disclosure_and_numeric_codec(IosNativeHost& host) {
     check(Reply(bridge.act(request(target, "set_value", "1e-500"))).code() == "invalid_structure");
 }
 
+void test_agent_closed_query_authorization(IosNativeHost& host) {
+    struct Panel {
+        bool open = false;
+        size_t openings = 0;
+        size_t restores = 0;
+    };
+    const auto mount_panel = [](IosAgentBridge& owner, std::string label, Panel& state,
+                                std::optional<IosAgentHandle> parent = std::nullopt) {
+        AgentNodeDescriptor panel_descriptor;
+        panel_descriptor.template_id = 400;
+        panel_descriptor.structural_slot_id = 1;
+        panel_descriptor.component_kind = "Accordion";
+        panel_descriptor.label = std::move(label);
+        panel_descriptor.policy_kind = AgentPolicy::Allow;
+        panel_descriptor.agent_flags = FLAG_REVEALS_CHILDREN;
+        return owner.mount({
+            .descriptor = std::move(panel_descriptor),
+            .parent = parent,
+            .read = [&] { return IosAgentState{.is_open = state.open}; },
+            .disclose = [&](const IosAgentInvocation& step) -> std::function<void()> {
+                check(step.reveal && !state.open);
+                state.open = true;
+                ++state.openings;
+                return [&] {
+                    state.open = false;
+                    ++state.restores;
+                };
+            },
+        });
+    };
+    const auto mount_row = [](IosAgentBridge& owner, std::string label,
+                              IosAgentHandle parent) {
+        return owner.mount({
+            .descriptor = descriptor(3, std::move(label), AgentPolicy::Allow),
+            .parent = parent,
+            .read = [] { return IosAgentState{.value = Literal{CodecId::GermanString24, 0, "row"}}; },
+        });
+    };
+
+    IosAgentBridge bridge(&host);
+    Panel outer;
+    Panel inner;
+    const auto outer_handle = mount_panel(bridge, "Outer", outer);
+    const auto inner_handle = mount_panel(bridge, "Inner", inner, outer_handle);
+    mount_row(bridge, "Deep value", inner_handle);
+
+    size_t approvals = 0;
+    bridge.set_options({
+        .confirm = [&](std::string_view, const IosAgentInvocation& step) {
+            check(step.reveal);
+            ++approvals;
+            return IosAgentDecision::Allow;
+        },
+    });
+    const auto plain = JsonReader(bridge.query(R"({"text":"Deep value"})")).read();
+    check(plain.at("entries").items().empty());
+    check(approvals == 0 && !outer.open && !inner.open &&
+          outer.openings == 0 && inner.openings == 0);
+
+    const auto closed = JsonReader(bridge.query(
+        R"({"text":"Deep value","closed":true})")).read();
+    const auto& entries = closed.at("entries").items();
+    check(entries.size() == 1 && entries.front().at("label").text() == "Deep value");
+    check(approvals == 2 && !outer.open && !inner.open &&
+          outer.openings == 1 && inner.openings == 1 &&
+          outer.restores == 1 && inner.restores == 1);
+
+    size_t denied = 0;
+    bridge.set_options({
+        .confirm = [&](std::string_view, const IosAgentInvocation& step) {
+            check(step.reveal);
+            ++denied;
+            return IosAgentDecision::Deny;
+        },
+    });
+    const auto rejected = JsonReader(bridge.query(
+        R"({"text":"Deep value","closed":true})")).read();
+    check(rejected.at("code").text() == "approval_denied");
+    check(denied == 1 && !outer.open && !inner.open &&
+          outer.restores == 1 && inner.restores == 1);
+
+    IosAgentBridge sampling(&host);
+    Panel rows;
+    const auto rows_handle = mount_panel(sampling, "Rows", rows);
+    for (int index = 1; index <= 4; ++index) {
+        mount_row(sampling, "Row " + std::to_string(index), rows_handle);
+    }
+    size_t sampling_approvals = 0;
+    sampling.set_options({
+        .confirm = [&](std::string_view, const IosAgentInvocation& step) {
+            check(step.reveal);
+            ++sampling_approvals;
+            return IosAgentDecision::Allow;
+        },
+    });
+    const auto sampled = JsonReader(sampling.query(R"({"closed":true})")).read();
+    check(sampled.at("entries").items().size() == 4);
+    check(sampled.at("entries").source.find("Row 4") == std::string_view::npos);
+    check(sampling_approvals == 1 && !rows.open &&
+          rows.openings == 1 && rows.restores == 1);
+
+    IosAgentBridge limited(&host);
+    std::vector<Panel> panels(25);
+    for (size_t index = 0; index < panels.size(); ++index) {
+        const auto panel = mount_panel(
+            limited, "Panel " + std::to_string(index), panels[index]);
+        mount_row(limited, "Child " + std::to_string(index), panel);
+    }
+    size_t limit_approvals = 0;
+    limited.set_options({
+        .confirm = [&](std::string_view, const IosAgentInvocation& step) {
+            check(step.reveal);
+            ++limit_approvals;
+            return IosAgentDecision::Allow;
+        },
+    });
+    const auto bounded = JsonReader(limited.query(R"({"closed":true})")).read();
+    check(bounded.at("entries").items().size() == 49);
+    check(bounded.at("entries").source.find("Child 24") == std::string_view::npos);
+    size_t openings = 0;
+    size_t restores = 0;
+    for (const auto& panel : panels) {
+        openings += panel.openings;
+        restores += panel.restores;
+        check(!panel.open);
+    }
+    check(limit_approvals == 24 && openings == 24 && restores == 24 &&
+          panels.back().openings == 0);
+}
+
 void test_agent_human_editing_rechecks(IosNativeHost& host) {
     IosAgentBridge bridge(&host);
     bool open = false;
@@ -538,6 +668,7 @@ void run_tests(UIWindow* window) {
         {"native editing, marked text, and deferred updates", test_editing},
         {"agent masking, confirmation, and authorize_expect", test_agent_policy_and_confirmation},
         {"agent disclosure rollback and numeric codecs", test_agent_disclosure_and_numeric_codec},
+        {"agent closed-query authorization and limits", test_agent_closed_query_authorization},
         {"agent human-editing rechecks", test_agent_human_editing_rechecks},
         {"agent dispatch generation recheck", test_agent_dispatch_generation_recheck},
     };

@@ -769,11 +769,12 @@ struct AgentBridge {
         return decision;
     }
 
-    std::optional<AgentFailure> reveal_ancestors(size_t index,
-                                                 const std::shared_ptr<AgentNode>& target,
-                                                 DisclosureTransaction& changes,
-                                                 uint64_t turn) {
-        const auto path = ancestors(*target);
+    std::optional<AgentFailure> reveal_path(
+        size_t index,
+        const std::vector<std::shared_ptr<AgentNode>>& path,
+        const std::shared_ptr<AgentNode>& target,
+        DisclosureTransaction& changes,
+        uint64_t turn) {
         const bool closed = std::ranges::any_of(path, [](const auto& parent) {
             return read_state(*parent).is_open == false;
         });
@@ -830,6 +831,22 @@ struct AgentBridge {
             }
         }
         return std::nullopt;
+    }
+
+    std::optional<AgentFailure> reveal_ancestors(size_t index,
+                                                 const std::shared_ptr<AgentNode>& target,
+                                                 DisclosureTransaction& changes,
+                                                 uint64_t turn) {
+        return reveal_path(index, ancestors(*target), target, changes, turn);
+    }
+
+    std::optional<AgentFailure> reveal_container(size_t index,
+                                                 const std::shared_ptr<AgentNode>& container,
+                                                 DisclosureTransaction& changes,
+                                                 uint64_t turn) {
+        auto path = ancestors(*container);
+        path.push_back(container);
+        return reveal_path(index, path, container, changes, turn);
     }
 
     std::string values_json(const std::map<uint64_t, std::string>& values) const {
@@ -943,27 +960,108 @@ struct AgentBridge {
             if (!value) return query_failure("invalid_structure");
             from = *value;
         }
-        std::optional<Handle> within_handle;
+        bool include_closed = false;
+        if (!std::holds_alternative<std::monostate>(json.at("closed").value)) {
+            const auto* value = std::get_if<bool>(&json.at("closed").value);
+            if (!value) return query_failure("invalid_structure");
+            include_closed = *value;
+        }
+        std::shared_ptr<AgentNode> within_node;
         if (!std::holds_alternative<std::monostate>(json.at("within").value)) {
             const auto resolved = resolve(json.at("within"), "");
             if (!resolved.node) return query_failure(resolved.code.empty() ? "target_not_found" : resolved.code);
             if (resolved.node->policy.hidden) return query_failure("stale_ref");
-            within_handle = resolved.node->handle;
+            within_node = resolved.node;
         }
         const std::string query_text = text.text();
         const std::string kind = json.at("kind").text();
-        std::vector<std::shared_ptr<AgentNode>> matches;
+        const auto in_scope = [&](const AgentNode& node) {
+            return !within_node || descendant_of(node, within_node->handle);
+        };
+        const auto query_match = [&](const AgentNode& node) {
+            if (node.policy.hidden || !in_scope(node)) return false;
+            if (!kind.empty() &&
+                !folded_equal(node.mount.descriptor.component_kind, kind)) {
+                return false;
+            }
+            return query_text.empty() || query_text_matches(node, query_text);
+        };
+
+        struct QueryEntry {
+            Handle handle;
+            std::string json;
+        };
+        std::vector<QueryEntry> matches;
+        std::unordered_set<uint64_t> seen;
         for (const auto& node : ordered_nodes()) {
-            if (node->policy.hidden) continue;
-            if (within_handle && !descendant_of(*node, *within_handle)) continue;
-            if (!kind.empty() && !folded_equal(node->mount.descriptor.component_kind, kind)) continue;
-            if (!query_text.empty() && !query_text_matches(*node, query_text)) continue;
-            matches.push_back(node);
+            if (has_closed_disclosure(*node) || !query_match(*node)) continue;
+            seen.insert(node->handle.generation);
+            matches.push_back({node->handle, agent_entry_json(*node, matches.size() >= 50)});
         }
+
+        if (include_closed) {
+            std::vector<std::shared_ptr<AgentNode>> containers;
+            for (const auto& node : ordered_nodes()) {
+                if (node->policy.hidden ||
+                    !(node->mount.descriptor.agent_flags & view_backend::FLAG_REVEALS_CHILDREN)) {
+                    continue;
+                }
+                if (within_node && node->handle != within_node->handle &&
+                    !descendant_of(*node, within_node->handle) &&
+                    !descendant_of(*within_node, node->handle)) {
+                    continue;
+                }
+                if (read_state(*node).is_open == false) containers.push_back(node);
+            }
+
+            DisclosureTransaction disclosures;
+            for (const auto& container : containers) {
+                if (disclosures.opened.size() >= 24) break;
+                if (!is_live(container->handle) ||
+                    read_state(*container).is_open != false) {
+                    continue;
+                }
+                if (const auto failure = reveal_container(
+                        disclosures.opened.size(), container, disclosures, next_turn)) {
+                    return query_failure(failure->code);
+                }
+
+                size_t sampled = 0;
+                for (const auto& child : ordered_nodes()) {
+                    if (sampled == 3) break;
+                    if (!is_live(child->handle) || child == container ||
+                        !descendant_of(*child, container->handle) ||
+                        has_closed_disclosure(*child) || !query_match(*child)) {
+                        continue;
+                    }
+                    const auto path = ancestors(*child);
+                    const auto reversed = path | std::views::reverse;
+                    const auto nearest = std::ranges::find_if(
+                        reversed, [&](const auto& parent) {
+                            return std::ranges::find(containers, parent) != containers.end();
+                        });
+                    if (nearest == reversed.end() ||
+                        *nearest != container ||
+                        !seen.insert(child->handle.generation).second) {
+                        continue;
+                    }
+                    matches.push_back({
+                        child->handle,
+                        agent_entry_json(*child, matches.size() >= 50),
+                    });
+                    ++sampled;
+                }
+            }
+            disclosures.rollback();
+        }
+
+        std::erase_if(matches, [&](const auto& entry) {
+            return !is_live(entry.handle);
+        });
         constexpr size_t limit = 50;
         std::vector<std::string> entries;
         for (size_t i = from; i < matches.size() && entries.size() < limit; ++i) {
-            entries.push_back(agent_entry_json(*matches[i], i >= 50));
+            entries.push_back(std::move(matches[i].json));
         }
         JsonFields fields{{"entries", "[" + [&] {
             std::string joined;
