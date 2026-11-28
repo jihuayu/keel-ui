@@ -380,7 +380,6 @@ class BidiLine:
             for stop in caret_stops
         )
         self._validate_stops()
-        self._edge_x = self._resolve_visual_x(visual_x)
         self._stops_by_key = {}
         for stop in self.caret_stops:
             key = (stop.logical_offset, stop.affinity)
@@ -389,6 +388,7 @@ class BidiLine:
                     "caret stops must be unique by logical offset and affinity"
                 )
             self._stops_by_key[key] = stop
+        self._edge_x = self._resolve_visual_x(visual_x)
 
     def _validate_stops(self):
         indices = [stop.visual_index for stop in self.caret_stops]
@@ -407,20 +407,11 @@ class BidiLine:
 
     def _resolve_visual_x(self, visual_x: Sequence[int] | None) -> tuple[int, ...]:
         if visual_x is None:
-            boundaries_by_x: dict[int, set[int]] = {}
-            for stop in self.caret_stops:
-                boundaries_by_x.setdefault(stop.x, set()).add(
-                    stop.logical_offset
-                )
-            coordinates = tuple(sorted(boundaries_by_x))
+            coordinates = tuple(sorted({stop.x for stop in self.caret_stops}))
             if len(coordinates) == self.grapheme_count + 1:
                 visual_x = coordinates
             else:
-                visual_x = tuple(
-                    coordinate
-                    for coordinate in coordinates
-                    for _ in range(len(boundaries_by_x[coordinate]))
-                )
+                visual_x = self._infer_coincident_edges()
         result = tuple(visual_x)
         if len(result) != self.grapheme_count + 1:
             raise EditingModelError(
@@ -431,6 +422,34 @@ class BidiLine:
         if any(left > right for left, right in zip(result, result[1:])):
             raise EditingModelError("visual x coordinates must be non-decreasing")
         return result
+
+    def _infer_coincident_edges(self) -> list[int]:
+        # Downstream is the logical start of a cluster and upstream is its end.
+        boundaries = [[] for _ in range(self.grapheme_count + 1)]
+        for visual, logical in enumerate(self.visual_order):
+            start, end = visual, visual + 1
+            if self.levels[logical] % 2:
+                start, end = end, start
+            boundaries[start].append((logical, Affinity.DOWNSTREAM))
+            boundaries[end].append((logical + 1, Affinity.UPSTREAM))
+
+        edges = []
+        for keys in boundaries:
+            positions = {
+                self._stops_by_key[key].x for key in keys if key in self._stops_by_key
+            }
+            if not positions:
+                # A host may provide only one affinity at a logical boundary.
+                positions = {
+                    self._stops_by_key[offset, affinity].x
+                    for offset, _ in keys
+                    for affinity in Affinity
+                    if (offset, affinity) in self._stops_by_key
+                }
+            if len(positions) != 1:
+                raise EditingModelError("cannot infer visual_x from caret stops")
+            edges.append(positions.pop())
+        return edges
 
     @property
     def logical_to_visual_non_monotonic(self) -> bool:

@@ -618,6 +618,25 @@ class BidiTests(unittest.TestCase):
             [{"line": 0, "x": 0, "width": 0}],
         )
 
+    def test_mixed_direction_zero_width_grapheme_preserves_coincident_edges(self):
+        stops = [
+            CaretStop(0, 0, 0, "downstream"),
+            CaretStop(1, 1, 0, "downstream"),
+            CaretStop(2, 2, 10, "upstream"),
+            CaretStop(3, 3, 10, "upstream"),
+            CaretStop(4, 2, 20, "downstream"),
+            CaretStop(5, 3, 20, "downstream"),
+            CaretStop(6, 4, 30, "upstream"),
+        ]
+        line = self.basic_line([0, 0, 1, 0], stops=stops, base=0)
+
+        for logical, (x, width) in enumerate([(0, 0), (0, 10), (10, 10), (20, 10)]):
+            with self.subTest(logical=logical):
+                self.assertEqual(
+                    line.selection_json((logical, logical + 1)),
+                    [{"line": 0, "x": x, "width": width}],
+                )
+
     def test_arrow_movement_walks_visual_stops(self):
         stops = [
             CaretStop(0, 0, 0, "downstream"),
