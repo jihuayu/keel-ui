@@ -367,6 +367,45 @@ void code_editor() {
     check(editor.selection() == EditorSelection{offset + 6, offset + 6});
     check(editor.insert_text("\n// ") && editor.buffer().line(90'001) == "//  = 42");
     (void)window.commit();
+    highlighted = 0;
+    window.scroll_node(editor.node(), 0, 20);
+    check(highlighted == 1);
+    check(window.layout().node(window.layout().node(row).first_child).text == "90017");
+}
+
+void code_editor_long_line() {
+    const size_t length = 1'000'000;
+    const std::string line = "é\t" + std::string(length, 'a') + "suffix";
+    SimWindow window({340, 24});
+    CodeEditor editor(window, kNoNode, {340, 24}, line, 24);
+    size_t calls = 0;
+    std::string fragment;
+    editor.highlight_with([&](size_t index, std::string_view text) {
+        check(index == 0 && text.size() < 256);
+        ++calls;
+        fragment = text;
+        return std::vector<SyntaxSpan>{};
+    });
+    check(calls == 1 && fragment.starts_with("é\t"));
+    const auto x = (length + 5) * double(14.0f * 0.6f);
+    (void)window.frame([&] { editor.scroll_to(x, 0); });
+    check(calls == 2 && fragment.ends_with("suffix"));
+    const auto row = window.layout().node(editor.node()).first_child;
+    const auto gutter = window.layout().node(row).first_child;
+    const auto body = window.layout().node(gutter).next_sibling;
+    const auto caret = window.layout().node(body).first_child;
+    const auto span = window.layout().node(caret).next_sibling;
+    check(window.layout().node(span).hitbox.rect.w > 0);
+    for (size_t i = 1; i <= 20; ++i) {
+        (void)window.frame([&] { editor.scroll_to(x + i * 0.25, 0); });
+        check_budget(window);
+        check(calls == 2 && window.last_commit_relayout_nodes() == 0);
+    }
+    check(editor.set_selection({line.size() - 6, line.size()}));
+    check(editor.begin_composition() && editor.update_composition("漢"));
+    const auto replacement = window.layout().node(span).next_sibling;
+    check(window.layout().node(replacement).text == "漢");
+    check(editor.commit_composition("漢") && editor.buffer().line(0).ends_with("漢"));
 }
 
 bool has_text(const LayoutPipeline& layout, NodeId node, std::string_view text, uint32_t background) {
@@ -505,6 +544,7 @@ int main() {
         dock_move_focus();
         dock_area();
         code_editor();
+        code_editor_long_line();
         diff_mode_scroll_anchor();
         diff_line_endings();
         diff_view();

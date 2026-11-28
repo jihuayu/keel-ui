@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace keel::ui::workbench {
@@ -30,6 +31,66 @@ inline WorkbenchRange fixed_window(size_t count, float extent, double offset, fl
     const auto first = index(std::floor(offset / extent));
     if (viewport == 0) return {first, first};
     return {first, index(std::ceil((offset + viewport) / extent))};
+}
+
+constexpr size_t inline_text_bytes = 4096;
+
+// Match the deterministic monospace metrics used by the layout pipeline.
+inline float mono_column_advance(float font_size) { return font_size * 0.6f; }
+
+inline size_t glyph_columns(unsigned char byte) {
+    if ((byte & 0xc0) == 0x80) return 0;
+    return byte == '\t' ? 4 : 1;
+}
+
+inline size_t text_columns(std::string_view text) {
+    size_t width = 0;
+    for (const unsigned char byte : text) width += glyph_columns(byte);
+    return width;
+}
+
+struct TextPosition {
+    size_t byte, column;
+};
+
+inline TextPosition position_at_column(std::string_view text, size_t target) {
+    size_t column = 0;
+    for (size_t byte = 0; byte < text.size(); ++byte) {
+        const auto width = glyph_columns(text[byte]);
+        if (width > target - column) return {byte, column};
+        column += width;
+    }
+    return {text.size(), column};
+}
+
+inline WorkbenchRange text_window(double scroll, float viewport, float advance) {
+    // Align to small blocks so fractional scrolling reuses the mounted spans.
+    constexpr double block = 64;
+    const auto index = [](double value) {
+        return value >= double(std::numeric_limits<size_t>::max())
+            ? std::numeric_limits<size_t>::max() : static_cast<size_t>(value);
+    };
+    return {index(std::floor(scroll / advance / block) * block),
+            index((std::ceil((scroll + viewport) / advance / block) + 1) * block)};
+}
+
+template<class Row>
+bool align_rows(std::vector<Row>& mounted, WorkbenchRange old, WorkbenchRange next) {
+    if (!old.size() || !next.size() || old.begin == next.begin ||
+        old.end <= next.begin || next.end <= old.begin) return false;
+    const auto middle = next.begin > old.begin
+        ? mounted.begin() + (next.begin - old.begin)
+        : mounted.end() - (old.begin - next.begin);
+    std::rotate(mounted.begin(), middle, mounted.end());
+    return true;
+}
+
+template<class Row>
+void order_rows(SimWindow& window, NodeId parent, const std::vector<Row>& mounted) {
+    std::vector<NodeId> order;
+    order.reserve(mounted.size());
+    for (const auto& row : mounted) order.push_back(row.node);
+    window.reorder_children(parent, order);
 }
 
 inline Style box(float width, float height, Direction direction = Direction::Column) {

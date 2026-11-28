@@ -19,20 +19,25 @@ struct Chunk {
     std::vector<size_t> line_breaks;
     uint64_t priority;
     Ptr left, right;
-    size_t bytes, breaks;
+    size_t bytes, breaks, columns = 0, own_columns = 0;
 
     Chunk(std::string_view content, uint64_t priority)
         : text(content), priority(priority), bytes(content.size()), breaks(0) {
-        for (size_t i = 0; i < text.size(); ++i)
+        for (size_t i = 0; i < text.size(); ++i) {
             if (text[i] == '\n') line_breaks.push_back(i);
+            own_columns += glyph_columns(text[i]);
+        }
         breaks = line_breaks.size();
+        columns = own_columns;
     }
     static size_t size(const Ptr& node) { return node ? node->bytes : 0; }
     static size_t lines(const Ptr& node) { return node ? node->breaks : 0; }
+    static size_t width(const Ptr& node) { return node ? node->columns : 0; }
 
     void update() {
         bytes = text.size() + size(left) + size(right);
         breaks = line_breaks.size() + lines(left) + lines(right);
+        columns = own_columns + width(left) + width(right);
     }
 };
 
@@ -114,6 +119,48 @@ char byte_at(const Chunks& tree, size_t offset) {
             chunk = chunk->right.get();
         }
     }
+}
+
+size_t column_at(const Chunks& tree, size_t byte) {
+    size_t column = 0;
+    for (auto* chunk = tree.get(); chunk && byte;) {
+        const auto left = Chunk::size(chunk->left);
+        if (byte < left) {
+            chunk = chunk->left.get();
+            continue;
+        }
+        column += Chunk::width(chunk->left);
+        byte -= left;
+        if (byte < chunk->text.size()) {
+            column += text_columns(std::string_view(chunk->text).substr(0, byte));
+            break;
+        }
+        column += chunk->own_columns;
+        byte -= chunk->text.size();
+        chunk = chunk->right.get();
+    }
+    return column;
+}
+
+TextPosition position_at_column(const Chunks& tree, size_t target) {
+    size_t byte = 0, column = 0;
+    for (auto* chunk = tree.get(); chunk;) {
+        const auto left = Chunk::width(chunk->left);
+        if (target - column < left) {
+            chunk = chunk->left.get();
+            continue;
+        }
+        byte += Chunk::size(chunk->left);
+        column += left;
+        if (target - column < chunk->own_columns) {
+            const auto local = workbench::position_at_column(chunk->text, target - column);
+            return {byte + local.byte, column + local.column};
+        }
+        byte += chunk->text.size();
+        column += chunk->own_columns;
+        chunk = chunk->right.get();
+    }
+    return {byte, column};
 }
 }
 
@@ -239,14 +286,58 @@ constexpr uint32_t editor_text = 0x172033ff, gutter_text = 0x526078ff;
 constexpr uint32_t selected_bg = 0xcfe3ffff, preedit_bg = 0xe9ddffff;
 
 struct EditorLine {
-    NodeId row, gutter, body, caret;
+    NodeId node, gutter, body, caret;
     std::vector<NodeId> spans;
+    std::optional<size_t> index;
+    bool horizontal_window = false;
+    WorkbenchRange columns;
+    size_t first_column = 0;
 };
 
 struct Preedit {
     TextRange range;
-    std::string text;
+    std::unique_ptr<TextRope> text;
     size_t caret = 0;
+};
+
+struct LinePiece {
+    const Chunks* tree;
+    TextRange bytes;
+};
+
+// A displayed line can splice in composition text without copying either
+// offscreen side of the original line.
+struct DisplayLine {
+    std::span<const LinePiece> pieces;
+
+    TextPosition position(size_t target) const {
+        size_t byte = 0, column = 0;
+        for (const auto& piece : pieces) {
+            const auto first = column_at(*piece.tree, piece.bytes.begin);
+            const auto width = column_at(*piece.tree, piece.bytes.end) - first;
+            if (target - column < width) {
+                const auto p = position_at_column(*piece.tree, first + (target - column));
+                return {byte + p.byte - piece.bytes.begin, column + p.column - first};
+            }
+            byte += piece.bytes.end - piece.bytes.begin;
+            column += width;
+        }
+        return {byte, column};
+    }
+
+    std::string slice(size_t begin, size_t end) const {
+        std::string result;
+        result.reserve(end - begin);
+        size_t offset = 0;
+        for (const auto& piece : pieces) {
+            const auto length = piece.bytes.end - piece.bytes.begin;
+            const auto first = std::clamp(begin, offset, offset + length) - offset + piece.bytes.begin;
+            const auto last = std::clamp(end, offset, offset + length) - offset + piece.bytes.begin;
+            append_slice(*piece.tree, first, last, result);
+            offset += length;
+        }
+        return result;
+    }
 };
 
 float fitted_font(float line_height) { return std::min(14.0f, line_height * 0.75f); }
@@ -257,6 +348,7 @@ struct CodeEditor::Impl {
     Viewport viewport;
     TextRope text;
     float line_height;
+    float mono_advance;
     NodeId root = kNoNode;
     double x = 0, y = 0;
     WorkbenchRange lines;
@@ -266,7 +358,8 @@ struct CodeEditor::Impl {
     std::vector<EditorLine> mounted;
 
     Impl(SimWindow& window, Viewport viewport, std::string_view text, float height)
-        : window(window), viewport(viewport), text(text), line_height(height) {}
+        : window(window), viewport(viewport), text(text), line_height(height),
+          mono_advance(mono_column_advance(fitted_font(height))) {}
     ~Impl() { unmount(window, root); }
 
     [[nodiscard]] float advance(std::string_view text, FontToken font) const {
@@ -274,7 +367,10 @@ struct CodeEditor::Impl {
                                    std::numeric_limits<float>::infinity()).w;
     }
     void render();
-    void render_line(EditorLine& row, size_t line, float width);
+    void render_line(EditorLine& row, size_t line, float width, WorkbenchRange columns);
+    void invalidate_lines() {
+        for (auto& line : mounted) line.index.reset();
+    }
 };
 
 CodeEditor::CodeEditor(SimWindow& window, NodeId parent, Viewport viewport, std::string_view text,
@@ -295,31 +391,43 @@ CodeEditor::~CodeEditor() = default;
 void CodeEditor::Impl::render() {
     y = scroll_offset(y, double(text.line_count()) * line_height, viewport.h);
     x = std::isnan(x) ? 0.0 : std::clamp(x, 0.0, double(std::numeric_limits<float>::max()));
+    const auto previous = lines;
     lines = fixed_window(text.line_count(), line_height, y, viewport.h);
     auto style = box(viewport.w, viewport.h);
     style.composite.scroll_y = lines.size() ? static_cast<float>(y - double(lines.begin) * line_height) : 0;
     patch(window, root, style);
-    while (mounted.size() > lines.size()) {
-        window.remove_node(mounted.back().row);
-        mounted.pop_back();
-    }
     const auto numbers = std::to_string(text.line_count());
     const float gutter_width = std::min(viewport.w, gutter_padding + advance(numbers, FontToken::TabularNums));
-    for (size_t i = 0; i < lines.size(); ++i) {
-        if (i == mounted.size()) {
-            EditorLine row{};
-            row.row = mount(window, root, PrimitiveKind::View, Role::Row, {});
-            row.gutter = mount(window, row.row, PrimitiveKind::Text, Role::Text, {});
-            row.body = mount(window, row.row, PrimitiveKind::Scroll, Role::Group, {});
-            row.caret = mount(window, row.body, PrimitiveKind::Overlay, Role::None, {});
-            mounted.push_back(std::move(row));
-        }
-        render_line(mounted[i], lines.begin + i, gutter_width);
+    const float body_width = viewport.w - gutter_width;
+    const auto columns = text_window(x, body_width, mono_advance);
+    while (mounted.size() < lines.size()) {
+        EditorLine row{};
+        row.node = mount(window, root, PrimitiveKind::View, Role::Row, {});
+        row.gutter = mount(window, row.node, PrimitiveKind::Text, Role::Text, {});
+        row.body = mount(window, row.node, PrimitiveKind::Scroll, Role::Group, {});
+        row.caret = mount(window, row.body, PrimitiveKind::Overlay, Role::None, {});
+        mounted.push_back(std::move(row));
     }
+    const bool reordered = align_rows(mounted, previous, lines);
+    while (mounted.size() > lines.size()) {
+        window.remove_node(mounted.back().node);
+        mounted.pop_back();
+    }
+    for (size_t i = 0; i < lines.size(); ++i) {
+        auto& row = mounted[i];
+        const auto line = lines.begin + i;
+        patch(window, row.node, box(viewport.w, line_height, Direction::Row));
+        if (row.index != line || window.layout().node(row.gutter).style.width != gutter_width ||
+            (row.horizontal_window && row.columns != columns))
+            render_line(row, line, gutter_width, columns);
+        auto body_style = box(body_width, line_height, Direction::Row);
+        body_style.composite.scroll_x = static_cast<float>(x - double(row.first_column) * mono_advance);
+        patch(window, row.body, body_style);
+    }
+    if (reordered) order_rows(window, root, mounted);
 }
 
-void CodeEditor::Impl::render_line(EditorLine& row, size_t line, float gutter_width) {
-    patch(window, row.row, box(viewport.w, line_height, Direction::Row));
+void CodeEditor::Impl::render_line(EditorLine& row, size_t line, float gutter_width, WorkbenchRange columns) {
     auto gutter = box(gutter_width, line_height);
     gutter.font_token = static_cast<uint32_t>(FontToken::TabularNums);
     gutter.font_size = fitted_font(line_height);
@@ -330,27 +438,42 @@ void CodeEditor::Impl::render_line(EditorLine& row, size_t line, float gutter_wi
     window.set_text(row.gutter, std::to_string(line + 1));
 
     const auto start = text.line_start(line);
-    auto content = text.line(line);
-    auto tokens = highlighter ? highlighter(line, content) : std::vector<SyntaxSpan>{};
-    const auto original_end = start + content.size();
+    const bool terminated = line + 1 < text.line_count();
+    auto original_end = terminated ? text.line_start(line + 1) - 1 : text.size();
+    const auto& tree = text.impl_->root;
+    if (terminated && original_end > start && byte_at(tree, original_end - 1) == '\r') --original_end;
     const auto local = [&](size_t value) { return std::clamp(value, start, original_end) - start; };
     auto selected = TextRange{local(selection.range().begin), local(selection.range().end)};
     const bool show_preedit = preedit && text.line_at(preedit->range.begin) == line;
-    const bool show_cursor = !preedit && text.line_at(selection.cursor) == line;
+    bool show_caret = show_preedit || (!preedit && text.line_at(selection.cursor) == line);
     size_t caret = local(selection.cursor);
+    size_t length = original_end - start;
+    std::array<LinePiece, 3> pieces{{{&tree, {start, original_end}}, {}, {}}};
+    DisplayLine display{std::span(pieces).first(1)};
     if (show_preedit) {
         const auto begin = local(preedit->range.begin);
-        content.replace(begin, local(preedit->range.end) - begin, preedit->text);
-        selected = {begin, begin + preedit->text.size()};
+        const auto end = local(preedit->range.end);
+        const auto insert = preedit->text->size();
+        pieces = {{{&tree, {start, start + begin}}, {&preedit->text->impl_->root, {0, insert}},
+                   {&tree, {start + end, original_end}}}};
+        display.pieces = pieces;
+        length = length - (end - begin) + insert;
+        selected = {begin, begin + insert};
         caret = begin + preedit->caret;
-        tokens.clear();
     }
-    auto body_style = box(viewport.w - gutter_width, line_height, Direction::Row);
-    body_style.composite.scroll_x = static_cast<float>(x);
-    patch(window, row.body, body_style);
+    const bool horizontal_window = length > inline_text_bytes;
+    const auto first = horizontal_window ? display.position(columns.begin) : TextPosition{0, 0};
+    const auto end_byte = horizontal_window ? display.position(columns.end).byte : length;
+    const auto content = display.slice(first.byte, end_byte);
+    auto tokens = highlighter && !show_preedit && (!horizontal_window || !content.empty())
+        ? highlighter(line, content) : std::vector<SyntaxSpan>{};
+    selected = {std::clamp(selected.begin, first.byte, end_byte) - first.byte,
+                std::clamp(selected.end, first.byte, end_byte) - first.byte};
+    show_caret = show_caret && caret >= first.byte && caret <= end_byte;
+    caret = std::clamp(caret, first.byte, end_byte) - first.byte;
 
     std::vector<size_t> stops{0, content.size(), selected.begin, selected.end};
-    if (show_cursor || show_preedit) stops.push_back(caret);
+    if (show_caret) stops.push_back(caret);
     size_t last = 0;
     for (auto& token : tokens) {
         const auto range = token.bytes;
@@ -371,7 +494,10 @@ void CodeEditor::Impl::render_line(EditorLine& row, size_t line, float gutter_wi
     for (size_t i = 1; i < stops.size(); ++i) {
         const auto begin = stops[i - 1];
         const auto part = std::string_view(content).substr(begin, stops[i] - begin);
-        auto style = box(advance(part, FontToken::Mono) + 0.001f, line_height);
+        const auto width = horizontal_window
+            ? double(text_columns(part)) * mono_advance
+            : advance(part, FontToken::Mono) + 0.001f;
+        auto style = box(static_cast<float>(width), line_height);
         style.font_token = static_cast<uint32_t>(FontToken::Mono);
         style.font_size = fitted_font(line_height);
         while (token < tokens.size() && tokens[token].bytes.end <= begin) ++token;
@@ -389,9 +515,13 @@ void CodeEditor::Impl::render_line(EditorLine& row, size_t line, float gutter_wi
         window.remove_node(row.spans.back());
         row.spans.pop_back();
     }
-    auto caret_style = positioned({caret_x, 0, (show_cursor || show_preedit) ? 1.0f : 0.0f, line_height});
+    auto caret_style = positioned({caret_x, 0, show_caret ? 1.0f : 0.0f, line_height});
     caret_style.paint.bg = editor_text;
     patch(window, row.caret, caret_style);
+    row.index = line;
+    row.columns = columns;
+    row.horizontal_window = horizontal_window;
+    row.first_column = first.column;
 }
 
 void CodeEditor::resize(Viewport viewport) {
@@ -408,6 +538,7 @@ void CodeEditor::scroll_to(double x, double y) {
 
 void CodeEditor::highlight_with(SyntaxHighlighter highlighter) {
     impl_->highlighter = std::move(highlighter);
+    impl_->invalidate_lines();
     impl_->render();
 }
 
@@ -419,6 +550,7 @@ bool CodeEditor::set_selection(EditorSelection selection) {
     if (editor.preedit || !editor.text.is_boundary(selection.anchor) ||
         !editor.text.is_boundary(selection.cursor)) return false;
     editor.selection = selection;
+    editor.invalidate_lines();
     editor.render();
     return true;
 }
@@ -428,6 +560,7 @@ bool CodeEditor::edit(TextRange range, std::string_view text) {
     if (editor.preedit || !editor.text.replace(range, text)) return false;
     const auto cursor = range.begin + text.size();
     editor.selection = {cursor, cursor};
+    editor.invalidate_lines();
     editor.render();
     return true;
 }
@@ -436,7 +569,8 @@ bool CodeEditor::insert_text(std::string_view text) { return edit(selection().ra
 
 bool CodeEditor::begin_composition() {
     if (impl_->preedit) return false;
-    impl_->preedit = Preedit{selection().range(), {}, 0};
+    impl_->preedit = Preedit{selection().range(), std::make_unique<TextRope>(), 0};
+    impl_->invalidate_lines();
     impl_->render();
     return true;
 }
@@ -444,8 +578,9 @@ bool CodeEditor::begin_composition() {
 bool CodeEditor::update_composition(std::string_view text, std::optional<size_t> caret) {
     if (!impl_->preedit || text.find_first_of("\r\n") != text.npos || !valid_utf8(text) ||
         !utf8_boundary(text, caret.value_or(text.size()))) return false;
-    impl_->preedit->text.assign(text);
+    impl_->preedit->text = std::make_unique<TextRope>(text);
     impl_->preedit->caret = caret.value_or(text.size());
+    impl_->invalidate_lines();
     impl_->render();
     return true;
 }
@@ -456,6 +591,7 @@ bool CodeEditor::commit_composition(std::string_view text) {
     const auto cursor = editor.preedit->range.begin + text.size();
     editor.preedit.reset();
     editor.selection = {cursor, cursor};
+    editor.invalidate_lines();
     editor.render();
     return true;
 }
@@ -463,6 +599,7 @@ bool CodeEditor::commit_composition(std::string_view text) {
 bool CodeEditor::cancel_composition() {
     if (!impl_->preedit) return false;
     impl_->preedit.reset();
+    impl_->invalidate_lines();
     impl_->render();
     return true;
 }

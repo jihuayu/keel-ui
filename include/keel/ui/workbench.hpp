@@ -151,6 +151,7 @@ public:
     bool replace(TextRange range, std::string_view text);
 
 private:
+    friend class CodeEditor;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -166,7 +167,8 @@ struct SyntaxSpan {
     uint32_t color;  // Packed RRGGBBAA.
 };
 
-// The highlighter returns ordered, disjoint spans at UTF-8 boundaries.
+// The highlighter returns ordered, disjoint spans at UTF-8 boundaries in the
+// supplied text. Long lines may supply a viewport-sized UTF-8 fragment.
 // It is called only for visible lines and may consult its own language state.
 using SyntaxHighlighter = std::function<std::vector<SyntaxSpan>(size_t, std::string_view)>;
 
