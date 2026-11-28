@@ -207,6 +207,15 @@ void test_trajectory_replays_decisions_state_and_history() {
         const auto trajectory_path = copy.fixture("settings_trajectory.expected.json");
         auto trajectory = read_text(trajectory_path);
         trajectory = replace_once(std::move(trajectory),
+            R"("reveal_decision": "allow")", R"("reveal_decision": "cancel")");
+        write_text(trajectory_path, trajectory);
+        expect_failure(copy.path, "trajectory receipt ok differs from replayed outcome");
+    }
+    {
+        FixtureCopy copy;
+        const auto trajectory_path = copy.fixture("settings_trajectory.expected.json");
+        auto trajectory = read_text(trajectory_path);
+        trajectory = replace_once(std::move(trajectory),
             R"("ok": true,)", R"("ok": false,)");
         write_text(trajectory_path, trajectory);
         expect_failure(copy.path, "trajectory receipt ok differs from replayed outcome");
