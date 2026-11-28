@@ -6,6 +6,7 @@
 #include <cmath>
 #include <mutex>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 
 namespace keel::ui_host {
@@ -243,8 +244,11 @@ struct GpuiEmbedSurface::Impl {
         NodeId node;
         uint64_t generation;
         Composite transform;
+        float x, y;
+        float local_x, local_y;
     };
     std::unordered_map<uint32_t, Capture> captures;
+    std::unordered_set<uint32_t> retired_pointers;
     struct Region {
         KeelGpuiPaintContext paint;
         bool visible;
@@ -261,7 +265,22 @@ struct GpuiEmbedSurface::Impl {
 
     void retire(NodeId id) {
         if (focused == id) focused = kNoNode;
-        std::erase_if(captures, [&](const auto& capture) { return capture.second.node == id; });
+        std::vector<std::pair<uint32_t, Capture>> cancelled;
+        for (auto it = captures.begin(); it != captures.end();) {
+            if (it->second.node == id) {
+                cancelled.push_back(*it);
+                it = captures.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (const auto& [pointer_id, capture] : cancelled) {
+            retired_pointers.insert(pointer_id);
+            if (!input.pointer) continue;
+            KeelGpuiPointerEvent event{.kind = KEEL_GPUI_POINTER_CANCEL, .pointer_id = pointer_id,
+                                      .x = capture.x, .y = capture.y};
+            input.pointer(input.context, id, &event, capture.local_x, capture.local_y);
+        }
         if (const auto mount = mounts.find(id); mount != mounts.end()) {
             agent->unmount(mount->second);
             mounts.erase(mount);
@@ -439,6 +458,7 @@ void GpuiEmbedSurface::set_input(KeelGpuiInput input) {
     impl_->check_mutation();
     impl_->input = input;
     impl_->captures.clear();
+    impl_->retired_pointers.clear();
 }
 
 NodeId GpuiEmbedSurface::hit_test(float x, float y) {
@@ -467,6 +487,9 @@ bool GpuiEmbedSurface::pointer(const KeelGpuiPointerEvent& event) {
     const auto input = s.input;
     if (!input.pointer) return false;
     s.compute_regions();
+    if ((event.kind == KEEL_GPUI_POINTER_UP || event.kind == KEEL_GPUI_POINTER_CANCEL) &&
+        s.retired_pointers.erase(event.pointer_id)) return true;
+    if (event.kind == KEEL_GPUI_POINTER_DOWN) s.retired_pointers.erase(event.pointer_id);
     const auto captured = s.captures.find(event.pointer_id);
     std::optional<Impl::Capture> capture;
     if (captured != s.captures.end()) capture = captured->second;
@@ -495,7 +518,7 @@ bool GpuiEmbedSurface::pointer(const KeelGpuiPointerEvent& event) {
     const auto current = s.scene.nodes.find(id);
     if (handled && event.kind == KEEL_GPUI_POINTER_DOWN &&
         current != s.scene.nodes.end() && current->second.generation == generation) {
-        s.captures[event.pointer_id] = {id, generation, transform};
+        s.captures[event.pointer_id] = {id, generation, transform, event.x, event.y, local->first, local->second};
         if (s.focused == old_focus) {
             for (auto node = id; node != kNoNode; node = s.scene.nodes.at(node).parent) {
                 if (!s.scene.nodes.at(node).focusable()) continue;
@@ -508,6 +531,10 @@ bool GpuiEmbedSurface::pointer(const KeelGpuiPointerEvent& event) {
         if (active != s.captures.end() && current != s.scene.nodes.end() &&
             current->second.generation == generation) {
             active->second.transform = transform;
+            active->second.x = event.x;
+            active->second.y = event.y;
+            active->second.local_x = local->first;
+            active->second.local_y = local->second;
         }
     }
     return handled;
