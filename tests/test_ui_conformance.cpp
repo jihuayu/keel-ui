@@ -134,6 +134,34 @@ void test_policy_change_invalidates_sidecar() {
     }
 }
 
+void test_snapshot_requires_complete_active_inventory() {
+    {
+        FixtureCopy copy;
+        const auto snapshot_path = copy.fixture("settings_snapshot.expected.json");
+        auto snapshot = read_text(snapshot_path);
+        snapshot = replace_once(std::move(snapshot), R"(    {
+      "ref": "c5",
+      "component": "button",
+      "label": "Reset project",
+      "section_chain": ["General"],
+      "policy_kind": "Deny",
+      "actions": []
+    },
+)", "");
+        write_text(snapshot_path, snapshot);
+        expect_failure(copy.path, "snapshot entry inventory differs");
+    }
+    {
+        FixtureCopy copy;
+        const auto snapshot_path = copy.fixture("settings_snapshot.expected.json");
+        auto snapshot = read_text(snapshot_path);
+        snapshot = replace_once(std::move(snapshot), R"("value": "Keel UI")",
+                                R"("value": "A different view")");
+        write_text(snapshot_path, snapshot);
+        expect_failure(copy.path, "snapshot entry differs at value");
+    }
+}
+
 std::vector<keel::conformance::EvidenceRecord> evidence_for(
     const keel::conformance::SettingsConformance& suite,
     std::string_view host, std::string_view build_digest) {
@@ -247,6 +275,7 @@ int main() {
     check(suite.required_hosts ==
           std::vector<std::string>{"sim", "web", "macos", "windows"});
     test_policy_change_invalidates_sidecar();
+    test_snapshot_requires_complete_active_inventory();
     test_evidence_policy_and_approval_invalidation();
     std::cout << "Settings conformance suite verified: "
               << suite.policy_digest << '\n';

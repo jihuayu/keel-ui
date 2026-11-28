@@ -434,6 +434,11 @@ struct ViewNode {
     std::string label;
     std::string policy;
     std::string confirmation_prompt;
+    std::string active_key;
+    std::optional<std::string> value_text;
+    std::optional<bool> value_flag;
+    std::optional<bool> open;
+    std::vector<std::string> open_keys;
     bool sensitive = false;
     bool virtual_source = false;
     std::optional<uint32_t> parent_slot;
@@ -470,6 +475,7 @@ struct Context {
 
 struct SuiteModel {
     std::vector<ViewTemplate> templates;
+    uint32_t root_template_id = 0;
     std::map<uint32_t, std::string> active_tabs;
     std::vector<AgentSchemaNode> expected;
     std::set<uint32_t> visited_templates;
@@ -607,6 +613,7 @@ public:
 
         const auto root = number<uint32_t>(view.at("root_template_id"), "view.root_template_id");
         require(template_ids.contains(root), "view root template is missing");
+        model_.root_template_id = root;
         visit_template(root, Context{});
         require(model_.visited_templates.size() == model_.templates.size(),
                 "view fixture contains an unreachable or multiply-linked template");
@@ -631,6 +638,19 @@ private:
             source.at("confirmation_prompt"), "view node confirmation prompt");
         if (source.at("sensitive").source.size())
             node.sensitive = flag(source.at("sensitive"), "view node sensitive");
+        if (source.at("active_key").source.size())
+            node.active_key = text(source.at("active_key"), "view node active_key");
+        if (source.at("value").source.size()) {
+            if (const auto* value = std::get_if<std::string>(&source.at("value").value))
+                node.value_text = *value;
+            else if (std::holds_alternative<bool>(source.at("value").value))
+                node.value_flag = flag(source.at("value"), "view node value");
+        }
+        if (source.at("open").source.size())
+            node.open = flag(source.at("open"), "view node open");
+        if (source.at("open_keys").source.size())
+            for (const auto& key : array(source.at("open_keys"), "view node open_keys"))
+                node.open_keys.push_back(text(key, "view node open key"));
         if (source.at("virtual").source.size())
             node.virtual_source = flag(source.at("virtual"), "view node virtual");
         if (source.at("parent_slot").source.size())
@@ -889,6 +909,166 @@ std::map<std::string, const AgentSchemaNode*> manifest_by_label(
     return result;
 }
 
+std::string policy_name(AgentPolicy policy) {
+    static constexpr std::array names{
+        "Allow", "Confirm", "Secret", "Hidden", "Redact", "Deny",
+    };
+    return names.at(static_cast<size_t>(policy));
+}
+
+struct SnapshotProjection {
+    const ViewNode* node = nullptr;
+    const AgentSchemaNode* schema = nullptr;
+    std::vector<std::string> sections;
+};
+
+struct SnapshotModel {
+    std::vector<SnapshotProjection> entries;
+    std::vector<std::vector<std::string>> closed;
+};
+
+class SnapshotBuilder {
+public:
+    SnapshotBuilder(const SuiteModel& model,
+                    const std::map<std::pair<uint32_t, uint32_t>,
+                                   const AgentSchemaNode*>& schemas)
+        : model_(model), schemas_(schemas) {}
+
+    SnapshotModel build() {
+        visit_template(model_.root_template_id, Context{});
+        return std::move(result_);
+    }
+
+private:
+    const ViewTemplate& template_for(uint32_t template_id) const {
+        const auto found = std::ranges::find(model_.templates, template_id,
+                                             &ViewTemplate::id);
+        require(found != model_.templates.end(),
+                "snapshot view has an unknown template");
+        return *found;
+    }
+
+    const ViewNode& child_for(uint32_t template_id, uint32_t slot) const {
+        const auto& view_template = template_for(template_id);
+        const auto found = std::ranges::find(view_template.nodes, slot, &ViewNode::slot);
+        require(found != view_template.nodes.end(),
+                "snapshot view has a missing child node");
+        return *found;
+    }
+
+    void add_entry(uint32_t template_id, const ViewNode& node, Context context) {
+        const auto schema = schemas_.find({template_id, node.slot});
+        require(schema != schemas_.end(),
+                "snapshot view node has no manifest descriptor");
+        result_.entries.push_back({&node, schema->second, std::move(context.sections)});
+    }
+
+    void visit_template(uint32_t template_id, Context context) {
+        const auto& view_template = template_for(template_id);
+        for (const auto& node : view_template.nodes)
+            if (!node.parent_slot) visit_node(template_id, node, context);
+    }
+
+    void visit_node(uint32_t template_id, const ViewNode& node, Context context) {
+        attenuate(context.policy, node);
+        if (effective_policy(context.policy) == AgentPolicy::Hidden) return;
+        if (node.kind != "text") add_entry(template_id, node, context);
+
+        Context child_context = context;
+        if (node.kind == "menu" || node.kind == "section")
+            child_context.sections.push_back(node.label);
+        for (const auto& child : template_for(template_id).nodes)
+            if (child.parent_slot && *child.parent_slot == node.slot)
+                visit_node(template_id, child, child_context);
+
+        if (node.kind == "tabs") {
+            require(!node.active_key.empty(), "snapshot tabs have no active key");
+            bool found_active = false;
+            for (const auto& panel : node.panels) {
+                Context panel_context = context;
+                panel_context.sections.push_back(panel.label);
+                if (panel.key == node.active_key) {
+                    require(!found_active, "snapshot tabs have duplicate active panels");
+                    found_active = true;
+                    visit_template(panel.template_id, panel_context);
+                } else {
+                    result_.closed.push_back({panel.label});
+                }
+            }
+            require(found_active, "snapshot tabs active key has no panel");
+        } else if (node.kind == "accordion") {
+            for (const auto& group : node.groups) {
+                Context group_context = context;
+                group_context.sections.push_back(node.label);
+                group_context.sections.push_back(group.label);
+                if (std::ranges::find(node.open_keys, group.key) != node.open_keys.end())
+                    visit_template(group.template_id, group_context);
+                else
+                    result_.closed.push_back({group.label});
+            }
+        } else if (node.kind == "collapsible") {
+            require(node.content_template_id.has_value(),
+                    "snapshot collapsible has no content template");
+            Context content_context = context;
+            content_context.sections.push_back(node.label);
+            if (node.open.value_or(false))
+                visit_template(*node.content_template_id, content_context);
+            else
+                result_.closed.push_back({node.label});
+        }
+    }
+
+    const SuiteModel& model_;
+    const std::map<std::pair<uint32_t, uint32_t>, const AgentSchemaNode*>& schemas_;
+    SnapshotModel result_;
+};
+
+bool same_json(const Json& left, const Json& right) {
+    if (left.value.index() != right.value.index()) return false;
+    if (const auto* value = std::get_if<std::string>(&left.value))
+        return *value == std::get<std::string>(right.value);
+    if (const auto* value = std::get_if<bool>(&left.value))
+        return *value == std::get<bool>(right.value);
+    if (const auto* value = std::get_if<Json::Number>(&left.value))
+        return value->text == std::get<Json::Number>(right.value).text;
+    if (std::holds_alternative<std::monostate>(left.value)) return true;
+    if (const auto* values = std::get_if<Json::Array>(&left.value)) {
+        const auto& other = std::get<Json::Array>(right.value);
+        return values->size() == other.size() &&
+            std::ranges::equal(*values, other, same_json);
+    }
+    const auto& values = std::get<Json::Object>(left.value);
+    const auto& other = std::get<Json::Object>(right.value);
+    if (values.size() != other.size()) return false;
+    for (const auto& [key, value] : values) {
+        const auto found = other.find(key);
+        if (found == other.end() || !same_json(value, found->second)) return false;
+    }
+    return true;
+}
+
+void require_field(const Json& entry, std::string_view field, const Json& expected,
+                   std::string_view context) {
+    require(entry.at(field).source.size(), std::string(context) + " is missing " +
+            std::string(field));
+    require(same_json(entry.at(field), expected),
+            std::string(context) + " differs at " + std::string(field));
+}
+
+bool item_value_matches(const Json& value, const AgentItem& item) {
+    return std::visit([&](const auto& expected) {
+        using T = std::decay_t<decltype(expected)>;
+        if constexpr (std::is_same_v<T, std::string>) {
+            return value.text() == expected;
+        } else if constexpr (std::is_same_v<T, bool>) {
+            return std::holds_alternative<bool>(value.value) &&
+                value.flag() == expected;
+        } else {
+            return value.number<int64_t>().value_or(0) == expected;
+        }
+    }, item.value);
+}
+
 void verify_snapshot(const Json& snapshot, const std::vector<AgentSchemaNode>& manifest_nodes,
                      const SuiteModel& model, std::string* case_id) {
     object(snapshot, "snapshot fixture", {"case_id", "view", "manifest", "entries"});
@@ -897,76 +1077,113 @@ void verify_snapshot(const Json& snapshot, const std::vector<AgentSchemaNode>& m
             "snapshot view reference differs");
     require(text(snapshot.at("manifest"), "snapshot.manifest") ==
                 "settings_page.agent.v1.json", "snapshot manifest reference differs");
-    const auto descriptors = manifest_by_label(manifest_nodes);
+    std::map<std::pair<uint32_t, uint32_t>, const AgentSchemaNode*> schemas;
+    for (const auto& node : manifest_nodes)
+        schemas.emplace(std::pair{node.descriptor.template_id,
+                                  node.descriptor.structural_slot_id}, &node);
+    const auto expected = SnapshotBuilder(model, schemas).build();
+    require(!expected.entries.empty(), "view has no active snapshot entries");
+    require(!expected.closed.empty(), "view has no closed snapshot frontiers");
+
     std::set<std::string> refs;
-    size_t visible = 0;
-    bool closed = false;
     const auto& entries = array(snapshot.at("entries"), "snapshot.entries");
-    for (const auto& entry : entries) {
+    require(entries.size() == expected.entries.size() + 1,
+            "snapshot entry inventory differs from the active view");
+    for (size_t index = 0; index < expected.entries.size(); ++index) {
+        const auto& entry = entries[index];
         object(entry, "snapshot entry", {"ref", "component"}, {"label", "policy_kind",
             "value", "items", "actions", "closed", "filled", "is_set", "section_chain",
             "confirmation_prompt", "more"});
         const auto component = text(entry.at("component"), "snapshot component");
         const auto ref = text(entry.at("ref"), "snapshot ref");
         require(refs.insert(ref).second, "duplicate snapshot ref");
-        if (component == "closed") {
-            require(!closed, "duplicate closed sentinel");
-            closed = true;
-            const auto& frontiers = array(entry.at("closed"), "snapshot closed frontiers");
-            require(frontiers.size() == 2, "unexpected closed frontier count");
-            require(frontiers[0].items().size() == 1 &&
-                    frontiers[0].items()[0].text() == "Members",
-                    "Missing Members closed frontier");
-            require(frontiers[1].items().size() == 1 &&
-                    frontiers[1].items()[0].text() == "Notifications",
-                    "Missing Notifications closed frontier");
-            continue;
-        }
-        if (component == "more") continue;
-        ++visible;
-        require(visible <= 100, "snapshot exceeds 100 active entries");
+        require(index < 100, "snapshot exceeds 100 active entries");
+        require(component != "closed" && component != "more",
+                "snapshot omits an active control or reports an incomplete page");
+        const auto& projection = expected.entries[index];
+        const auto& schema = projection.schema->descriptor;
         const auto label = text(entry.at("label"), "snapshot label");
-        const auto descriptor = descriptors.find(label);
-        require(descriptor != descriptors.end(), "snapshot entry has no manifest descriptor");
-        const auto& schema = *descriptor->second;
-        require(component == schema.descriptor.component_kind,
+        require(label == projection.node->label,
+                "snapshot active control inventory differs from the view");
+        require(component == schema.component_kind,
                 "snapshot component differs from manifest");
-        static constexpr std::array policy_names{
-            "Allow", "Confirm", "Secret", "Hidden", "Redact", "Deny",
-        };
         require(text(entry.at("policy_kind"), "snapshot policy") ==
-                    std::string(policy_names.at(
-                        static_cast<size_t>(schema.descriptor.policy_kind.value()))),
+                    policy_name(schema.policy_kind.value()),
                 "snapshot policy differs from manifest");
-        if (schema.descriptor.policy_kind == AgentPolicy::Secret ||
-            schema.descriptor.policy_kind == AgentPolicy::Redact) {
+        auto actions = Json{.value = Json::Array{}};
+        auto& action_names = std::get<Json::Array>(actions.value);
+        for (const auto& action : schema.actions)
+            action_names.push_back(Json{.value = action.name});
+        require_field(entry, "actions", actions, "snapshot entry");
+
+        if (!projection.sections.empty()) {
+            Json sections{.value = Json::Array{}};
+            auto& values = std::get<Json::Array>(sections.value);
+            for (const auto& section : projection.sections)
+                values.push_back(Json{.value = section});
+            require_field(entry, "section_chain", sections, "snapshot entry");
+        }
+
+        if (schema.policy_kind == AgentPolicy::Secret ||
+            schema.policy_kind == AgentPolicy::Redact) {
             require(text(entry.at("value"), "snapshot redacted value") == "[redacted]",
                     "snapshot exposed a masked value");
+            const auto populated = projection.node->value_text.has_value() &&
+                !projection.node->value_text->empty();
+            if (schema.policy_kind == AgentPolicy::Secret)
+                require(entry.at("filled").flag() == populated,
+                        "snapshot Secret filled projection differs");
+            else
+                require(entry.at("is_set").flag() == populated,
+                        "snapshot Redact is_set projection differs");
+        } else if (projection.node->kind == "tabs") {
+            require_field(entry, "value", Json{.value = projection.node->active_key},
+                          "snapshot entry");
+        } else if (projection.node->value_text) {
+            require_field(entry, "value", Json{.value = *projection.node->value_text},
+                          "snapshot entry");
+        } else if (projection.node->value_flag) {
+            require_field(entry, "value", Json{.value = *projection.node->value_flag},
+                          "snapshot entry");
         }
-        if (schema.descriptor.policy_kind == AgentPolicy::Deny)
-            require(array(entry.at("actions"), "snapshot actions").empty(),
-                    "denied snapshot entry exposed actions");
-        if (schema.descriptor.policy_kind == AgentPolicy::Confirm)
+
+        if (!schema.value_domain.items.empty()) {
+            const auto& items = array(entry.at("items"), "snapshot items");
+            require(items.size() == schema.value_domain.items.size(),
+                    "snapshot item inventory differs from the manifest");
+            for (size_t i = 0; i < items.size(); ++i) {
+                object(items[i], "snapshot item", {"value", "label"});
+                require(items[i].at("label").text() ==
+                            schema.value_domain.items[i].label &&
+                        item_value_matches(items[i].at("value"),
+                                           schema.value_domain.items[i]),
+                        "snapshot closed-domain item differs from the manifest");
+            }
+        }
+        if (schema.policy_kind == AgentPolicy::Confirm)
             require(text(entry.at("confirmation_prompt"), "snapshot confirmation") ==
-                        schema.descriptor.confirmation_prompt,
+                        schema.confirmation_prompt,
                     "snapshot confirmation prompt differs");
-        if (entry.at("actions").source.size()) {
-            const auto& actions = array(entry.at("actions"), "snapshot actions");
-            require(actions.size() == schema.descriptor.actions.size(),
-                    "snapshot action count differs from manifest");
-            for (size_t i = 0; i < actions.size(); ++i)
-                require(actions[i].text() == schema.descriptor.actions[i].name,
-                        "snapshot action differs from manifest");
-        }
     }
-    require(visible > 0 && closed, "snapshot is missing visible entries or the closed sentinel");
-    const auto tabs = descriptors.find("Settings");
-    require(tabs != descriptors.end(), "snapshot manifest is missing the Settings tab");
-    const auto active = model.active_tabs.find(tabs->second->descriptor.template_id);
-    require(active != model.active_tabs.end(), "view has no active tab");
-    require(!entries.empty() && entries.front().at("ref").text() == "c1" &&
-            entries.front().at("value").text() == active->second,
-            "snapshot active tab differs from the view");
+
+    const auto& sentinel = entries.back();
+    object(sentinel, "snapshot closed sentinel", {"ref", "component", "closed"});
+    require(text(sentinel.at("component"), "snapshot component") == "closed",
+            "snapshot is missing the terminal closed sentinel");
+    require(refs.insert(text(sentinel.at("ref"), "snapshot ref")).second,
+            "duplicate snapshot ref");
+    const auto& frontiers = array(sentinel.at("closed"), "snapshot closed frontiers");
+    require(frontiers.size() == expected.closed.size(),
+            "snapshot closed frontier count differs from the view");
+    for (size_t i = 0; i < frontiers.size(); ++i) {
+        const auto& frontier = frontiers[i].items();
+        const auto& labels = expected.closed[i];
+        require(frontier.size() == labels.size(),
+                "snapshot closed frontier depth differs from the view");
+        for (size_t j = 0; j < labels.size(); ++j)
+            require(frontier[j].text() == labels[j],
+                    "snapshot closed frontier differs from the view");
+    }
 }
 
 void verify_secret_projection(const Json& value, std::string_view context,
