@@ -437,8 +437,12 @@ void diff_mode_scroll_anchor() {
     anchor(1);
     check(model.row(DiffMode::SideBySide, 1).after->number == 1);
     view.set_mode(DiffMode::Unified);
-    anchor(1);
-    check(model.row(DiffMode::Unified, 1).before->number == 1);
+    anchor(7);
+    view.set_mode(DiffMode::SideBySide);
+    view.scroll_to(2 * 20 + 7);
+    view.set_mode(DiffMode::Unified);
+    anchor(2);
+    check(model.row(DiffMode::Unified, 2).before->number == 2);
     view.scroll_to(13 * 20 + 7);
     view.set_mode(DiffMode::SideBySide);
     anchor(7);

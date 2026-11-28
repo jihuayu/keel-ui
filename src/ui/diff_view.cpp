@@ -455,6 +455,7 @@ struct DiffView::Impl {
     double x = 0, y = 0;
     NodeId root = kNoNode;
     WorkbenchRange visible;
+    std::optional<size_t> unified_anchor;
     std::vector<MountedDiffRow> mounted;
 
     Impl(SimWindow& window, Viewport viewport, DiffModel model, DiffMode mode, float height)
@@ -630,6 +631,7 @@ void DiffView::resize(Viewport viewport) {
 
 void DiffView::set_model(DiffModel model) {
     impl_->invalidate_rows();
+    impl_->unified_anchor.reset();
     impl_->model = std::move(model);
     impl_->render();
 }
@@ -638,7 +640,14 @@ void DiffView::set_mode(DiffMode mode) {
     auto& v = *impl_;
     if (v.mode == mode) return;
     if (v.visible.begin < v.model.row_count(v.mode)) {
-        const auto row = v.model.row_in_other_mode(v.mode, v.visible.begin);
+        auto row = v.model.row_in_other_mode(v.mode, v.visible.begin);
+        if (v.mode == DiffMode::Unified) {
+            v.unified_anchor = v.visible.begin;
+        } else if (v.unified_anchor &&
+                   v.model.row_in_other_mode(DiffMode::Unified, *v.unified_anchor) == v.visible.begin) {
+            // A paired row can represent both an added and a removed unified row.
+            row = *v.unified_anchor;
+        }
         const auto offset = v.y - double(v.visible.begin) * v.height;
         v.y = double(row) * v.height + offset;
     }
