@@ -467,6 +467,7 @@ pub struct TabItem {
     pub disabled: bool = false,
     pub on_select: Option[fn() -> void] = None,
     pub children: UiChildren = UiChildren {},
+    pub panel_owner: Option[OwnerHandle] = None,
 }
 
 pub struct TabsProps {
@@ -518,11 +519,26 @@ impl TabsController {
         let activate = |graph: WriteCtx, index: i64, change: ChangeMeta| {
             return self.apply_change(graph, index, change, human_panel, mount)
         }
+        let panels = self.panels
+        let items = ListItems[TabItem] {
+            len: self.items.len,
+            at: |index: i64| {
+                let item = self.items.at(index)
+                match panels.owner_for(index) {
+                    Some(owner) => TabItem { panel_owner: Some(owner), ..item },
+                    None => item,
+                }
+            },
+        }
         return TabsProps {
-            items: self.items, active_index: self.selection.rx(),
+            items: items, active_index: self.selection.rx(),
             selector: self.selector, controller: Some(self.selection.controller),
             on_activate: Some(activate),
         }
+    }
+
+    pub fn panel_owner(self, index: i64) -> Option[OwnerHandle] {
+        return self.panels.owner_for(index)
     }
 
     fn enabled(self, index: i64) -> bool {
@@ -608,11 +624,12 @@ impl UiChildren {
 }
 
 @pure
-fn tab_panel(children: UiChildren) -> UiNode {
+fn tab_panel(children: UiChildren, owner: Option[OwnerHandle]) -> UiNode {
     return UiNode {
         kind: PrimitiveKind.View,
         role: Role.TabPanel,
         style: Style { flex: 1.0 },
+        owner: owner,
         children: children,
     }
 }
@@ -635,7 +652,8 @@ fn tab_panels(props: TabsProps) -> UiNode {
             key: |entry| entry.index,
             render: |entry| choose_view(
                 index_selected(props.active_index, props.selector, entry.index),
-                || tab_panel(entry.item.children), empty_view,
+                || tab_panel(entry.item.children, entry.item.panel_owner),
+                empty_view,
             ),
         })],
     })

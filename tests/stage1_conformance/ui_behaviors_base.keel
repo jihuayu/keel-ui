@@ -432,11 +432,15 @@ fn check_form_and_options() {
 }
 
 fn ignore_bool(_: BindingSlot, _: bool, _: i64) {}
+fn ignore_text(_: BindingSlot, _: String, _: i64) {}
 
 @no_suspend
 fn mount_panel(mut graph: WriteCtx, key: i64) {
     let value = graph.create_bool(key == 0)
     let _ = graph.bind_bool(BindingSource.Signal(value), 0, 0, DIRTY_PAINT, ignore_bool, 0)
+    let text = if key == 0 { "Panel draft" } else { "Other panel" }
+    let text_value = graph.create_str(text)
+    let _ = graph.bind_str(BindingSource.Signal(text_value), 0, 0, DIRTY_TREE, ignore_text, 0)
 }
 
 fn check_tab_activation(mut graph: WriteCtx) {
@@ -454,6 +458,9 @@ fn check_tab_activation(mut graph: WriteCtx) {
     assert(graph.flush_frame())
     assert(tab_0.current().on_click.is_none() && tab_0.current().on_click_ctx.is_some())
     assert(panel_0.last().value && !panel_1.last().value)
+    let retained_owner = active.panel_owner(0) orelse { assert(false); return }
+    assert(panel_0.current().owner == Some(retained_owner))
+    let panel_bindings = graph.active_bindings()
 
     let agent_source = agent().source
     with (UI_CHANGE_SOURCE: agent_source) {
@@ -465,6 +472,7 @@ fn check_tab_activation(mut graph: WriteCtx) {
     assert(tab_1.current().style.bg == ColorToken.Accent)
     assert(!panel_0.last().value && panel_1.last().value)
     assert(active.panels.is_kept(0) && active.panels.is_open(1))
+    assert(active.panel_owner(0) == Some(retained_owner))
 
     click_ctx(tab_0.current(), graph)
     assert_eq(controller.value(), 0)
@@ -473,6 +481,8 @@ fn check_tab_activation(mut graph: WriteCtx) {
     assert(tab_1.current().style.bg != ColorToken.Accent)
     assert(panel_0.last().value && !panel_1.last().value)
     assert(active.panels.is_open(0) && !active.panels.is_kept(0))
+    assert(active.panel_owner(0) == Some(retained_owner))
+    assert_eq(graph.active_bindings(), panel_bindings)
 
     active.panels.destroy(graph)
     controller.destroy()

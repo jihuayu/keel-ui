@@ -40,6 +40,14 @@ impl[K] DisclosureGroup[K] {
 
     pub fn is_kept(self, key: K) -> bool { return self.find(self.agent_kept_keys, key) >= 0 }
 
+    pub fn owner_for(self, key: K) -> Option[OwnerHandle] {
+        let open = self.find(self.open_panels, key)
+        if open >= 0 { return Some(self.open_panels.index_get(open).owner) }
+        let kept = self.find(self.agent_kept_keys, key)
+        if kept >= 0 { return Some(self.agent_kept_keys.index_get(kept).owner) }
+        return None
+    }
+
     pub fn release_kept(self, mut graph: WriteCtx) -> void {
         while let Some(panel) = self.agent_kept_keys.pop() {
             let _ = graph.dispose_owner(panel.owner)

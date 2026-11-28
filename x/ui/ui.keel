@@ -39,6 +39,7 @@ pub struct UiNode {
     pub on_click: Option[fn() -> void] = None,
     pub on_click_ctx: Option[fn(WriteCtx) -> void] = None,
     pub on_input: Option[fn(String) -> void] = None,
+    pub owner: Option[OwnerHandle] = None,
     pub children: UiChildren = UiChildren {},
     pub text: Option[Rx[String]] = None,
     pub font: FontToken = FontToken.Body,
