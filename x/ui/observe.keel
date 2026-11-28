@@ -1,0 +1,45 @@
+//! Cursor-based delivery of committed human changes from the semantic bridge.
+
+package x.ui
+
+import controller
+
+pub enum UiValue {
+    Unset,
+    Bool(bool),
+    I32(i32),
+    I64(i64),
+    U32(u32),
+    U64(u64),
+    F32(f32),
+    F64(f64),
+    Text(String),
+    EnumTag(u32),
+}
+
+pub struct ObservedChange {
+    pub id: u64,
+    pub ref_id: String,
+    pub label: String,
+    pub key: String,
+    pub previous: UiValue,
+    pub value: UiValue,
+    pub source: ChangeSource,
+    pub reason: ChangeReason,
+    pub redacted: bool = false,
+}
+
+// Feed the last received id back to the host to collect changes since that id.
+pub struct Observation {
+    read: fn(u64) -> []ObservedChange,
+}
+
+impl Observation {
+    pub fn create(read: fn(u64) -> []ObservedChange) -> Observation {
+        return Observation { read: read }
+    }
+
+    pub fn since(self, after_id: u64) -> []ObservedChange {
+        return self.read(after_id)
+    }
+}
