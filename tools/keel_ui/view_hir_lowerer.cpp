@@ -387,10 +387,9 @@ private:
 
     float number(Term term) {
         const auto value = resolve(term);
-        const auto op = value.op();
-        if (op == "scalar" || op == "int" || op == "bool")
-            return std::strtof(value.at(op == "scalar" ? 2 : 1).text().c_str(), nullptr);
-        return -1;
+        if (value.op() == "bool") return value.at(1).text() == "1" ? 1 : 0;
+        const auto literal = constant(value, CodecId::F32);
+        return literal ? std::bit_cast<float>(static_cast<uint32_t>(literal->bits)) : -1;
     }
 
     std::optional<Literal> edges(Term term) {
@@ -400,14 +399,14 @@ private:
             if (link == "$method.Edges.zero") return Literal{CodecId::F32, 0, {}};
             if (link == "$method.Edges.all"
                 || (link == "$method.Edges.symmetric" && number(value.at(2)) == number(value.at(3))))
-                return scalar(resolve(value.at(2)), CodecId::F32);
+                return constant(value.at(2), CodecId::F32);
         }
         if (!known_struct(value)) return {};
         const auto top = field(value, "top");
         const auto size = number(top);
         for (auto side : {"left", "right", "bottom"})
             if (size != number(field(value, side))) return {};
-        return scalar(resolve(top), CodecId::F32);
+        return constant(top, CodecId::F32);
     }
 
     uint32_t style(Term props, const std::string& builder, const SourceSpan& where) {
@@ -430,7 +429,7 @@ private:
                 result.props.push_back(write(id, {CodecId::EnumTag32, builder == "Column" ? 1u : 0u, {}}));
             } else if (member) {
                 const auto literal = id == PropertyId::Padding || id == PropertyId::Margin
-                    ? edges(member) : scalar(resolve(member), schema.codec_id);
+                    ? edges(member) : constant(member, schema.codec_id);
                 if (literal) result.props.push_back(write(id, *literal));
                 else fail(where, "style field `" + std::string(schema.name) + "`");
             }
@@ -521,7 +520,7 @@ private:
                 if (inserted) {
                     unit_.field_imports.push_back({fingerprint(name), id, codec,
                         static_cast<uint16_t>(align), offset, width});
-                    initial_values_.fields.push_back(scalar({&member.at("default_value")}, codec)
+                    initial_values_.fields.push_back(constant({&member.at("default_value")}, codec)
                         .value_or(Literal{codec, 0, {}}));
                 }
                 return entry->second;
@@ -539,14 +538,22 @@ private:
         return returned(analysis_.function(target), closure, 3);
     }
 
-    bool expression(Term term, CodecId codec, std::vector<ExprInstruction>& out, unsigned depth = 0) {
+    std::optional<Literal> constant(Term term, CodecId codec) {
+        if (auto literal = scalar(resolve(term), codec)) return literal;
+        std::vector<ExprInstruction> code;
+        if (!expression(term, codec, code, 0, false)) return {};
+        return fold_literal_expression(code);
+    }
+
+    bool expression(Term term, CodecId codec, std::vector<ExprInstruction>& out,
+                    unsigned depth = 0, bool allow_imports = true) {
         if (depth >= 96) return false;
         const auto value = resolve(term);
         if (const auto literal = scalar(value, codec)) {
             out.push_back({ExprOp::Literal, *literal, 0});
             return true;
         }
-        if (value.op() == "field") {
+        if (allow_imports && value.op() == "field") {
             if (const auto index = field_import(value, codec)) {
                 out.push_back({ExprOp::ReadField, {}, *index});
                 return true;
@@ -555,7 +562,7 @@ private:
         if (value.op() == "call") {
             const auto link = value.at(1).text();
             const auto& callee = analysis_.function(link);
-            if ((codec == CodecId::Bool || codec == CodecId::GermanString24)
+            if (allow_imports && (codec == CodecId::Bool || codec == CodecId::GermanString24)
                 && is_rx_method(callee, link, "from_signal")) {
                 if (const auto index = field_import(resolve(value.at(2)), CodecId::SignalHandle8)) {
                     const auto initial = resolve(value.at(3));
@@ -572,12 +579,12 @@ private:
                 }
             }
             if (is_rx_method(callee, link, "bind"))
-                return expression(closure_result(resolve(value.at(4))), codec, out, depth + 1);
-            if (is_rx_method(callee, link, "bind_slot"))
-                return expression(value.at(3), codec, out, depth + 1);
+                return expression(closure_result(resolve(value.at(4))), codec, out, depth + 1, allow_imports);
+            if (allow_imports && is_rx_method(callee, link, "bind_slot"))
+                return expression(value.at(3), codec, out, depth + 1, allow_imports);
         }
         if (value.op() == "un" && value.at(1).text() == "!" && codec == CodecId::Bool) {
-            if (!expression(value.at(2), codec, out, depth + 1)) return false;
+            if (!expression(value.at(2), codec, out, depth + 1, allow_imports)) return false;
             out.push_back({ExprOp::Not, {}, 0});
             return true;
         }
@@ -595,8 +602,8 @@ private:
             if (symbol == "*") op = Multiply;
             if (symbol == "/") op = Divide;
         }
-        if (!op || !expression(value.at(2), codec, out, depth + 1)
-            || !expression(value.at(3), codec, out, depth + 1)) return false;
+        if (!op || !expression(value.at(2), codec, out, depth + 1, allow_imports)
+            || !expression(value.at(3), codec, out, depth + 1, allow_imports)) return false;
         out.push_back({*op, {}, 0});
         return true;
     }
@@ -611,9 +618,22 @@ private:
             return;
         }
         ReactiveBinding binding{id, schema->dirty_tier, {}};
-        if (expression(value, schema->codec_id, binding.expression))
-            node.rx_bindings.push_back(std::move(binding));
-        else fail(node.source_span, "property `" + std::string(name) + "`");
+        if (!expression(value, schema->codec_id, binding.expression)) {
+            fail(node.source_span, "property `" + std::string(name) + "`");
+            return;
+        }
+        // Reactive writes override platform bags. Keep that ordering when a
+        // platform bag also writes this property.
+        const bool platform_override = std::ranges::any_of(node.platform_bags, [&](const auto& bag) {
+            return std::ranges::any_of(bag.props, [&](const auto& prop) { return prop.property_id == id; });
+        });
+        if (!platform_override) {
+            if (auto literal = fold_literal_expression(binding.expression)) {
+                node.props.push_back(write(id, std::move(*literal)));
+                return;
+            }
+        }
+        node.rx_bindings.push_back(std::move(binding));
     }
 
     void event(ViewNode& node, Term props, std::string_view name, BuiltinEventId id) {

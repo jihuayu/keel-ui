@@ -5,6 +5,9 @@
 #include "utf8.hpp"
 
 #include <array>
+#include <bit>
+#include <charconv>
+#include <stdexcept>
 #include <cmath>
 #include <type_traits>
 
@@ -14,6 +17,89 @@ namespace {
 using enum PropertyId;
 using enum DirtyTier;
 using enum CodecId;
+
+void require(bool valid, const char* message) {
+    if (!valid) throw std::invalid_argument(message);
+}
+
+uint32_t low(const Literal& value) {
+    return static_cast<uint32_t>(value.bits);
+}
+
+bool numeric(CodecId type) { return type >= I32 && type <= F64; }
+
+template<class T>
+T number(const Literal& value) {
+    if constexpr (sizeof(T) == 4) return std::bit_cast<T>(low(value));
+    else return std::bit_cast<T>(value.bits);
+}
+
+template<class T>
+Literal encode(CodecId type, T value) {
+    if constexpr (sizeof(T) == 4) return {type, std::bit_cast<uint32_t>(value), {}};
+    else return {type, std::bit_cast<uint64_t>(value), {}};
+}
+
+template<class T>
+Literal arithmetic(ExprOp op, const Literal& left, const Literal& right) {
+    using enum ExprOp;
+    const T a = number<T>(left), b = number<T>(right);
+    if (op == Less) return {Bool, a < b, {}};
+    if (op == Equal) return {Bool, a == b, {}};
+    if (op == Divide) {
+        require(b != 0, "division by zero in HIR expression");
+        if constexpr (std::is_integral_v<T> && std::is_signed_v<T>) {
+            require(a != std::numeric_limits<T>::min() || b != -1, "HIR integer division overflow");
+        }
+        return encode(left.codec_id, static_cast<T>(a / b));
+    }
+    // Integer arithmetic has the width of its codec, including on overflow.
+    if constexpr (std::is_integral_v<T>) {
+        using U = std::make_unsigned_t<T>;
+        const U x = static_cast<U>(a), y = static_cast<U>(b);
+        if (op == Add) return encode(left.codec_id, x + y);
+        if (op == Subtract) return encode(left.codec_id, x - y);
+        return encode(left.codec_id, x * y);
+    } else {
+        if (op == Add) return encode(left.codec_id, a + b);
+        if (op == Subtract) return encode(left.codec_id, a - b);
+        return encode(left.codec_id, a * b);
+    }
+}
+
+Literal arithmetic(ExprOp op, const Literal& a, const Literal& b) {
+    require(a.codec_id == b.codec_id && numeric(a.codec_id), "invalid HIR arithmetic operands");
+    switch (a.codec_id) {
+    case I32: return arithmetic<int32_t>(op, a, b);
+    case I64: return arithmetic<int64_t>(op, a, b);
+    case U32: return arithmetic<uint32_t>(op, a, b);
+    case U64: return arithmetic<uint64_t>(op, a, b);
+    case F32: return arithmetic<float>(op, a, b);
+    case F64: return arithmetic<double>(op, a, b);
+    default: throw std::logic_error("invalid HIR numeric codec");
+    }
+}
+
+template<class T>
+std::string format_number(T value) {
+    char buffer[64];
+    const auto result = std::to_chars(std::begin(buffer), std::end(buffer), value);
+    return {buffer, result.ptr};
+}
+
+std::string format(const Literal& value) {
+    switch (value.codec_id) {
+    case Bool: return value.bits ? "true" : "false";
+    case I32: return format_number(number<int32_t>(value));
+    case I64: return format_number(number<int64_t>(value));
+    case U32: case EnumTag32: return format_number(low(value));
+    case U64: return format_number(value.bits);
+    case F32: return format_number(number<float>(value));
+    case F64: return format_number(number<double>(value));
+    case GermanString24: return value.text;
+    default: throw std::invalid_argument("unsupported HIR string conversion");
+    }
+}
 
 constexpr std::array kProperties{
     PropertySchema{Transform, "transform", DIRTY_COMPOSITE, GermanString24},
@@ -260,6 +346,70 @@ uint32_t codec_width(CodecId codec) noexcept {
         case GermanString24: return 24;
     }
     return 0;
+}
+
+void apply_literal_operator(ExprOp op, std::vector<Literal>& stack) {
+    using enum ExprOp;
+    const auto pop = [&] {
+        require(!stack.empty(), "HIR expression stack underflow");
+        auto value = std::move(stack.back());
+        stack.pop_back();
+        return value;
+    };
+    switch (op) {
+    case Not: {
+        const auto v = pop();
+        require(v.codec_id == Bool, "invalid HIR boolean operand");
+        stack.push_back({Bool, !v.bits, {}});
+        break;
+    }
+    case And: case Or: {
+        const auto b = pop(), a = pop();
+        require(a.codec_id == Bool && b.codec_id == Bool, "invalid HIR boolean operands");
+        const bool result = op == And ? a.bits && b.bits : a.bits || b.bits;
+        stack.push_back({Bool, result, {}});
+        break;
+    }
+    case ToString: stack.push_back({GermanString24, 0, format(pop())}); break;
+    case Concat: {
+        auto b = pop(), a = pop();
+        require(a.codec_id == GermanString24 && b.codec_id == GermanString24, "invalid HIR concatenation");
+        a.text += b.text;
+        stack.push_back(std::move(a));
+        break;
+    }
+    case Equal: {
+        const auto b = pop(), a = pop();
+        require(a.codec_id == b.codec_id, "invalid HIR equality operands");
+        stack.push_back(numeric(a.codec_id) ? arithmetic(op, a, b) : keel::view_backend::Literal{Bool, a == b, {}});
+        break;
+    }
+    case Add: case Subtract: case Multiply: case Divide: case Less: {
+        const auto b = pop(), a = pop();
+        stack.push_back(arithmetic(op, a, b));
+        break;
+    }
+    default: throw std::invalid_argument("unknown HIR expression opcode");
+    }
+}
+
+std::optional<Literal> fold_literal_expression(std::span<const ExprInstruction> code) {
+    for (const auto& instruction : code) {
+        if (instruction.op == ExprOp::ReadField || instruction.op == ExprOp::ReadSignal ||
+            instruction.op == ExprOp::DispatchThunk) return {};
+    }
+    std::vector<Literal> stack;
+    stack.reserve(code.size());
+    try {
+        for (const auto& instruction : code) {
+            if (instruction.op == ExprOp::Literal) stack.push_back(instruction.value);
+            else apply_literal_operator(instruction.op, stack);
+        }
+    } catch (const std::invalid_argument&) {
+        return {};
+    }
+    if (stack.size() != 1 || stack.back().codec_id == SignalHandle8) return {};
+    return std::move(stack.back());
 }
 
 ViewHirUnit parse_view_hir_json(std::string_view json) {

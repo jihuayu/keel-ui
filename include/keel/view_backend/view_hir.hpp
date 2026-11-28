@@ -130,6 +130,10 @@ struct ExprInstruction {
     bool operator==(const ExprInstruction&) const = default;
 };
 
+// Evaluate host-independent operators with the same semantics in lowering and SimWindow.
+void apply_literal_operator(ExprOp op, std::vector<Literal>& stack);
+[[nodiscard]] std::optional<Literal> fold_literal_expression(std::span<const ExprInstruction> code);
+
 struct ReactiveBinding {
     PropertyId property_id = PropertyId::Text;
     DirtyTier dirty_tier = DirtyTier::DIRTY_LAYOUT;

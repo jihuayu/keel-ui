@@ -175,6 +175,31 @@ void check_legacy_view() {
     check_controls(lower_analysis_json(legacy, {.legacy_bundled_sources = std::span(bundled)}));
 }
 
+void check_baked_first_frame() {
+    std::string source = kControls;
+    const auto replace = [&](std::string_view original, std::string_view replacement) {
+        const auto at = source.find(original);
+        check(at != source.npos, "constant fixture");
+        source.replace(at, original.size(), replacement);
+    };
+    replace(R"(["str","\"Initial\""])", R"(["bin","++",["str","\"First \""],["str","\"frame\""]])");
+    replace(R"(["struct","ColumnProps",)", R"(["struct","ColumnProps",
+        "style=",["struct","Style","width=",["bin","+",["scalar","f32","40.5"],["int","3"]]],)");
+    const auto result = lower_analysis_json(source);
+    check_lowered(result);
+    const auto& unit = result.views.front();
+    const auto& nodes = unit.templates.front().nodes;
+    check(nodes[2].rx_bindings.empty(), "static text emitted as a first-frame property");
+    check(std::ranges::any_of(nodes[2].props, [](const auto& prop) {
+        return prop.property_id == PropertyId::Text && prop.value.text == "First frame";
+    }), "literal concatenation was baked");
+    check(std::ranges::any_of(unit.style_constants.at(nodes[0].style_idx).props, [](const auto& prop) {
+        return prop.property_id == PropertyId::Width && prop.value.bits == std::bit_cast<uint32_t>(43.5f);
+    }), "literal arithmetic was baked into the style table");
+    const std::array signal{ExprInstruction{ExprOp::ReadSignal, {}, 0}};
+    check(!fold_literal_expression(signal), "signal reads remain dynamic");
+}
+
 void check_diagnostics() {
     check(!lower_analysis_json("[]").ok(), "invalid schema");
     check(!lower_analysis_json("{").ok(), "invalid JSON");
@@ -334,6 +359,7 @@ int main(int argc, char** argv) {
     try {
         check_controls(lower_analysis_json(kControls));
         check_legacy_view();
+        check_baked_first_frame();
         check_diagnostics();
         const std::string_view mode = argc > 1 ? argv[1] : "";
         if (argc == 4 && mode == "--oracle") check_oracle(argv[2], argv[3]);
