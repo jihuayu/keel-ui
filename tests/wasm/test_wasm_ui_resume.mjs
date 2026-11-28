@@ -1040,6 +1040,35 @@ test("WebMCP requires explicit authorization and rechecks editing after approval
   state.dispose()
 })
 
+test("WebMCP accepts frozen closed queries after both approvals", async () => {
+  const state = resumeKeelRoot(parseHTML(`<main data-keel-agent></main>`))
+  const agent = await createAgent(state, {
+    snapshot: () => [],
+    query: request => request,
+    prepareAct: () => ({steps: []}),
+  })
+  const tools = new Map(), approvals = []
+  const unregister = await registerWebMcpTools(agent, {
+    modelContext: {registerTool: tool => tools.set(tool.name, tool)},
+    allow({reason, request}) {
+      approvals.push([reason, Object.freeze(request)])
+      return true
+    },
+  })
+  const query = tools.get("keel_query")
+  for (const flags of [{closed: true}, {probe_closed: true}, {closed: false, probe_closed: true}]) {
+    const original = {within: "Directory", from: 7, ...flags}
+    const request = Object.freeze({...original})
+    const result = await query.execute(request)
+    assert.deepEqual(result, {...original, closed: true})
+    assert.notEqual(result, request)
+    assert.deepEqual(request, original)
+    assert.deepEqual(approvals.splice(0), [["external", original], ["closed", original]])
+  }
+  unregister()
+  state.dispose()
+})
+
 test("Confirm leases time out or cancel, restore preparation, and release the queue", async () => {
   const root = parseHTML(`<main><button data-keel-node="save">Save</button></main>`)
   const state = resumeKeelRoot(root)
