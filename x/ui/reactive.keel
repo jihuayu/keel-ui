@@ -402,7 +402,10 @@ impl GraphStorage {
     @no_suspend fn dispose_node(self, index: i32) -> i32 {
         let node = self.node_at(index)
         if node.lost_entry != NO_LINK { let _ = self.lost.remove(node.lost_entry) }
-        if node.dirty_entry != NO_LINK { let _ = self.dirty.remove(node.dirty_entry) }
+        if node.dirty_entry != NO_LINK {
+            if node.state != CLEAN { self.dirty.unlink(node.dirty_entry) }
+            let _ = self.dirty.entries.remove(linked_slot(self.dirty.entries, node.dirty_entry))
+        }
         if node.kind == NODE_BINDING { let _ = self.bindings.remove(node.binding) }
         self.cancel_completion(node)
 
@@ -814,21 +817,27 @@ impl NodeQueue {
     }
 
     @no_suspend fn push(self, node: i32) -> i32 {
-        let mut ends = self.ends.index_get(0)
-        let entry = link_index(self.entries.insert(QueueEntry { node: node, prev: ends.last }))
-        if ends.last != NO_LINK {
-            let mut last = self.entry_at(ends.last)
-            last.next = entry
-            self.save_entry(ends.last, last)
-        } else {
-            ends.first = entry
-        }
-        ends.last = entry
-        let _ = self.ends.set(0, ends)
+        let entry = link_index(self.entries.insert(QueueEntry { node: node }))
+        self.append(entry)
         return entry
     }
 
-    @no_suspend fn remove(self, index: i32) -> i32 {
+    @no_suspend fn append(self, index: i32) -> void {
+        let mut ends = self.ends.index_get(0)
+        let entry = self.entry_at(index)
+        self.save_entry(index, QueueEntry { node: entry.node, prev: ends.last })
+        if ends.last != NO_LINK {
+            let mut last = self.entry_at(ends.last)
+            last.next = index
+            self.save_entry(ends.last, last)
+        } else {
+            ends.first = index
+        }
+        ends.last = index
+        let _ = self.ends.set(0, ends)
+    }
+
+    @no_suspend fn unlink(self, index: i32) -> void {
         let entry = self.entry_at(index)
         let mut ends = self.ends.index_get(0)
         if entry.prev != NO_LINK {
@@ -846,17 +855,29 @@ impl NodeQueue {
             ends.last = entry.prev
         }
         let _ = self.ends.set(0, ends)
+    }
+
+    @no_suspend fn remove(self, index: i32) -> i32 {
+        let node = self.entry_at(index).node
+        self.unlink(index)
         let _ = self.entries.remove(linked_slot(self.entries, index))
-        return entry.node
+        return node
     }
 }
 
 impl GraphStorage {
-    @no_suspend fn enqueue_leaf(self, index: i32) -> void {
+    // Each scheduled node owns a queue entry for its entire lifetime. The
+    // ready list can hold all registered leaves in a single frame.
+    @no_suspend fn register_leaf(self, index: i32) -> void {
         let mut node = self.node_at(index)
-        if node.dirty_entry != NO_LINK { return }
-        node.dirty_entry = self.dirty.push(index)
+        node.dirty_entry = link_index(self.dirty.entries.insert(QueueEntry { node: index }))
         self.save_node(index, node)
+        self.ready.reserve(self.dirty.entries.len())
+        if node.state != CLEAN { self.enqueue_leaf(index) }
+    }
+
+    @no_suspend fn enqueue_leaf(self, index: i32) -> void {
+        self.dirty.append(self.node_at(index).dirty_entry)
     }
 
     @no_suspend fn register_effect[T](
@@ -864,7 +885,7 @@ impl GraphStorage {
         computations: SlotMap[Computation[T]], op: Computation[T],
     ) -> EffectHandle {
         let key = self.register_value(NODE_EFFECT, slab, value_type, initial, computations, op)
-        self.enqueue_leaf(link_index(key))
+        self.register_leaf(link_index(key))
         return EffectHandle { idx: key.index as u32, generation: key.generation as u32 }
     }
 
@@ -899,7 +920,7 @@ impl GraphStorage {
         })
         self.save_node(index, node)
         let _ = self.link_edge(link_index(source_key), index)
-        self.enqueue_leaf(index)
+        self.register_leaf(index)
         return Some(BindingHandle { idx: index as u32, generation: node.generation })
     }
 
@@ -942,10 +963,9 @@ impl GraphStorage {
     @no_suspend fn prepare_leaves(self) -> void {
         let mut entry = self.dirty.first()
         while entry != NO_LINK {
-            let index = self.dirty.remove(entry)
+            let index = self.dirty.entry_at(entry).node
+            self.dirty.unlink(entry)
             let mut node = self.node_at(index)
-            node.dirty_entry = NO_LINK
-            self.save_node(index, node)
             if node.kind == NODE_BINDING {
                 if self.refresh_binding(node) {
                     self.bump_version(index)
