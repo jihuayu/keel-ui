@@ -1,4 +1,4 @@
-add_library(keel_ui_conformance STATIC settings_suite.cpp)
+add_library(keel_ui_conformance STATIC settings_suite.cpp evidence.cpp)
 target_include_directories(keel_ui_conformance PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(keel_ui_conformance PUBLIC keel_view_backend)
 target_compile_features(keel_ui_conformance PUBLIC cxx_std_20)

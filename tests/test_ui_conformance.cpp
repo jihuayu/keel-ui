@@ -1,3 +1,4 @@
+#include "evidence.hpp"
 #include "settings_suite.hpp"
 
 #include "keel/common/sha256.hpp"
@@ -7,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <random>
 #include <source_location>
 #include <stdexcept>
@@ -124,6 +126,106 @@ void test_policy_change_invalidates_sidecar() {
         write_text(manifest_path, manifest);
         expect_failure(copy.path, "schema_digest mismatch");
     }
+    {
+        FixtureCopy copy;
+        const auto view_path = copy.fixture("settings_page.view.json");
+        write_text(view_path, read_text(view_path) + "\n");
+        expect_failure(copy.path, "view_digest mismatch");
+    }
+}
+
+std::vector<keel::conformance::EvidenceRecord> evidence_for(
+    const keel::conformance::SettingsConformance& suite,
+    std::string_view host, std::string_view build_digest) {
+    std::vector<keel::conformance::EvidenceRecord> records;
+    for (const auto& item : suite.cases) {
+        records.push_back(keel::conformance::make_evidence_record(
+            std::string(host), item.id, "pass", std::string(build_digest), suite));
+    }
+    return records;
+}
+
+void expect_evidence_error(
+    const keel::conformance::EvidenceValidation& validation,
+    std::string_view diagnostic) {
+    check(!validation.ok(), "invalid evidence unexpectedly verified");
+    check(std::ranges::any_of(validation.errors, [&](const std::string& error) {
+              return error.find(diagnostic) != std::string::npos;
+          }),
+          validation.errors.empty() ? "no evidence diagnostic" : validation.errors.front());
+}
+
+void test_evidence_policy_and_approval_invalidation() {
+    using namespace keel::conformance;
+    const auto suite = verify_settings_suite(
+        fs::path(KEEL_UI_SOURCE_DIR) / "conformance/fixtures");
+    const std::string host_build = "simulator-binary-v1";
+    const auto build_digest = compute_evidence_build_digest(
+        "sim", std::span(reinterpret_cast<const uint8_t*>(host_build.data()),
+                         host_build.size()), suite);
+    auto records = evidence_for(suite, "sim", build_digest);
+    const std::map<std::string, std::string, std::less<>> current{{"sim", build_digest}};
+    const std::vector<std::string> required{"sim"};
+
+    const auto valid = validate_evidence(records, suite, current, required);
+    check(valid.ok(), valid.errors.empty() ? "evidence failed" : valid.errors.front());
+
+    const auto jsonl = serialize_evidence_jsonl(records);
+    const auto round_trip = read_evidence_jsonl(jsonl);
+    check(round_trip.size() == records.size());
+    check(round_trip.front().case_id == records.front().case_id &&
+          round_trip.front().build_digest == build_digest);
+
+    auto stale_policy = records;
+    for (auto& record : stale_policy)
+        if (record.case_id == "settings_page.approve_and_undo")
+            record.policy_digest =
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const auto stale_policy_result = validate_evidence(
+        stale_policy, suite, current, required);
+    expect_evidence_error(stale_policy_result, "stale approval evidence for policy change");
+
+    auto stale_build = records;
+    stale_build.front().build_digest =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    expect_evidence_error(validate_evidence(stale_build, suite, current, required),
+                          "stale build evidence");
+
+    auto stale_status = records;
+    stale_status.front().status = "stale";
+    expect_evidence_error(validate_evidence(stale_status, suite, current, required),
+                          "stale evidence record");
+
+    auto missing = records;
+    std::erase_if(missing, [](const auto& record) {
+        return record.case_id == "settings_page.approve_and_undo";
+    });
+    expect_evidence_error(validate_evidence(missing, suite, current, required),
+                          "missing approval evidence");
+
+    auto duplicate = records;
+    duplicate.push_back(records.front());
+    expect_evidence_error(validate_evidence(duplicate, suite, current, required),
+                          "duplicate evidence");
+
+    const auto missing_credentials = validate_evidence(
+        records, suite, std::map<std::string, std::string, std::less<>>{}, required);
+    expect_evidence_error(missing_credentials,
+                          "missing host build credentials for publication");
+
+    auto changed_policy = suite;
+    changed_policy.policy_digest =
+        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    expect_evidence_error(validate_evidence(records, changed_policy, current, required),
+                          "approval evidence for policy change");
+
+    try {
+        (void)read_evidence_jsonl(
+            R"({"schema":"keel.ui.evidence.v1","build_digest":"short","policy_digest":"bad","host":"sim","case_id":"x","status":"pass","trace":{"mount_ops":0,"relayout_nodes":0}})");
+        check(false, "malformed evidence parsed");
+    } catch (const std::runtime_error& error) {
+        check(std::string_view(error.what()).starts_with("line 1:"));
+    }
 }
 
 } // namespace
@@ -145,6 +247,7 @@ int main() {
     check(suite.required_hosts ==
           std::vector<std::string>{"sim", "web", "macos", "windows"});
     test_policy_change_invalidates_sidecar();
+    test_evidence_policy_and_approval_invalidation();
     std::cout << "Settings conformance suite verified: "
               << suite.policy_digest << '\n';
 }
