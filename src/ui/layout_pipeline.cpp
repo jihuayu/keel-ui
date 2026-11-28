@@ -615,15 +615,18 @@ bool LayoutPipeline::definite_extent(const Node& node, bool width) const {
 bool LayoutPipeline::relayout_stops_here(const Node& node) const {
     const auto& style = node.style;
     if ((style.width >= 0 && style.height >= 0) || sized_by_parent(node)) return true;
-    if (node.parent != kNoNode && get(node.parent).style.display == Display::Grid) return false;
-    if (style.flex <= 0) return (node.declared_boundaries & BOUNDARY_RELAYOUT_RIGID) != 0;
-    if (node.parent == kNoNode) return false;
+    const bool declared_rigid = (node.declared_boundaries & BOUNDARY_RELAYOUT_RIGID) != 0;
+    if (node.parent == kNoNode) return declared_rigid;
+    const bool flex = style.flex > 0;
+    if (!flex && !declared_rigid) return false;
     const auto& parent = get(node.parent);
-    if (scrolls(parent.primitive) || parent.style.flex_wrap != FlexWrap::NoWrap) return false;
+    if (parent.style.display == Display::Grid || parent.style.flex_wrap != FlexWrap::NoWrap) return false;
     const bool row = is_row(parent.style.direction);
+    // A flag inferred at lowering may no longer hold after an alignment or size change.
     const bool cross_solved = (row ? style.height : style.width) >= 0 ||
                               (alignment(parent.style, style) == Align::Stretch && definite_extent(parent, !row));
-    return cross_solved && definite_extent(parent, row);
+    return cross_solved && (flex ? !scrolls(parent.primitive) && definite_extent(parent, row)
+                                 : (row ? style.width : style.height) >= 0);
 }
 
 uint8_t LayoutPipeline::boundaries(const Node& node) const {

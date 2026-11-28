@@ -1151,6 +1151,32 @@ void test_flex_intrinsic_cross_relayout() {
     check(pipeline.visited_in_last_layout(root));
 }
 
+void test_align_self_intrinsic_relayout() {
+    LayoutPipeline pipeline({35, 100});
+    NodeSpec row;
+    row.style.direction = Direction::Row;
+    const auto root = pipeline.create_node(kNoNode, row);
+    auto label = text("short");
+    label.boundary_flags = BOUNDARY_RELAYOUT_RIGID;
+    label.style.width = 35;
+    label.style.font_size = 10;
+    const auto leaf = pipeline.create_node(root, label);
+    (void)pipeline.commit();
+    check(pipeline.node(leaf).bounds == Rect{0, 0, 35, 100});
+    check(pipeline.node(leaf).boundary_flags & BOUNDARY_RELAYOUT_RIGID);
+
+    label.style.align_self = Align::Center;
+    pipeline.set_style(leaf, label.style);
+    (void)pipeline.commit();
+    check(pipeline.node(leaf).bounds == Rect{0, 44, 35, 12});
+    check(!(pipeline.node(leaf).boundary_flags & BOUNDARY_RELAYOUT_RIGID));
+
+    pipeline.set_text(leaf, "abcdefghijklmnopqrst");
+    (void)pipeline.commit();
+    check(pipeline.visited_in_last_layout(root));
+    check(pipeline.node(leaf).bounds == Rect{0, 32, 35, 36});
+}
+
 void test_text_cache() {
     ShapedTextCache cache(2);
     const auto a = cache.measure("alpha", 0, 14, 80.06f);
@@ -2009,6 +2035,7 @@ int main(int argc, char** argv) {
     test_flex_layout();
     test_stack_flex_minimums();
     test_flex_intrinsic_cross_relayout();
+    test_align_self_intrinsic_relayout();
     test_text_cache();
     test_text_run();
     test_sim_events_and_invariants();

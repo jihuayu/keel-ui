@@ -154,6 +154,7 @@ struct Term {
 struct ChildLayout {
     bool row = false;
     bool flex_main = false;
+    bool definite_cross = false;
     bool stretch_cross = false;
 };
 
@@ -459,8 +460,11 @@ private:
     ChildLayout layout(ViewNode& node, Term style, const std::string& builder, ChildLayout parent) {
         const bool scroll = node.primitive == PrimitiveKind::Scroll || node.primitive == PrimitiveKind::VirtualList;
         const bool flex = parent.flex_main && number(field(style, "flex")) > 0;
-        const bool width = number(field(style, "width")) >= 0 || (parent.row ? flex : parent.stretch_cross);
-        const bool height = number(field(style, "height")) >= 0 || (parent.row ? parent.stretch_cross : flex);
+        const auto align_self = resolve(field(style, "align_self")).at(2).text();
+        const bool inherits_align = align_self.empty() || align_self == "Auto";
+        const bool stretch = parent.definite_cross && (inherits_align ? parent.stretch_cross : align_self == "Stretch");
+        const bool width = number(field(style, "width")) >= 0 || (parent.row ? flex : stretch);
+        const bool height = number(field(style, "height")) >= 0 || (parent.row ? stretch : flex);
         if (scroll || node.primitive == PrimitiveKind::Overlay || (width && height)
             || number(field(style, "sized_by_parent")) == 1) node.boundary_flags |= BOUNDARY_RELAYOUT_RIGID;
         if (scroll || number(field(style, "repaint_boundary")) == 1) node.boundary_flags |= BOUNDARY_REPAINT_LAYER;
@@ -472,7 +476,7 @@ private:
         const auto wrapping = resolve(field(style, "flex_wrap")).at(2).text();
         const bool single_line = wrapping.empty() || wrapping == "NoWrap";
         return {row, !scroll && display != "Grid" && single_line && (row ? width : height),
-                display != "Grid" && single_line && align.at(2).text() == "Stretch" && (row ? height : width)};
+                display != "Grid" && single_line && (row ? height : width), align.at(2).text() == "Stretch"};
     }
 
     void platform_bags(ViewNode& node, Term props) {

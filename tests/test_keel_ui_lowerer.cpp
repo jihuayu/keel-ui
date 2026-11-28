@@ -246,6 +246,25 @@ void check_declarative_layout() {
     }
 }
 
+void check_align_self_boundaries() {
+    for (const bool stretch : {false, true}) {
+        std::string source = kControls;
+        constexpr std::string_view parent = R"(["struct","ColumnProps",)";
+        source.insert(source.find(parent) + parent.size(), stretch ? R"(
+            "style=",["struct","Style","width=",["int","160"],"align=",["enum","Align","Center","2"]],)" : R"(
+            "style=",["struct","Style","width=",["int","160"],"align=",["enum","Align","Stretch","0"]],)");
+        constexpr std::string_view input = R"(["struct","InputProps",)";
+        source.insert(source.find(input) + input.size(), stretch ? R"(
+            "style=",["struct","Style","height=",["int","20"],"align_self=",["enum","Align","Stretch","0"]],)" : R"(
+            "style=",["struct","Style","height=",["int","20"],"align_self=",["enum","Align","Center","2"]],)");
+        const auto result = lower_analysis_json(source);
+        check_lowered(result);
+        const auto& node = result.views.front().templates.front().nodes.at(2);
+        check(bool(node.boundary_flags & BOUNDARY_RELAYOUT_RIGID) == stretch,
+              "rigidity must use the child's alignment override");
+    }
+}
+
 void check_diagnostics() {
     check(!lower_analysis_json("[]").ok(), "invalid schema");
     check(!lower_analysis_json("{").ok(), "invalid JSON");
@@ -407,6 +426,7 @@ int main(int argc, char** argv) {
         check_legacy_view();
         check_baked_first_frame();
         check_declarative_layout();
+        check_align_self_boundaries();
         check_diagnostics();
         const std::string_view mode = argc > 1 ? argv[1] : "";
         if (argc == 4 && mode == "--oracle") check_oracle(argv[2], argv[3]);
