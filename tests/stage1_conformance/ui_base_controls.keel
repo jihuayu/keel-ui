@@ -144,7 +144,7 @@ fn check_menu(mut graph: WriteCtx) {
     let selected = graph.create_i64(0)
     let next_selection = UnsafeCell[i64].create(-1)
     let menu = Menu(MenuProps {
-        items: [
+        items: ListItems[MenuItem].from_array[3]([
             MenuItem { id: 1, label: "New" },
             MenuItem {
                 id: 2,
@@ -153,7 +153,7 @@ fn check_menu(mut graph: WriteCtx) {
                 on_select: Some(|| println("menu: item Export")),
             },
             MenuItem { id: 3, label: "Close" },
-        ],
+        ]),
         selected_index: Rx.from_signal(selected, 0),
         on_select: Some(|index: i64| {
             next_selection.set(index)
@@ -186,11 +186,11 @@ fn check_menu(mut graph: WriteCtx) {
     println("menu: keyboard wraps and clamps")
 
     let selected_menu = Menu(MenuProps {
-        items: [
+        items: ListItems[MenuItem].from_array[3]([
             MenuItem { id: 1, label: "New" },
             MenuItem { id: 2, label: "Export", shortcut: "Ctrl+E" },
             MenuItem { id: 3, label: "Close" },
-        ],
+        ]),
         selected_index: Rx.from_signal(selected, 1),
     })
     let selected_list = require_node(selected_menu.children.get(0), "selected menu list missing")
@@ -209,22 +209,22 @@ fn check_tabs(mut graph: WriteCtx) {
     let active = graph.create_i64(0)
     let next_tab = UnsafeCell[i64].create(-1)
     let tabs = Tabs(TabsProps {
-        items: [
+        items: ListItems[TabItem].from_array[2]([
             TabItem {
                 id: 1,
                 label: "Overview",
-                children: [
+                children: UiChildren.from_slice([
                     Text(TextProps { text: Rx.const ("Overview body") }),
-                ],
+                ]),
             },
             TabItem {
                 id: 2,
                 label: "Details",
-                children: [
+                children: UiChildren.from_slice([
                     Text(TextProps { text: Rx.const ("Details body") }),
-                ],
+                ]),
             },
-        ],
+        ]),
         active_index: Rx.from_signal(active, 0),
         on_change: Some(|index: i64| {
             next_tab.set(index)
@@ -250,22 +250,22 @@ fn check_tabs(mut graph: WriteCtx) {
     assert_eq(graph.peek_i64(active) orelse - 1, 1)
 
     let switched = Tabs(TabsProps {
-        items: [
+        items: ListItems[TabItem].from_array[2]([
             TabItem {
                 id: 1,
                 label: "Overview",
-                children: [
+                children: UiChildren.from_slice([
                     Text(TextProps { text: Rx.const ("Overview body") }),
-                ],
+                ]),
             },
             TabItem {
                 id: 2,
                 label: "Details",
-                children: [
+                children: UiChildren.from_slice([
                     Text(TextProps { text: Rx.const ("Details body") }),
-                ],
+                ]),
             },
-        ],
+        ]),
         active_index: Rx.from_signal(active, 1),
     })
     let switched_list = require_node(switched.children.get(0), "switched tab list missing")
@@ -278,7 +278,16 @@ fn check_tabs(mut graph: WriteCtx) {
         },
     }
     assert(switched_keyed.row_at(1).style.bg == ColorToken.Accent)
-    let panel = require_node(switched.children.get(1), "tab panel missing")
+    let panel_list = require_node(switched.children.get(1), "tab panel list missing")
+    let panel_items = require_node(panel_list.children.get(0), "tab panels missing")
+    let panel_rows = match panel_items.control {
+        .Keyed(value) => value,
+        _ => {
+            assert_msg(false, "tab panels must be keyed")
+            return
+        },
+    }
+    let panel = panel_rows.row_at(0)
     assert(panel.role == Role.TabPanel)
     let panel_text = require_node(panel.children.get(0), "tab panel body missing")
     assert_eq(require_text(panel_text.text, "tab panel text missing"), "Details body")
@@ -290,7 +299,7 @@ fn check_tree(mut graph: WriteCtx) {
     let selected = graph.create_i64(-1)
     let toggle_requested = UnsafeCell[bool].create(false)
     let next_selection = UnsafeCell[i64].create(-1)
-    let nodes = [
+    let nodes = ListItems[TreeNode].from_array[1]([
         TreeNode {
             id: 1,
             label: "Workspace",
@@ -298,16 +307,16 @@ fn check_tree(mut graph: WriteCtx) {
             on_toggle: Some(|| {
                 toggle_requested.set(true)
             }),
-            children: [
+            children: ListItems[TreeNode].from_array[1]([
                 TreeNode {
                     id: 2,
                     label: "Child",
                     expanded: Rx.const (false),
-                    children: [],
+                    children: ListItems[TreeNode].from_array[0]([]),
                 },
-            ],
+            ]),
         },
-    ]
+    ])
     let tree = Tree(TreeProps {
         nodes: nodes,
         selected_id: Rx.from_signal(selected, -1),
@@ -338,21 +347,21 @@ fn check_tree(mut graph: WriteCtx) {
     assert_eq(graph.peek_i64(selected) orelse - 1, 1)
 
     let expanded_tree = Tree(TreeProps {
-        nodes: [
+        nodes: ListItems[TreeNode].from_array[1]([
             TreeNode {
                 id: 1,
                 label: "Workspace",
                 expanded: Rx.from_signal(expanded, true),
-                children: [
+                children: ListItems[TreeNode].from_array[1]([
                     TreeNode {
                         id: 2,
                         label: "Child",
                         expanded: Rx.const (false),
-                        children: [],
+                        children: ListItems[TreeNode].from_array[0]([]),
                     },
-                ],
+                ]),
             },
-        ],
+        ]),
         selected_id: Rx.from_signal(selected, 1),
         indent: 16,
         row_height: 28,
@@ -396,13 +405,13 @@ fn check_data_table(mut graph: WriteCtx) {
     let sort_ascending = graph.create_bool(true)
     let next_column = UnsafeCell[i64].create(-1)
     let rows = ListItems[TableRow].from_array[2]([
-        TableRow { id: 10, cells: ["Alice", "42"] },
-        TableRow { id: 11, cells: ["Bao", "37"] },
+        TableRow { id: 10, cells: ListItems[String].from_array[2](["Alice", "42"]) },
+        TableRow { id: 11, cells: ListItems[String].from_array[2](["Bao", "37"]) },
     ])
-    let columns = [
+    let columns = ListItems[TableColumn].from_array[2]([
         TableColumn { key: "name", title: "Name", width: 160 },
         TableColumn { key: "score", title: "Score", width: 80 },
-    ]
+    ])
     let table = DataTable(DataTableProps {
         columns: columns,
         rows: Rx[ListItems[TableRow]].bind_slot(91, rows),
