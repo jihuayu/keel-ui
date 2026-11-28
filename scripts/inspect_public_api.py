@@ -11,7 +11,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 HOSTS = {
-    "macosx": ("macos", "macos", "1", ("AppKit",)),
+    "macosx": ("macos", "macos", "1", ("AppKit", "IOSurface")),
     "iphoneos": ("ios", "ios", "2", ("UIKit", "IOSurface")),
     "iphonesimulator": ("ios", "ios", "7", ("UIKit", "IOSurface")),
 }
@@ -42,7 +42,7 @@ BUILD_VERSION = re.compile(r"\bcmd LC_BUILD_VERSION\s+cmdsize \d+\s+platform (\d
 # Clang emits these linker references for language features even when their
 # names do not have callable declarations in the SDK headers.
 COMPILER_ABI = re.compile(
-    r"(?:___cxa_[a-z_]+|___gxx_personality_v0|__Unwind_Resume"
+    r"(?:___cxa_[a-z_]+|___dynamic_cast|___gxx_personality_v0|__Unwind_Resume"
     r"|___CFConstantStringClassReference|__NSConcrete(?:Global|Stack)Block"
     r"|___(?:bzero|chkstk_darwin|stack_chk_fail|stack_chk_guard|kCFBoolean(?:True|False))"
     r"|__Block_(?:object_assign|object_dispose)"
@@ -198,6 +198,12 @@ def inspect_slice(sdk, sysroot, arch, archives, sources, frameworks, platform, o
         link = [*clang, "-dynamiclib", "-Wl,-fatal_warnings"]
         for archive in archives:
             link.extend(("-Xlinker", "-force_load", "-Xlinker", archive))
+        # The macOS host intentionally references the separately distributed
+        # Keel UI engine. Leave those C++ engine symbols for the app link while
+        # continuing to require every Apple API import to resolve publicly.
+        for symbol in sorted(external_symbols):
+            if symbol.startswith("__Z"):
+                link.append(f"-Wl,-U,{symbol}")
         for framework in frameworks:
             link.extend(("-framework", framework))
         probe = Path(temp) / "public-api-probe.dylib"
