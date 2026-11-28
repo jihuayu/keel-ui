@@ -3,6 +3,7 @@
 
 #include <array>
 #include <iostream>
+#include <memory>
 #include <source_location>
 
 using namespace keel::ui;
@@ -285,12 +286,49 @@ void human_editing_blocks_secret_dispatch() {
           bridge.snapshot().find("[redacted]") != std::string::npos);
 }
 
+void expired_host_denies_agent_requests() {
+    ViewHirUnit hir;
+    auto& nodes = hir.templates.emplace_back(ViewTemplate{1, {}}).nodes;
+    nodes.resize(1);
+    nodes[0].structural_slot_id = 1;
+    hir.callback_imports.push_back({1, 101, CallbackRole::AgentActionEntry, true, "set_value"});
+    hir.agent_descriptors = {{
+        .template_id = 1, .structural_slot_id = 1, .component_kind = "Input",
+        .label = "Project name", .origin = AgentValueOrigin::Public,
+        .actions = {{"set_value", 0, {CodecId::GermanString24}}},
+    }};
+    const auto view = serialize_view_hir_json(hir);
+    auto host = std::make_unique<AndroidNativeHost>(AndroidHostPlatform{
+        .submit = [](auto) {},
+        .measure = [](auto, auto, auto, auto) { return ShapedText{}; },
+    });
+    AndroidAgentBridge bridge(view, generate_view_hir_agent_sidecar(view), host.get());
+    const auto literal = [](std::string value) {
+        return Literal{CodecId::GermanString24, 0, std::move(value)};
+    };
+    AgentState project{.value = literal("Original")};
+    size_t writes = 0;
+    bridge.mount({.template_id = 1, .structural_slot_id = 1,
+        .read = [&] { return project; },
+        .dispatch = [&](const AgentInvocation&, auto) {
+            ++writes;
+            return AgentDispatch{.committed = true};
+        }});
+    host.reset();
+
+    const auto denied = JsonReader(bridge.act(
+        R"({"steps":[{"ref":"Project name","action":"set_value","args":["New"]}]})")).read();
+    check(!denied.at("ok").flag() && denied.at("failed_step").at("code").text() == "human_editing");
+    check(denied.at("steps").items().empty() && writes == 0);
+}
+
 } // namespace
 
 int main() try {
     mount_frames();
     agent_bridge();
     human_editing_blocks_secret_dispatch();
+    expired_host_denies_agent_requests();
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

@@ -145,42 +145,64 @@ void encode(Frame& frame, const AndroidMountUpdate& update) {
 
 } // namespace
 
-AndroidNativeHost::AndroidNativeHost(AndroidHostPlatform platform) : platform_(std::move(platform)) {
-    if (!platform_.submit || !platform_.measure)
+AndroidNativeHost::State::State(AndroidHostPlatform platform) : platform(std::move(platform)) {
+    if (!this->platform.submit || !this->platform.measure)
         throw std::invalid_argument("Android host requires a mounter and text measurer");
 }
 
+ui::ShapedText AndroidNativeHost::State::measure_text(std::string_view text, uint32_t font_token,
+                                                      float font_size, float width) const {
+    if (!std::isfinite(font_size) || font_size <= 0 || std::isnan(width) || width < 0)
+        throw std::invalid_argument("invalid Android text measurement dimensions");
+    return platform.measure(text, font_token, font_size, width);
+}
+
+void AndroidNativeHost::State::set_human_editing(bool editing) noexcept { human_editing.store(editing); }
+
+bool AndroidNativeHost::State::is_human_editing() const {
+    return human_editing.load() || has_marked_text() ||
+           (platform.human_editing && platform.human_editing());
+}
+
+bool AndroidNativeHost::State::has_marked_text() const {
+    return platform.has_marked_text && platform.has_marked_text();
+}
+
+ui::AgentDecision AndroidNativeHost::State::confirm(std::string_view prompt,
+                                                    ui::AgentHost::Time deadline,
+                                                    std::stop_token cancel) const {
+    if (!platform.confirm) return ui::AgentDecision::Deny;
+    return platform.confirm(prompt.empty() ? "Confirm agent action" : prompt, deadline, cancel);
+}
+
+AndroidNativeHost::AndroidNativeHost(AndroidHostPlatform platform)
+    : state_(std::make_shared<State>(std::move(platform))) {}
+
 void AndroidNativeHost::apply(ui::MountBatch batch, std::span<const AndroidMountUpdate> updates) {
-    Frame frame(human_editing_.load());
+    Frame frame(state_->human_editing.load());
     for (uint32_t i = 0; i < batch.size(); ++i) encode(frame, batch, batch.op(i));
     for (const auto& update : updates) encode(frame, update);
-    platform_.submit(frame.seal());
+    state_->platform.submit(frame.seal());
 }
 
 ui::ShapedText AndroidNativeHost::measure_text(std::string_view text, uint32_t font_token,
                                               float font_size, float width) const {
-    if (!std::isfinite(font_size) || font_size <= 0 || std::isnan(width) || width < 0)
-        throw std::invalid_argument("invalid Android text measurement dimensions");
-    return platform_.measure(text, font_token, font_size, width);
+    return state_->measure_text(text, font_token, font_size, width);
 }
 
-void AndroidNativeHost::set_human_editing(bool editing) noexcept { human_editing_.store(editing); }
-
-bool AndroidNativeHost::is_human_editing() const {
-    return human_editing_.load() || has_marked_text() ||
-           (platform_.human_editing && platform_.human_editing());
+void AndroidNativeHost::set_human_editing(bool editing) noexcept {
+    state_->set_human_editing(editing);
 }
 
-bool AndroidNativeHost::has_marked_text() const {
-    return platform_.has_marked_text && platform_.has_marked_text();
-}
+bool AndroidNativeHost::is_human_editing() const { return state_->is_human_editing(); }
+
+bool AndroidNativeHost::has_marked_text() const { return state_->has_marked_text(); }
 
 void AndroidNativeHost::flush_deferred_text() { apply({}); }
 
 ui::AgentDecision AndroidNativeHost::confirm(std::string_view prompt, ui::AgentHost::Time deadline,
                                             std::stop_token cancel) const {
-    if (!platform_.confirm) return ui::AgentDecision::Deny;
-    return platform_.confirm(prompt.empty() ? "Confirm agent action" : prompt, deadline, cancel);
+    return state_->confirm(prompt, deadline, cancel);
 }
 
 } // namespace keel::ui_host

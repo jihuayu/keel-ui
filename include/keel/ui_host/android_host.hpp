@@ -4,6 +4,7 @@
 #include "keel/ui/layout_pipeline.hpp"
 
 #include <atomic>
+#include <memory>
 
 namespace keel::ui_host {
 
@@ -49,6 +50,22 @@ struct AndroidHostPlatform {
 
 class AndroidNativeHost {
 public:
+    class State {
+    public:
+        explicit State(AndroidHostPlatform platform);
+
+        [[nodiscard]] ui::ShapedText measure_text(std::string_view text, uint32_t font_token,
+                                                  float font_size, float width) const;
+        void set_human_editing(bool editing) noexcept;
+        [[nodiscard]] bool is_human_editing() const;
+        [[nodiscard]] bool has_marked_text() const;
+        ui::AgentDecision confirm(std::string_view prompt, ui::AgentHost::Time deadline,
+                                  std::stop_token cancel) const;
+
+        AndroidHostPlatform platform;
+        std::atomic<bool> human_editing{false};
+    };
+
     explicit AndroidNativeHost(AndroidHostPlatform platform);
     AndroidNativeHost(const AndroidNativeHost&) = delete;
     AndroidNativeHost& operator=(const AndroidNativeHost&) = delete;
@@ -64,10 +81,10 @@ public:
     void flush_deferred_text();
     ui::AgentDecision confirm(std::string_view prompt, ui::AgentHost::Time deadline,
                                std::stop_token cancel) const;
+    [[nodiscard]] std::weak_ptr<State> state_handle() const noexcept { return state_; }
 
 private:
-    AndroidHostPlatform platform_;
-    std::atomic<bool> human_editing_{false};
+    std::shared_ptr<State> state_;
 };
 
 // Android uses the same authenticated semantic tree as SimWindow. Mounts
@@ -88,7 +105,7 @@ public:
     [[nodiscard]] std::string act(std::string_view request, std::stop_token cancel = {});
 
 private:
-    AndroidNativeHost* host_;
+    std::weak_ptr<AndroidNativeHost::State> host_;
     ui::AgentBridge bridge_;
 };
 
