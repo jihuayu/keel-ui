@@ -19,6 +19,8 @@ struct ProcessOutput {
     int status;
     std::string out, err;
     bool legacy_bare_views = false;
+    // Verified bundled source IDs for analysis exports that omit source provenance.
+    std::optional<std::vector<int64_t>> legacy_bundled_sources = {};
 };
 
 std::filesystem::path executable_directory(const char* argv0);

@@ -272,7 +272,11 @@ int run_check(const KeelcClient& client, const Arguments& args) {
         return result.status;
     }
     const auto libraries = client.ui_library_roots();
-    const auto lowered = lower_analysis_file(analysis, {.entry = opts.input, .ui_library_roots = libraries});
+    LowerOptions options{.legacy_bare_views = result.legacy_bare_views, .entry = opts.input,
+        .ui_library_roots = libraries};
+    if (result.legacy_bundled_sources)
+        options.legacy_bundled_sources = std::span<const int64_t>(*result.legacy_bundled_sources);
+    const auto lowered = lower_analysis_file(analysis, options);
     if (!lowered.ok()) {
         print_diagnostics(lowered.diagnostics, opts.json);
         return 1;
@@ -300,7 +304,11 @@ int run_build(const KeelcClient& client, const Arguments& args, const fs::path& 
             return result.status;
         }
         const auto libraries = client.ui_library_roots();
-        const auto lowered = lower_analysis_file(analysis, {.entry = opts.input, .ui_library_roots = libraries});
+        LowerOptions options{.legacy_bare_views = result.legacy_bare_views, .entry = opts.input,
+            .ui_library_roots = libraries};
+        if (result.legacy_bundled_sources)
+            options.legacy_bundled_sources = std::span<const int64_t>(*result.legacy_bundled_sources);
+        const auto lowered = lower_analysis_file(analysis, options);
         if (!lowered.ok()) {
             print_diagnostics(lowered.diagnostics, false);
             return 1;

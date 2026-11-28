@@ -2,18 +2,23 @@
 
 #include "keel/ui/agent_bridge.hpp"
 #include "keel/ui/layout_pipeline.hpp"
+#include "keel/ui/gpu_view.hpp"
 #include "keel/ui/mount_batch.hpp"
 
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
+
+struct IDCompositionVisual;
+struct IDXGISwapChain1;
 
 namespace keel::ui_host {
 
@@ -149,6 +154,44 @@ struct Win32CompositionVisual {
     float opacity = 1;
 };
 
+enum class Win32LayerKind { Direct2D, GpuView, WebView2, OpacityGroup };
+
+struct Win32SurfaceBinding {
+    NodeId node_id;
+    Win32LayerKind kind;
+};
+
+struct Win32Layer {
+    Win32LayerKind kind = Win32LayerKind::Direct2D;
+    NodeId node_id = keel::ui::kNoNode;
+    NodeId parent_group = keel::ui::kNoNode; // Composition root when no group encloses this layer.
+    std::vector<NodeId> paint_nodes;
+    std::vector<NodeId> overlay_nodes;
+    // External content maps its local device pixels into window device pixels.
+    std::array<float, 6> transform{1, 0, 0, 1, 0, 0};
+    std::optional<Rect> scroll_clip;
+    Rect local_clip{};
+    float radius = 0;
+    float opacity = 1; // Local opacity of an OpacityGroup.
+    ui::GpuViewport viewport;
+};
+
+// Build a composition tree from nodes in mount pre-order, with parents before
+// their children and siblings ordered bottom-to-top.
+[[nodiscard]] std::vector<Win32Layer> plan_win32_layers(
+    std::span<const Win32ContractNode> nodes, std::span<const Win32SurfaceBinding> surfaces,
+    float scale);
+
+// Use a composition swap chain whose renderer has already presented the frame.
+#ifdef _WIN32
+[[nodiscard]] std::shared_ptr<const ui::GpuSurface> win32_gpu_surface(IDXGISwapChain1* swap_chain);
+#endif
+
+// The application creates an ICoreWebView2CompositionController and uses
+// put_RootVisualTarget(visual) with local pixel bounds from viewport. A null
+// visual detaches the controller. The callback runs on the window thread.
+using Win32WebView2Binding = std::function<bool(IDCompositionVisual* visual, ui::GpuViewport viewport)>;
+
 struct Win32FrameStats {
     uint32_t operations = 0;
     std::array<uint32_t, 4> dirty_tier_ops{};
@@ -234,6 +277,14 @@ public:
     [[nodiscard]] std::vector<Win32ContractNode> nodes() const;
     [[nodiscard]] std::span<const Win32CompositionVisual> visuals() const noexcept;
     [[nodiscard]] std::string accessibility_tree_json() const;
+
+    // Mount at the node's paint position, behind its children. Null detaches
+    // the surface. A GPU host belongs to a single presentation thread.
+    void set_gpu_view(NodeId node, std::shared_ptr<ui::GpuViewHost> view);
+    void set_webview2_visual(NodeId node, Win32WebView2Binding binding);
+    [[nodiscard]] std::vector<Win32Layer> composition_layers() const;
+    // The window or a registered native editor HWND.
+    [[nodiscard]] ui::Hatch<ui::Win32View> hatch(NodeId node = keel::ui::kNoNode);
 
     // Renderer input events and headless replay use the same edit guard. A
     // guarded SetText leaves the human draft intact and retains the latest

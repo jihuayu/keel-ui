@@ -31,6 +31,7 @@ struct LowerOptions {
     bool emit_view_hir_jsonl = true;
     bool legacy_bare_views = false;
     std::span<const int64_t> trusted_ui_source_ids;
+    std::optional<std::span<const int64_t>> legacy_bundled_sources = {};
     std::filesystem::path entry;
     std::span<const std::filesystem::path> ui_library_roots;
 };

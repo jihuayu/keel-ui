@@ -48,8 +48,10 @@ std::vector<dev::DevViewInput> lower_views(KeelcAnalysisWorker& worker, const st
         if (checked.status != 0) {
             throw std::runtime_error("could not analyze " + entry.string() + "\n" + checked.err + checked.out);
         }
-        const LowerOptions options{.emit_view_hir_jsonl = false, .legacy_bare_views = checked.legacy_bare_views,
+        LowerOptions options{.emit_view_hir_jsonl = false, .legacy_bare_views = checked.legacy_bare_views,
             .entry = entry, .ui_library_roots = ui_library_roots};
+        if (checked.legacy_bundled_sources)
+            options.legacy_bundled_sources = std::span<const int64_t>(*checked.legacy_bundled_sources);
         auto lowered = lower_analysis_file(analysis, options);
         if (!lowered.ok()) {
             std::string message = "could not lower ViewHIR for " + entry.string();

@@ -10,7 +10,7 @@ import {
   DIRTY_COMPOSITE, DIRTY_LAYOUT, DIRTY_PAINT, DIRTY_TREE,
   OP_INSERT_NODE, OP_MOVE_NODE, OP_REMOVE_NODE, OP_REPLACE_SLOT,
   OP_SET_ATTR, OP_SET_COMPOSITE, OP_SET_PAINT, OP_SET_TEXT,
-  applyMountBatch, createAgent, dispose, registerWebMcpTools, resumeKeelRoot,
+  applyMountBatch, attachWebGpuCanvas, createAgent, createHtmlHatches, dispose, registerWebMcpTools, resumeKeelRoot,
 } from "../../std/wasm/loader/keel-ui-resume.mjs"
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
@@ -1212,6 +1212,128 @@ test("agent receipts reject stale refs and omit values for refs that expire", as
   assert.deepEqual(expiredDuringApproval.failed_step, {index: 0, code: "stale_ref"})
   assert.equal(approvedCommits, 0)
   state.dispose()
+})
+
+test("WebGPU canvas follows backing size and the mount lifecycle", () => {
+  const root = parseHTML('<div><!--k:gpu--><canvas data-keel-node="canvas"></canvas><!--/k:gpu--></div>')
+  const canvas = root.childNodes[1]
+  const configuration = {device: {limits: {maxTextureDimension2D: 4096}}, format: "bgra8unorm"}
+  let configured = null, releases = 0
+  const context = {
+    configure(config) { configured = config },
+    unconfigure() { releases++; configured = null },
+  }
+  canvas.getContext = kind => {
+    assert.equal(kind, "webgpu")
+    return context
+  }
+  const state = resumeKeelRoot(root)
+  const gpu = attachWebGpuCanvas(state, canvas, configuration)
+  assert.equal(gpu.context, context)
+  assert.equal(configured, configuration)
+  assert.equal(gpu.resize(12.1, 4000, 2), true)
+  assert.deepEqual([canvas.width, canvas.height], [25, 4096])
+  assert.equal(gpu.resize(12, 12, Number.NaN), false)
+  assert.throws(() => attachWebGpuCanvas(state, canvas, configuration), /already has/)
+  applyMountBatch(state, [{op: OP_REMOVE_NODE, slot: "gpu", key: "canvas"}])
+  assert.equal(canvas.parentNode, null)
+  assert.equal(configured, null)
+  assert.equal(gpu.resize(5, 5), false)
+  gpu.dispose()
+  assert.equal(releases, 1)
+  assert.equal(attachWebGpuCanvas(state, canvas, configuration), null)
+
+  root.appendChild(canvas)
+  const remounted = attachWebGpuCanvas(state, canvas, configuration)
+  assert.ok(remounted)
+  gpu.dispose()
+  assert.equal(configured, configuration)
+  state.dispose()
+  assert.equal(releases, 2)
+})
+
+test("mount batches preserve WebGPU canvas ownership across resumed roots", () => {
+  const [source, target] = parseHTML('<main>' +
+    '<div><!--k:gpu--><section data-keel-node="wrapper"><canvas></canvas></section><!--/k:gpu--><!--k:same--><!--/k:same--></div>' +
+    '<div><!--k:gpu--><p data-keel-node="existing"></p><!--/k:gpu--></div></main>').childNodes
+  const wrapper = source.childNodes[1]
+  const canvas = wrapper.childNodes[0]
+  const existing = target.childNodes[1]
+  const fresh = target.ownerDocument.createElement("span")
+  const configuration = {device: {limits: {maxTextureDimension2D: 4096}}}
+  let releases = 0
+  canvas.getContext = () => ({configure() {}, unconfigure() { releases++ }})
+  const sourceState = resumeKeelRoot(source)
+  const targetState = resumeKeelRoot(target)
+  const gpu = attachWebGpuCanvas(sourceState, canvas, configuration)
+
+  applyMountBatch(sourceState, [{op: OP_INSERT_NODE, slot: "same", node: wrapper}])
+  assert.equal(wrapper.nextSibling.data, "/k:same")
+  assert.equal(gpu.resize(8, 8), true)
+
+  applyMountBatch(targetState, [{op: OP_INSERT_NODE, slot: "gpu", nodes: [fresh, wrapper]}])
+  assert.equal(fresh.parentNode, null)
+  assert.equal(wrapper.parentNode, source)
+  assert.equal(targetState.treeOps, 0)
+  assert.match(targetState.lastError.message, /another Keel root/)
+
+  applyMountBatch(targetState, [{op: OP_REPLACE_SLOT, slot: "gpu", node: wrapper}])
+  assert.equal(existing.parentNode, target)
+  assert.equal(gpu.resize(16, 16), true)
+  assert.equal(releases, 0)
+
+  source.removeChild(wrapper)
+  applyMountBatch(targetState, [{op: OP_INSERT_NODE, slot: "gpu", node: wrapper}])
+  assert.equal(wrapper.parentNode, null)
+  assert.equal(targetState.treeOps, 0)
+
+  target.appendChild(wrapper)
+  assert.throws(() => attachWebGpuCanvas(targetState, canvas, configuration), /already has/)
+  source.insertBefore(wrapper, source.childNodes.at(-1))
+  applyMountBatch(sourceState, [{op: OP_REMOVE_NODE, slot: "same", key: "wrapper"}])
+  assert.equal(gpu.resize(32, 32), false)
+  assert.equal(releases, 1)
+  applyMountBatch(targetState, [{op: OP_INSERT_NODE, slot: "gpu", node: wrapper}])
+  assert.equal(wrapper.parentNode, target)
+  const replacement = attachWebGpuCanvas(targetState, canvas, configuration)
+  sourceState.dispose()
+  assert.equal(replacement.resize(32, 32), true)
+  assert.equal(releases, 1)
+  targetState.dispose()
+  assert.equal(releases, 2)
+})
+
+test("HTML Hatch validates kind, generation, and callback scope", () => {
+  const root = parseHTML('<div><!--k:child--><div data-keel-node="node"></div><!--/k:child--></div>')
+  root.ownerDocument.defaultView = {HTMLElement: DOMElement}
+  const node = root.childNodes[1]
+  const state = resumeKeelRoot(root)
+  const hatches = createHtmlHatches(state)
+  const key = hatches.publish(node)
+  assert.notEqual(key, 0n)
+  assert.equal(hatches.publish(node), key)
+  assert.equal(hatches.publish(root.childNodes[0]), 0n)
+  assert.equal(hatches.imports.keel_ui_hatch_acquire(key, 1), 0n)
+  let escaped
+  assert.equal(hatches.withView(key, get => {
+    escaped = get
+    assert.equal(get(), node)
+  }), true)
+  assert.equal(escaped(), null)
+  const {keel_ui_hatch_acquire: acquire, keel_ui_hatch_resolve: resolve, keel_ui_hatch_release: release} = hatches.imports
+  const lease = acquire(key, 4)
+  assert.equal(resolve(lease, 4), lease)
+  assert.equal(hatches.view(lease), node)
+  applyMountBatch(state, [{op: OP_REMOVE_NODE, slot: "child", key: "node"}])
+  assert.equal(node.parentNode, null)
+  assert.equal(resolve(lease, 4), 0n)
+  release(lease)
+  root.appendChild(node)
+  const replacement = hatches.publish(node)
+  assert.notEqual(replacement, key)
+  assert.equal(acquire(key, 4), 0n)
+  state.dispose()
+  assert.equal(acquire(replacement, 4), 0n)
 })
 
 test("gzip byte budgets for the resume module and on-demand agent", () => {
