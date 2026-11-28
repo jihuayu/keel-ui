@@ -308,12 +308,15 @@ struct Win32NativeHost::Impl {
     WinBackdrop configured_backdrop;
     std::unordered_map<NodeId, Win32ContractNode> nodes;
     std::unordered_map<NodeId, Win32TextEditState> edit_states;
-    struct PendingText {
+    struct TextUpdate {
         std::string text;
+        ui::PreparedTextHandle prepared;
         uint32_t font_token;
         float font_size;
+        float origin_x, origin_y;
+        ui::FontVariantNumeric numeric;
     };
-    std::unordered_map<NodeId, PendingText> pending_text;
+    std::unordered_map<NodeId, TextUpdate> pending_text;
     std::unique_ptr<Win32AgentBridge> agent;
     std::unordered_map<NodeId, ui::AgentHandle> agent_nodes;
     std::vector<NodeId> roots;
@@ -395,15 +398,18 @@ struct Win32NativeHost::Impl {
         return state.focused || state.composing;
     }
 
-    static void set_text(Win32ContractNode& node, std::string text,
-                         uint32_t font_token, float font_size) {
-        node.text = std::move(text);
-        node.text_utf16 = utf8_to_utf16(node.text);
-        node.font_token = font_token;
-        node.font_size = font_size;
+    static void set_text(Win32ContractNode& node, TextUpdate update) {
+        node.text_utf16 = utf8_to_utf16(update.text);
+        node.text = std::move(update.text);
+        node.font_token = update.font_token;
+        node.font_size = update.font_size;
+        node.text_origin_x = update.origin_x;
+        node.text_origin_y = update.origin_y;
+        node.font_variant_numeric = update.numeric;
         node.legacy_text_width = -1;
-        node.legacy_text = true;
-        node.prepared_text.reset();
+        node.prepared_text = std::move(update.prepared);
+        node.legacy_text = !node.prepared_text ||
+            node.prepared_text->format != ui::PreparedTextFormat::DirectWrite;
     }
 
     void reconcile_pending_text(NodeId id) {
@@ -416,8 +422,10 @@ struct Win32NativeHost::Impl {
             return;
         }
         auto& node = found->second;
-        set_text(node, pending->second.text, pending->second.font_token,
-                 pending->second.font_size);
+        set_text(node, pending->second);
+#ifdef _WIN32
+        sync_legacy_text(node);
+#endif
         pending_text.erase(pending);
 #ifdef _WIN32
         const auto editor = editors.find(id);
@@ -1366,24 +1374,18 @@ struct Win32NativeHost::Impl {
             break;
         case keel::ui::MountOpcode::SetText: {
             auto& node = require_node(op.node_id);
-            const std::string text(batch.string(op.payload.text.text));
-            require(std::isfinite(op.payload.text.font_size) && op.payload.text.font_size > 0,
+            const auto& text = op.payload.text;
+            require(std::isfinite(text.font_size) && text.font_size > 0,
                     "invalid Win32 text");
+            TextUpdate update{std::string(batch.string(text.text)), batch.prepared_text(text),
+                              text.font_token, text.font_size, text.origin_x, text.origin_y,
+                              text.tabular_nums ? ui::FontVariantNumeric::TabularNums : ui::FontVariantNumeric::Normal};
             if (node.surface == Win32Surface::Input && human_editing(node.id)) {
-                pending_text.insert_or_assign(
-                    node.id, PendingText{text, op.payload.text.font_token,
-                                         op.payload.text.font_size});
+                pending_text.insert_or_assign(node.id, std::move(update));
                 break;
             }
             pending_text.erase(node.id);
-            set_text(node, text, op.payload.text.font_token, op.payload.text.font_size);
-            node.prepared_text = batch.prepared_text(op.payload.text);
-            node.legacy_text = !node.prepared_text ||
-                node.prepared_text->format != ui::PreparedTextFormat::DirectWrite;
-            node.text_origin_x = op.payload.text.origin_x;
-            node.text_origin_y = op.payload.text.origin_y;
-            node.font_variant_numeric = op.payload.text.tabular_nums ? ui::FontVariantNumeric::TabularNums
-                                                                    : ui::FontVariantNumeric::Normal;
+            set_text(node, std::move(update));
             ++frame.text_updates;
             break;
         }
