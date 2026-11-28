@@ -273,7 +273,7 @@ void human_editing_blocks_secret_dispatch() {
     host.set_human_editing(true);
     const auto blocked = JsonReader(bridge.act(
         R"({"steps":[{"ref":"Access token","action":"set_value","args":["new-secret"]}]})")).read();
-    check(!blocked.at("ok").flag() && blocked.at("failed_step").at("code").text() == "host_denied");
+    check(!blocked.at("ok").flag() && blocked.at("failed_step").at("code").text() == "human_editing");
     check(blocked.at("steps").items().empty() && writes == 0);
     check(bridge.snapshot().find("old-secret") == std::string::npos);
 

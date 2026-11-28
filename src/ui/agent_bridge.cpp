@@ -1031,7 +1031,7 @@ struct AgentBridge::Impl {
         if ((guard && !guard()) || !node.binding.dispatch)
             return {false, failed("validation_failed", node)};
         if (host.allow_dispatch && !host.allow_dispatch(call))
-            return {false, failed("host_denied", node)};
+            return {false, failed("human_editing", node)};
 
         const auto key = field(node);
         const auto before_revision = revision(key);
