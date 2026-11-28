@@ -3,10 +3,12 @@
 #include "keel/ui/sim_window.hpp"
 
 #include <algorithm>
+#include <future>
 #include <iostream>
 #include <source_location>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 using namespace keel::ui;
 using namespace keel::view_backend;
@@ -276,6 +278,74 @@ void command_scope_is_rechecked_at_dispatch() {
     check(blocked.json.at("failed_step").at("code").text() == "command_unavailable" && calls == 1);
 }
 
+void command_entry_on_ui_thread() {
+    Fixture fixture;
+    const auto slot = fixture.add("Button", "Save on UI");
+    fixture.action(slot, "press");
+    using UiTask = std::packaged_task<void()>;
+    std::promise<UiTask> queued;
+    std::promise<void> waiting_for_commit;
+    std::promise<AgentDispatch> commit;
+    auto committed = commit.get_future();
+    const auto ui_thread = std::this_thread::get_id();
+    SimWindow sim({640, 480});
+    fixture.attach(sim, {.dispatch_to_ui = [&](const std::function<void()>& entry) {
+        UiTask task(entry);
+        auto entered = task.get_future();
+        queued.set_value(std::move(task));
+        entered.get();
+    }});
+    auto& registry = sim.agent().command_registry();
+    const std::array<CommandScope, 1> path{7};
+    CommandState state;
+    size_t ui_policy_reads = 0, calls = 0;
+    sim.mount_agent({.template_id = 1, .structural_slot_id = slot,
+        .dispatch = [&](const AgentInvocation&, std::stop_token) {
+            check(std::this_thread::get_id() == ui_thread);
+            ++calls;
+            return AgentDispatch{.await_commit = [&] {
+                check(std::this_thread::get_id() != ui_thread);
+                waiting_for_commit.set_value();
+                return committed.get();
+            }};
+        },
+        .commands = {{"press", {.id = "save.on_ui", .label = "Save on UI", .scope = 7,
+            .read = [&] {
+                if (std::this_thread::get_id() == ui_thread) ++ui_policy_reads;
+                return state;
+            },
+            .invoke = [](const ChangeMeta&) { return true; }}}}});
+
+    const auto start = [&] {
+        registry.set_focus_path(path);
+        queued = std::promise<UiTask>();
+        return std::async(std::launch::async, [&] {
+            return sim.act(R"({"steps":[{"ref":"Save on UI","action":"press","args":[]}]})");
+        });
+    };
+    auto result = start();
+    auto entry = queued.get_future().get();
+    registry.set_focus_path({});
+    entry();
+    check(Reply(result.get()).json.at("failed_step").at("code").text() == "command_unavailable");
+    check(calls == 0 && ui_policy_reads == 0);
+
+    result = start();
+    entry = queued.get_future().get();
+    state.policy = AgentPolicy::Deny;
+    entry();
+    check(Reply(result.get()).json.at("failed_step").at("code").text() == "policy_denied");
+    check(calls == 0 && ui_policy_reads == 1);
+
+    state.policy = AgentPolicy::Allow;
+    result = start();
+    queued.get_future().get()();
+    waiting_for_commit.get_future().get();
+    registry.set_focus_path({});
+    commit.set_value({.committed = true});
+    check(Reply(result.get()).json.at("ok").flag() && calls == 1 && ui_policy_reads == 2);
+}
+
 void offscreen_virtual_query() {
     Fixture fixture;
     const auto list_slot = fixture.add("VirtualList", "Directory");
@@ -518,6 +588,7 @@ int main() {
         ghost_preview();
         focus_scoped_commands();
         command_scope_is_rechecked_at_dispatch();
+        command_entry_on_ui_thread();
         offscreen_virtual_query();
         closed_probes();
         mcp_roundtrip();

@@ -50,6 +50,9 @@ struct AgentDispatch {
     bool committed = false;
     std::optional<std::string> error;
     std::optional<AgentHandle> restored;
+    // A deferred controller returns its commit waiter from dispatch. The
+    // bridge calls it on the agent turn thread after leaving controller entry.
+    std::function<AgentDispatch()> await_commit;
 };
 
 enum class AgentDecision { Deny, Allow, Cancel };
@@ -85,6 +88,9 @@ struct AgentHost {
     // Trusted overlay layer, outside the semantic mount registry. Called for
     // publication and removal. Render without changing the human focus channel.
     std::function<void(const std::optional<GhostPreviewOverlay>&)> ghost_preview_changed;
+    // Run controller entry on the UI thread and return when entry returns.
+    // Run inline if already on that thread. If omitted, tools enter inline.
+    std::function<void(const std::function<void()>&)> dispatch_to_ui;
 };
 
 struct AgentState {
@@ -140,9 +146,10 @@ struct AgentMount {
     // A pure source read with a maximum row count, independent of the viewport.
     std::function<AgentVirtualPage(size_t from, size_t limit)> virtual_page;
     std::optional<view_backend::CodecId> value_codec;
-    // Pure validation, followed by dispatch through the checked controller.
-    // Dispatch awaits the commit. The host enforces expected_version at commit
-    // time for controllers independently writable outside this bridge.
+    // Pure validation, followed by synchronous entry into the checked
+    // controller. Return an await_commit callback if the commit is deferred.
+    // The host enforces expected_version at commit time for controllers
+    // independently writable outside this bridge.
     std::function<std::optional<std::string>(const AgentInvocation&)> validate;
     std::function<AgentDispatch(const AgentInvocation&, std::stop_token)> dispatch;
     // Open using the agent focus channel, preserving the human panel. Success

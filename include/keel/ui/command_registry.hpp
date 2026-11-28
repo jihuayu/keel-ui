@@ -49,20 +49,12 @@ public:
 
     [[nodiscard]] std::optional<CommandInfo> active(CommandRegistration registration) const;
     [[nodiscard]] std::vector<CommandInfo> search(std::string_view text = {}) const;
-    // Keeps the dispatch gate held while `fn` checks and dispatches, so live
-    // focus changes cannot land between the final policy check and execution.
+    // Serialize the live check and controller entry with focus changes.
+    // Run on the controller thread and return before waiting for a commit.
     template <class Fn>
     decltype(auto) with_active_command(CommandRegistration registration, Fn&& fn) const {
-        std::optional<CommandInfo> current;
         const std::lock_guard dispatch_lock(dispatch_mutex_);
-        {
-            const std::lock_guard lock(mutex_);
-            if (const auto found = commands_.find(registration); found != commands_.end()) {
-                if (const auto level = depth(found->second->scope))
-                    current = read({registration, found->second, *level});
-            }
-        }
-        return std::invoke(std::forward<Fn>(fn), std::move(current));
+        return std::invoke(std::forward<Fn>(fn), active(registration));
     }
     bool dispatch_shortcut(std::string_view shortcut);
     [[nodiscard]] bool palette_open() const;

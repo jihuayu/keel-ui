@@ -1142,45 +1142,60 @@ struct AgentBridge::Impl {
         AgentDispatch result;
         bool dispatched = false;
         std::optional<Failure> boundary_failure;
-        const auto run_dispatch = [&] {
+        const auto enter_controller = [&] {
+            if (cancel.stop_requested()) return;
             dispatched = true;
-            turn.lock.unlock();
-            try {
-                result = node.binding.dispatch(call, cancel);
-            } catch (...) {
-                turn.lock.lock();
-                throw;
+            result = node.binding.dispatch(call, cancel);
+        };
+        const auto dispatch_on_ui = [&] {
+            {
+                const std::lock_guard lock(mutex);
+                if (!live(node.handle)) {
+                    boundary_failure = failed("stale_ref", node);
+                    return;
+                }
+                if (guard && !guard()) {
+                    boundary_failure = failed("validation_failed", node);
+                    return;
+                }
             }
-            turn.lock.lock();
+            if (cancel.stop_requested()) return;
+            if (binding == node.commands.end()) {
+                enter_controller();
+                return;
+            }
+            command_registry.with_active_command(binding->second, [&](std::optional<CommandInfo> current) {
+                if (!current) {
+                    boundary_failure = failed("command_unavailable", node);
+                    return;
+                }
+                const auto access_at_entry = command_access(node, *current);
+                if (const auto* failure = std::get_if<Failure>(&access_at_entry)) {
+                    boundary_failure = *failure;
+                    return;
+                }
+                if (std::get<CommandState>(access_at_entry) != approved_command) {
+                    boundary_failure = failed("validation_failed", node, "command changed before dispatch");
+                    return;
+                }
+                enter_controller();
+            });
         };
         try {
             if (node.binding.validate) result.error = node.binding.validate(call);
-            if (!result.error && !cancel.stop_requested()) {
-                if (binding == node.commands.end()) {
-                    run_dispatch();
-                } else {
-                    command_registry.with_active_command(binding->second,
-                        [&](std::optional<CommandInfo> current) {
-                            if (!current) {
-                                boundary_failure = failed("command_unavailable", node);
-                                return;
-                            }
-                            auto current_access = command_access(node, *current);
-                            if (const auto* failure = std::get_if<Failure>(&current_access)) {
-                                boundary_failure = *failure;
-                                return;
-                            }
-                            if (std::get<CommandState>(current_access) != approved_command) {
-                                boundary_failure = failed("validation_failed", node,
-                                                          "command changed during approval");
-                                return;
-                            }
-                            run_dispatch();
-                        });
-                }
-            }
         } catch (...) {
             result.error = "controller rejected the action";
+        }
+        if (!result.error && !cancel.stop_requested()) {
+            turn.lock.unlock();
+            try {
+                if (host.dispatch_to_ui) host.dispatch_to_ui(dispatch_on_ui);
+                else dispatch_on_ui();
+                if (auto await_commit = std::move(result.await_commit)) result = await_commit();
+            } catch (...) {
+                result.error = "controller rejected the action";
+            }
+            turn.lock.lock();
         }
         if (boundary_failure) return {false, std::move(boundary_failure)};
 
