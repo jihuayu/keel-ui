@@ -10,22 +10,15 @@ package x.ui
 
 import std.collections.{SlotKey, SlotMap, Vec}
 
-// libc returns the haystack for an empty needle, exposing the borrowed base
-// address without colliding with the stdlib FFI name.
-@no_suspend extern "c" fn strstr(text: String, needle: String) -> i64
-
 @no_suspend fn selector_key_hash(key: UiKey) -> u64 {
     return match key {
         .Signed(value) => (value as u64) ^ 0xa0761d6478bd642f,
         .Unsigned(value) => value ^ 0xe7037ed1a0b428db,
         .Text(value) => {
             let mut hash: u64 = 14695981039346656037
-            let size = value.len
-            let address = unsafe { strstr(value, "") }
             let mut index = 0
-            while index < size {
-                hash = (hash ^ (unsafe { ptr_load[u8](address, index) } as u64))
-                    .wrapping_mul(1099511628211)
+            while index < value.len {
+                hash = (hash ^ (value[index] as u64)).wrapping_mul(1099511628211)
                 index += 1
             }
             hash ^ 0x8ebc6af09c88c6e3

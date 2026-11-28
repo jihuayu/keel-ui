@@ -54,6 +54,8 @@ fn bind_row(
 
 fn row_key(row: i64) -> i64 { return row * 1000000007 }
 
+fn join(left: String, right: String) -> String { return left ++ right }
+
 fn check_sparse_switch(mut graph: WriteCtx, ctx: i64) {
     let before_mount = unsafe { keel_rt_audit_alloc_total() }
     let owner = graph.push_owner()
@@ -183,12 +185,11 @@ fn check_shared_bucket(mut graph: WriteCtx, ctx: i64) {
     assert_eq(graph.active_nodes(), 0)
 }
 
-fn check_text_selector(mut graph: WriteCtx, ctx: i64) {
+fn check_text_selector_case(
+    mut graph: WriteCtx, ctx: i64,
+    first_key: String, second_key: String, layout_key: String, missing_key: String,
+) {
     let owner = graph.push_owner()
-    let first_key = "row-aaa"
-    let second_key = "row-bbb"
-    let layout_key = "row-ccc"
-    let missing_key = "row-zzz"
     let source = graph.create_str(first_key)
     let selector = graph.create_selector(source)
     unsafe { ptr_store[Writes](ctx, 0, Writes { first: 0, second: 1 }) }
@@ -239,6 +240,19 @@ fn check_text_selector(mut graph: WriteCtx, ctx: i64) {
     assert(graph.dispose_owner(owner))
     assert_eq(graph.active_edges(), 0)
     assert_eq(graph.active_nodes(), 0)
+}
+
+fn check_text_selector(mut graph: WriteCtx, ctx: i64) {
+    // Short keys use inline (SSO) storage.
+    check_text_selector_case(graph, ctx, "row-aaa", "row-bbb", "row-ccc", "row-zzz")
+
+    // Construct long keys at runtime so they use heap-backed storage.
+    let first_key = join("row-long-key-", "aaaaaaaaaaaaaaaaaaaaaaaa")
+    let second_key = join("row-long-key-", "bbbbbbbbbbbbbbbbbbbbbbbb")
+    let layout_key = join("row-long-key-", "cccccccccccccccccccccccc")
+    let missing_key = join("row-long-key-", "zzzzzzzzzzzzzzzzzzzzzzzz")
+    assert(first_key.len > 23)
+    check_text_selector_case(graph, ctx, first_key, second_key, layout_key, missing_key)
 }
 
 fn check_selector_lifetimes(mut graph: WriteCtx, ctx: i64) {
