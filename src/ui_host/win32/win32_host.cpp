@@ -342,7 +342,16 @@ struct Win32NativeHost::Impl {
     IDCompositionDevice* composition_device = nullptr;
     IDCompositionTarget* composition_target = nullptr;
     IDCompositionVisual* composition_root = nullptr;
-    std::unordered_map<uint32_t, IDCompositionVisual3*> native_visuals;
+    struct NativeVisual {
+        IDCompositionVisual* visual = nullptr;
+        IDCompositionEffectGroup* effects = nullptr;
+
+        void release() noexcept {
+            release_com(effects);
+            release_com(visual);
+        }
+    };
+    std::unordered_map<uint32_t, NativeVisual> native_visuals;
 #endif
 
     Win32ContractNode& require_node(NodeId id) {
@@ -831,7 +840,7 @@ struct Win32NativeHost::Impl {
             KeelMountOp op{.opcode = KEEL_MOUNT_CREATE_NODE, .node_id = id};
             op.payload.create = {{parent, kNoNode}, id, static_cast<uint8_t>(label.empty()
                 ? PrimitiveKind::View : PrimitiveKind::Text), static_cast<uint8_t>(role),
-                label.empty() ? BOUNDARY_REPAINT_LAYER : uint8_t{0}, 0, text};
+                static_cast<uint8_t>(label.empty() ? BOUNDARY_REPAINT_LAYER : 0), 0, text};
             frame.push(op);
             op.opcode = KEEL_MOUNT_SET_BOUNDS;
             op.payload.bounds = {bounds, 0};
@@ -947,7 +956,7 @@ struct Win32NativeHost::Impl {
         release_render_target();
         for (auto& [id, visual] : native_visuals) {
             (void)id;
-            release_com(visual);
+            visual.release();
         }
         native_visuals.clear();
         release_com(composition_root);
@@ -986,35 +995,34 @@ struct Win32NativeHost::Impl {
                 ++it;
                 continue;
             }
-            release_com(it->second);
+            it->second.release();
             it = native_visuals.erase(it);
         }
 
         for (const auto& visual : visuals) {
-            const auto found = native_visuals.find(visual.id);
-            IDCompositionVisual3* native = nullptr;
-            if (found == native_visuals.end()) {
-                IDCompositionVisual* base = nullptr;
-                if (FAILED(composition_device->CreateVisual(&base))) continue;
-                const HRESULT result = base->QueryInterface(IID_PPV_ARGS(&native));
-                base->Release();
-                if (FAILED(result)) continue;
-                native_visuals.emplace(visual.id, native);
-            } else {
-                native = found->second;
+            const auto [entry, inserted] = native_visuals.try_emplace(visual.id);
+            auto& native = entry->second;
+            if (inserted) {
+                if (FAILED(composition_device->CreateVisual(&native.visual)) ||
+                    FAILED(composition_device->CreateEffectGroup(&native.effects)) ||
+                    FAILED(native.visual->SetEffect(native.effects))) {
+                    native.release();
+                    native_visuals.erase(entry);
+                    continue;
+                }
             }
-            (void)native->SetOffsetX(visual.local_bounds.x);
-            (void)native->SetOffsetY(visual.local_bounds.y);
-            (void)native->SetOpacity(std::clamp(visual.opacity, 0.0f, 1.0f));
+            (void)native.visual->SetOffsetX(visual.local_bounds.x);
+            (void)native.visual->SetOffsetY(visual.local_bounds.y);
+            (void)native.effects->SetOpacity(std::clamp(visual.opacity, 0.0f, 1.0f));
             const D2D_RECT_F clip{0, 0, std::max(0.0f, visual.local_bounds.w),
                                   std::max(0.0f, visual.local_bounds.h)};
-            (void)native->SetClip(clip);
+            (void)native.visual->SetClip(clip);
         }
 
         (void)composition_root->RemoveAllVisuals();
         for (auto& [id, native] : native_visuals) {
             (void)id;
-            (void)native->RemoveAllVisuals();
+            (void)native.visual->RemoveAllVisuals();
         }
         for (const auto& visual : visuals) {
             const auto found = native_visuals.find(visual.id);
@@ -1023,10 +1031,10 @@ struct Win32NativeHost::Impl {
             if (visual.parent_visual_id != 0) {
                 const auto parent_visual = native_visuals.find(visual.parent_visual_id);
                 if (parent_visual != native_visuals.end()) {
-                    parent = parent_visual->second;
+                    parent = parent_visual->second.visual;
                 }
             }
-            (void)parent->AddVisual(found->second, TRUE, nullptr);
+            (void)parent->AddVisual(found->second.visual, TRUE, nullptr);
         }
         (void)composition_device->Commit();
     }
