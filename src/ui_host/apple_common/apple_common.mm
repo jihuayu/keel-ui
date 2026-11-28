@@ -45,8 +45,8 @@ CTFontRef create_font(uint32_t token, CGFloat size) {
     if (!tabular) return font;
 
     NSDictionary* feature = @{
-        (__bridge NSString*)kCTFontFeatureTypeIdentifierKey : @(kNumberSpacingType),
-        (__bridge NSString*)kCTFontFeatureSelectorIdentifierKey : @(kMonospacedNumbersSelector),
+        (__bridge NSString*)kCTFontFeatureTypeIdentifierKey : [NSNumber numberWithInt:kNumberSpacingType],
+        (__bridge NSString*)kCTFontFeatureSelectorIdentifierKey : [NSNumber numberWithInt:kMonospacedNumbersSelector],
     };
     NSDictionary* attributes = @{(__bridge NSString*)kCTFontFeatureSettingsAttribute : @[feature]};
     CTFontDescriptorRef descriptor = CTFontDescriptorCreateWithAttributes(
@@ -142,7 +142,7 @@ CGImageRef decode_image(std::span<const std::byte> encoded) {
     auto source = CGImageSourceCreateWithData(data, nullptr);
     CFRelease(data);
     if (!source) return nullptr;
-    NSDictionary* options = @{(__bridge NSString*)kCGImageSourceShouldCacheImmediately : @YES};
+    NSDictionary* options = @{(__bridge NSString*)kCGImageSourceShouldCacheImmediately : [NSNumber numberWithBool:YES]};
     auto image = CGImageSourceCreateImageAtIndex(source, 0, (__bridge CFDictionaryRef)options);
     CFRelease(source);
     return image;

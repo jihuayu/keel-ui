@@ -31,6 +31,17 @@ if(APPLE)
     target_compile_options(keel_apple_common PRIVATE -fobjc-arc)
     target_link_libraries(keel_apple_common PRIVATE
         "-framework Foundation" "-framework CoreText" "-framework CoreGraphics" "-framework ImageIO")
+
+    function(keel_add_apple_public_api_gate host sdk)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        set(command "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/inspect_public_api.py"
+            --sdk "${sdk}" "$<TARGET_FILE:keel_apple_common>" "$<TARGET_FILE:${host}>")
+        add_custom_target(inspect-public-api COMMAND ${command}
+            DEPENDS keel_apple_common "${host}" VERBATIM)
+        if(BUILD_TESTING)
+            add_test(NAME inspect-public-api COMMAND ${command})
+        endif()
+    endfunction()
 endif()
 
 # The UIKit host consumes the MountBatch and agent schema headers. Desktop
@@ -40,6 +51,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     target_compile_options(keel_ui_host_ios PRIVATE -fobjc-arc)
     target_link_libraries(keel_ui_host_ios PUBLIC keel_apple_common
         PRIVATE "-framework UIKit" "-framework QuartzCore" "-framework IOSurface")
+    if(CMAKE_OSX_SYSROOT MATCHES "[Ii][Pp]hone[Ss]imulator")
+        keel_add_apple_public_api_gate(keel_ui_host_ios iphonesimulator)
+    else()
+        keel_add_apple_public_api_gate(keel_ui_host_ios iphoneos)
+    endif()
     if(BUILD_TESTING)
         add_subdirectory(tests)
     endif()
@@ -208,6 +224,7 @@ if(APPLE)
     target_compile_options(keel_ui_host_macos PRIVATE -fobjc-arc)
     target_link_libraries(keel_ui_host_macos PUBLIC keel_ui
         PRIVATE keel_apple_common "-framework Cocoa" "-framework QuartzCore" "-framework CoreText" "-framework IOSurface")
+    keel_add_apple_public_api_gate(keel_ui_host_macos macosx)
 endif()
 
 add_library(keel_ui_host_tui STATIC src/ui_host/tui/tui_host.cpp)
