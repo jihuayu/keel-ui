@@ -112,6 +112,40 @@ size_t subtree_size(const LayoutPipeline& layout, NodeId node) {
     return count;
 }
 
+void dock_mount_reentrancy() {
+    SimWindow window({400, 300});
+    DockArea dock(window, kNoNode, {400, 300});
+    const auto source = dock.root_group();
+    const auto split = dock.split(source, Direction::Row);
+    check(split.has_value());
+    DockTabId tab = 0;
+    bool throw_on_move = false;
+    tab = dock.add_tab(source, "Reentrant", [&](SimWindow& win, NodeId panel) {
+        check(!dock.close_group(source));
+        check(!dock.close_group(split->group));
+        check(!dock.split(source, Direction::Column));
+        check(dock.add_tab(source, "Nested") == 0);
+        if (tab) check(!dock.close(tab) && !dock.activate(tab));
+        win.create_node(panel, {.primitive = PrimitiveKind::Text, .text = "Content"});
+        if (throw_on_move) throw std::invalid_argument("mount failed");
+    });
+    check(tab && dock.active_tab(source) == tab);
+    const auto panel = dock.tab_panel(tab);
+    const auto nodes = subtree_size(window.layout(), dock.node());
+    throw_on_move = true;
+    try {
+        dock.move(tab, split->group);
+        check(false);
+    } catch (const std::invalid_argument&) {
+        check(dock.group_of(tab) == source && dock.tab_panel(tab) == panel);
+        check(subtree_size(window.layout(), dock.node()) == nodes);
+    }
+    throw_on_move = false;
+    check(dock.move(tab, split->group));
+    check(dock.active_tab(split->group) == tab && dock.pane_count() == 1);
+    check(dock.close(tab));
+}
+
 void dock_area() {
     SimWindow window({900, 600});
     NodeId focused = kNoNode;
@@ -328,6 +362,7 @@ void diff_view() {
 int main() {
     try {
         data_table();
+        dock_mount_reentrancy();
         dock_area();
         code_editor();
         diff_view();

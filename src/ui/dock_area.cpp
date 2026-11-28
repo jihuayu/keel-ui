@@ -57,6 +57,7 @@ struct DockArea::Impl {
     std::unordered_map<DockPaneId, Pane> panes;
     std::unordered_map<DockTabId, Tab> tabs;
     std::optional<DockTabId> dragged;
+    bool mounting_content = false;
 
     Impl(SimWindow& window, DockArea& dock, Viewport viewport, DockFocusHooks focus)
         : window(window), dock(dock), focus(std::move(focus)), viewport(viewport) {}
@@ -197,8 +198,13 @@ TabPlacement DockArea::Impl::mount_tab(DockTabId id, Group& g, const Tab& tab, N
         result.panel = mount(window, g.body, PrimitiveKind::Overlay, Role::TabPanel,
                              panel_style, {}, tab.title);
         window.set_subtree_inactive(result.panel, true);
-        if (tab.content) tab.content(window, result.panel);
+        if (tab.content) {
+            mounting_content = true;
+            tab.content(window, result.panel);
+            mounting_content = false;
+        }
     } catch (...) {
+        mounting_content = false;
         unmount(window, result.button);
         unmount(window, result.panel);
         throw;
@@ -271,6 +277,7 @@ DockArea::DockArea(SimWindow& window, NodeId parent, Viewport viewport, DockFocu
 DockArea::~DockArea() = default;
 
 void DockArea::resize(Viewport viewport) {
+    if (impl_->mounting_content) return;
     validate_viewport(viewport);
     impl_->viewport = viewport;
     impl_->layout();
@@ -285,6 +292,7 @@ DockPaneId DockArea::root_group() const noexcept {
 
 std::optional<DockSplit> DockArea::split(DockPaneId group, Direction axis, bool before, float fraction) {
     auto& d = *impl_;
+    if (d.mounting_content) return {};
     if (!d.group(group) || !valid_fraction(fraction)) return {};
     const auto parent = d.panes.at(group).parent;
     const auto id = d.next_id++;
@@ -307,6 +315,7 @@ std::optional<DockSplit> DockArea::split(DockPaneId group, Direction axis, bool 
 }
 
 bool DockArea::resize_sash(DockPaneId sash, float fraction) {
+    if (impl_->mounting_content) return false;
     auto* s = impl_->split(sash);
     if (!s || !valid_fraction(fraction)) return false;
     s->fraction = fraction;
@@ -322,6 +331,7 @@ bool DockArea::drag_sash(DockPaneId sash, float delta) {
 
 DockTabId DockArea::add_tab(DockPaneId group, std::string title, DockContent content) {
     auto& d = *impl_;
+    if (d.mounting_content) return 0;
     auto* g = d.group(group);
     if (!g) return 0;
     const auto id = d.next_id++;
@@ -340,6 +350,7 @@ DockTabId DockArea::add_tab(DockPaneId group, std::string title, DockContent con
 
 bool DockArea::activate(DockTabId id, bool restore_focus) {
     auto& d = *impl_;
+    if (d.mounting_content) return false;
     const auto it = d.tabs.find(id);
     if (it == d.tabs.end()) return false;
     auto& tab = it->second;
@@ -363,6 +374,7 @@ bool DockArea::activate(DockTabId id, bool restore_focus) {
 
 bool DockArea::close(DockTabId id) {
     auto& d = *impl_;
+    if (d.mounting_content) return false;
     const auto it = d.tabs.find(id);
     if (it == d.tabs.end()) return false;
     auto& tab = it->second;
@@ -388,6 +400,7 @@ bool DockArea::close(DockTabId id) {
 
 bool DockArea::close_group(DockPaneId group) {
     auto& d = *impl_;
+    if (d.mounting_content) return false;
     auto* g = d.group(group);
     if (!g) return false;
     const bool held_focus = d.in_scope(d.current_focus(), g->node);
@@ -411,6 +424,7 @@ bool DockArea::close_group(DockPaneId group) {
 
 bool DockArea::move(DockTabId id, DockPaneId target, std::optional<DockTabId> before) {
     auto& d = *impl_;
+    if (d.mounting_content) return false;
     const auto it = d.tabs.find(id);
     auto* destination = d.group(target);
     if (it == d.tabs.end() || !destination) return false;
@@ -448,16 +462,18 @@ bool DockArea::move(DockTabId id, DockPaneId target, std::optional<DockTabId> be
 }
 
 bool DockArea::begin_drag(DockTabId tab) {
-    if (!impl_->tabs.contains(tab)) return false;
+    if (impl_->mounting_content || !impl_->tabs.contains(tab)) return false;
     impl_->dragged = tab;
     return true;
 }
 
-void DockArea::cancel_drag() noexcept { impl_->dragged.reset(); }
+void DockArea::cancel_drag() noexcept {
+    if (!impl_->mounting_content) impl_->dragged.reset();
+}
 
 bool DockArea::drop(DockPaneId group, DockDrop target) {
     auto& d = *impl_;
-    if (!d.dragged || !d.group(group)) return false;
+    if (d.mounting_content || !d.dragged || !d.group(group)) return false;
     const auto id = *d.dragged;
     if (target == DockDrop::Into) {
         const bool moved = move(id, group);

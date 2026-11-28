@@ -104,6 +104,7 @@ public:
     bool drag_sash(DockPaneId sash, float delta);
     // Mounts the content once per group placement. Keep application state in
     // the caller so it survives moves between groups.
+    // Mutating this dock from its content callback is disabled until mounting finishes.
     DockTabId add_tab(DockPaneId group, std::string title, DockContent content = {});
     bool activate(DockTabId tab, bool restore_focus = true);
     bool close(DockTabId tab);
