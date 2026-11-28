@@ -16,6 +16,7 @@ import x.ui.behaviors.popup.{ModalMode, PopupPreset}
 pub trait ControlValue {
     fn create_signal(self, graph: WriteCtx) -> SignalHandle
     fn publish_signal(self, graph: WriteCtx, signal: SignalHandle) -> bool
+    fn signal_is_live(self, graph: WriteCtx, signal: SignalHandle) -> bool
 }
 
 impl ControlValue for bool {
@@ -26,6 +27,9 @@ impl ControlValue for bool {
     fn publish_signal(self, graph: WriteCtx, signal: SignalHandle) -> bool {
         let mut write = graph
         return write.set_bool(signal, self)
+    }
+    fn signal_is_live(self, graph: WriteCtx, signal: SignalHandle) -> bool {
+        return graph.peek_bool(signal).is_some()
     }
 }
 
@@ -38,6 +42,9 @@ impl ControlValue for i64 {
         let mut write = graph
         return write.set_i64(signal, self)
     }
+    fn signal_is_live(self, graph: WriteCtx, signal: SignalHandle) -> bool {
+        return graph.peek_i64(signal).is_some()
+    }
 }
 
 impl ControlValue for String {
@@ -48,6 +55,9 @@ impl ControlValue for String {
     fn publish_signal(self, graph: WriteCtx, signal: SignalHandle) -> bool {
         let mut write = graph
         return write.set_str(signal, self)
+    }
+    fn signal_is_live(self, graph: WriteCtx, signal: SignalHandle) -> bool {
+        return graph.peek_str(signal).is_some()
     }
 }
 
@@ -69,8 +79,15 @@ impl[T: ControlValue] ControlSignal[T] {
     }
 
     pub fn apply_change(self, graph: WriteCtx, next: T, change: ChangeMeta) -> Result[void, String] {
+        if graph.is_in_compute_phase() ||
+           !self.controller.value().signal_is_live(graph, self.signal) {
+            return Err("control signal is not writable")
+        }
         self.controller.apply_change(next, change) catch |error| { return Err(error) }
-        let _ = self.publish(graph)
+        if !self.publish(graph) &&
+           !self.controller.value().signal_is_live(graph, self.signal) {
+            return Err("control signal is no longer mounted")
+        }
         return Ok(void)
     }
 }
@@ -869,6 +886,9 @@ impl ControlValue for SortState {
     fn publish_signal(self, graph: WriteCtx, signal: SignalHandle) -> bool {
         let mut write = graph
         return write.set_i64(signal, sort_key(self))
+    }
+    fn signal_is_live(self, graph: WriteCtx, signal: SignalHandle) -> bool {
+        return graph.peek_i64(signal).is_some()
     }
 }
 

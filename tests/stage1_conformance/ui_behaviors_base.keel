@@ -489,6 +489,17 @@ fn check_tab_activation(mut graph: WriteCtx) {
     assert(graph.dispose_owner(owner))
 }
 
+fn check_control_signal_liveness(mut graph: WriteCtx) {
+    let owner = graph.push_owner()
+    let controller = Controller[i64].create(0, None, None)
+    let control = ControlSignal[i64].create(graph, controller)
+    assert(control.apply_change(graph, 0, press()).is_ok())
+    assert(graph.dispose_owner(owner))
+    assert(control.apply_change(graph, 1, press()).is_err())
+    assert_eq(controller.value(), 0)
+    controller.destroy()
+}
+
 fn check_tabs_mount_teardown(mut graph: WriteCtx) {
     let mount = graph.push_owner()
     let controller = Controller[i64].create(0, None, None)
@@ -605,6 +616,7 @@ fn run(mut graph: WriteCtx) {
     check_focus_popup(graph)
     check_form_and_options()
     check_tab_activation(graph)
+    check_control_signal_liveness(graph)
     check_tabs_mount_teardown(graph)
     check_lifetimes(graph)
     assert_eq(graph.active_nodes(), 0)
