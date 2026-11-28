@@ -186,6 +186,7 @@ install(FILES std/wasm/loader/keel-ui-resume.mjs std/wasm/loader/keel-ui-resume.
     std/wasm/loader/keel-ui-agent.mjs std/wasm/loader/keel-ui-agent.src.mjs
     std/wasm/loader/keel-ui-hatch.c
     DESTINATION std/wasm/loader)
+install(FILES std/ui/gpu_view.keel DESTINATION std/ui)
 install(DIRECTORY x/ui DESTINATION x)
 
 if(BUILD_TESTING)

@@ -24,6 +24,7 @@ VirtualList(VirtualListProps {items, row_height, overscan, key, render_row, styl
 platform bags, on_click}).
 Input(InputProps {value, placeholder, style, role, platform bags, on_click, on_input}).
 Canvas(CanvasProps {style, role, platform bags, on_click}).
+GpuView(CanvasProps) from std.ui.gpu_view. Bind a renderer to the mounted surface.
 Overlay(OverlayProps {style, role, platform bags, on_click, children}).
 When(WhenProps {cond, then_view, else_view}).
 Each(EachProps {items, key, render}).

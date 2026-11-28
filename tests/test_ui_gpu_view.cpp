@@ -360,6 +360,7 @@ void test_gtk4_composition() {
         create.opcode = static_cast<uint8_t>(MountOpcode::CreateNode);
         create.node_id = id;
         create.payload.create.placement.parent = id == 1 ? kNoNode : 1;
+        if (id == 2) create.payload.create.primitive = static_cast<uint8_t>(keel::ui_host::PrimitiveKind::Canvas);
         arena.push(create);
         KeelMountOp bounds{};
         bounds.node_id = id;
@@ -389,8 +390,10 @@ void test_gtk4_composition() {
 
     gtk.set_gpu_view(1, nullptr);
     auto gl = std::make_shared<GpuViewHost>(std::make_unique<GtkRenderer>());
-    gtk.set_gpu_view(1, gl, Gtk4GpuPresentation::GlArea);
-    check(GTK_IS_GL_AREA(gtk_widget_get_first_child(node)), "GTK4 did not mount a GLArea");
+    gtk.set_gpu_view(2, gl, Gtk4GpuPresentation::GlArea);
+    GtkWidget* canvas = gtk.native_widget(2);
+    check(GTK_IS_DRAWING_AREA(canvas) && GTK_IS_GL_AREA(gtk_widget_get_next_sibling(canvas)),
+          "GTK4 did not mount a GLArea in the Canvas");
     gtk.shutdown_native();
     check(!HatchRegistry::with_view(hatch, [](auto) {}) && !gl->take_frame(),
           "GTK4 shutdown left a hatch or renderer active");

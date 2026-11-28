@@ -214,7 +214,7 @@ public:
     [[nodiscard]] _GtkWidget* native_root() const noexcept;
     [[nodiscard]] _GtkWidget* native_widget(NodeId id) const noexcept;
     [[nodiscard]] ui::Hatch<ui::Gtk4View> hatch(NodeId id = ui::kNoNode);
-    // Mount in a node with a native child container. Null detaches and stops
+    // Mount in a Canvas or a node with a native child container. Null detaches and stops
     // the renderer. Texture mode imports DMA-BUF on Linux with GTK 4.14+.
     void set_gpu_view(NodeId id, std::shared_ptr<ui::GpuViewHost> view,
                       Gtk4GpuPresentation presentation = Gtk4GpuPresentation::Texture);

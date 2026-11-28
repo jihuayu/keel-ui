@@ -129,10 +129,14 @@ G_DEFINE_TYPE(KeelGtkMount, keel_gtk_mount, GTK_TYPE_WIDGET)
 
 void keel_gtk_mount_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
     auto& mount = *reinterpret_cast<KeelGtkMount*>(widget);
-    GtkWidget* child = gtk_widget_get_first_child(widget);
-    if (!child) return;
+    const auto snapshot_children = [widget](GtkSnapshot* target) {
+        for (GtkWidget* child = gtk_widget_get_first_child(widget); child;
+             child = gtk_widget_get_next_sibling(child)) {
+            gtk_widget_snapshot_child(widget, child, target);
+        }
+    };
     if (!mount.repaint_boundary) {
-        gtk_widget_snapshot_child(widget, child, snapshot);
+        snapshot_children(snapshot);
         return;
     }
 
@@ -140,7 +144,7 @@ void keel_gtk_mount_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
     // and focus changes originating in GTK. The mount's own transform and
     // opacity are applied outside the retained subtree.
     GtkSnapshot* contents = gtk_snapshot_new();
-    gtk_widget_snapshot_child(widget, child, contents);
+    snapshot_children(contents);
     g_clear_pointer(&mount.render_node, gsk_render_node_unref);
     mount.render_node = gtk_snapshot_free_to_node(contents);
     if (mount.render_node) gtk_snapshot_append_node(snapshot, mount.render_node);
@@ -149,7 +153,7 @@ void keel_gtk_mount_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
 void keel_gtk_mount_dispose(GObject* object) {
     auto& mount = *reinterpret_cast<KeelGtkMount*>(object);
     g_clear_pointer(&mount.render_node, gsk_render_node_unref);
-    if (GtkWidget* child = gtk_widget_get_first_child(GTK_WIDGET(object))) {
+    while (GtkWidget* child = gtk_widget_get_first_child(GTK_WIDGET(object))) {
         gtk_widget_unparent(child);
     }
     G_OBJECT_CLASS(keel_gtk_mount_parent_class)->dispose(object);
@@ -232,7 +236,7 @@ struct GtkGpuMount {
     gulong render_signal = 0;
     std::shared_ptr<const Gtk4GlSurface> gl_frame;
 
-    GtkGpuMount(std::shared_ptr<ui::GpuViewHost> renderer, GtkFixed* parent,
+    GtkGpuMount(std::shared_ptr<ui::GpuViewHost> renderer, GtkWidget* parent,
                 Gtk4GpuPresentation presentation)
         : host(std::move(renderer)) {
         if (presentation == Gtk4GpuPresentation::GlArea) {
@@ -250,13 +254,20 @@ struct GtkGpuMount {
         }
         g_object_ref_sink(widget);
         gtk_widget_set_can_target(widget, FALSE);
-        gtk_fixed_put(parent, widget, 0, 0);
-        gtk_widget_insert_after(widget, GTK_WIDGET(parent), nullptr);
+        if (GTK_IS_FIXED(parent)) {
+            gtk_fixed_put(GTK_FIXED(parent), widget, 0, 0);
+            gtk_widget_insert_after(widget, parent, nullptr);
+        } else {
+            gtk_widget_set_parent(widget, parent);
+        }
     }
 
     ~GtkGpuMount() {
         if (render_signal) g_signal_handler_disconnect(widget, render_signal);
-        if (GtkWidget* parent = gtk_widget_get_parent(widget)) gtk_fixed_remove(GTK_FIXED(parent), widget);
+        if (GtkWidget* parent = gtk_widget_get_parent(widget)) {
+            if (GTK_IS_FIXED(parent)) gtk_fixed_remove(GTK_FIXED(parent), widget);
+            else gtk_widget_unparent(widget);
+        }
         g_object_unref(widget);
         host->shutdown();
     }
@@ -1238,7 +1249,7 @@ struct Gtk4NativeHost::Impl {
             }
             previous = widget;
             GtkWidget* child_surface = native.surface ? native.surface : surface;
-            if (const auto gpu = gpu_mounts.find(id); gpu != gpu_mounts.end()) {
+            if (const auto gpu = gpu_mounts.find(id); native.surface && gpu != gpu_mounts.end()) {
                 previous_siblings[child_surface] = gpu->second->widget;
             }
             for (const NodeId child : require(id).node.children) self(self, child, child_surface);
@@ -1551,16 +1562,20 @@ ui::Hatch<ui::Gtk4View> Gtk4NativeHost::hatch(NodeId id) {
 void Gtk4NativeHost::set_gpu_view(NodeId id, std::shared_ptr<ui::GpuViewHost> view,
                                   Gtk4GpuPresentation presentation) {
     const auto& native = impl_->native_nodes.at(id);
+    const auto& node = impl_->require(id).node;
     const auto previous = impl_->gpu_mounts.find(id);
     if (previous != impl_->gpu_mounts.end() && previous->second->host == view) return;
-    if (view && !native.surface) throw std::invalid_argument("GPU view requires a GTK4 child container");
+    if (view && !native.surface && node.primitive != PrimitiveKind::Canvas) {
+        throw std::invalid_argument("GPU view requires a GTK4 child container or Canvas");
+    }
     if (view && std::ranges::any_of(impl_->gpu_mounts, [&](const auto& entry) {
         return entry.second->host == view;
     })) throw std::invalid_argument("GpuViewHost is already mounted");
     impl_->gpu_mounts.erase(id);
     if (view) {
-        auto mount = std::make_unique<GtkGpuMount>(std::move(view), GTK_FIXED(native.surface), presentation);
-        const auto bounds = impl_->require(id).node.bounds;
+        GtkWidget* parent = native.surface ? native.surface : GTK_WIDGET(native.mount);
+        auto mount = std::make_unique<GtkGpuMount>(std::move(view), parent, presentation);
+        const auto bounds = node.bounds;
         gtk_widget_set_size_request(mount->widget, Impl::pixel_extent(bounds.w), Impl::pixel_extent(bounds.h));
         mount->present(bounds);
         impl_->gpu_mounts.emplace(id, std::move(mount));

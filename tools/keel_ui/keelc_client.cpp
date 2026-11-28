@@ -151,16 +151,19 @@ std::optional<std::vector<int64_t>> legacy_ui_sources(const fs::path& output,
         std::vector<int64_t> ids;
         for (const auto& source : document.at("sources").items()) {
             const auto id = source.at("id").number<int64_t>();
-            if (!id || source.at("package").text() != "x.ui" || source.at("from_dependency").flag() ||
+            const auto package = source.at("package").text();
+            if (!id || (package != "x.ui" && package != "std.ui.gpu_view") ||
+                source.at("from_dependency").flag() ||
                 std::holds_alternative<bool>(source.at("from_bundled").value)) continue;
             std::error_code error;
             const auto path = fs::canonical(directory / source.at("path").text(), error);
             if (error) continue;
             for (const auto& root : roots) {
-                const auto library = fs::canonical(root / "x/ui", error);
+                const bool gpu_view = package == "std.ui.gpu_view";
+                const auto library = fs::canonical(root / (gpu_view ? "std/ui/gpu_view.keel" : "x/ui"), error);
                 if (error) continue;
                 const auto relative = path.lexically_relative(library);
-                if (relative.empty() || *relative.begin() == "..") continue;
+                if (gpu_view ? path != library : relative.empty() || *relative.begin() == "..") continue;
                 if (common::sha256_hex(read_file(path)) == source.at("content_sha256").text()) {
                     ids.push_back(*id);
                     break;

@@ -139,6 +139,10 @@ set_tests_properties(keelc_ui_fmt_lint_tests PROPERTIES WORKING_DIRECTORY "${PRO
         ENVIRONMENT "KEELC_BIN=${KEEL_UI_KEELC};KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
     set_property(TEST test_keel_ui_cli APPEND PROPERTY
         ENVIRONMENT "KEEL_TOOL_PATH=$<TARGET_FILE_DIR:keel-ui>")
+    add_test(NAME keelc_ui_gpu_view COMMAND "${KEEL_UI_KEELC}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_gpu_view.keel")
+    set_tests_properties(keelc_ui_gpu_view PROPERTIES
+        ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
     add_test(NAME keelc_ui_hatch_check COMMAND "${KEEL_UI_KEELC}" check
         "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_hatch.keel")
     set_tests_properties(keelc_ui_hatch_check PROPERTIES
