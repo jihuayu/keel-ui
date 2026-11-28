@@ -1,0 +1,338 @@
+#include "keel/common/json.hpp"
+#include "keel/ui_host/tui_host.hpp"
+
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
+#include <source_location>
+#include <thread>
+
+#ifdef KEEL_TUI_TEST_PTY
+#include <poll.h>
+#include <termios.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <util.h>
+#else
+#include <pty.h>
+#endif
+#endif
+
+namespace {
+
+using namespace keel::ui;
+using namespace keel::ui_host;
+using namespace keel::view_backend;
+using keel::common::JsonReader;
+using namespace std::chrono_literals;
+
+void check(bool condition, std::source_location at = std::source_location::current()) {
+    if (condition) return;
+    std::cerr << at.file_name() << ':' << at.line() << ": check failed\n";
+    std::exit(EXIT_FAILURE);
+}
+
+NodeSpec box(float w, float h, Role role = Role::None, std::string text = {},
+             PrimitiveKind primitive = PrimitiveKind::View) {
+    return {.primitive = primitive, .style = {.width = w, .height = h}, .role = role,
+            .text = std::move(text)};
+}
+
+void test_cells_and_ansi() {
+    CellGrid grid(12, 5);
+    const CellStyle border{CellColor::indexed(6), CellColor::indexed(0)};
+    const CellStyle text{CellColor::rgb(0xff0000), CellColor::rgb(0x808080)};
+    grid.box({0, 0, 12, 5}, grid.bounds(), border);
+    grid.text({1, 1, 10, 3}, grid.bounds(), "é界👩‍💻🇨🇳\nA\x1b[32m\xc2\x9b", text);
+    check(grid.at(0, 0).grapheme == "┌" && grid.at(11, 4).grapheme == "┘");
+    check(grid.at(1, 1).grapheme == "é" && grid.at(1, 1).width == 1);
+    check(grid.at(2, 1).grapheme == "界" && grid.at(3, 1).width == 0);
+    check(grid.at(4, 1).grapheme == "👩‍💻" && grid.at(5, 1).width == 0);
+    check(grid.at(6, 1).grapheme == "🇨🇳" && grid.at(7, 1).width == 0);
+    check(grid.plain_text().find("A[32m") != std::string::npos);
+    check(grid.plain_text().find('\x1b') == std::string::npos);
+    check(CellGrid::measure("界a", 0, 14, 2) == ShapedText{2, 2, 2});
+    check(CellGrid::measure("☀️1️⃣", 0, 14, 4) == ShapedText{4, 1, 1});
+    grid.text({-1, 3, 12, 1}, {0, 3, 9, 1}, "界x", text);
+    check(grid.at(0, 3).grapheme == "│" && grid.at(1, 3).grapheme == "x");
+    grid.text({10, 3, 2, 1}, {0, 3, 11, 1}, "界", text);
+    check(grid.at(10, 3).grapheme == " ");
+
+    TuiAnsiEmitter ansi, rgb(TuiPalette::TrueColor);
+    const auto first = ansi.emit(grid);
+    check(first.starts_with("\x1b[0m\x1b[2J"));
+    check(first.find(";38;5;196;48;5;244m") != std::string::npos);
+    check(first.find(";38;5;6;48;5;0m") != std::string::npos);
+    check(rgb.emit(grid).find(";38;2;255;0;0;48;2;128;128;128m") != std::string::npos);
+    check(ansi.emit(grid).empty());
+    grid.text({3, 1, 1, 1}, grid.bounds(), "x", text);
+    check(grid.at(2, 1).grapheme == " " && grid.at(3, 1).width == 1);
+    const auto changed = ansi.emit(grid);
+    check(changed.starts_with("\x1b[2;3H") && changed.find(" x") != std::string::npos);
+    check(changed.find("👩") == std::string::npos && changed.find("\x1b[2J") == std::string::npos);
+    grid.scroll({1, 1, 10, 3}, 1);
+    check(grid.at(1, 1).grapheme == "A" && grid.at(1, 2).grapheme == "x");
+    grid.scroll({1, 1, 10, 3}, -1);
+    check(grid.at(1, 1).grapheme == " " && grid.at(1, 2).grapheme == "A" &&
+          grid.at(0, 1).grapheme == "│");
+    check(ansi.emit(CellGrid(7, 2)).starts_with("\x1b[0m\x1b[2J"));
+}
+
+void test_parser() {
+    TuiInputParser parser;
+    check(parser.feed("\x1b[").empty() && !parser.escape_pending());
+    const auto keys = parser.feed("A\x1b[1;5D\x1b[Z\t\r \x1bOB\x1b[3~\x1b[I\x1b[O");
+    check(keys.size() == 10);
+    check(keys[0].key == TuiKey::Up && keys[1].key == TuiKey::Left && keys[1].ctrl);
+    check(keys[2].key == TuiKey::Tab && keys[2].shift && keys[3].key == TuiKey::Tab);
+    check(keys[4].key == TuiKey::Enter && keys[5].key == TuiKey::Space && keys[6].key == TuiKey::Down);
+    check(keys[7].key == TuiKey::Delete && keys[8].kind == TuiEventKind::FocusIn &&
+          keys[9].kind == TuiEventKind::FocusOut);
+    check(parser.feed("\xe7").empty() && parser.feed("\x95").empty());
+    check(parser.feed("\x8c").front().text == "界");
+    check(parser.feed("\x1b").empty() && parser.escape_pending());
+    check(parser.flush().front().key == TuiKey::Escape);
+    check(parser.feed("\x1b]0;ignored\x1b\\\x1bPignored\x1b\\").empty());
+    const auto mouse = parser.feed("\x1b[<4;10;2M\x1b[<0;10;2m\x1b[<65;10;2M\x1b[M #!");
+    check(mouse.size() == 4);
+    check(mouse[0].kind == TuiEventKind::PointerDown && mouse[0].shift && mouse[0].button == 1 &&
+          mouse[0].x == 9 && mouse[0].y == 1);
+    check(mouse[1].kind == TuiEventKind::PointerUp && mouse[1].button == 1);
+    check(mouse[2].kind == TuiEventKind::Wheel && mouse[2].scroll_y == 1);
+    check(mouse[3].x == 2 && mouse[3].y == 0);
+    check(parser.feed("\x1b[200~draft\r\n\t\x19\x1b[20").empty() && parser.in_paste());
+    const auto pasted = parser.feed("1~\r");
+    check(!parser.in_paste() && pasted.size() == 2 && pasted[0].kind == TuiEventKind::Paste &&
+          pasted[0].text == "draft\n " && pasted[1].key == TuiKey::Enter);
+    check(parser.feed("\x1b[200~incomplete").empty());
+    check(parser.flush().empty() && !parser.in_paste());
+}
+
+void test_focus_and_scroll() {
+    LayoutPipeline layout({30, 8}, 64, CellGrid::measure);
+    const auto root = layout.create_node(0, box(30, 8));
+    const auto trigger = layout.create_node(root, box(12, 1, Role::Button, "Open"));
+    const auto edit = layout.create_node(root, box(12, 1, Role::TextBox, "", PrimitiveKind::Input));
+    const auto scroll = layout.create_node(root, box(12, 2, Role::List, "", PrimitiveKind::Scroll));
+    const auto first = layout.create_node(scroll, box(12, 1, Role::Option, "First"));
+    const auto second = layout.create_node(scroll, box(12, 1, Role::Option, "Second"));
+    const auto last = layout.create_node(scroll, box(12, 1, Role::Option, "Last"));
+    (void)layout.commit();
+    TuiNativeHost host(30, 8);
+    host.present(layout);
+    const auto initial = host.frame().plain_text();
+    check(initial.find("Second") != std::string::npos && initial.find("Last") == std::string::npos);
+
+    int activations = 0, dismissals = 0, commits = 0;
+    NodeId modal = kNoNode;
+    host.set_dispatch([&](NodeId node, TuiAction action, const TuiEvent& event, ChangeMeta change) {
+        if (action == TuiAction::Activate) {
+            check(node == trigger && (change.source == ChangeSource::Keyboard || change.source == ChangeSource::Mouse));
+            ++activations;
+            return true;
+        }
+        if (action == TuiAction::Dismiss) {
+            check(node == modal);
+            check(change.reason == ChangeReason::EscapeKey || change.reason == ChangeReason::OutsidePress);
+            ++dismissals;
+            layout.remove_node(modal);
+            (void)layout.commit();
+            host.present(layout);
+            return true;
+        }
+        if (action == TuiAction::Text) {
+            check(node == edit && event.text == "组字\n");
+            ++commits;
+            return true;
+        }
+        return false;
+    });
+    check(host.handle({.key = TuiKey::Tab}) && host.focused_node() == trigger);
+    check(host.frame().at(0, 0).style.inverse);
+    check(host.handle({.key = TuiKey::Space}) && host.handle({.key = TuiKey::Enter}));
+    check(host.handle({.kind = TuiEventKind::PointerDown, .button = 1}) == false);
+    check(host.handle({.kind = TuiEventKind::PointerUp, .button = 1}) && activations == 3);
+    check(host.handle({.key = TuiKey::Tab}) && host.focused_node() == edit);
+    check(host.handle({.kind = TuiEventKind::Paste, .text = "组字\n"}) && commits == 1);
+    host.set_behavior(edit, {.read_only = true});
+    check(!host.handle({.kind = TuiEventKind::Paste, .text = "组字\n"}));
+    check(host.handle({.key = TuiKey::Tab}) && host.focused_node() == first);
+    check(host.handle({.key = TuiKey::Down}) && host.focused_node() == second);
+    check(host.handle({.key = TuiKey::Down}) && host.focused_node() == last);
+    check(host.frame().plain_text().find("Last") != std::string::npos);
+    check(host.handle({.kind = TuiEventKind::Wheel, .x = 0, .y = 2, .scroll_y = -1}));
+    check(host.frame().plain_text().find("Last") == std::string::npos);
+    check(host.handle({.key = TuiKey::Tab, .shift = true}) && host.focused_node() == second);
+    layout.remove_node(second);
+    (void)layout.commit();
+    host.present(layout);
+    check(host.focused_node() == last);
+    check(host.focus(trigger));
+
+    const auto open_dialog = [&] {
+        auto dialog = box(18, 4, Role::Dialog, "", PrimitiveKind::Overlay);
+        dialog.style.overlay_y = 1;
+        dialog.style.paint.bg = 0x303030ff;
+        modal = layout.create_node(root, std::move(dialog));
+        const auto button = layout.create_node(modal, box(12, 1, Role::Button, "Dismiss"));
+        (void)layout.commit();
+        host.present(layout);
+        check(host.focused_node() == button && !host.focus(trigger));
+        check(host.handle({.key = TuiKey::Tab}) && host.focused_node() == button);
+    };
+    open_dialog();
+    host.set_ime_composing(true);
+    check(!host.handle({.key = TuiKey::Escape}) && dismissals == 0);
+    host.set_ime_composing(false);
+    check(host.handle({.key = TuiKey::Escape}) && dismissals == 1 && host.focused_node() == trigger);
+    open_dialog();
+    check(host.handle({.kind = TuiEventKind::PointerDown, .button = 1}));
+    check(dismissals == 2 && host.focused_node() == trigger && activations == 3);
+}
+
+std::string action(std::string_view name, std::string_view verb, std::string_view args = "[]") {
+    return R"({"steps":[{"ref":")" + std::string(name) + R"(","action":")" + std::string(verb) +
+           R"(","args":)" + std::string(args) + "}]}";
+}
+
+void test_agent_policy_and_overlay() {
+    ViewHirUnit view;
+    view.templates.push_back({1, {{.structural_slot_id = 1, .children = {{ChildKind::Node, 1},
+                            {ChildKind::Node, 2}}}, {.structural_slot_id = 2}, {.structural_slot_id = 3}}});
+    view.callback_imports = {
+        {1, 1, CallbackRole::AgentActionEntry, true, "press"},
+        {1, 2, CallbackRole::AgentActionEntry, true, "set_value"}
+    };
+    view.agent_descriptors = {
+        {.template_id = 1, .structural_slot_id = 1, .component_kind = "section", .label = "Settings",
+         .origin = AgentValueOrigin::Public, .agent_flags = FLAG_REVEALS_CHILDREN},
+        {.template_id = 1, .structural_slot_id = 2, .component_kind = "button", .label = "Save",
+         .policy_kind = AgentPolicy::Confirm, .confirmation_prompt = "Save changes?",
+         .origin = AgentValueOrigin::Public, .actions = {{"press", 0, {}}}},
+        {.template_id = 1, .structural_slot_id = 3, .component_kind = "input", .label = "Token",
+         .value_domain = {AgentDomainKind::Text}, .policy_kind = AgentPolicy::Secret,
+         .origin = AgentValueOrigin::Sensitive, .actions = {{"set_value", 1, {CodecId::GermanString24}}}}
+    };
+    const auto hir = serialize_view_hir_json(view);
+    const auto sidecar = generate_view_hir_agent_sidecar(hir);
+    LayoutPipeline layout({36, 8}, 64, CellGrid::measure);
+    const auto root = layout.create_node(0, box(36, 8));
+    const auto edit = layout.create_node(root, box(20, 1, Role::TextBox, "Human draft", PrimitiveKind::Input));
+    const auto save = layout.create_node(root, box(20, 1, Role::Button, "Save"));
+    (void)layout.commit();
+    TuiNativeHost host(36, 8);
+    host.present(layout);
+    check(host.focus(edit));
+    auto& bridge = host.install_agent_bridge(hir, sidecar, {.max_approval_age = 5s}, true);
+    bool open = false;
+    int reveals = 0, dispatches = 0;
+    const auto section = bridge.mount({.template_id = 1, .structural_slot_id = 1,
+        .read = [&] { return AgentState{.is_open = open}; },
+        .disclose = [&](const AgentInvocation& invocation) {
+            check(invocation.reveal && invocation.change.source == ChangeSource::Agent);
+            open = true;
+            ++reveals;
+            return [&] { open = false; };
+        }});
+    host.mount_agent_node(save, {.template_id = 1, .structural_slot_id = 2, .parent = section,
+        .dispatch = [&](const AgentInvocation& invocation, std::stop_token) {
+            check(invocation.callback_import == 0 && invocation.change.source == ChangeSource::Agent);
+            ++dispatches;
+            return AgentDispatch{.committed = true};
+        }});
+    bridge.mount({.template_id = 1, .structural_slot_id = 3, .parent = section,
+        .read = [] { return AgentState{.value = Literal{.codec_id = CodecId::GermanString24, .text = "private-token"}}; }});
+
+    const auto approval = [&](bool allow) {
+        std::string receipt;
+        std::jthread worker([&](std::stop_token stop) { receipt = bridge.act(action("Save", "press"), stop); });
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        const auto wait_for = [&](std::string_view prompt) {
+            while (host.confirmation() != prompt && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+            check(host.confirmation() == prompt);
+        };
+        wait_for("Open this section?");
+        check(host.frame().plain_text().find("Open this section?") != std::string::npos);
+        check(host.handle({.key = TuiKey::Text, .text = "y", .ctrl = true}));
+        wait_for("Save changes?");
+        // A queued repeated key cannot approve the next prompt before drawing.
+        check(host.handle({.key = TuiKey::Text, .text = "y", .ctrl = true}));
+        check(host.confirmation() == "Save changes?" && host.focused_node() == edit);
+        check(host.frame().plain_text().find("Save changes?") != std::string::npos);
+        check(!host.handle({.kind = TuiEventKind::Paste, .text = "\x19"}));
+        check(host.confirmation().has_value());
+        check(host.handle({.key = TuiKey::Text, .text = allow ? "y" : "n", .ctrl = true}));
+        worker.join();
+        check(!host.confirmation() && host.focused_node() == edit);
+        const auto response = JsonReader(receipt).read();
+        check(response.at("ok").flag() == allow);
+        if (!allow) check(response.at("failed_step").at("code").text() == "approval_denied");
+    };
+    approval(false);
+    check(!open && reveals == 1 && dispatches == 0);
+    approval(true);
+    check(open && reveals == 2 && dispatches == 1);
+    const auto snapshot = bridge.snapshot();
+    const auto query = bridge.query(R"({"text":"token","kind":"input"})");
+    check(snapshot.find("[redacted]") != std::string::npos && query.find("[redacted]") != std::string::npos);
+    check(snapshot.find("private-token") == std::string::npos && query.find("private-token") == std::string::npos);
+    check(snapshot.find("Ctrl-Y") == std::string::npos);
+    layout.remove_node(save);
+    (void)layout.commit();
+    host.present(layout);
+    const auto missing = bridge.act(action("Save", "press"));
+    check(JsonReader(missing).read().at("failed_step").at("code").text() == "target_not_found");
+
+    TuiNativeHost unattended(20, 5);
+    auto& offline = unattended.install_agent_bridge(hir, sidecar);
+    offline.mount({.template_id = 1, .structural_slot_id = 2});
+    const auto denied = offline.act(action("Save", "press"));
+    check(JsonReader(denied).read().at("failed_step").at("code").text() == "approval_denied");
+}
+
+#ifdef KEEL_TUI_TEST_PTY
+void test_pty_renderer() {
+    int terminal, process;
+    winsize size{5, 20, 0, 0};
+    check(openpty(&terminal, &process, nullptr, nullptr, &size) == 0);
+    termios state{};
+    check(tcgetattr(process, &state) == 0);
+    cfmakeraw(&state);
+    check(tcsetattr(process, TCSANOW, &state) == 0);
+    const auto round_trip = [](int out, int in, std::string_view input) {
+        check(write(out, input.data(), input.size()) == static_cast<ssize_t>(input.size()));
+        std::string result;
+        while (result.size() < input.size()) {
+            pollfd ready{in, POLLIN, 0};
+            check(poll(&ready, 1, 2000) == 1 && (ready.revents & POLLIN));
+            char buffer[256];
+            const auto count = read(in, buffer, sizeof(buffer));
+            check(count > 0);
+            result.append(buffer, static_cast<size_t>(count));
+        }
+        return result;
+    };
+    TuiInputParser parser;
+    check(parser.feed(round_trip(terminal, process, "\t\x1b[Z\x1b[<0;2;2M")).size() == 3);
+    CellGrid grid(20, 5);
+    grid.text(grid.bounds(), grid.bounds(), "Hello 界");
+    TuiAnsiEmitter emitter;
+    const auto frame = emitter.emit(grid);
+    check(round_trip(process, terminal, frame) == frame);
+    close(process);
+    close(terminal);
+}
+#endif
+
+} // namespace
+
+int main() {
+    test_cells_and_ansi();
+    test_parser();
+    test_focus_and_scroll();
+    test_agent_policy_and_overlay();
+#ifdef KEEL_TUI_TEST_PTY
+    test_pty_renderer();
+#endif
+}

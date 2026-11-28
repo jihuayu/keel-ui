@@ -176,6 +176,9 @@ if(APPLE)
         PRIVATE "-framework Cocoa" "-framework QuartzCore" "-framework CoreText" "-framework IOSurface")
 endif()
 
+add_library(keel_ui_host_tui STATIC src/ui_host/tui/tui_host.cpp)
+target_link_libraries(keel_ui_host_tui PUBLIC keel_ui PRIVATE ICU::uc ICU::i18n Threads::Threads)
+
 add_executable(keel_ui_sim src/ui/sim_main.cpp)
 target_link_libraries(keel_ui_sim PRIVATE keel_ui)
 
