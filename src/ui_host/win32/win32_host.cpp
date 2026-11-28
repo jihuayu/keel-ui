@@ -27,6 +27,8 @@
 #include <dcomp.h>
 #include <dwmapi.h>
 #include <dwrite.h>
+#include <imm.h>
+#include <msctf.h>
 
 #ifndef DWMWA_SYSTEMBACKDROP_TYPE
 #define DWMWA_SYSTEMBACKDROP_TYPE 38
@@ -303,6 +305,7 @@ struct Win32NativeHost::Impl {
     WinBackdrop backdrop;
     WinBackdrop configured_backdrop;
     std::unordered_map<NodeId, Win32ContractNode> nodes;
+    std::unordered_map<NodeId, Win32TextEditState> edit_states;
     std::vector<NodeId> roots;
     std::unordered_map<NodeId, uint32_t> visual_ids;
     std::vector<Win32CompositionVisual> visuals;
@@ -313,6 +316,12 @@ struct Win32NativeHost::Impl {
     uint32_t next_visual_id = 1;
 
 #ifdef _WIN32
+    struct NativeEditor {
+        HWND window;
+        std::shared_ptr<ITfContext> context;
+    };
+    std::unordered_map<NodeId, NativeEditor> editors;
+
     HWND hwnd = nullptr;
     bool native_window_created = false;
     bool com_initialized = false;
@@ -336,6 +345,30 @@ struct Win32NativeHost::Impl {
         const auto found = nodes.find(id);
         if (found == nodes.end()) throw std::out_of_range("unknown Win32 host node");
         return found->second;
+    }
+
+    [[nodiscard]] Win32TextEditState text_edit_state(NodeId id) const {
+        const auto saved = edit_states.find(id);
+        auto state = saved == edit_states.end() ? Win32TextEditState{} : saved->second;
+#ifdef _WIN32
+        const auto found = editors.find(id);
+        if (found != editors.end()) {
+            const HWND editor = found->second.window;
+            state.focused = GetFocus() == editor;
+            state.composing = state.composing || native_composing(found->second);
+            DWORD start = 0, end = 0;
+            SendMessageW(editor, EM_GETSEL, reinterpret_cast<WPARAM>(&start),
+                         reinterpret_cast<LPARAM>(&end));
+            state.selection_start = start;
+            state.selection_end = end;
+        }
+#endif
+        return state;
+    }
+
+    [[nodiscard]] bool human_editing(NodeId id) const {
+        const auto state = text_edit_state(id);
+        return state.focused || state.composing;
     }
 
     void insert_child(NodeId parent, NodeId child, NodeId before) {
@@ -375,6 +408,10 @@ struct Win32NativeHost::Impl {
         const auto position = std::find(order.begin(), order.end(), id);
         if (position != order.end()) order.erase(position);
         for (const auto removed_id : removed) {
+            edit_states.erase(removed_id);
+#ifdef _WIN32
+            editors.erase(removed_id);
+#endif
             nodes.erase(removed_id);
         }
         std::erase_if(transitions, [&](const Win32Transition& transition) {
@@ -524,6 +561,30 @@ struct Win32NativeHost::Impl {
     }
 
 #ifdef _WIN32
+    static bool native_composing(const NativeEditor& editor) noexcept {
+        if (editor.context) {
+            ITfContextComposition* context = nullptr;
+            if (SUCCEEDED(editor.context->QueryInterface(IID_PPV_ARGS(&context)))) {
+                IEnumITfCompositionView* compositions = nullptr;
+                const HRESULT result = context->EnumCompositions(&compositions);
+                context->Release();
+                if (SUCCEEDED(result)) {
+                    ITfCompositionView* composition = nullptr;
+                    ULONG fetched = 0;
+                    const HRESULT next = compositions->Next(1, &composition, &fetched);
+                    release_com(composition);
+                    compositions->Release();
+                    if (next == S_OK && fetched == 1) return true;
+                }
+            }
+        }
+        const HIMC context = ImmGetContext(editor.window);
+        if (context == nullptr) return false;
+        const bool active = ImmGetCompositionStringW(context, GCS_COMPSTR, nullptr, 0) > 0;
+        ImmReleaseContext(editor.window, context);
+        return active;
+    }
+
     static constexpr wchar_t kWindowClassName[] = L"Keel.Win32NativeHost";
     static_assert(win32_window_policy(Win32WindowMode::Accessory).extended_style ==
                   (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW));
@@ -620,6 +681,7 @@ struct Win32NativeHost::Impl {
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
             if (hwnd == window) hwnd = nullptr;
             native_window_created = false;
+            editors.clear();
             release_graphics();
             return result;
         }
@@ -675,6 +737,7 @@ struct Win32NativeHost::Impl {
         const HWND window = hwnd;
         hwnd = nullptr;
         native_window_created = false;
+        editors.clear();
         if (window != nullptr) {
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
             DestroyWindow(window);
@@ -918,7 +981,8 @@ struct Win32NativeHost::Impl {
                 target.DrawRectangle(rect, &brush, node.border_width);
             }
         }
-        if (node.surface == Win32Surface::Text || node.surface == Win32Surface::Input) {
+        if (node.surface == Win32Surface::Text ||
+            (node.surface == Win32Surface::Input && !editors.contains(node.id))) {
             draw_text(target, brush, node);
         }
         const bool scrolls = node.surface == Win32Surface::Scroll ||
@@ -1086,6 +1150,7 @@ struct Win32NativeHost::Impl {
             const std::string text(batch.string(op.payload.text.text));
             require(std::isfinite(op.payload.text.font_size) && op.payload.text.font_size > 0,
                     "invalid Win32 text");
+            if (node.surface == Win32Surface::Input && human_editing(node.id)) break;
             node.text = text;
             node.text_utf16 = utf8_to_utf16(node.text);
             node.font_token = op.payload.text.font_token;
@@ -1102,10 +1167,32 @@ struct Win32NativeHost::Impl {
 
     void apply_owned(const keel::ui::MountBatch& batch) {
         frame = {};
+#ifdef _WIN32
+        std::vector<NodeId> text_updates;
+#endif
         for (uint32_t index = 0; index < batch.size(); ++index) {
-            apply_op(batch, batch.op(index));
+            const auto op = batch.op(index);
+#ifdef _WIN32
+            const auto prior_updates = frame.text_updates;
+#endif
+            apply_op(batch, op);
+#ifdef _WIN32
+            if (frame.text_updates != prior_updates && editors.contains(op.node_id))
+                text_updates.push_back(op.node_id);
+#endif
         }
         finish_frame();
+#ifdef _WIN32
+        // Native text notifications can call the renderer synchronously. Wait
+        // until the retained frame is complete before sending any of them.
+        for (const auto id : text_updates) {
+            const auto editor = editors.find(id);
+            if (editor != editors.end() && !human_editing(id)) {
+                const auto text = require_node(id).text_utf16;
+                SetWindowTextW(editor->second.window, reinterpret_cast<LPCWSTR>(text.c_str()));
+            }
+        }
+#endif
     }
 };
 
@@ -1127,6 +1214,10 @@ void Win32NativeHost::apply(std::span<const std::byte> bytes) {
 }
 
 void Win32NativeHost::reset() {
+    impl_->edit_states.clear();
+#ifdef _WIN32
+    impl_->editors.clear();
+#endif
     impl_->nodes.clear();
     impl_->roots.clear();
     impl_->visual_ids.clear();
@@ -1230,6 +1321,49 @@ std::string Win32NativeHost::accessibility_tree_json() const {
         out << ']';
     }
     return out.str();
+}
+
+void Win32NativeHost::set_text_edit_state(NodeId id, Win32TextEditState state) {
+    require(impl_->require_node(id).surface == Win32Surface::Input, "node is not an input");
+    if (state == Win32TextEditState{}) impl_->edit_states.erase(id);
+    else impl_->edit_states.insert_or_assign(id, state);
+}
+
+Win32TextEditState Win32NativeHost::text_edit_state(NodeId id) const {
+    return impl_->text_edit_state(id);
+}
+
+bool Win32NativeHost::human_editing(NodeId id) const {
+    return impl_->human_editing(id);
+}
+
+bool Win32NativeHost::bind_native_editor(NodeId id, void* editor, void* tsf_context) {
+#ifdef _WIN32
+    if (editor == nullptr) {
+        if (impl_->editors.erase(id) == 0) return false;
+        invalidate();
+        return true;
+    }
+    require(impl_->require_node(id).surface == Win32Surface::Input, "node is not an input");
+    const auto window = static_cast<HWND>(editor);
+    if (impl_->hwnd == nullptr || !IsChild(impl_->hwnd, window) || !IsWindowUnicode(window) ||
+        GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId()) return false;
+
+    auto* context = static_cast<ITfContext*>(tsf_context);
+    std::shared_ptr<ITfContext> retained;
+    if (context != nullptr) {
+        context->AddRef();
+        retained.reset(context, [](ITfContext* value) { value->Release(); });
+    }
+    impl_->editors.insert_or_assign(id, Impl::NativeEditor{window, std::move(retained)});
+    invalidate();
+    return true;
+#else
+    (void)id;
+    (void)editor;
+    (void)tsf_context;
+    return false;
+#endif
 }
 
 void Win32NativeHost::animate(NodeId node_id, PropertyId property, float target) {

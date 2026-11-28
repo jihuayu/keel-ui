@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -186,6 +187,15 @@ struct Win32HostOptions {
     Win32WindowMode window_mode = Win32WindowMode::Interactive;
 };
 
+struct Win32TextEditState {
+    bool focused = false;
+    bool composing = false;
+    // UTF-16 offsets, including a collapsed selection for the caret.
+    uint32_t selection_start = 0;
+    uint32_t selection_end = 0;
+    bool operator==(const Win32TextEditState&) const = default;
+};
+
 class Win32NativeHost {
 public:
     explicit Win32NativeHost(Win32HostOptions options = {});
@@ -219,6 +229,19 @@ public:
     [[nodiscard]] std::vector<Win32ContractNode> nodes() const;
     [[nodiscard]] std::span<const Win32CompositionVisual> visuals() const noexcept;
     [[nodiscard]] std::string accessibility_tree_json() const;
+
+    // Renderer input events and headless replay use the same edit guard. A
+    // guarded SetText leaves the human draft intact. Publish fresh controller
+    // state after editing ends to reconcile the rendered value.
+    void set_text_edit_state(NodeId node, Win32TextEditState state);
+    [[nodiscard]] Win32TextEditState text_edit_state(NodeId node) const;
+    [[nodiscard]] bool human_editing(NodeId node) const;
+
+    // Bind a renderer-owned Unicode Edit or Rich Edit child HWND on the host
+    // UI thread. The renderer owns placement, input events and HWND lifetime.
+    // Pass nullptr to detach before destroying the editor. An optional
+    // ITfContext* is retained for the duration of the binding.
+    [[nodiscard]] bool bind_native_editor(NodeId node, void* editor, void* tsf_context = nullptr);
 
     // Supported transition properties are Opacity, ScrollX, and ScrollY.
     // Starting a transition takes the current retained value as its origin.

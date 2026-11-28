@@ -708,6 +708,81 @@ void test_accessory_window_policy() {
 #endif
 }
 
+void test_human_editing_guard() {
+    SimWindow sim({300, 200});
+    const auto root = sim.create_node(kNoNode, box(300, 200));
+    auto input = box(140, 30);
+    input.primitive = PrimitiveKind::Input;
+    input.role = Role::TextBox;
+    input.text = "Keel UI";
+    const auto name = sim.create_node(root, input);
+    input.text = "before";
+    const auto other = sim.create_node(root, input);
+    Win32NativeHost host;
+    host.apply(sim.commit());
+
+    const Win32TextEditState draft{.focused = true, .composing = true,
+                                  .selection_start = 1, .selection_end = 4};
+    host.set_text_edit_state(name, draft);
+    sim.set_text(other, "agent update");
+    sim.set_text(name, "competing update");
+    host.apply(sim.commit());
+    check(host.node(other)->text == "agent update" && host.node(name)->text == "Keel UI");
+    check(host.text_edit_state(name) == draft && host.human_editing(name));
+    check(host.last_frame().text_updates == 1);
+
+    auto selection = draft;
+    selection.composing = false;
+    host.set_text_edit_state(name, selection);
+    sim.set_text(name, "selection must survive");
+    host.apply(sim.commit());
+    check(host.node(name)->text == "Keel UI" && host.text_edit_state(name) == selection);
+
+    host.set_text_edit_state(name, {});
+    sim.set_text(name, "human commit");
+    host.apply(sim.commit());
+    check(!host.human_editing(name) && host.node(name)->text == "human commit");
+
+    host.set_text_edit_state(name, {.composing = true});
+    sim.set_text(name, "composition without focus");
+    host.apply(sim.commit());
+    check(host.node(name)->text == "human commit");
+    sim.remove_node(name);
+    host.apply(sim.commit());
+    check(!host.human_editing(name));
+
+#ifdef _WIN32
+    const auto native_input = sim.create_node(root, input);
+    host.apply(sim.commit());
+    check(host.create_window() && host.show_window());
+    const auto parent = static_cast<HWND>(host.native_window_handle());
+    const HWND edit = CreateWindowExW(0, L"EDIT", L"human draft", WS_CHILD | WS_VISIBLE,
+                                     10, 10, 140, 30, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
+    check(edit != nullptr && host.bind_native_editor(native_input, edit));
+    SetFocus(edit);
+    SendMessageW(edit, EM_SETSEL, 2, 6);
+    const auto native_selection = host.text_edit_state(native_input);
+    check(native_selection.focused && native_selection.selection_start == 2 &&
+          native_selection.selection_end == 6);
+    sim.set_text(native_input, "should be guarded");
+    sim.set_text(other, "test another control");
+    host.apply(sim.commit());
+    wchar_t buffer[32]{};
+    GetWindowTextW(edit, buffer, 32);
+    check(std::wstring_view(buffer) == L"human draft");
+    check(GetFocus() == edit && host.text_edit_state(native_input) == native_selection);
+    SetFocus(parent);
+    sim.set_text(native_input, "new committed value");
+    host.apply(sim.commit());
+    GetWindowTextW(edit, buffer, 32);
+    check(std::wstring_view(buffer) == L"new committed value");
+    check(host.bind_native_editor(native_input, nullptr));
+    DestroyWindow(edit);
+#else
+    check(!host.bind_native_editor(other, nullptr));
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -723,6 +798,7 @@ int main() {
     test_spring_and_host_animation();
     test_empty_frames();
     test_accessory_window_policy();
+    test_human_editing_guard();
 #ifdef _WIN32
     test_subtree_pixels();
 #endif
