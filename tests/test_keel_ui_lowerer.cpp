@@ -265,6 +265,35 @@ void check_align_self_boundaries() {
     }
 }
 
+void check_align_auto() {
+    std::string source = kControls;
+    constexpr std::string_view parent = R"(["struct","ColumnProps",)";
+    source.insert(source.find(parent) + parent.size(), R"(
+        "style=",["struct","Style","align=",["enum","Align","Auto","5"]],)");
+    const auto rejected = lower_analysis_json(source);
+    check(!rejected.ok() && rejected.views.empty() && rejected.view_hir_jsonl.empty(),
+          "Align.Auto in Style.align must be rejected before mounting");
+    check(rejected.diagnostics.at(0).code == "E_UI_VIEW_HIR" &&
+          rejected.diagnostics.at(0).message.find("Style.align_self") != std::string::npos,
+          "Align.Auto diagnostic must identify the supported field");
+
+    source = kControls;
+    constexpr std::string_view input = R"(["struct","InputProps",)";
+    source.insert(source.find(input) + input.size(), R"(
+        "style=",["struct","Style","align_self=",["enum","Align","Auto","5"]],)");
+    const auto accepted = lower_analysis_json(source);
+    check_lowered(accepted);
+    keel::ui::HirHostBindings bindings;
+    bindings.event_ids[static_cast<size_t>(keel::ui::EventKind::Input)] = 1;
+    bindings.dispatch_event = [](auto&, const auto&, const auto&) {};
+    keel::ui::SimWindow sim({160, 100});
+    sim.mount_view_hir(accepted.views.front(), std::move(bindings));
+    const auto image = sim.layout().node(sim.layout().root()).first_child;
+    const auto id = sim.layout().node(image).next_sibling;
+    check(sim.layout().node(id).style.align_self == keel::ui::Align::Auto,
+          "Align.Auto remains valid for Style.align_self");
+}
+
 void check_diagnostics() {
     check(!lower_analysis_json("[]").ok(), "invalid schema");
     check(!lower_analysis_json("{").ok(), "invalid JSON");
@@ -427,6 +456,7 @@ int main(int argc, char** argv) {
         check_baked_first_frame();
         check_declarative_layout();
         check_align_self_boundaries();
+        check_align_auto();
         check_diagnostics();
         const std::string_view mode = argc > 1 ? argv[1] : "";
         if (argc == 4 && mode == "--oracle") check_oracle(argv[2], argv[3]);

@@ -434,6 +434,11 @@ private:
             if (id == PropertyId::Direction && stack) {
                 result.props.push_back(write(id, {CodecId::EnumTag32, builder == "Column" ? 1u : 0u, {}}));
             } else if (member) {
+                if (id == PropertyId::Align && resolve(member).at(2).text() == "Auto") {
+                    diagnostics_.push_back(diagnostic("E_UI_VIEW_HIR",
+                        "`Align.Auto` is only valid for `Style.align_self`", span(member)));
+                    continue;
+                }
                 const auto literal = id == PropertyId::Padding || id == PropertyId::Margin
                     ? edges(member) : constant(member, schema.codec_id);
                 const auto valid = [&] {
