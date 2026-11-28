@@ -20,7 +20,9 @@ _HANGUL_V_T = frozenset({"V", "T"})
 _HANGUL_T = frozenset({"T"})
 
 
-def _joins(text: str, index: int) -> bool:
+def _joins(
+    text: str, index: int, *, regional_indicator_run: int
+) -> bool:
     previous = text[index - 1]
     current = text[index]
     previous_value = grapheme_cluster_break(ord(previous))
@@ -51,15 +53,7 @@ def _joins(text: str, index: int) -> bool:
         if cursor >= 0 and is_extended_pictographic(ord(text[cursor])):
             return True
     if previous_value == "Regional_Indicator" and current_value == "Regional_Indicator":
-        count = 0
-        cursor = index - 1
-        while (
-            cursor >= 0
-            and grapheme_cluster_break(ord(text[cursor])) == "Regional_Indicator"
-        ):
-            count += 1
-            cursor -= 1
-        return count % 2 == 1
+        return regional_indicator_run % 2 == 1
     return False
 
 
@@ -89,8 +83,22 @@ def grapheme_ranges(text: str) -> tuple[tuple[int, int], ...]:
         return ()
     ranges = []
     start = 0
+    regional_indicator_run = (
+        1
+        if grapheme_cluster_break(ord(text[0])) == "Regional_Indicator"
+        else 0
+    )
     for index in range(1, len(text)):
-        if _joins(text, index):
+        joins = _joins(
+            text,
+            index,
+            regional_indicator_run=regional_indicator_run,
+        )
+        if grapheme_cluster_break(ord(text[index])) == "Regional_Indicator":
+            regional_indicator_run += 1
+        else:
+            regional_indicator_run = 0
+        if joins:
             continue
         ranges.append((start, index))
         start = index

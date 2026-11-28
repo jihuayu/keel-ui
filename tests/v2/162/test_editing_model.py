@@ -8,6 +8,8 @@ import sys
 import unittest
 from pathlib import Path
 
+import editing_model.graphemes as grapheme_module
+
 from editing_model import (
     Affinity,
     BidiLine,
@@ -335,6 +337,25 @@ class GraphemeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             TextMetrics.from_text("A\udc00B")
 
+    def test_regional_indicator_segmentation_scans_forward(self):
+        text = "🇨" * 1000
+        original = grapheme_module.grapheme_cluster_break
+        calls = 0
+
+        def counted(codepoint):
+            nonlocal calls
+            calls += 1
+            return original(codepoint)
+
+        grapheme_module.grapheme_cluster_break = counted
+        try:
+            clusters = grapheme_module.split_graphemes(text)
+        finally:
+            grapheme_module.grapheme_cluster_break = original
+
+        self.assertEqual(len(clusters), 500)
+        self.assertLess(calls, len(text) * 10)
+
 
 class OffsetTests(unittest.TestCase):
     def test_every_boundary_round_trips_in_every_unit(self):
@@ -477,6 +498,33 @@ class BidiTests(unittest.TestCase):
             ),
             (0, 1, 1),
         )
+        self.assertEqual(
+            apply_l1_levels(
+                ["A", " ", "\u2069"],
+                [0, 1, 1],
+                0,
+                classes=["L", "WS", "PDI"],
+            ),
+            (0, 0, 0),
+        )
+        self.assertEqual(
+            apply_l1_levels(
+                ["A", " ", "\u2069", "\u2028"],
+                [0, 1, 1, 1],
+                0,
+                classes=["L", "WS", "PDI", "B"],
+            ),
+            (0, 0, 0, 0),
+        )
+        self.assertEqual(
+            apply_l1_levels(
+                ["A", "\u2067"],
+                [0, 1],
+                0,
+                classes=["L", "RLI"],
+            ),
+            (0, 0),
+        )
 
     def test_strong_levels_and_paragraph_resolution(self):
         base, levels = resolve_strong_levels("AאבB")
@@ -486,8 +534,40 @@ class BidiTests(unittest.TestCase):
         self.assertEqual(resolve_paragraph_level("123 א"), 1)
         self.assertEqual(resolve_paragraph_level("123 A"), 0)
         self.assertEqual(resolve_paragraph_level("123", "rtl"), 1)
+        self.assertEqual(resolve_paragraph_level("\u2067א\u2069A"), 0)
+        self.assertEqual(resolve_paragraph_level("\u2067א\u2069", "rtl"), 1)
+        self.assertEqual(resolve_paragraph_level("\u2067א", "ltr"), 0)
         with self.assertRaises(EditingModelError):
             resolve_strong_levels("A1")
+
+    def test_l1_classes_are_applied_before_reordering(self):
+        stops = [
+            CaretStop(index, index, index * 10, Affinity.DOWNSTREAM)
+            for index in range(4)
+        ]
+        line = BidiLine(
+            3,
+            runs_from_levels([0, 1, 1]),
+            0,
+            stops,
+            bidi_classes=["L", "R", "WS"],
+        )
+        self.assertEqual(line.resolved_levels, (0, 1, 1))
+        self.assertEqual(line.levels, (0, 1, 0))
+        self.assertEqual(line.visual_order, (0, 1, 2))
+        self.assertEqual(
+            line.selection_json((0, 3)),
+            [{"line": 0, "x": 0, "width": 30}],
+        )
+        alias_line = BidiLine(
+            3,
+            runs_from_levels([0, 1, 1]),
+            0,
+            stops,
+            classes=["L", "R", "WS"],
+        )
+        self.assertEqual(alias_line.levels, (0, 1, 0))
+        self.assertEqual(alias_line.visual_order, (0, 1, 2))
 
     def test_visual_selection_rectangles_are_contiguous(self):
         line = self.basic_line([0, 1, 1, 0])
@@ -521,6 +601,22 @@ class BidiTests(unittest.TestCase):
         self.assertEqual(len(line.stops_for(1)), 2)
         with self.assertRaises(EditingModelError):
             line.caret_stop(2, "upstream")
+
+    def test_zero_width_grapheme_preserves_coincident_edges(self):
+        line = BidiLine(
+            1,
+            [BidiRun(0, 1, 0)],
+            0,
+            [
+                CaretStop(0, 0, 0, "downstream"),
+                CaretStop(1, 1, 0, "downstream"),
+            ],
+        )
+        self.assertEqual(line.visual_order, (0,))
+        self.assertEqual(
+            line.selection_json((0, 1)),
+            [{"line": 0, "x": 0, "width": 0}],
+        )
 
     def test_arrow_movement_walks_visual_stops(self):
         stops = [
@@ -615,6 +711,16 @@ class ImeAndUndoTests(unittest.TestCase):
         field.ime_start()
         change = field.ime_commit("\u0301")
         self.assertEqual(field.text, "e\u0301")
+        self.assertEqual(field.grapheme_count, 1)
+        self.assertEqual(field.selection, Selection(1, 1))
+        self.assertEqual(change.kind, "ime_commit")
+        self.assertIsNone(field.composition)
+
+    def test_commit_maps_interior_endpoint_to_cluster_end(self):
+        field = TextField("field", "👩💻", Selection(1, 1))
+        field.ime_start()
+        change = field.ime_commit("\u200d")
+        self.assertEqual(field.text, "👩\u200d💻")
         self.assertEqual(field.grapheme_count, 1)
         self.assertEqual(field.selection, Selection(1, 1))
         self.assertEqual(change.kind, "ime_commit")

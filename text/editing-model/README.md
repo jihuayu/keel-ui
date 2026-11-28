@@ -18,6 +18,9 @@ Python 3.10+ package.
   runs. It validates shaped caret stops, resolves both caret affinities, walks
   arrow-key movement by distinct visual positions, and projects logical
   selections to contiguous visual rectangles without splitting a cluster.
+  `BidiLine` accepts original bidi classes through `bidi_classes` when the
+  supplied runs still contain pre-L1 levels; already-reset levels can use the
+  existing constructor path unchanged.
 - `document.py` implements IME start/update/commit/cancel, composition-local
   selections, post-commit re-segmentation, exact one-step IME undo records and
   ordinary undo/redo transactions.

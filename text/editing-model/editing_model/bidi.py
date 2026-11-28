@@ -189,9 +189,23 @@ def runs_from_levels(levels: Sequence[int]) -> tuple[BidiRun, ...]:
     return tuple(runs)
 
 
+_ISOLATE_INITIATORS = frozenset({"FSI", "LRI", "RLI"})
+_L1_RESETTABLE_CLASSES = frozenset({"WS", "FSI", "LRI", "RLI", "PDI"})
+
+
 def _paragraph_base_level(text: str, fallback: str) -> int:
+    isolate_depth = 0
     for character in text:
         value = bidi_class(ord(character))
+        if value in _ISOLATE_INITIATORS:
+            isolate_depth += 1
+            continue
+        if value == "PDI":
+            if isolate_depth:
+                isolate_depth -= 1
+            continue
+        if isolate_depth:
+            continue
         if value == "L":
             return 0
         if value in {"R", "AL"}:
@@ -245,6 +259,30 @@ def _cluster_bidi_class(cluster: str) -> str:
     return bidi_class(ord(cluster[0]))
 
 
+def _reset_l1_levels(
+    levels: tuple[int, ...],
+    paragraph_level: int,
+    classes: Sequence[str],
+    *,
+    line_end: bool,
+) -> tuple[int, ...]:
+    result = list(levels)
+    for index, value in enumerate(classes):
+        if value not in {"S", "B"}:
+            continue
+        result[index] = paragraph_level
+        cursor = index - 1
+        while cursor >= 0 and classes[cursor] in _L1_RESETTABLE_CLASSES:
+            result[cursor] = paragraph_level
+            cursor -= 1
+    if line_end:
+        cursor = len(result) - 1
+        while cursor >= 0 and classes[cursor] in _L1_RESETTABLE_CLASSES:
+            result[cursor] = paragraph_level
+            cursor -= 1
+    return tuple(result)
+
+
 def apply_l1_levels(
     graphemes: Sequence[str],
     levels: Sequence[int],
@@ -268,29 +306,23 @@ def apply_l1_levels(
         classes = [_cluster_bidi_class(cluster) for cluster in graphemes]
     if len(classes) != len(levels):
         raise EditingModelError("classes and levels must have the same length")
-    result = list(levels)
-    for index, value in enumerate(classes):
-        if value not in {"S", "B"}:
-            continue
-        result[index] = paragraph_level
-        cursor = index - 1
-        while cursor >= 0 and classes[cursor] == "WS":
-            result[cursor] = paragraph_level
-            cursor -= 1
-    if line_end:
-        cursor = len(result) - 1
-        while cursor >= 0 and classes[cursor] == "WS":
-            result[cursor] = paragraph_level
-            cursor -= 1
-    return tuple(result)
+    return _reset_l1_levels(
+        levels,
+        paragraph_level,
+        classes,
+        line_end=line_end,
+    )
 
 
 class BidiLine:
     """A shaped line with resolved runs, caret stops and visual geometry.
 
-    Levels are the resolved embedding levels (UAX #9 through I2). This class
-    owns L1/L2 reordering and the projection from logical selections to visual
-    geometry. A shaping host supplies the resolved runs and caret x positions.
+    Levels are the resolved embedding levels (UAX #9 through I2). By default
+    those levels are already L1-reset. Passing ``bidi_classes`` (or its
+    ``classes`` alias) applies L1 to the supplied levels before L2 reordering.
+    This class owns L1/L2 reordering and the projection from logical selections
+    to visual geometry. A shaping host supplies the resolved runs and caret x
+    positions.
     """
 
     def __init__(
@@ -302,6 +334,8 @@ class BidiLine:
         *,
         visual_x: Sequence[int] | None = None,
         line: int = 0,
+        bidi_classes: Sequence[str] | None = None,
+        classes: Sequence[str] | None = None,
     ):
         if grapheme_count < 0:
             raise EditingModelError("grapheme count must be non-negative")
@@ -314,7 +348,29 @@ class BidiLine:
             run if isinstance(run, BidiRun) else BidiRun.from_json(run)
             for run in runs
         )
-        self.levels = levels_from_runs(grapheme_count, self.runs)
+        self.resolved_levels = levels_from_runs(grapheme_count, self.runs)
+        if bidi_classes is not None and classes is not None:
+            raise EditingModelError(
+                "provide either bidi_classes or classes, not both"
+            )
+        if bidi_classes is None:
+            bidi_classes = classes
+        self.bidi_classes = (
+            tuple(bidi_classes) if bidi_classes is not None else None
+        )
+        if self.bidi_classes is None:
+            self.levels = self.resolved_levels
+        else:
+            if len(self.bidi_classes) != grapheme_count:
+                raise EditingModelError(
+                    "classes and levels must have the same length"
+                )
+            self.levels = _reset_l1_levels(
+                self.resolved_levels,
+                paragraph_level,
+                self.bidi_classes,
+                line_end=True,
+            )
         self.visual_order = reorder_levels(self.levels)
         self.logical_to_visual = {
             logical: visual for visual, logical in enumerate(self.visual_order)
@@ -351,7 +407,20 @@ class BidiLine:
 
     def _resolve_visual_x(self, visual_x: Sequence[int] | None) -> tuple[int, ...]:
         if visual_x is None:
-            visual_x = tuple(sorted({stop.x for stop in self.caret_stops}))
+            boundaries_by_x: dict[int, set[int]] = {}
+            for stop in self.caret_stops:
+                boundaries_by_x.setdefault(stop.x, set()).add(
+                    stop.logical_offset
+                )
+            coordinates = tuple(sorted(boundaries_by_x))
+            if len(coordinates) == self.grapheme_count + 1:
+                visual_x = coordinates
+            else:
+                visual_x = tuple(
+                    coordinate
+                    for coordinate in coordinates
+                    for _ in range(len(boundaries_by_x[coordinate]))
+                )
         result = tuple(visual_x)
         if len(result) != self.grapheme_count + 1:
             raise EditingModelError(

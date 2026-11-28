@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 
 from .errors import CompositionError, EditingModelError, SelectionError
-from .graphemes import grapheme_ranges, split_graphemes
+from .graphemes import split_graphemes
 from .offsets import TextMetrics
 from .selection import Selection
 from .unicode_properties import validate_scalar_text
@@ -47,15 +48,17 @@ class _Snapshot:
     selection: Selection
 
 
-def _caret_after_insertion(new_text: str, raw_scalar_end: int) -> int:
-    """Map an insertion endpoint back to the preceding cluster boundary."""
+def _caret_after_insertion(
+    scalar_boundaries: tuple[int, ...],
+    raw_scalar_end: int,
+    *,
+    to_cluster_end: bool,
+) -> int:
+    """Map an insertion endpoint to the requested cluster boundary."""
 
-    caret = 0
-    for _, end in grapheme_ranges(new_text):
-        if end > raw_scalar_end:
-            break
-        caret += 1
-    return caret
+    if to_cluster_end:
+        return bisect_left(scalar_boundaries, raw_scalar_end)
+    return bisect_right(scalar_boundaries, raw_scalar_end) - 1
 
 
 class TextField:
@@ -189,14 +192,21 @@ class TextField:
         start: int,
         end: int,
         text: str,
+        *,
+        caret_to_cluster_end: bool = False,
     ) -> int:
         start_scalar = self._metrics.scalar_boundaries[start]
         end_scalar = self._metrics.scalar_boundaries[end]
         new_text = self._text[:start_scalar] + text + self._text[end_scalar:]
         raw_caret = start_scalar + len(text)
-        caret = _caret_after_insertion(new_text, raw_caret)
+        metrics = TextMetrics.from_text(new_text)
+        caret = _caret_after_insertion(
+            metrics.scalar_boundaries,
+            raw_caret,
+            to_cluster_end=caret_to_cluster_end,
+        )
         self._text = new_text
-        self._metrics = TextMetrics.from_text(new_text)
+        self._metrics = metrics
         self._selection = Selection(caret, caret)
         return caret
 
@@ -349,7 +359,12 @@ class TextField:
         if captured is None:
             raise CompositionError("IME composition has no captured selection")
         before = self._snapshot()
-        self._replace_range(captured.start, captured.end, text)
+        self._replace_range(
+            captured.start,
+            captured.end,
+            text,
+            caret_to_cluster_end=True,
+        )
         self._composition = None
         self._composition_captured = None
         return self._record("ime_commit", before, always_emit=True)
