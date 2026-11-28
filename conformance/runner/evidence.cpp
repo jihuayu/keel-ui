@@ -63,6 +63,11 @@ bool valid_status(std::string_view status) {
     return status == "pass" || status == "fail" || status == "stale";
 }
 
+bool valid_approval(std::string_view approval) {
+    return approval == "not_required" || approval == "approved" ||
+           approval == "denied" || approval == "not_observed";
+}
+
 std::string quote(std::string_view value) {
     constexpr char hex[] = "0123456789abcdef";
     std::string result = "\"";
@@ -112,13 +117,17 @@ uint64_t nonnegative(const Json& value, std::string_view context) {
 
 EvidenceRecord parse_record(const Json& json, size_t line) {
     object(json, "evidence record", {
-        "schema", "build_digest", "policy_digest", "host", "case_id", "status", "trace",
+        "schema", "input_digest", "build_digest", "policy_digest", "host",
+        "case_id", "status", "approval", "trace",
     });
     require(text(json.at("schema"), "evidence schema") == "keel.ui.evidence.v1",
             "line " + std::to_string(line) + ": unsupported evidence schema");
     EvidenceRecord record;
+    record.input_digest = text(json.at("input_digest"), "evidence input_digest");
     record.build_digest = text(json.at("build_digest"), "evidence build_digest");
     record.policy_digest = text(json.at("policy_digest"), "evidence policy_digest");
+    require(valid_digest(record.input_digest),
+            "line " + std::to_string(line) + ": invalid input_digest");
     require(valid_digest(record.build_digest),
             "line " + std::to_string(line) + ": invalid build_digest");
     require(valid_digest(record.policy_digest),
@@ -132,6 +141,9 @@ EvidenceRecord parse_record(const Json& json, size_t line) {
     record.status = text(json.at("status"), "evidence status");
     require(valid_status(record.status),
             "line " + std::to_string(line) + ": invalid evidence status");
+    record.approval = text(json.at("approval"), "evidence approval");
+    require(valid_approval(record.approval),
+            "line " + std::to_string(line) + ": invalid approval outcome");
     const auto& trace = object(json.at("trace"), "evidence trace", {
         "mount_ops", "relayout_nodes",
     });
@@ -162,26 +174,30 @@ std::string compute_evidence_build_digest(
 }
 
 EvidenceRecord make_evidence_record(
-    std::string host, std::string case_id, std::string status,
+    std::string host, std::string case_id, std::string status, std::string approval,
     std::string build_digest, const SettingsConformance& suite,
     uint64_t mount_ops, uint64_t relayout_nodes) {
     return {
+        .input_digest = suite.input_digest,
         .build_digest = std::move(build_digest),
         .policy_digest = suite.policy_digest,
         .host = std::move(host),
         .case_id = std::move(case_id),
         .status = std::move(status),
+        .approval = std::move(approval),
         .mount_ops = mount_ops,
         .relayout_nodes = relayout_nodes,
     };
 }
 
 std::string serialize_evidence_record(const EvidenceRecord& record) {
-    return "{\"schema\":\"keel.ui.evidence.v1\",\"build_digest\":" +
+    return "{\"schema\":\"keel.ui.evidence.v1\",\"input_digest\":" +
+           quote(record.input_digest) + ",\"build_digest\":" +
            quote(record.build_digest) + ",\"policy_digest\":" +
            quote(record.policy_digest) + ",\"host\":" + quote(record.host) +
            ",\"case_id\":" + quote(record.case_id) + ",\"status\":" +
-           quote(record.status) + ",\"trace\":{\"mount_ops\":" +
+           quote(record.status) + ",\"approval\":" + quote(record.approval) +
+           ",\"trace\":{\"mount_ops\":" +
            std::to_string(record.mount_ops) + ",\"relayout_nodes\":" +
            std::to_string(record.relayout_nodes) + "}}";
 }
@@ -238,12 +254,30 @@ EvidenceValidation validate_evidence(
         const auto name = record_name(record.host, record.case_id);
         if (!seen.emplace(record.host, record.case_id).second)
             result.errors.push_back("duplicate evidence: " + name);
-        if (expected_case_index(suite, record.case_id) == suite.cases.size())
+        const auto case_index = expected_case_index(suite, record.case_id);
+        if (case_index == suite.cases.size())
             result.errors.push_back("evidence has unknown Settings case: " + name);
+        if (record.input_digest != suite.input_digest)
+            result.errors.push_back("stale Settings input evidence: " + name);
         if (approval_case(suite, record.case_id) && record.policy_digest != suite.policy_digest)
             result.errors.push_back("stale approval evidence for policy change: " + name);
         else if (record.policy_digest != suite.policy_digest)
             result.errors.push_back("stale policy evidence: " + name);
+        if (case_index != suite.cases.size()) {
+            const auto& expected = suite.cases[case_index];
+            if (record.status == "pass" &&
+                record.approval != expected.expected_approval)
+                result.errors.push_back(
+                    "approval outcome differs from the verified case: " + name);
+            if (expected.max_mount_ops &&
+                record.mount_ops > *expected.max_mount_ops)
+                result.errors.push_back(
+                    "mount trace exceeds the verified case limit: " + name);
+            if (expected.max_relayout_nodes &&
+                record.relayout_nodes > *expected.max_relayout_nodes)
+                result.errors.push_back(
+                    "relayout trace exceeds the verified case limit: " + name);
+        }
         const auto expected_build = build_digests.find(record.host);
         if (expected_build != build_digests.end() &&
             record.build_digest != expected_build->second)

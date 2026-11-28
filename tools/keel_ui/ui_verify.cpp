@@ -356,7 +356,9 @@ int run_verify(const Arguments& args, const fs::path& executable) {
                     std::ranges::find(record_cases, item.id) == record_cases.end())
                     continue;
                 records.push_back(conformance::make_evidence_record(
-                    host, item.id, status, digest, *suite,
+                    host, item.id, status,
+                    status == "pass" ? item.expected_approval : "not_observed",
+                    digest, *suite,
                     mount_ops, relayout_nodes));
             }
             recorded_hosts.push_back(host);

@@ -13,11 +13,13 @@
 namespace keel::conformance {
 
 struct EvidenceRecord {
+    std::string input_digest;
     std::string build_digest;
     std::string policy_digest;
     std::string host;
     std::string case_id;
     std::string status;
+    std::string approval;
     uint64_t mount_ops = 0;
     uint64_t relayout_nodes = 0;
 };
@@ -37,7 +39,7 @@ struct EvidenceValidation {
     const SettingsConformance& suite);
 
 [[nodiscard]] EvidenceRecord make_evidence_record(
-    std::string host, std::string case_id, std::string status,
+    std::string host, std::string case_id, std::string status, std::string approval,
     std::string build_digest, const SettingsConformance& suite,
     uint64_t mount_ops = 0, uint64_t relayout_nodes = 0);
 

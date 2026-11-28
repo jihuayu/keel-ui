@@ -201,7 +201,8 @@ std::vector<keel::conformance::EvidenceRecord> evidence_for(
     std::vector<keel::conformance::EvidenceRecord> records;
     for (const auto& item : suite.cases) {
         records.push_back(keel::conformance::make_evidence_record(
-            std::string(host), item.id, "pass", std::string(build_digest), suite));
+            std::string(host), item.id, "pass", item.expected_approval,
+            std::string(build_digest), suite));
     }
     return records;
 }
@@ -252,6 +253,12 @@ void test_evidence_policy_and_approval_invalidation() {
     expect_evidence_error(validate_evidence(stale_build, suite, current, required),
                           "stale build evidence");
 
+    auto stale_input = records;
+    stale_input.front().input_digest =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    expect_evidence_error(validate_evidence(stale_input, suite, current, required),
+                          "stale Settings input evidence");
+
     auto stale_status = records;
     stale_status.front().status = "stale";
     expect_evidence_error(validate_evidence(stale_status, suite, current, required),
@@ -269,6 +276,15 @@ void test_evidence_policy_and_approval_invalidation() {
     expect_evidence_error(validate_evidence(duplicate, suite, current, required),
                           "duplicate evidence");
 
+    auto over_budget = records;
+    for (auto& record : over_budget)
+        if (record.case_id == "settings_page.switch_trace") {
+            record.mount_ops = 3;
+            record.relayout_nodes = 1;
+        }
+    expect_evidence_error(validate_evidence(over_budget, suite, current, required),
+                          "mount trace exceeds the verified case limit");
+
     const auto missing_credentials = validate_evidence(
         records, suite, std::map<std::string, std::string, std::less<>>{}, required);
     expect_evidence_error(missing_credentials,
@@ -282,7 +298,7 @@ void test_evidence_policy_and_approval_invalidation() {
 
     try {
         (void)read_evidence_jsonl(
-            R"({"schema":"keel.ui.evidence.v1","build_digest":"short","policy_digest":"bad","host":"sim","case_id":"x","status":"pass","trace":{"mount_ops":0,"relayout_nodes":0}})");
+            R"({"schema":"keel.ui.evidence.v1","input_digest":"short","build_digest":"short","policy_digest":"bad","host":"sim","case_id":"x","status":"pass","approval":"not_required","trace":{"mount_ops":0,"relayout_nodes":0}})");
         check(false, "malformed evidence parsed");
     } catch (const std::runtime_error& error) {
         check(std::string_view(error.what()).starts_with("line 1:"));
@@ -302,8 +318,11 @@ int main() {
     check(suite.cases.size() == 7);
     check(suite.cases.front().id == "settings_page.snapshot");
     check(suite.cases.back().id == "settings_page.switch_trace");
+    check(suite.cases.back().max_mount_ops == 2);
+    check(suite.cases.back().max_relayout_nodes == 0);
     check(std::ranges::any_of(suite.cases, [](const auto& item) {
-        return item.id == "settings_page.approve_and_undo" && item.requires_human_approval;
+        return item.id == "settings_page.approve_and_undo" &&
+            item.requires_human_approval && item.expected_approval == "approved";
     }));
     check(suite.required_hosts ==
           std::vector<std::string>{"sim", "web", "macos", "windows"});

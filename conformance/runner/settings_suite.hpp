@@ -1,7 +1,9 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include <string>
+#include <cstddef>
 #include <vector>
 
 namespace keel::conformance {
@@ -9,6 +11,9 @@ namespace keel::conformance {
 struct SettingsCase {
     std::string id;
     bool requires_human_approval = false;
+    std::string expected_approval = "not_required";
+    std::optional<size_t> max_mount_ops;
+    std::optional<size_t> max_relayout_nodes;
 };
 
 // Verified, digest-addressable identity of the cross-platform Settings suite.

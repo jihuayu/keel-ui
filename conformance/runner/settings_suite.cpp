@@ -1902,7 +1902,7 @@ std::vector<std::string> verify_trajectory(
 void verify_parity(const Json& parity, const std::string& snapshot_case,
                    const std::vector<std::string>& trajectory_cases,
                    const std::vector<AgentSchemaNode>& manifest_nodes,
-                   std::string* trace_case) {
+                   SettingsCase* trace_case) {
     object(parity, "platform parity fixture",
            {"fixture", "view", "manifest", "reference_host", "shared", "trace_case", "hosts"});
     require(text(parity.at("fixture"), "parity.fixture") == "settings_page",
@@ -2011,9 +2011,9 @@ void verify_parity(const Json& parity, const std::string& snapshot_case,
 
     const auto& trace = object(parity.at("trace_case"), "parity trace case",
         {"case_id", "setup", "request", "expected", "measure"});
-    *trace_case = text(trace.at("case_id"), "parity trace case_id");
-    require(*trace_case != snapshot_case &&
-            std::ranges::find(trajectory_cases, *trace_case) == trajectory_cases.end(),
+    trace_case->id = text(trace.at("case_id"), "parity trace case_id");
+    require(trace_case->id != snapshot_case &&
+            std::ranges::find(trajectory_cases, trace_case->id) == trajectory_cases.end(),
             "trace case duplicates a shared case");
     object(trace.at("setup"), "parity trace setup",
            {"active_tab", "open_sections", "weekly_digest"});
@@ -2033,11 +2033,13 @@ void verify_parity(const Json& parity, const std::string& snapshot_case,
                                   {"weekly_digest", "mount_ops", "relayout_nodes"});
     require(flag(expected.at("weekly_digest"), "parity trace weekly digest expected"),
             "trace case does not assert the digest state");
-    require(number<size_t>(expected.at("mount_ops").at("maximum"),
-                           "parity trace mount ops") <= 2,
+    trace_case->max_mount_ops = number<size_t>(expected.at("mount_ops").at("maximum"),
+                                               "parity trace mount ops");
+    require(*trace_case->max_mount_ops <= 2,
             "trace mount budget exceeds two operations");
-    require(number<size_t>(expected.at("relayout_nodes").at("exact"),
-                           "parity trace relayout nodes") == 0,
+    trace_case->max_relayout_nodes = number<size_t>(
+        expected.at("relayout_nodes").at("exact"), "parity trace relayout nodes");
+    require(*trace_case->max_relayout_nodes == 0,
             "trace relayout budget is not zero");
     const auto& target = text(steps.front().at("ref"), "parity trace ref");
     const auto separator = target.rfind(" > ");
@@ -2098,7 +2100,7 @@ SettingsConformance verify_settings_suite(const fs::path& fixtures_directory) {
 
     const auto trajectory = JsonReader(trajectory_text).read();
     const auto trajectory_cases = verify_trajectory(trajectory, model, nodes);
-    std::string trace_case;
+    SettingsCase trace_case;
     verify_parity(JsonReader(parity_text).read(), snapshot_case, trajectory_cases,
                   nodes, &trace_case);
 
@@ -2106,11 +2108,17 @@ SettingsConformance verify_settings_suite(const fs::path& fixtures_directory) {
     result.view_digest = common::sha256_hex(view_text);
     result.policy_digest = policy_digest;
     result.required_hosts.assign(kRequiredHosts.begin(), kRequiredHosts.end());
-    result.cases.push_back({snapshot_case, false});
+    result.cases.push_back({.id = snapshot_case});
     for (const auto& id : trajectory_cases)
-        result.cases.push_back({id, id == "settings_page.approve_and_undo" ||
-                                     id == "settings_page.reject_after_commit"});
-    result.cases.push_back({trace_case, false});
+        result.cases.push_back({
+            .id = id,
+            .requires_human_approval = id == "settings_page.approve_and_undo" ||
+                                       id == "settings_page.reject_after_commit",
+            .expected_approval = id == "settings_page.approve_and_undo" ? "approved" :
+                                 id == "settings_page.reject_after_commit" ? "denied" :
+                                 "not_required",
+        });
+    result.cases.push_back(std::move(trace_case));
 
     std::string inputs;
     for (const auto& [name, bytes] : std::array{
