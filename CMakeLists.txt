@@ -120,6 +120,7 @@ endforeach()
 add_library(keel_view_backend STATIC
     src/view_backend/agent_schema.cpp
     src/view_backend/view_hir.cpp
+    src/view_backend/wgsl.cpp
     src/view_backend/html_emitter.cpp
     src/view_backend/kview_wire.cpp
     src/view_backend/kview_verifier.cpp
