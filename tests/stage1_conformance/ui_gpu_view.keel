@@ -1,0 +1,15 @@
+import std.ui.gpu_view.{GpuView}
+import x.ui.{CanvasProps, PrimitiveKind, Style, UiNode}
+
+pub @x.ui.view fn viewport() -> UiNode {
+    return GpuView(CanvasProps {
+        style: Style { width: 24, height: 12 },
+    })
+}
+
+fn main() {
+    let node = viewport()
+    assert(node.kind == PrimitiveKind.Canvas)
+    assert_eq(node.style.width, 24)
+    assert_eq(node.style.height, 12)
+}

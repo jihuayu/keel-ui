@@ -7,16 +7,15 @@ namespace {
 
 constexpr std::string_view kVocab = R"VOCAB(# keel-ui vocabulary v1
 
-Author views with `@x.ui.view fn name(args) -> UiNode` and return one root node.
-`Props` literals use named fields. Keep handlers `fn(...) -> void`. Runtime state is
-`Rx[T]`; mutate through `Controller[T]` and render from the latest snapshot.
+Views use `@x.ui.view fn name(args) -> UiNode` and return one root.
+`Props` literals use named fields; handlers return void. Mutate `Rx[T]` state through
+`Controller[T]` and render from the latest snapshot.
 
 ## Composition
 View(ViewProps {style, role, platform bags, on_click, children}).
 Column(ColumnProps {gap, style, role, platform bags, on_click, children}).
 Row(RowProps {gap, style, role, platform bags, on_click, children}).
 Container(ContainerProps {style, role, platform bags, on_click, children}).
-Column and Row stack along the main axis; Container is an unconstrained box.
 Text(TextProps {text, font, color, style, role, platform bags, on_click}).
 Image(ImageProps {src, alt, style, role, platform bags, on_click}).
 Scroll(ScrollProps {scroll_x, scroll_y, style, role, platform bags, on_click, children}).
@@ -24,20 +23,23 @@ VirtualList(VirtualListProps {items, row_height, overscan, key, render_row, styl
 platform bags, on_click}).
 Input(InputProps {value, placeholder, style, role, platform bags, on_click, on_input}).
 Canvas(CanvasProps {style, role, platform bags, on_click}).
+GpuView(CanvasProps) from std.ui.gpu_view. Bind a renderer to the mounted surface.
 Overlay(OverlayProps {style, role, platform bags, on_click, children}).
 When(WhenProps {cond, then_view, else_view}).
 Each(EachProps {items, key, render}).
 
 ## Controls
 Button(ButtonProps {label, disabled, style, role, platform bags, on_click}).
+Switch(SwitchProps {label, checked, disabled, controller, on_change, style}).
+Field(FieldProps {label, input, description, error, disabled, read_only, control, style}).
+Select(SelectProps {label, open, disabled, options, open_controller, on_open_change}).
+RadioList(MenuProps) renders mutually exclusive options.
 Dialog(DialogProps {open, title, modal, style, platform bags, on_close, children}).
 Popover(PopoverProps {open, anchor_id, style, platform bags, on_close, children}).
 Menu(MenuProps {items: []MenuItem{id, label, shortcut, disabled, on_select}, selected_index,
 style, platform bags, on_select}); MenuKey is Up, Down, Home, End, Activate.
 Tabs(TabsProps {items: []TabItem{id, label, disabled, on_select, children}, active_index,
 style, platform bags, on_change}).
-Select(SelectProps {...}), RadioList(MenuProps {...}), Switch(SwitchProps {...}),
-Field(FieldProps {label, input}).
 Tree(TreeProps {nodes: []TreeNode{id, label, expanded, disabled, on_toggle, children},
 selected_id, indent, row_height, style, platform bags, on_select}).
 DataTable(DataTableProps {columns: []TableColumn{key, title, width, sortable, style}, rows,
@@ -50,8 +52,8 @@ Hidden wins; Deny blocks actions; Secret masks values. Sensitive fields and Pass
 OtpInput require Secret or Hidden. Explicit `agent: AgentPolicy.Allow` is the hard error
 E_UI_SENSITIVE_EXPOSED and cannot be waived by `@allow` or `keel.baseline.json`.
 AgentNodeDescriptor actions are set_value(value), clear(), press(), open(optional key), and
-restore(key). The bridge-only expect(value) assertion has no side effects and is not a
-descriptor action. Action names, argument codecs, and controller methods must agree. A closed
+restore(key). `expect(value)` is a side-effect-free bridge assertion. Action names, argument
+codecs, and controller methods must agree. A closed
 domain declares a static enum domain or an items reader. Labels come from visible label/title
 text, a named Field, or an accessibility name; repeated static labels in one section need a
 verb or object qualifier.
@@ -74,7 +76,7 @@ UiClock: now_ms(), schedule(delay_ms, callback), cancel(handle).
 SystemFrameClock.create(start_ms), on_frame(timestamp_ms); SeekableClock.create(start_ms),
 advance(delta_ms), settle(max_budget_ms), is_quiescent(), film(duration_ms, step_ms, sample).
 ApprovalLease.start() or with_max_age(max_age_ms); is_expired(). Tests use virtual time, not
-physical sleeps. Approval is bound to the target generation, action, arguments, and policy.
+physical sleeps. Approval binds generation, action, arguments, and policy.
 
 ## Style
 Style fields: width, height, min_width, min_height, max_width, max_height, flex, gap,

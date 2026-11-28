@@ -271,8 +271,10 @@ int run_check(const KeelcClient& client, const Arguments& args) {
         }
         return result.status;
     }
-    const auto trusted = client.trusted_ui_sources(opts.input, analysis);
-    const auto lowered = lower_analysis_file(analysis, {.trusted_ui_sources = trusted});
+    LowerOptions options;
+    if (result.legacy_bundled_sources) options.legacy_bundled_sources = *result.legacy_bundled_sources;
+    options.trusted_ui_sources = result.trusted_ui_sources;
+    const auto lowered = lower_analysis_file(analysis, options);
     if (!lowered.ok()) {
         print_diagnostics(lowered.diagnostics, opts.json);
         return 1;
@@ -299,8 +301,10 @@ int run_build(const KeelcClient& client, const Arguments& args, const fs::path& 
             std::cerr << result.out << result.err;
             return result.status;
         }
-        const auto trusted = client.trusted_ui_sources(opts.input, analysis);
-        const auto lowered = lower_analysis_file(analysis, {.trusted_ui_sources = trusted});
+        LowerOptions options;
+        if (result.legacy_bundled_sources) options.legacy_bundled_sources = *result.legacy_bundled_sources;
+        options.trusted_ui_sources = result.trusted_ui_sources;
+        const auto lowered = lower_analysis_file(analysis, options);
         if (!lowered.ok()) {
             print_diagnostics(lowered.diagnostics, false);
             return 1;

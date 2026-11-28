@@ -18,7 +18,7 @@ using SourceOverlays = std::map<std::string, std::string>;
 struct ProcessOutput {
     int status;
     std::string out, err;
-    // Present only when the bare-filter retry recovered legacy view functions.
+    // Verified bundled source IDs for analysis exports that omit source provenance.
     std::optional<std::vector<int64_t>> legacy_bundled_sources = {};
     std::vector<int64_t> trusted_ui_sources = {};
 };

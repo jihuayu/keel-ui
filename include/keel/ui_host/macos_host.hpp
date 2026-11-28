@@ -1,6 +1,15 @@
 #pragma once
 
 #include "keel/ui/layout_pipeline.hpp"
+#include "keel/ui/gpu_view.hpp"
+
+#ifdef __APPLE__
+#include <IOSurface/IOSurfaceRef.h>
+#endif
+
+#ifdef __OBJC__
+@class NSView;
+#endif
 
 #include <cstdint>
 #include <functional>
@@ -12,6 +21,15 @@
 #include <vector>
 
 namespace keel::ui_host {
+
+#ifdef __APPLE__
+// Retains the ready-to-present IOSurface and holds its use count. A renderer
+// reusing its own surfaces must also honor IOSurfaceIsInUse before writing.
+[[nodiscard]] std::shared_ptr<const ui::GpuSurface> macos_gpu_surface(IOSurfaceRef surface);
+#endif
+#ifdef __OBJC__
+[[nodiscard]] NSView* appkit_view(ui::HatchView<ui::AppKitView> view) noexcept;
+#endif
 
 enum class MacOsActivationPolicy : uint8_t {
     Regular = 0,
@@ -104,6 +122,14 @@ public:
     // Call on the main thread from a display link or during a headless test.
     // Returns true while any transitions still need ticks.
     bool step_animations(double dt_sec);
+
+    // Mount behind the node's children. A null view detaches and stops its
+    // renderer. A mounted GpuViewHost belongs to this presentation thread.
+    void set_gpu_view(ui::NodeId id, std::shared_ptr<ui::GpuViewHost> view);
+    // Called by the display link. Also usable when embedding without a window.
+    size_t present_gpu_frames();
+
+    [[nodiscard]] ui::Hatch<ui::AppKitView> hatch(ui::NodeId id = ui::kNoNode);
 
     // Borrowed NSView pointers.
     // Node-specific accessors throw std::out_of_range for unknown IDs.

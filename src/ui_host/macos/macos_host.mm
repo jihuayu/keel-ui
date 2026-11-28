@@ -54,6 +54,26 @@
 }
 @end
 
+@interface KeelGpuSurfaceView : KeelFlippedView
+@end
+@implementation KeelGpuSurfaceView
+- (NSView*)hitTest:(NSPoint)point {
+    (void)point;
+    return nil;
+}
+@end
+
+@interface KeelDisplayTarget : NSObject
+@property (nonatomic, copy) void (^tick)(void);
+- (void)displayTick:(id)sender;
+@end
+@implementation KeelDisplayTarget
+- (void)displayTick:(id)sender {
+    (void)sender;
+    if (self.tick) self.tick();
+}
+@end
+
 @interface KeelImageView : NSImageView
 @end
 @implementation KeelImageView
@@ -256,6 +276,46 @@ NSVisualEffectMaterial material(uint32_t backdrop) {
     }
 }
 
+struct MacGpuSurface final : ui::GpuSurface {
+    explicit MacGpuSurface(IOSurfaceRef surface) : surface(surface) {
+        CFRetain(surface);
+        IOSurfaceIncrementUseCount(surface);
+    }
+    ~MacGpuSurface() override {
+        IOSurfaceDecrementUseCount(surface);
+        CFRelease(surface);
+    }
+    IOSurfaceRef const surface;
+};
+
+struct GpuMount {
+    std::shared_ptr<ui::GpuViewHost> host;
+    NSView* view = nil;
+    std::shared_ptr<const ui::GpuSurface> presented;
+
+    ~GpuMount() {
+        [view removeFromSuperview];
+        view.layer.contents = nil;
+        host->shutdown();
+    }
+
+    bool present() {
+        const NSSize size = view.bounds.size;
+        const auto viewport = ui::GpuViewport::from_logical(
+            size.width, size.height, view.window ? view.window.backingScaleFactor : 1);
+        host->resize(viewport);
+        auto frame = host->take_frame();
+        if (!frame) return false;
+        const auto* surface = dynamic_cast<const MacGpuSurface*>(frame->surface.get());
+        if (!surface || IOSurfaceGetWidth(surface->surface) != viewport.pixel_width ||
+            IOSurfaceGetHeight(surface->surface) != viewport.pixel_height) return false;
+        view.layer.contentsScale = viewport.scale;
+        view.layer.contents = (__bridge id)surface->surface;
+        presented = std::move(frame->surface);
+        return true;
+    }
+};
+
 struct Node {
     NSView* view = nil;
     NSScrollView* scroll = nil;
@@ -424,6 +484,32 @@ bool node_is_editing(const Node& node) {
 } // namespace
 
 struct MacOsNativeHost::State {
+    ui::HatchRegistry hatches;
+    std::unordered_map<NodeId, ui::Hatch<ui::AppKitView>> hatch_keys;
+    std::unordered_map<NodeId, std::unique_ptr<GpuMount>> gpu_mounts;
+    CADisplayLink* display_link = nil;
+    NSTimer* display_timer = nil;
+
+    void update_display_link(MacOsNativeHost* host) {
+        if (gpu_mounts.empty()) {
+            [display_link invalidate];
+            [display_timer invalidate];
+            display_link = nil;
+            display_timer = nil;
+        } else if (!display_link && !display_timer) {
+            KeelDisplayTarget* target = [KeelDisplayTarget new];
+            target.tick = ^{ host->present_gpu_frames(); };
+            if (@available(macOS 14.0, *)) {
+                display_link = [root.view displayLinkWithTarget:target selector:@selector(displayTick:)];
+                [display_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+            } else {
+                display_timer = [NSTimer timerWithTimeInterval:1.0 / 60 target:target
+                    selector:@selector(displayTick:) userInfo:nil repeats:YES];
+                [NSRunLoop.mainRunLoop addTimer:display_timer forMode:NSRunLoopCommonModes];
+            }
+        }
+    }
+
     struct DeferredText {
         std::string text;
         uint32_t font_token = 0;
@@ -580,6 +666,11 @@ struct MacOsNativeHost::State {
         siblings.erase(std::find(siblings.begin(), siblings.end(), id));
         [node.view removeFromSuperview];
         for (NodeId removed : subtree) {
+            gpu_mounts.erase(removed);
+            if (auto hatch = hatch_keys.find(removed); hatch != hatch_keys.end()) {
+                hatches.revoke(hatch->second);
+                hatch_keys.erase(hatch);
+            }
             animating.erase(removed);
             deferred_text.erase(removed);
             nodes.erase(removed);
@@ -617,6 +708,9 @@ MacOsNativeHost::MacOsNativeHost(MacOsHostOptions options) {
 
 MacOsNativeHost::~MacOsNativeHost() {
     assert([NSThread isMainThread]);
+    state_->hatches.clear();
+    state_->gpu_mounts.clear();
+    state_->update_display_link(this);
     if (state_->confirmation_panel) {
         state_->confirmation_target.resolution = nil;
         [state_->confirmation_panel orderOut:nil];
@@ -938,6 +1032,7 @@ void MacOsNativeHost::apply(ui::MountBatch batch) {
             case RemoveNode:
                 note_scroll(node.parent);
                 state_->remove(id);
+                state_->update_display_link(this);
                 break;
             case MoveNode:
                 if (node.parent != op.payload.move.parent) {
@@ -1038,6 +1133,63 @@ bool MacOsNativeHost::step_animations(double dt_sec) {
         node.apply_transform();
     }
     return !state_->animating.empty();
+}
+
+std::shared_ptr<const ui::GpuSurface> macos_gpu_surface(IOSurfaceRef surface) {
+    return surface ? std::make_shared<MacGpuSurface>(surface) : nullptr;
+}
+
+NSView* appkit_view(ui::HatchView<ui::AppKitView> view) noexcept {
+    return (__bridge NSView*)reinterpret_cast<void*>(view.raw());
+}
+
+ui::Hatch<ui::AppKitView> MacOsNativeHost::hatch(NodeId id) {
+    require_main_thread();
+    const auto& node = state_->get(id);
+    auto& key = state_->hatch_keys[id];
+    if (!key.key()) key = state_->hatches.publish<ui::AppKitView>(
+        reinterpret_cast<uintptr_t>((__bridge void*)node.view));
+    return key;
+}
+
+void MacOsNativeHost::set_gpu_view(NodeId id, std::shared_ptr<ui::GpuViewHost> host) {
+    require_main_thread();
+    auto& node = state_->get(id);
+    const auto existing = state_->gpu_mounts.find(id);
+    if (existing != state_->gpu_mounts.end() && existing->second->host == host) return;
+    if (host && std::ranges::any_of(state_->gpu_mounts, [&](const auto& entry) {
+        return entry.second->host == host;
+    })) throw std::invalid_argument("GpuViewHost is already mounted");
+    state_->gpu_mounts.erase(id);
+    if (host) {
+        const LayerTransaction transaction;
+        auto mount = std::make_unique<GpuMount>();
+        mount->host = std::move(host);
+        mount->view = [[KeelGpuSurfaceView alloc] initWithFrame:node.view.bounds];
+        mount->view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        CALayer* layer = [CALayer layer];
+        layer.masksToBounds = YES;
+        layer.cornerRadius = node.view.layer.cornerRadius;
+        mount->view.layer = layer;
+        mount->view.wantsLayer = YES;
+        [node.view addSubview:mount->view positioned:node.backdrop ? NSWindowAbove : NSWindowBelow
+                   relativeTo:node.backdrop];
+        mount->present();
+        state_->gpu_mounts.emplace(id, std::move(mount));
+    }
+    state_->update_display_link(this);
+}
+
+size_t MacOsNativeHost::present_gpu_frames() {
+    require_main_thread();
+    if (state_->gpu_mounts.empty()) return 0;
+    const LayerTransaction transaction;
+    size_t presented = 0;
+    for (auto& [id, mount] : state_->gpu_mounts) {
+        mount->view.layer.cornerRadius = state_->get(id).view.layer.cornerRadius;
+        presented += mount->present();
+    }
+    return presented;
 }
 
 void* MacOsNativeHost::native_view() const {

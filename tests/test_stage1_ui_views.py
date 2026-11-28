@@ -600,6 +600,17 @@ def check_first_frame_constants(temp):
     assert any(p["property_id"] == 43 and p["value"]["bits"] == 1 for p in numeric)
 
 
+def check_gpu_view(temp):
+    source = FIXTURES / "ui_gpu_view.keel"
+    unit, = emit_view(source, temp / "gpu.jsonl")
+    node, = unit["templates"][0]["nodes"]
+    assert node["primitive"] == 6
+    web = temp / "gpu-web"
+    compile_source("ui", "build", source, "--target=web", "-o", web)
+    html = (web / "index.html").read_text()
+    assert "<canvas" in html
+
+
 # Generated source files resolve the standalone x.ui package from an ancestor.
 with TemporaryDirectory(prefix=".keel-ui-views-", dir=FIXTURES.parent) as work:
     temp = Path(work)
@@ -620,3 +631,4 @@ with TemporaryDirectory(prefix=".keel-ui-views-", dir=FIXTURES.parent) as work:
     check_each(temp)
     check_image(temp)
     check_first_frame_constants(temp)
+    check_gpu_view(temp)
