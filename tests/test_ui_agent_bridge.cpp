@@ -84,7 +84,7 @@ struct Controller {
     size_t writes = 0;
 
     AgentDispatch write(const AgentInvocation& call) {
-        check(call.change.source == ChangeSource::Agent && call.change.committed);
+        check(call.change.source == ChangeSource::Agent && call.change.committed && call.callback_import);
         check(call.expected_version == state.version);
         ++writes;
         ++state.version;
@@ -303,14 +303,15 @@ void private_confirmation() {
     const Reply undo(bridge->undo_source(UndoSource::Agent));
     check(observe.items().size() == 1 && observe.items()[0].at("previous").text() == "[redacted]");
     check(history.items().size() == 3 && undo.at("skipped").items().size() == 2 &&
-          undo.at("reverted").items().empty());
+          undo.at("reverted_entry_ids").items().empty());
     for (const auto& record : history.items()) {
-        check(record.at("redacted").flag() && record.at("key").text() == "[redacted]");
+        check(record.at("redacted").flag() && record.at("key").text() == "value");
         check(record.at("previous").text() == "[redacted]" && record.at("value").text() == "[redacted]");
     }
     for (const auto& transcript : {attempted_read.wire, identical.wire, different.wire, observe.wire, history.wire,
                                    undo.wire, identical_snapshot, different_snapshot, bridge->query(R"({})")}) {
-        if (transcript != undo.wire) check(transcript.find("[redacted]") != std::string::npos);
+        if (transcript != undo.wire && transcript != attempted_read.wire)
+            check(transcript.find("[redacted]") != std::string::npos);
         check(transcript.find("old-secret") == std::string::npos && transcript.find("new-secret") == std::string::npos);
         check(transcript.find("new-human-secret") == std::string::npos && transcript.find("hidden-secret") == std::string::npos);
     }
@@ -358,7 +359,7 @@ void preflight_and_reveal() {
 
     const Reply disallowed_item(bridge->act(R"({"steps":[{"ref":"Frequency","action":"set_value","args":[8]}]})"));
     check(disallowed_item.code() == "invalid_structure" &&
-          disallowed_item.at("failed_step").at("permitted_values").items()[0].number<int>() == 7);
+          disallowed_item.at("failed_step").at("allowed_values").items()[0].number<int>() == 7);
     const Reply wrong_codec(bridge->act(R"({"steps":[{"ref":"Big integer","action":"set_value","args":[1]}]})"));
     check(wrong_codec.code() == "invalid_structure");
     const Reply unsigned_codec(bridge->act(R"({"steps":[
@@ -515,19 +516,22 @@ void undo_preserves_human_edits() {
     const Reply next(bridge->act(R"({"steps":[{"ref":"Volume","action":"set_value","args":[5]}]})"));
     check(next.at("ok").flag());
     const Reply undo(bridge->undo_source(UndoSource::Agent));
-    check(undo.at("skipped").items().empty() && undo.at("reverted").items().size() == 4);
+    check(undo.at("skipped").items().empty() && undo.at("reverted_entry_ids").items().size() == 4);
     check(volume.state.value == number(4) && speed.state.value == number(10) && brightness.state.value == number(60));
     check(brightness.writes == 1);
     const Reply history(bridge->history());
-    check(history.items().size() == 6 && history.items()[0].at("reverted").flag() &&
+    check(history.items().size() == 8 && history.items()[0].at("reverted").flag() &&
           history.items()[5].at("reverted").flag());
+    check(history.items()[3].at("previous").number<int>() == 2);
+    check(history.items()[6].at("source").text() == "Programmatic" &&
+          history.items()[6].at("reason").text() == "Restore");
     check(history.items()[0].at("source").at("turn_id").number<uint64_t>() == first.at("turn_id").number<uint64_t>());
     check(history.items()[0].at("reason").text() == "InputChange");
     const Reply observation(bridge->observe(4));
-    check(observation.items().size() == 1 && observation.items()[0].at("source").text() == "Keyboard" &&
+    check(observation.items().size() == 3 && observation.items()[0].at("source").text() == "Keyboard" &&
           observation.items()[0].at("value").number<int>() == 60);
     const Reply repeat(bridge->undo_source(UndoSource::Agent));
-    check(repeat.at("reverted").items().empty());
+    check(repeat.at("reverted_entry_ids").items().empty());
 }
 
 void undo_drift_and_keyed_removal() {
@@ -567,15 +571,22 @@ void undo_drift_and_keyed_removal() {
     const Reply first(bridge->act(R"({"steps":[
         {"ref":"Volume","action":"set_value","args":[3]},
         {"ref":"People","action":"remove","args":["key"]}]})"));
-    check(first.at("ok").flag() && !bridge->unmount(old));
+    check(first.at("ok").flag() && first.at("turn_id").number<uint64_t>() == 1 && !bridge->unmount(old));
     const Reply undo(bridge->undo_source(UndoSource::Agent));
-    check(undo.at("restored").items().size() == 1 && item_handle.generation != old.generation);
-    const auto& restored = undo.at("restored").items()[0];
+    check(undo.at("restored_keyed_items").items().size() == 1 && item_handle.generation != old.generation);
+    const auto& restored = undo.at("restored_keyed_items").items()[0];
     check(restored.at("action").text() == "restore" && restored.at("key").text() == "key" &&
           restored.at("generation").number<uint64_t>() == item_handle.generation);
     check(undo.at("skipped").items().size() == 1 &&
           undo.at("skipped").items()[0].at("code").text() == "validation_failed");
     check(volume.state.value == number(9) && volume.writes == 1);
+    const Reply journal(bridge->history());
+    check(journal.items()[1].at("label").text() == "People" && journal.items()[1].at("ref_id").text() == restored.at("ref_id").text());
+    check(journal.items()[1].at("key").text() == "key.present" && journal.items()[1].at("previous").flag() &&
+          !journal.items()[1].at("value").flag());
+    check(journal.items()[2].at("reason").text() == "Restore" && journal.items()[2].at("value").flag());
+    const Reply next(bridge->act(R"({"steps":[]})"));
+    check(next.at("turn_id").number<uint64_t>() == 2);
 }
 
 void reveal_and_snapshot_limits() {
@@ -616,9 +627,9 @@ import x.ui.observe
 
 fn main() {
     let history = History.create(|| [], |_| UndoResult {
-        reverted: Vec[u64].with_capacity(0),
+        reverted_entry_ids: Vec[u64].with_capacity(0),
         skipped: Vec[UndoSkip].with_capacity(0),
-        restored: Vec[UndoRestoration].with_capacity(0),
+        restored_keyed_items: Vec[UndoRestoration].with_capacity(0),
     })
     let observation = Observation.create(|_| [])
     let bridge = AgentBridge.create(AgentHost {
@@ -632,7 +643,7 @@ fn main() {
     assert_eq(bridge.query("{}"), "{}")
     assert_eq(bridge.act("{}"), "{}")
     assert_eq(bridge.observe(0).len, 0)
-    let UndoResult { reverted: reverted, skipped: skipped, restored: restored } = bridge.history().undo_source(.Agent)
+    let UndoResult { reverted_entry_ids: reverted, skipped: skipped, restored_keyed_items: restored } = bridge.history().undo_source(.Agent)
     assert_eq(reverted.len(), 0)
     reverted.destroy()
     skipped.destroy()

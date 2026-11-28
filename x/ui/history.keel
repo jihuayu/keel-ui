@@ -37,9 +37,9 @@ pub struct UndoRestoration {
 }
 
 pub struct UndoResult {
-    pub reverted: Vec[u64],
+    pub reverted_entry_ids: Vec[u64],
     pub skipped: Vec[UndoSkip],
-    pub restored: Vec[UndoRestoration],
+    pub restored_keyed_items: Vec[UndoRestoration],
 }
 
 pub struct History {

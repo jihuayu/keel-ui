@@ -41,6 +41,7 @@ struct AgentInvocation {
     ChangeMeta change;
     uint64_t expected_version;
     bool reveal = false;
+    std::optional<uint32_t> callback_import;
 };
 
 struct AgentDispatch {
@@ -113,6 +114,8 @@ struct AgentMount {
     // returns an undo closure which restores temporary disclosure without
     // overwriting subsequent human changes.
     std::function<std::function<void()>(const AgentInvocation&)> disclose;
+    // Semantic field name, independent of the stable key of a repeated node.
+    std::string history_key = "value";
 };
 
 struct AgentQuery {

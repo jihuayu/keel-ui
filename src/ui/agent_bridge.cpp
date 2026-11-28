@@ -129,10 +129,6 @@ private:
 
 std::string ref(AgentHandle handle) { return "c" + std::to_string(handle.generation); }
 
-std::string descriptor_ref(const AgentNodeDescriptor& d) {
-    return "d:" + std::to_string(d.template_id) + ':' + std::to_string(d.structural_slot_id);
-}
-
 std::optional<uint64_t> ref_generation(std::string_view text) {
     if (text.size() < 2 || text.front() != 'c' ||
         !std::ranges::all_of(text.substr(1), [](char c) { return c >= '0' && c <= '9'; })) return {};
@@ -180,6 +176,11 @@ struct Node {
     const AgentSchemaNode& schema;
     AgentMount binding;
     Policy policy;
+    struct Gesture {
+        ChangeMeta meta;
+        std::optional<Literal> initial;
+    };
+    std::optional<Gesture> gesture;
 
     const AgentNodeDescriptor& descriptor() const { return schema.descriptor; }
     AgentState read() const { return binding.read ? binding.read() : AgentState{}; }
@@ -390,18 +391,18 @@ struct Failure {
 };
 
 Failure failed(std::string_view code, const Node& node, const std::optional<std::string>& detail = {}) {
-    if (node.policy.mask) return {code, {{"diagnostic", json_quote(redaction)}}};
+    if (node.policy.mask && detail) return {code, {{"diagnostic", json_quote(redaction)}}};
     return {code, detail ? Fields{{"diagnostic", json_quote(*detail)}} : Fields{}};
 }
 
 Failure invalid_args(const Node& node, std::span<const CodecId> codecs, bool check_domain) {
-    if (node.policy.mask) return failed("invalid_structure", node);
+    if (node.policy.mask) return failed("invalid_structure", node, std::string(redaction));
     Fields details{{"expected_args", array_json(codecs, [](CodecId codec) {
         return std::to_string(static_cast<unsigned>(codec));
     })}};
     const auto& domain = node.descriptor().value_domain;
     if (check_domain && domain.kind == AgentDomainKind::ClosedItems)
-        details.emplace_back("permitted_values", array_json(domain.items, item_value_json));
+        details.emplace_back("allowed_values", array_json(domain.items, item_value_json));
     if (check_domain && domain.kind == AgentDomainKind::Number) {
         details.emplace_back("expected_range", object_json({{"min", float_json(domain.min)},
             {"max", float_json(domain.max)}, {"step", float_json(domain.step)}}));
@@ -469,7 +470,11 @@ struct FieldPart {
     std::string key;
     auto operator<=>(const FieldPart&) const = default;
 };
-using Field = std::vector<FieldPart>;
+struct Field {
+    std::vector<FieldPart> path;
+    bool presence = false;
+    auto operator<=>(const Field&) const = default;
+};
 
 std::string source_json(ChangeMeta meta) {
     constexpr std::string_view names[]{"Mouse", "Touch", "Pen", "Keyboard", "Shortcut",
@@ -503,6 +508,7 @@ struct Change {
     uint64_t generation;
     std::string ref_id;
     std::string label;
+    std::string key;
     std::optional<Literal> previous;
     std::optional<Literal> value;
     ChangeMeta meta;
@@ -511,7 +517,7 @@ struct Change {
 
     std::string json() const {
         return object_json({{"id", std::to_string(id)}, {"ref_id", json_quote(ref_id)},
-            {"label", json_quote(label)}, {"key", json_quote(redacted ? redaction : field.back().key)},
+            {"label", json_quote(label)}, {"key", json_quote(key)},
             {"previous", redacted ? json_quote(redaction) : value_json(previous)},
             {"value", redacted ? json_quote(redaction) : value_json(value)},
             {"source", source_json(meta)}, {"reason", json_quote(reason_name(meta.reason))},
@@ -529,9 +535,9 @@ struct UndoReceipt {
     }
 
     std::string json() const {
-        return object_json({{"reverted", array_json(reverted, [](uint64_t id) { return std::to_string(id); })},
+        return object_json({{"reverted_entry_ids", array_json(reverted, [](uint64_t id) { return std::to_string(id); })},
                             {"skipped", array_json(skipped, std::identity{})},
-                            {"restored", array_json(restored, std::identity{})}});
+                            {"restored_keyed_items", array_json(restored, std::identity{})}});
     }
 };
 
@@ -565,15 +571,17 @@ struct AgentBridge::Impl {
     std::thread::id turn_owner;
     uint64_t issued = 1;
     uint64_t serving = 1;
+    uint64_t next_act_turn = 1;
 
     struct Turn {
-        explicit Turn(Impl& state)
+        explicit Turn(Impl& state, bool is_act = false)
             : state(state), lock(state.mutex) {
             if (state.turn_owner == std::this_thread::get_id())
                 throw std::logic_error("agent tools cannot reenter an active turn");
-            id = state.issued++;
-            state.ready.wait(lock, [&] { return id == state.serving; });
+            const auto ticket = state.issued++;
+            state.ready.wait(lock, [&] { return ticket == state.serving; });
             state.turn_owner = std::this_thread::get_id();
+            id = is_act ? state.next_act_turn++ : (uint64_t{1} << 63) | ticket;
         }
 
         ~Turn() {
@@ -625,7 +633,7 @@ struct AgentBridge::Impl {
         Field result;
         auto append = [&](const Node& current) {
             const auto& d = current.descriptor();
-            result.push_back({d.template_id, d.structural_slot_id, current.binding.key});
+            result.path.push_back({d.template_id, d.structural_slot_id, current.binding.key});
         };
         for (const auto& parent : ancestors(node)) append(*parent);
         append(node);
@@ -634,7 +642,7 @@ struct AgentBridge::Impl {
 
     NodePtr find_field(const Field& key) const {
         for (const auto& [generation, node] : view)
-            if (!node->policy.hidden && field(*node) == key) return node;
+            if (!node->policy.hidden && field(*node).path == key.path) return node;
         return {};
     }
 
@@ -644,15 +652,21 @@ struct AgentBridge::Impl {
     }
 
     void record(const Node& node, Field identity, std::optional<Literal> previous,
-                std::optional<Literal> value, ChangeMeta meta, std::optional<Field> collection = {}) {
-        if (!meta.committed || node.policy.hidden ||
-            (meta.source == ChangeSource::Agent && meta.reason == ChangeReason::Restore)) return;
+                std::optional<Literal> value, ChangeMeta meta, const NodePtr& owner = {}) {
+        if (!meta.committed || node.policy.hidden) return;
+        // Restoration is a committed controller write initiated by history.
+        if (meta.source == ChangeSource::Agent && meta.reason == ChangeReason::Restore)
+            meta.source = ChangeSource::Programmatic;
+        identity.presence = bool(owner);
         const bool masked = node.policy.mask.has_value();
         const auto id = uint64_t(journal.size()) + 1;
+        const auto& display = owner ? *owner : node;
+        const auto key = owner ? (masked ? std::string(redaction) : node.binding.key + ".present")
+                               : masked ? "value" : node.binding.history_key;
         revisions[identity] = id;
-        journal.push_back({id, std::move(identity), std::move(collection), node.handle.generation,
-            descriptor_ref(node.descriptor()), node.descriptor().label, masked ? std::nullopt : std::move(previous),
-            masked ? std::nullopt : std::move(value), meta, masked});
+        journal.push_back({id, std::move(identity), owner ? std::optional(field(*owner)) : std::nullopt,
+            node.handle.generation, ref(display.handle), display.descriptor().label, key,
+            masked ? std::nullopt : std::move(previous), masked ? std::nullopt : std::move(value), meta, masked});
     }
 
     bool within(const Node& node, const NodePtr& root) const {
@@ -699,7 +713,7 @@ struct AgentBridge::Impl {
         const bool is_default = state.value && state.value->codec_id == CodecId::Bool &&
                                 node.binding.default_boolean == (state.value->bits != 0);
         if (node.policy.mask || (state.value && !is_default)) fields.emplace_back("value", public_value(node, state));
-        if (state.is_set) fields.emplace_back("is_set", boolean(*state.is_set));
+        if (state.is_set) fields.emplace_back(node.policy.mask == Secret ? "filled" : "is_set", boolean(*state.is_set));
         if (state.is_open) fields.emplace_back("is_open", boolean(*state.is_open));
         if (node.policy.mask == Secret) fields.emplace_back("error", json_quote(redaction));
         else if (state.error) fields.emplace_back("error", json_quote(node.policy.mask ? redaction : *state.error));
@@ -707,7 +721,7 @@ struct AgentBridge::Impl {
         std::vector<std::string> actions;
         for (const auto& action : d.actions)
             if (supports(node, action.name)) actions.push_back(action.name);
-        if (!actions.empty()) fields.emplace_back("actions", array_json(actions, json_quote));
+        if (!actions.empty() || node.policy.denied) fields.emplace_back("actions", array_json(actions, json_quote));
         const auto& items = d.value_domain.items;
         if (!node.policy.mask && items.size() > 10) fields.emplace_back("more", std::to_string(items.size()));
         else if (!node.policy.mask && !items.empty()) {
@@ -845,9 +859,9 @@ struct AgentBridge::Impl {
         }
         // A domain constrains the value being written, while a collection's
         // restore/remove arguments identify items by key.
+        const bool value_argument = codec ? !codecs.empty() && codecs.front() == codec : codecs.size() == 1;
         const bool check_domain = !assertion && action != "restore" && action != "remove" &&
-            (action == "set_value" || (codec && !codecs.empty() && codecs.front() == codec) ||
-             node->descriptor().value_domain.kind == AgentDomainKind::ClosedItems);
+            (action == "set_value" || value_argument || node->descriptor().value_domain.kind == AgentDomainKind::ClosedItems);
         if (args->size() != codecs.size()) return invalid_args(*node, codecs, check_domain);
 
         PreparedStep result{node, action, {}};
@@ -866,8 +880,9 @@ struct AgentBridge::Impl {
 
     AgentInvocation invocation(const PreparedStep& step, const Turn& turn, size_t index,
                                ChangeReason reason, bool reveal = false) const {
+        const auto* action = declared_action(*step.node, step.action);
         return {step.node->handle, index, step.action, step.args, {ChangeSource::Agent, reason, true, turn.id},
-                step.node->read().version, reveal};
+                step.node->read().version, reveal, action ? std::optional(action->callback_import) : std::nullopt};
     }
 
     struct Stamp {
@@ -1062,20 +1077,23 @@ struct AgentBridge::Impl {
         const bool removed = latest.collection.has_value();
         const auto expected_revision = revision(latest.field);
         auto guard = [&] {
-            return revision(latest.field) == expected_revision && (!removed || !find_field(latest.field));
+            if (revision(latest.field) != expected_revision) return false;
+            if (removed) return !find_field(latest.field);
+            return !current->gesture || current->gesture->meta.source == ChangeSource::Agent;
         };
 
         if (removed && current && current->handle.generation != latest.generation) return {};
         if (removed && !current && expected_revision != latest.id) {
             // A later committed removal is the surviving human decision.
             const auto& later = journal[expected_revision - 1];
-            if (later.collection && later.meta.source != ChangeSource::Agent) return {};
+            if (later.collection && later.meta.source != ChangeSource::Agent &&
+                equal_value(later.value, Literal{CodecId::Bool, 0, {}})) return {};
         }
 
         const auto target = removed ? find_field(*latest.collection) : current;
         if (!target) return Failure{"unavailable", {}};
         if (target->policy.mask) return Failure{"redacted", {}};
-        if (removed && !guard()) return Failure{"validation_failed", {}};
+        if (!guard()) return Failure{"validation_failed", {}};
         if (!removed && ((!wanted && !target->read().value) ||
                           (wanted && equal_value(target->read().value, *wanted)))) return {};
 
@@ -1083,7 +1101,7 @@ struct AgentBridge::Impl {
         const auto* declared = declared_action(*target, action);
         if (removed && (!declared || declared->args != std::vector{CodecId::GermanString24}))
             return Failure{target->policy.denied ? "policy_denied" : "unavailable", {}};
-        const auto args = removed ? "[" + json_quote(latest.field.back().key) + ']' :
+        const auto args = removed ? "[" + json_quote(latest.field.path.back().key) + ']' :
                           wanted ? "[" + value_json(wanted) + ']' : "[]";
         const auto request = object_json({{"ref", json_quote(ref(target->handle))},
                                          {"action", json_quote(action)}, {"args", args}});
@@ -1096,11 +1114,13 @@ struct AgentBridge::Impl {
         if (outcome.failure) return outcome.failure;
         if (removed) {
             const auto restored = outcome.restored ? live(*outcome.restored) : nullptr;
-            if (!restored || restored->handle.generation <= latest.generation || field(*restored) != latest.field)
+            if (!restored || restored->handle.generation <= latest.generation || field(*restored).path != latest.field.path)
                 return Failure{"validation_failed", {}};
             receipt.restored.push_back(object_json({{"entry_id", std::to_string(latest.id)},
-                {"ref_id", json_quote(latest.ref_id)}, {"key", json_quote(latest.field.back().key)},
+                {"ref_id", json_quote(latest.ref_id)}, {"key", json_quote(latest.field.path.back().key)},
                 {"action", json_quote("restore")}, {"generation", std::to_string(restored->handle.generation)}}));
+            record(*restored, latest.field, Literal{CodecId::Bool, 0, {}}, Literal{CodecId::Bool, 1, {}},
+                   {ChangeSource::Programmatic, ChangeReason::Restore}, target);
         }
         return {};
     }
@@ -1126,6 +1146,7 @@ struct AgentBridge::Impl {
                 }
             }
         }
+        std::ranges::sort(result.reverted);
         return result;
     }
 
@@ -1135,7 +1156,8 @@ struct AgentBridge::Impl {
         Fields values;
         for (const auto handle : result.values) {
             if (const auto node = live(handle)) {
-                values.emplace_back(ref(handle), node->policy.mask ? json_quote(redaction) : value_json(node->read().value));
+                if (node->policy.mask) values.emplace_back(ref(handle), json_quote(redaction));
+                else if (auto value = node->read().value) values.emplace_back(ref(handle), value_json(value));
             }
         }
         return values;
@@ -1242,7 +1264,15 @@ void AgentBridge::record_change(AgentHandle handle, std::optional<Literal> previ
                                 std::optional<Literal> value, ChangeMeta change) {
     const std::lock_guard lock(impl_->mutex);
     const auto node = impl_->live(handle);
-    if (!node || (node->policy.mask == Secret && change.source == ChangeSource::Agent)) return;
+    if (!node || node->policy.hidden || (node->policy.mask == Secret && change.source == ChangeSource::Agent)) return;
+    const bool same_gesture = node->gesture && node->gesture->meta.source == change.source &&
+                              node->gesture->meta.turn_id == change.turn_id;
+    if (!change.committed) {
+        if (!same_gesture) node->gesture = Node::Gesture{change, node->policy.mask ? std::nullopt : std::move(previous)};
+        return;
+    }
+    if (same_gesture) previous = std::move(node->gesture->initial);
+    node->gesture.reset();
     impl_->record(*node, impl_->field(*node), std::move(previous), std::move(value), change);
 }
 
@@ -1253,8 +1283,8 @@ void AgentBridge::record_removal(AgentHandle item, AgentHandle collection, Chang
     if (!node || node->policy.hidden || !owner || node->binding.key.empty() ||
         item == collection || !impl_->within(*node, owner)) return;
     change.reason = ChangeReason::ItemRemoved;
-    impl_->record(*node, impl_->field(*node), node->policy.mask ? std::nullopt : node->read().value,
-                  {}, change, impl_->field(*owner));
+    impl_->record(*node, impl_->field(*node), Literal{CodecId::Bool, 1, {}},
+                  Literal{CodecId::Bool, 0, {}}, change, owner);
 }
 
 std::string AgentBridge::snapshot() {
@@ -1379,7 +1409,7 @@ std::string AgentBridge::Impl::query(Turn& turn, const AgentQuery& request, std:
 }
 
 std::string AgentBridge::act(std::string_view request, std::stop_token cancel) {
-    Impl::Turn turn(*impl_);
+    Impl::Turn turn(*impl_, true);
     Receipt result{turn.id};
     Json json;
     try { json = common::JsonReader(request).read(); }
@@ -1406,6 +1436,7 @@ std::string AgentBridge::act(std::string_view request, std::stop_token cancel) {
         }
         temporary.retain = true;
         for (const auto& item : temporary.opened) {
+            if (!impl_->live(item.node->handle) || item.node->read().is_open != true) continue;
             result.reveals.push_back(object_json({{"index", std::to_string(index)},
                 {"section_chain", array_json(disclosure_path(*item.node), json_quote)}}));
         }
