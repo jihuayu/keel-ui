@@ -453,8 +453,9 @@ IosNativeHost::~IosNativeHost() {
     for (id observer : state_->editing_observers) {
         [NSNotificationCenter.defaultCenter removeObserver:observer];
     }
-    state_->confirmation_resolution = {};
+    auto pending = std::exchange(state_->confirmation_resolution, {});
     state_->finish_confirmation(false, true);
+    if (pending) pending(false);
     dismiss_sheet(false);
     state_->detach();
     [state_->root.view removeFromSuperview];

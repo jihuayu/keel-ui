@@ -507,16 +507,43 @@ void run_tests(UIWindow* window) {
     host->resolve_confirmation(true);
     host->resolve_confirmation(false);
     const bool resolved_once = shown && approved && resolutions == 1 && !host->confirmation_visible();
-    const size_t total = std::size(tests) + 1;
+    const size_t total = std::size(tests) + 2;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         const bool dismissed = host->navigation_controller().topViewController.presentedViewController == nil;
-        const bool success = resolved_once && dismissed;
-        const size_t completed = passed + success;
-        std::ofstream summary(report, std::ios::app);
-        summary << (success ? "PASS " : "FAIL ") << "native confirmation resolves once and dismisses\n";
-        summary << completed << '/' << total << " iOS native host contracts passed\n";
-        summary << (completed == total ? "RESULT PASS" : "RESULT FAIL") << std::endl;
         window.rootViewController = nil;
+
+        auto pending_host = std::make_shared<IosNativeHost>();
+        window.rootViewController = pending_host->navigation_controller();
+        [window makeKeyAndVisible];
+        [window layoutIfNeeded];
+        unsigned pending_resolutions = 0;
+        bool pending_approved = true;
+        const bool pending_shown = pending_host->present_confirmation(
+            "Pending teardown approval", [&](bool allowed) {
+                ++pending_resolutions;
+                pending_approved = allowed;
+            });
+        auto* pending_navigation = pending_host->navigation_controller();
+        pending_host.reset();
+        const bool pending_resolved =
+            pending_shown && pending_resolutions == 1 && !pending_approved;
+
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2),
+                       dispatch_get_main_queue(), ^{
+            const bool confirmed = resolved_once && dismissed;
+            const bool dismissed_on_teardown =
+                pending_navigation.topViewController.presentedViewController == nil;
+            const bool torn_down = pending_resolved && dismissed_on_teardown;
+            const size_t completed = passed + confirmed + torn_down;
+            std::ofstream summary(report, std::ios::app);
+            summary << (confirmed ? "PASS " : "FAIL ")
+                    << "native confirmation resolves once and dismisses\n";
+            summary << (torn_down ? "PASS " : "FAIL ")
+                    << "native confirmation resolves and dismisses on teardown\n";
+            summary << completed << '/' << total << " iOS native host contracts passed\n";
+            summary << (completed == total ? "RESULT PASS" : "RESULT FAIL") << std::endl;
+            window.rootViewController = nil;
+        });
     });
 }
 
