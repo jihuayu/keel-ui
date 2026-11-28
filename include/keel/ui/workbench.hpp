@@ -126,4 +126,76 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+struct TextRange {
+    size_t begin = 0, end = 0;
+    bool operator==(const TextRange&) const = default;
+};
+
+// Line numbers and UTF-8 byte offsets are zero-based. A trailing LF
+// leaves an empty final line. Replacements require code-point boundaries.
+class TextRope {
+public:
+    explicit TextRope(std::string_view text = {});
+    ~TextRope();
+    TextRope(const TextRope&) = delete;
+    TextRope& operator=(const TextRope&) = delete;
+
+    [[nodiscard]] size_t size() const noexcept;
+    [[nodiscard]] size_t line_count() const noexcept;
+    [[nodiscard]] size_t line_start(size_t line) const;
+    [[nodiscard]] size_t line_at(size_t offset) const;
+    [[nodiscard]] bool is_boundary(size_t offset) const;
+    [[nodiscard]] std::string slice(TextRange range) const;
+    [[nodiscard]] std::string line(size_t line) const;
+    bool replace(TextRange range, std::string_view text);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+struct EditorSelection {
+    size_t anchor = 0, cursor = 0;
+    [[nodiscard]] TextRange range() const noexcept;
+    bool operator==(const EditorSelection&) const = default;
+};
+
+struct SyntaxSpan {
+    TextRange bytes; // Byte offsets relative to the line.
+    uint32_t color;  // Packed RRGGBBAA.
+};
+
+// The highlighter returns ordered, disjoint spans at UTF-8 boundaries.
+// It is called only for visible lines and may consult its own language state.
+using SyntaxHighlighter = std::function<std::vector<SyntaxSpan>(size_t, std::string_view)>;
+
+class CodeEditor {
+public:
+    CodeEditor(SimWindow& window, NodeId parent, Viewport viewport,
+               std::string_view text = {}, float line_height = 20);
+    ~CodeEditor();
+    CodeEditor(const CodeEditor&) = delete;
+    CodeEditor& operator=(const CodeEditor&) = delete;
+
+    void resize(Viewport viewport);
+    void scroll_to(double x, double y);
+    void highlight_with(SyntaxHighlighter highlighter);
+    [[nodiscard]] const TextRope& buffer() const noexcept;
+    [[nodiscard]] EditorSelection selection() const noexcept;
+    bool set_selection(EditorSelection selection);
+    bool edit(TextRange range, std::string_view text);
+    bool insert_text(std::string_view text);
+    bool begin_composition();
+    bool update_composition(std::string_view preedit, std::optional<size_t> caret = {});
+    bool commit_composition(std::string_view text);
+    bool cancel_composition();
+    [[nodiscard]] bool composing() const noexcept;
+    [[nodiscard]] WorkbenchRange visible_lines() const noexcept;
+    [[nodiscard]] NodeId node() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 } // namespace keel::ui

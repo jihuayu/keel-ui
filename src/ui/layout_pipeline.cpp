@@ -122,7 +122,7 @@ float bucket_width(uint32_t bucket) {
 }
 
 float glyph_advance(uint32_t font_token, float font_size) {
-    return font_size * (font_token == 4 ? 0.6f : 0.5f);
+    return font_size * (font_token == static_cast<uint32_t>(FontToken::Mono) ? 0.6f : 0.5f);
 }
 
 struct Utf8Scalar {
@@ -972,6 +972,10 @@ MountBatch LayoutPipeline::commit() {
 void LayoutPipeline::clear_trace() noexcept {
     trace_ = {};
     trace_frame_ = 0;
+}
+
+ShapedText LayoutPipeline::measure_text(std::string_view text, FontToken font, float size, float width) {
+    return text_cache_.measure(text, static_cast<uint32_t>(font), size, width);
 }
 
 bool LayoutPipeline::visited_in_last_layout(NodeId id) const {

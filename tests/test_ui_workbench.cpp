@@ -1,6 +1,7 @@
 #include "keel/ui/workbench.hpp"
 #include "keel/common/json.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <source_location>
 #include <stdexcept>
@@ -172,12 +173,75 @@ void dock_area() {
     check(window.layout().root() == kNoNode);
 }
 
+void code_editor() {
+    TextRope rope(std::string(2047, 'a') + "é\r\nfirst\nlast\n");
+    check(rope.line_count() == 4 && rope.line_start(1) == 2051);
+    check(rope.line(0).ends_with("é") && rope.line(3).empty());
+    check(!rope.is_boundary(2048) && !rope.replace({2048, 2049}, " "));
+    check(rope.replace({2047, 2051}, "🧪\nnew\n"));
+    check(rope.line_count() == 5 && rope.line(1) == "new" && rope.line_at(2051) == 0);
+    auto expected = rope.slice({0, rope.size()});
+    uint32_t random = 43;
+    for (size_t i = 0; i < 900; ++i) {
+        random = random * 1664525u + 1013904223u;
+        const auto start = random % (expected.size() + 1);
+        const auto end = std::min(start + (i % 5), expected.size());
+        if (!rope.is_boundary(start) || !rope.is_boundary(end)) continue;
+        const std::string_view insertion = i % 3 == 0 ? "x\n" : "ÿ";
+        expected.replace(start, end - start, insertion);
+        check(rope.replace({start, end}, insertion));
+        check(rope.size() == expected.size());
+        check(rope.line_count() == size_t(std::ranges::count(expected, '\n')) + 1);
+        check(rope.line_at(start) == size_t(std::count(expected.begin(), expected.begin() + start, '\n')));
+        check(rope.slice({0, rope.size()}) == expected);
+    }
+
+    std::string document;
+    for (size_t i = 0; i < 120'000; ++i) document += "let π = 42\n";
+    SimWindow window({540, 300});
+    size_t highlighted = 0;
+    CodeEditor editor(window, kNoNode, {540, 300}, document);
+    editor.highlight_with([&](size_t, std::string_view) {
+        ++highlighted;
+        return std::vector<SyntaxSpan>{{{0, 3}, 0x8125b0ff}};
+    });
+    check(highlighted == 15);
+    (void)window.commit();
+    highlighted = 0;
+    window.scroll_node(editor.node(), 0, 1'800'013);
+    check(editor.visible_lines() == WorkbenchRange{90'000, 90'016});
+    check(highlighted == 16 && window.last_commit_relayout_nodes() < 160);
+    const auto row = window.layout().node(editor.node()).first_child;
+    const auto gutter = window.layout().node(row).first_child;
+    const auto body = window.layout().node(gutter).next_sibling;
+    const auto caret = window.layout().node(body).first_child;
+    const auto first_span = window.layout().node(caret).next_sibling;
+    check(window.layout().node(gutter).text == "90001");
+    check(window.layout().node(gutter).style.font_token == static_cast<uint32_t>(FontToken::TabularNums));
+    check(window.layout().node(first_span).text == "let");
+    check(window.layout().node(first_span).style.paint.color == 0x8125b0ff);
+    const auto offset = editor.buffer().line_start(90'000) + 4;
+    check(!editor.set_selection({offset, offset + 1}));
+    check(editor.set_selection({offset, offset + 2}) && editor.begin_composition());
+    check(editor.update_composition("漢", 0) && editor.composing());
+    check(!editor.update_composition("漢", 1) && !editor.insert_text("!"));
+    check(editor.buffer().line(90'000) == "let π = 42");
+    check(editor.cancel_composition() && editor.selection() == EditorSelection{offset, offset + 2});
+    check(editor.begin_composition() && editor.update_composition("かな"));
+    check(editor.commit_composition("漢字") && !editor.composing());
+    check(editor.buffer().line(90'000) == "let 漢字 = 42");
+    check(editor.selection() == EditorSelection{offset + 6, offset + 6});
+    check(editor.insert_text("\n// ") && editor.buffer().line(90'001) == "//  = 42");
+    (void)window.commit();
+}
+
 } // namespace
 
 int main() {
     try {
         data_table();
         dock_area();
+        code_editor();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

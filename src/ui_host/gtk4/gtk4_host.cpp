@@ -1122,6 +1122,12 @@ struct Gtk4NativeHost::Impl {
             pango_font_description_set_weight(description, PANGO_WEIGHT_SEMIBOLD);
         }
         pango_layout_set_font_description(layout, description);
+        if (node.font_token == static_cast<uint32_t>(ui::FontToken::TabularNums)) {
+            auto* attributes = pango_attr_list_new();
+            pango_attr_list_insert(attributes, pango_attr_font_features_new("tnum=1"));
+            pango_layout_set_attributes(layout, attributes);
+            pango_attr_list_unref(attributes);
+        }
         pango_layout_set_text(layout, text.data(), static_cast<int>(text.size()));
         const float available = std::max(0.0f, node.bounds.w - 2 * node.border_width);
         pango_layout_set_width(
@@ -1241,6 +1247,15 @@ struct Gtk4NativeHost::Impl {
         if (text_dirty.contains(id)) {
             if (state.node.primitive == PrimitiveKind::Text) {
                 gtk_label_set_text(GTK_LABEL(widget), state.node.text.c_str());
+                auto* attributes = pango_attr_list_new();
+                if (state.node.font_token == static_cast<uint32_t>(ui::FontToken::TabularNums))
+                    pango_attr_list_insert(attributes, pango_attr_font_features_new("tnum=1"));
+                if (state.node.font_token == static_cast<uint32_t>(ui::FontToken::Mono))
+                    pango_attr_list_insert(attributes, pango_attr_family_new("monospace"));
+                pango_attr_list_insert(attributes, pango_attr_size_new(
+                    static_cast<int>(std::lround(state.node.font_size * PANGO_SCALE))));
+                gtk_label_set_attributes(GTK_LABEL(widget), attributes);
+                pango_attr_list_unref(attributes);
             } else if (state.node.primitive == PrimitiveKind::Input) {
                 gtk_editable_set_text(GTK_EDITABLE(widget), state.node.text.c_str());
             }

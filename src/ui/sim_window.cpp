@@ -1192,6 +1192,10 @@ bool SimWindow::has_layout_overflow() const noexcept { return layout().has_layou
 bool SimWindow::has_overlapping_hitboxes() const noexcept { return layout().has_overlapping_hitboxes(); }
 const LayoutPipeline& SimWindow::layout() const noexcept { return state_->layout; }
 
+ShapedText SimWindow::measure_text(std::string_view text, FontToken font, float size, float width) {
+    return state_->layout.measure_text(text, font, size, width);
+}
+
 std::string SimWindow::accessibility_tree_json() const {
     if (layout().root() == kNoNode) return "null";
     std::ostringstream out;

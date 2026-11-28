@@ -24,6 +24,8 @@ enum class Role : uint8_t {
 enum class Direction : uint8_t { Row, Column };
 enum class Align : uint8_t { Stretch, Start, Center, End, Baseline };
 enum class Justify : uint8_t { Start, Center, End, SpaceBetween, SpaceAround, SpaceEvenly };
+// Values match x.ui.FontToken and the MountBatch text record.
+enum class FontToken : uint32_t { Body, Caption, TitleMd, TitleLg, Mono, TabularNums };
 
 struct Viewport {
     float w, h;
@@ -209,6 +211,8 @@ public:
     [[nodiscard]] const RetainedNode& node(NodeId id) const;
     [[nodiscard]] bool contains(NodeId id) const;
     [[nodiscard]] const ShapedTextCache& text_cache() const noexcept { return text_cache_; }
+    [[nodiscard]] ShapedText measure_text(std::string_view text, FontToken font,
+                                         float size, float width);
 
 private:
     struct Node : RetainedNode {

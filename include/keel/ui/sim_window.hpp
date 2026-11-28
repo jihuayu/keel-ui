@@ -167,6 +167,8 @@ public:
     [[nodiscard]] bool has_overlapping_hitboxes() const noexcept;
     [[nodiscard]] std::string accessibility_tree_json() const;
     [[nodiscard]] const LayoutPipeline& layout() const noexcept;
+    [[nodiscard]] ShapedText measure_text(std::string_view text, FontToken font,
+                                          float size, float width);
 
 private:
     struct State;

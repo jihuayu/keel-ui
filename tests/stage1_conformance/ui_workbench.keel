@@ -1,14 +1,17 @@
 package conformance.ui_workbench
 
-import x.ui.{ListItems, PrimitiveKind, Role, UiNode}
+import x.ui.{FontToken, ListItems, PrimitiveKind, Role, UiNode}
 import x.ui.base.{TableColumn, TableRow}
 import x.ui.behaviors.listbox.{VirtualDataSource}
 import x.ui.workbench.data_table.{VirtualDataTable, VirtualTableProps}
 
 import x.ui.workbench.dock_area.{DockArea, DockGroup, DockGroupProps, DockSplitProps, DockTab}
 
+import x.ui.workbench.code_editor.{CodeEditor, CodeEditorProps, EditorLine}
+
 fn main() -> void {
     dock_area()
+    code_editor()
     let cells = ListItems[String] { len: 3, at: |_| "cell" }
     let source = VirtualDataSource[TableRow, i64] {
         items: ListItems[TableRow] { len: 100000, at: |i| TableRow { id: i, cells: cells } },
@@ -41,4 +44,20 @@ fn dock_area() -> void {
     assert(split.children.len() == 3)
     let first = split.children.get(0) orelse { assert(false); return }
     assert(first.style.flex == (0.25 as f32))
+}
+
+fn code_editor() -> void {
+    let editor = CodeEditor(CodeEditorProps {
+        lines: ListItems[EditorLine] { len: 100000, at: |i| EditorLine { index: i, text: "let x = 0" } },
+    })
+    match editor.control {
+        .Keyed(window) => {
+            let row = window.row_at(99999)
+            let gutter = row.children.get(0) orelse { assert(false); return }
+            assert(gutter.font == FontToken.TabularNums)
+            let text = gutter.text orelse { assert(false); return }
+            assert(text.initial == "100000")
+        },
+        _ => assert(false),
+    }
 }

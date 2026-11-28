@@ -171,9 +171,21 @@ CTFontRef create_font(uint32_t token, CGFloat size) {
     CTFontUIFontType type = kCTFontUIFontSystem;
     // FontToken.TitleMd, TitleLg, and Mono in x/ui/style.keel.
     if (token == 2 || token == 3) type = kCTFontUIFontEmphasizedSystem;
-    if (token == 4) type = kCTFontUIFontUserFixedPitch;
+    if (token == static_cast<uint32_t>(ui::FontToken::Mono)) type = kCTFontUIFontUserFixedPitch;
     CTFontRef font = CTFontCreateUIFontForLanguage(type, size, nullptr);
-    return font ? font : CTFontCreateWithName(CFSTR("Helvetica"), size, nullptr);
+    if (!font) font = CTFontCreateWithName(CFSTR("Helvetica"), size, nullptr);
+    if (token != static_cast<uint32_t>(ui::FontToken::TabularNums)) return font;
+    NSDictionary* feature = @{
+        (__bridge NSString*)kCTFontFeatureTypeIdentifierKey : @(kNumberSpacingType),
+        (__bridge NSString*)kCTFontFeatureSelectorIdentifierKey : @(kMonospacedNumbersSelector),
+    };
+    NSDictionary* attributes = @{(__bridge NSString*)kCTFontFeatureSettingsAttribute : @[feature]};
+    CTFontDescriptorRef descriptor = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)attributes);
+    CTFontRef tabular = CTFontCreateCopyWithAttributes(font, size, nullptr, descriptor);
+    CFRelease(descriptor);
+    if (!tabular) return font;
+    CFRelease(font);
+    return tabular;
 }
 
 NSColor* rgba(uint32_t color) {

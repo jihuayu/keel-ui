@@ -1555,8 +1555,10 @@ struct Win32NativeHost::Impl {
                    const Win32ContractNode& node) noexcept {
         if (dwrite_factory == nullptr || node.text_utf16.empty()) return;
         IDWriteTextFormat* format = nullptr;
+        const auto* family = node.font_token == static_cast<uint32_t>(ui::FontToken::Mono)
+            ? L"Consolas" : L"Segoe UI";
         HRESULT result = dwrite_factory->CreateTextFormat(
-            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+            family, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
             node.font_size, L"", &format);
         if (FAILED(result)) return;
@@ -1569,6 +1571,14 @@ struct Win32NativeHost::Impl {
             static_cast<UINT32>(node.text_utf16.size()), format,
             node.bounds.w, node.bounds.h, &layout);
         if (SUCCEEDED(result)) {
+            if (node.font_token == static_cast<uint32_t>(ui::FontToken::TabularNums)) {
+                IDWriteTypography* typography = nullptr;
+                if (SUCCEEDED(dwrite_factory->CreateTypography(&typography))) {
+                    if (SUCCEEDED(typography->AddFontFeature({DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, 1})))
+                        (void)layout->SetTypography(typography, {0, static_cast<UINT32>(node.text_utf16.size())});
+                    typography->Release();
+                }
+            }
             const uint32_t color = node.paint.color == 0 ? 0xf5f5f5ff : node.paint.color;
             brush.SetColor(d2d_color(color));
             target.DrawTextLayout({0, 0}, layout, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
