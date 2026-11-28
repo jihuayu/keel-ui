@@ -252,15 +252,15 @@ void emit_web(const LowerResult& lowered, const fs::path& output, const fs::path
         artifacts.push_back({id + ".kview", id + ".agent.v1.json", !artifact.sidecar.empty()});
     publish_web_artifacts(staged.path(), output, artifacts);
     write_file(output / "app.css", css);
-    std::string shader_loader;
+    std::string shader_script;
     if (has_shader) {
         const auto script = loader_path("keel-ui-shader.mjs");
         fs::copy_file(script, output / script.filename(), fs::copy_options::overwrite_existing);
-        shader_loader = "<script type=\"module\" src=\"./keel-ui-shader.mjs\"></script>";
+        shader_script = "<script type=\"module\" src=\"./keel-ui-shader.mjs\"></script>";
     }
     write_file(output / "index.html",
         "<!doctype html><html><head><meta charset=\"utf-8\">"
-        "<link rel=\"stylesheet\" href=\"app.css\">" + shader_loader + "</head><body>" + html + "</body></html>\n");
+        "<link rel=\"stylesheet\" href=\"app.css\">" + shader_script + "</head><body>" + html + "</body></html>\n");
     fs::copy_file(loader, output / loader.filename(), fs::copy_options::overwrite_existing);
 }
 
@@ -268,6 +268,10 @@ void emit_web(const LowerResult& lowered, const fs::path& output, const fs::path
 
 fs::path resume_loader() {
     return loader_path("keel-ui-resume.mjs");
+}
+
+fs::path shader_loader() {
+    return loader_path("keel-ui-shader.mjs");
 }
 
 int run_check(const KeelcClient& client, const Arguments& args) {
