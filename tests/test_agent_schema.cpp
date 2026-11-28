@@ -259,11 +259,7 @@ void binds_kview_to_its_sidecar() {
 }
 
 void rejects_invalid_agent_records() {
-    auto unit = settings();
-    auto& root = unit.templates.front();
-    root.nodes.push_back({.structural_slot_id = 6, .primitive = PrimitiveKind::Text});
-    root.nodes[0].children.push_back({ChildKind::Node, 5});
-    unit.agent_descriptors[2].row_text_slot = 6;
+    const auto unit = settings();
     const auto registry = settings_registry(unit);
     const auto artifact = encode_kview_agent_artifact(
         unit, {.required_features = FEAT_AGENT_SCHEMA | FEAT_SANDBOX_PKG});
@@ -337,6 +333,112 @@ void authenticates_hidden_records_without_publishing_them() {
     check(verify_kview_module(all_hidden.view, registry, false, all_hidden.sidecar).module.has_value());
 }
 
+ViewHirUnit repeated_settings(PrimitiveKind collection = PrimitiveKind::View) {
+    ViewHirUnit unit;
+    unit.target_abi_id = target_abi_id(8);
+    unit.templates = {
+        {1, {{.structural_slot_id = 1, .primitive = collection, .children = {
+            {ChildKind::Each, 2, kNoIndex, 2, {{ExprOp::Literal, {CodecId::U32, 1, {}}}}}
+        }}}},
+        {2, {{.structural_slot_id = 1, .primitive = PrimitiveKind::Text},
+             {.structural_slot_id = 2, .primitive = PrimitiveKind::Input},
+             {.structural_slot_id = 3, .primitive = PrimitiveKind::Text}}},
+        {3, {{.structural_slot_id = 4, .primitive = PrimitiveKind::Text}}},
+    };
+    unit.agent_descriptors = {
+        {.template_id = 2, .structural_slot_id = 1, .component_kind = "text", .label = "Member name",
+         .origin = AgentValueOrigin::ProvenDerived},
+        {.template_id = 2, .structural_slot_id = 2, .component_kind = "input", .label = "Member role",
+         .row_text_slot = 1, .origin = AgentValueOrigin::Public},
+    };
+    return unit;
+}
+
+void requires_public_text_inside_repeated_rows() {
+    for (auto collection : {PrimitiveKind::View, PrimitiveKind::VirtualList}) {
+        const auto unit = repeated_settings(collection);
+        const auto artifact = encode_kview_agent_artifact(unit);
+        const ViewHostRegistry registry{.target_abi_id = unit.target_abi_id};
+        check(verify_kview_module(artifact.view, registry, false, artifact.sidecar).module.has_value());
+        const auto sidecar = read_agent_sidecar(artifact_bytes(artifact.view), artifact.sidecar);
+        check(sidecar.nodes.back().descriptor.row_text_slot == 1);
+    }
+
+    auto invalid = repeated_settings();
+    const ChildBinding when{ChildKind::When, 2, kNoIndex, 3, {{ExprOp::Literal, {CodecId::Bool, 1, {}}}}};
+    auto& children = invalid.templates.front().nodes.front().children;
+    children.push_back(when);
+    rejects([&] { (void)project_agent_schema(invalid); }, "outside an Each row template");
+    children = {when};
+    rejects([&] { (void)project_agent_schema(invalid); }, "outside an Each row template");
+
+    invalid = repeated_settings();
+    for (auto origin : {AgentValueOrigin::Unknown, AgentValueOrigin::Sensitive}) {
+        invalid.agent_descriptors.front().origin = origin;
+        rejects([&] { (void)project_agent_schema(invalid); }, "non-public agent row text slot");
+    }
+    invalid.agent_descriptors.front().origin = AgentValueOrigin::Public;
+    for (auto mask : {Redact, Secret, Hidden}) {
+        invalid.agent_descriptors.front().policy_kind = mask;
+        rejects([&] { (void)project_agent_schema(invalid); }, "non-public agent row text slot");
+    }
+    invalid = repeated_settings();
+    for (const auto slot : {3u, 4u}) {
+        invalid.agent_descriptors.back().row_text_slot = slot;
+        rejects([&] { (void)project_agent_schema(invalid); }, "non-public agent row text slot");
+    }
+}
+
+void patch_u32(std::vector<uint8_t>& bytes, size_t offset, uint32_t value) {
+    for (size_t i = 0; i < sizeof(value); ++i)
+        bytes.at(offset + i) = static_cast<uint8_t>(value >> (8 * i));
+}
+
+void verifies_row_text_against_programs_and_agent_policies() {
+    const auto unit = repeated_settings(PrimitiveKind::VirtualList);
+    const auto artifact = encode_kview_agent_artifact(unit);
+    const ViewHostRegistry registry{.target_abi_id = unit.target_abi_id};
+    const auto module = KviewModuleView::read(artifact.view);
+    const auto programs = *module.section(SectionTag::PROG);
+    const auto root = read_kview_program(programs, 0);
+    KviewCursor code(root.bytes);
+    check(code.read<uint8_t>() == static_cast<uint8_t>(Opcode::OpenNode));
+    (void)code.take(11);
+    check(code.read<uint8_t>() == static_cast<uint8_t>(Opcode::PushLiteral));
+    (void)code.take(12);
+    check(code.read<uint8_t>() == static_cast<uint8_t>(Opcode::Each));
+    (void)code.take(5);
+    const auto each_target = programs.offset + root.offset + root.bytes.size() - code.remaining();
+
+    const auto agents = *module.section(SectionTag::AGNT);
+    auto nodes = project_agent_schema(unit);
+    auto bad = artifact.view;
+    patch_u32(bad, each_target, 3);
+    auto rebound = serialize_agent_sidecar(nodes, artifact_bytes(bad));
+    rejects_before_mount(verify_kview_module(bad, registry, false, rebound), "outside an Each row template");
+
+    auto verify_policies = [&] {
+        const auto digests = compute_agent_schema_digests(nodes);
+        const auto digest_offset = agents.offset + agents.count * kKviewAgentRecordSize;
+        const auto policy_offset = std::ranges::copy(digests.schema, bad.begin() + digest_offset).out;
+        std::ranges::copy(digests.policy, policy_offset);
+        const auto forged = serialize_agent_sidecar(nodes, artifact_bytes(bad));
+        return verify_kview_module(bad, registry, false, forged);
+    };
+
+    // Point at another Text slot in the same row and make the sidecar match.
+    bad = artifact.view;
+    nodes.back().descriptor.row_text_slot = 3;
+    patch_u32(bad, agents.offset + kKviewAgentRecordSize + 20, 3);
+    rejects_before_mount(verify_policies(), "row text slot lacks a public descriptor");
+
+    bad = artifact.view;
+    nodes.back().descriptor.row_text_slot = 1;
+    nodes.front().descriptor.policy_kind = Secret;
+    bad[agents.offset + 24] = static_cast<uint8_t>(Secret);
+    rejects_before_mount(verify_policies(), "row text slot lacks a public descriptor");
+}
+
 } // namespace
 
 int main() {
@@ -349,6 +451,8 @@ int main() {
         binds_kview_to_its_sidecar();
         rejects_invalid_agent_records();
         authenticates_hidden_records_without_publishing_them();
+        requires_public_text_inside_repeated_rows();
+        verifies_row_text_against_programs_and_agent_policies();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

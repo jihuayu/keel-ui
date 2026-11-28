@@ -14,6 +14,9 @@ struct AgentSchemaNode {
     std::optional<SourceSpan> source_span;
 };
 
+// Whether a resolved descriptor can publish its value as public row text.
+[[nodiscard]] bool agent_value_is_public(const AgentSchemaNode& node);
+
 struct AgentSchemaDigests {
     std::array<uint8_t, 32> schema;
     std::array<uint8_t, 32> policy;

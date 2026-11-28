@@ -234,6 +234,7 @@ struct AgentNodeDescriptor {
     std::string component_kind;
     std::string label;
     std::vector<std::string> section_chain;
+    // A Text slot with a proven public descriptor in the same Each row template.
     std::optional<uint32_t> row_text_slot;
     AgentValueDomain value_domain;
     // Omitting a policy is distinct from explicitly allowing a sensitive field.

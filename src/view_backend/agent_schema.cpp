@@ -462,6 +462,8 @@ AgentSchemaNode resolve_node(const AgentNodeDescriptor& d, const Policy& policy)
 struct TemplateState {
     std::optional<Policy> inherited;
     size_t incoming = 0;
+    bool each_target = false;
+    bool when_target = false;
 };
 
 void merge_template_policy(std::optional<Policy>& inherited, const Policy& caller) {
@@ -471,7 +473,7 @@ void merge_template_policy(std::optional<Policy>& inherited, const Policy& calle
     else if (*inherited != caller) inherited = kHidden;
 }
 
-void project_template(const ViewTemplate& view, const Policy& inherited,
+void project_template(const ViewTemplate& view, const Policy& inherited, bool row_template,
                       std::map<Slot, const AgentNodeDescriptor*>& descriptors,
                       bool include_source_spans, auto visit_template,
                       std::vector<AgentSchemaNode>& out) {
@@ -489,6 +491,7 @@ void project_template(const ViewTemplate& view, const Policy& inherited,
 
     std::vector<size_t> pending;
     std::vector<Policy> policies(view.nodes.size());
+    std::vector<bool> public_text(view.nodes.size());
     for (size_t i = 0; i < view.nodes.size(); ++i) {
         if (has_parent[i]) continue;
         policies[i] = inherited;
@@ -504,6 +507,9 @@ void project_template(const ViewTemplate& view, const Policy& inherited,
             auto resolved = resolve_node(*d->second, policy);
             if (include_source_spans && valid_source_span(node.source_span)) resolved.source_span = node.source_span;
             validate_node(resolved);
+            const auto origin = resolved.descriptor.origin;
+            public_text[i] = node.primitive == PrimitiveKind::Text && agent_value_is_public(resolved) &&
+                             (origin == AgentValueOrigin::Public || origin == AgentValueOrigin::ProvenDerived);
             out.push_back(std::move(resolved));
             descriptors.erase(d);
         }
@@ -520,19 +526,27 @@ void project_template(const ViewTemplate& view, const Policy& inherited,
     for (size_t i = first; i < out.size(); ++i) {
         const auto& row = out[i].descriptor.row_text_slot;
         if (!row) continue;
+        require(row_template, "agent row text slot outside an Each row template");
         const auto target = slots.find(*row);
-        require(target != slots.end() && view.nodes[target->second].primitive == PrimitiveKind::Text &&
-                !policies[target->second].hidden && !policies[target->second].mask,
+        require(target != slots.end() && public_text[target->second],
                 "invalid or non-public agent row text slot");
     }
 }
 
 void for_each_template_target(const ChildBinding& child, auto visit) {
-    if (child.kind == ChildKind::When || child.kind == ChildKind::Each) visit(child.index);
-    if (child.kind == ChildKind::When && child.else_template != kNoIndex) visit(child.else_template);
+    if (child.kind == ChildKind::Each) visit(child.index, true);
+    if (child.kind == ChildKind::When) {
+        visit(child.index, false);
+        if (child.else_template != kNoIndex) visit(child.else_template, false);
+    }
 }
 
 } // namespace
+
+bool agent_value_is_public(const AgentSchemaNode& node) {
+    const auto policy = node.descriptor.policy_kind;
+    return policy == Allow || policy == Confirm || (policy == Deny && !node.output_mask);
+}
 
 std::vector<AgentSchemaNode> project_agent_schema(const ViewHirUnit& unit, bool include_source_spans) {
     if (unit.agent_descriptors.empty()) return {};
@@ -554,8 +568,14 @@ std::vector<AgentSchemaNode> project_agent_schema(const ViewHirUnit& unit, bool 
     };
     for (const auto& view : unit.templates) {
         for (const auto& node : view.nodes) {
-            for (const auto& child : node.children)
-                for_each_template_target(child, [&](uint32_t id) { ++templates[template_index(id)].incoming; });
+            for (const auto& child : node.children) {
+                for_each_template_target(child, [&](uint32_t id, bool each) {
+                    auto& state = templates[template_index(id)];
+                    ++state.incoming;
+                    state.each_target |= each;
+                    state.when_target |= !each;
+                });
+            }
         }
     }
 
@@ -567,9 +587,10 @@ std::vector<AgentSchemaNode> project_agent_schema(const ViewHirUnit& unit, bool 
     for (size_t cursor = 0; cursor < pending.size(); ++cursor) {
         const auto i = pending[cursor];
         const auto& state = templates[i];
-        project_template(unit.templates[i], state.inherited.value_or(kHidden), descriptors,
+        const bool row_template = i != 0 && state.each_target && !state.when_target;
+        project_template(unit.templates[i], state.inherited.value_or(kHidden), row_template, descriptors,
                          include_source_spans, [&](const ChildBinding& child, const Policy& policy) {
-            for_each_template_target(child, [&](uint32_t target) {
+            for_each_template_target(child, [&](uint32_t target, bool) {
                 const auto index = template_index(target);
                 auto& callee = templates[index];
                 if (state.inherited) merge_template_policy(callee.inherited, policy);
