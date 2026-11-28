@@ -20,6 +20,32 @@ if(KEEL_UI_KEELC)
 endif()
 
 include(CTest)
+if(APPLE)
+    enable_language(OBJCXX)
+    set(CMAKE_OBJCXX_STANDARD 20)
+    set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+    set(CMAKE_OBJCXX_EXTENSIONS OFF)
+    add_library(keel_apple_common STATIC src/ui_host/apple_common/apple_common.mm)
+    target_include_directories(keel_apple_common PUBLIC include)
+    target_compile_features(keel_apple_common PUBLIC cxx_std_20)
+    target_compile_options(keel_apple_common PRIVATE -fobjc-arc)
+    target_link_libraries(keel_apple_common PRIVATE
+        "-framework Foundation" "-framework CoreText" "-framework CoreGraphics" "-framework ImageIO")
+endif()
+
+# The UIKit host consumes the MountBatch and agent schema headers. Desktop
+# tools and their host ICU dependency are outside the iOS build.
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    add_library(keel_ui_host_ios STATIC src/ui_host/ios/ios_host.mm)
+    target_compile_options(keel_ui_host_ios PRIVATE -fobjc-arc)
+    target_link_libraries(keel_ui_host_ios PUBLIC keel_apple_common
+        PRIVATE "-framework UIKit" "-framework QuartzCore" "-framework IOSurface")
+    if(BUILD_TESTING)
+        add_subdirectory(tests)
+    endif()
+    return()
+endif()
+
 find_package(Threads REQUIRED)
 
 add_library(keel_obs STATIC src/obs/agent_stream.cpp)
@@ -174,20 +200,9 @@ if(WIN32)
 endif()
 
 if(APPLE)
-    enable_language(OBJCXX)
-    set(CMAKE_OBJCXX_STANDARD 20)
-    set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
-    set(CMAKE_OBJCXX_EXTENSIONS OFF)
     target_sources(keel_ui PRIVATE src/ui/prepared_text_coretext.mm)
     set_source_files_properties(src/ui/prepared_text_coretext.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(keel_ui PRIVATE "-framework Foundation" "-framework CoreText")
-
-    add_library(keel_apple_common STATIC src/ui_host/apple_common/apple_common.mm)
-    target_include_directories(keel_apple_common PUBLIC include)
-    target_compile_features(keel_apple_common PUBLIC cxx_std_20)
-    target_compile_options(keel_apple_common PRIVATE -fobjc-arc)
-    target_link_libraries(keel_apple_common PRIVATE
-        "-framework Foundation" "-framework CoreText" "-framework CoreGraphics" "-framework ImageIO")
 
     add_library(keel_ui_host_macos STATIC src/ui_host/macos/macos_host.mm)
     target_compile_options(keel_ui_host_macos PRIVATE -fobjc-arc)

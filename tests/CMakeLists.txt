@@ -1,3 +1,7 @@
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    return()
+endif()
+
 function(keel_ui_test target source)
     add_executable(${target} ${source})
     target_link_libraries(${target} PRIVATE ${ARGN})

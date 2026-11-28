@@ -3,6 +3,12 @@
 #include "keel/common/json.hpp"
 #include "keel/ui_host/apple_common.hpp"
 
+#include <TargetConditionals.h>
+#if TARGET_OS_IOS
+#include <cerrno>
+#include <xlocale.h>
+#endif
+
 #include <algorithm>
 #include <bit>
 #include <charconv>
@@ -51,12 +57,53 @@ inline const char* boolean_json(bool value) {
     return value ? "true" : "false";
 }
 
+#if TARGET_OS_IOS
+// Older iOS releases lack libc++'s floating point charconv entry points.
+inline locale_t numeric_locale() {
+    static const locale_t locale = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+    return locale;
+}
+#endif
+
 template<class T>
-inline std::string number_json(T value) {
+std::optional<T> parse_floating(std::string_view text) {
+    T value = 0;
+#if TARGET_OS_IOS
+    const std::string terminated(text);
+    char* end = nullptr;
+    errno = 0;
+    if constexpr (std::is_same_v<T, float>) value = strtof_l(terminated.c_str(), &end, numeric_locale());
+    else value = strtod_l(terminated.c_str(), &end, numeric_locale());
+    if (end != terminated.data() + terminated.size() || end == terminated.data() ||
+        (value == 0 && errno == ERANGE)) return std::nullopt;
+#else
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (result.ec != std::errc{} || result.ptr != text.data() + text.size()) return std::nullopt;
+#endif
+    return std::isfinite(value) ? std::optional<T>(value) : std::nullopt;
+}
+
+template<class T>
+std::string number_json(T value) {
     char buffer[96];
-    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value);
-    if (result.ec != std::errc{}) return "null";
-    return {buffer, result.ptr};
+#if TARGET_OS_IOS
+    if constexpr (std::is_floating_point_v<T>) {
+        if (!std::isfinite(value)) return "null";
+        for (int digits = 1; digits <= std::numeric_limits<T>::max_digits10; ++digits) {
+            const int length = snprintf_l(buffer, sizeof(buffer), numeric_locale(), "%.*g",
+                                          digits, static_cast<double>(value));
+            if (length <= 0 || size_t(length) >= sizeof(buffer)) return "null";
+            std::string number(buffer, length);
+            if (parse_floating<T>(number) == value) return number;
+        }
+        return "null";
+    } else
+#endif
+    {
+        const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value);
+        if (result.ec != std::errc{}) return "null";
+        return {buffer, result.ptr};
+    }
 }
 
 inline std::string literal_json(const Literal& value) {
@@ -183,24 +230,16 @@ inline std::optional<Literal> numeric_literal(const Json& json, CodecId codec) {
     case CodecId::F32: {
         const auto* number = std::get_if<Json::Number>(&json.value);
         if (!number) break;
-        float value = 0;
-        const auto result = std::from_chars(number->text.data(),
-                                            number->text.data() + number->text.size(), value);
-        if (result.ec == std::errc{} && result.ptr == number->text.data() + number->text.size() &&
-            std::isfinite(value)) {
-            return Literal{codec, std::bit_cast<uint32_t>(value), {}};
+        if (const auto value = parse_floating<float>(number->text)) {
+            return Literal{codec, std::bit_cast<uint32_t>(*value), {}};
         }
         break;
     }
     case CodecId::F64: {
         const auto* number = std::get_if<Json::Number>(&json.value);
         if (!number) break;
-        double value = 0;
-        const auto result = std::from_chars(number->text.data(),
-                                            number->text.data() + number->text.size(), value);
-        if (result.ec == std::errc{} && result.ptr == number->text.data() + number->text.size() &&
-            std::isfinite(value)) {
-            return Literal{codec, std::bit_cast<uint64_t>(value), {}};
+        if (const auto value = parse_floating<double>(number->text)) {
+            return Literal{codec, std::bit_cast<uint64_t>(*value), {}};
         }
         break;
     }
@@ -473,6 +512,13 @@ struct AgentBridge {
         return std::ranges::any_of(node.mount.descriptor.value_domain.items, [&](const auto& item) {
             return whole_word_contains(item.label, text);
         });
+    }
+
+    bool actions_available() const {
+        if constexpr (requires { Platform::actions_available(host); }) {
+            return Platform::actions_available(host);
+        }
+        return true;
     }
 
     struct Resolved {
@@ -756,6 +802,7 @@ struct AgentBridge {
                 return AgentFailure{"stale_ref", index, {}};
             }
 
+            if (!actions_available()) return AgentFailure{"unavailable", index, {}};
             std::function<void()> restore;
             try {
                 restore = parent->mount.disclose(invocation);
@@ -924,6 +971,7 @@ struct AgentBridge {
 
     std::string act(std::string_view request) {
         const uint64_t turn = ++next_turn;
+        if (!actions_available()) return receipt(turn, {}, {}, AgentFailure{"unavailable", {}, {}});
         Json json;
         try {
             json = common::JsonReader(request).read();
@@ -1088,6 +1136,7 @@ struct AgentBridge {
 
         for (size_t index = 0; index < prepared.size(); ++index) {
             const auto& step = prepared[index];
+            if (!actions_available()) return fail(index, "unavailable");
             if (!is_live(step.node->handle)) return fail(index, "stale_ref");
             if (step.node->policy.hidden) return fail(index, "target_not_found");
             if (step.node->policy.denied) return fail(index, "policy_denied");
@@ -1169,6 +1218,7 @@ struct AgentBridge {
             if (!step.node->mount.dispatch) return fail(index, "validation_failed");
             Invocation invocation{
                 step.node->handle, index, step.action, step.args, turn, false};
+            if (!actions_available()) return fail(index, "unavailable");
             Dispatch outcome;
             try {
                 outcome = step.node->mount.dispatch(invocation);
