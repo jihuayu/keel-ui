@@ -83,9 +83,12 @@ struct DockArea::Impl {
     TabPlacement mount_tab(DockTabId id, Group& group, const Tab& tab, NodeId before = kNoNode);
     void set_active(Tab& tab, bool active);
     bool in_scope(NodeId node, NodeId panel) const;
+    bool holds_focus(const Tab& tab, NodeId node) const;
     NodeId current_focus() const { return focus.current ? focus.current() : kNoNode; }
     void remember(Tab& tab, NodeId node);
     void restore(const Tab& tab) const;
+    std::optional<DockTabId> first_active(DockPaneId id);
+    void recover_focus(std::optional<DockTabId> preferred);
     std::optional<DockTabId> next(const Group& group, const Tab& tab) const;
 };
 
@@ -222,6 +225,10 @@ bool DockArea::Impl::in_scope(NodeId node, NodeId panel) const {
     return false;
 }
 
+bool DockArea::Impl::holds_focus(const Tab& tab, NodeId node) const {
+    return in_scope(node, tab.mount.panel) || in_scope(node, tab.mount.button);
+}
+
 void DockArea::Impl::remember(Tab& tab, NodeId node) {
     if (in_scope(node, tab.mount.panel)) tab.mount.remembered = node;
 }
@@ -230,6 +237,20 @@ void DockArea::Impl::restore(const Tab& tab) const {
     if (!focus.request) return;
     const auto& mounted = tab.mount;
     focus.request(window.is_interactive(mounted.remembered) ? mounted.remembered : mounted.panel);
+}
+
+std::optional<DockTabId> DockArea::Impl::first_active(DockPaneId id) {
+    if (const auto* g = group(id)) return g->active;
+    const auto& branch = *split(id);
+    const auto first = first_active(branch.first);
+    return first ? first : first_active(branch.second);
+}
+
+void DockArea::Impl::recover_focus(std::optional<DockTabId> preferred) {
+    if (!focus.request) return;
+    if (!preferred) preferred = first_active(tree);
+    if (preferred) restore(tabs.at(*preferred));
+    else focus.request(kNoNode);
 }
 
 std::optional<DockTabId> DockArea::Impl::next(const Group& group, const Tab& tab) const {
@@ -323,19 +344,20 @@ bool DockArea::activate(DockTabId id, bool restore_focus) {
     if (it == d.tabs.end()) return false;
     auto& tab = it->second;
     auto& group = *d.group(tab.group);
+    bool hid_focused_panel = false;
     if (group.active != id) {
         if (group.active) {
             auto& old = d.tabs.at(*group.active);
             const auto current = d.current_focus();
             d.remember(old, current);
+            hid_focused_panel = d.in_scope(current, old.mount.panel);
             d.set_active(old, false);
-            if (!restore_focus && d.focus.request && d.in_scope(current, old.mount.panel))
-                d.focus.request(kNoNode);
         }
         group.active = id;
         d.set_active(tab, true);
     }
     if (restore_focus) d.restore(tab);
+    else if (hid_focused_panel && d.focus.request) d.focus.request(kNoNode);
     return true;
 }
 
@@ -346,41 +368,44 @@ bool DockArea::close(DockTabId id) {
     auto& tab = it->second;
     const auto group_id = tab.group;
     auto& group = *d.group(group_id);
-    const bool held_focus = d.in_scope(d.current_focus(), tab.mount.panel);
+    const bool held_focus = d.holds_focus(tab, d.current_focus());
+    std::optional<DockTabId> replacement = group.active;
     if (group.active == id) {
-        if (const auto next = d.next(group, tab)) {
-            activate(*next, held_focus);
-        } else {
-            group.active.reset();
-        }
+        replacement = d.next(group, tab);
+        group.active = replacement;
+        if (replacement) d.set_active(d.tabs.at(*replacement), true);
     }
     group.tabs.erase(tab.position);
     unmount(d.window, tab.mount.button);
     unmount(d.window, tab.mount.panel);
     if (d.dragged == id) d.dragged.reset();
     d.tabs.erase(it);
-    if (group.tabs.empty()) {
-        d.prune(group_id);
-        if (held_focus && d.focus.request) {
-            if (const auto replacement = active_tab(root_group())) d.restore(d.tabs.at(*replacement));
-            else d.focus.request(kNoNode);
-        }
-    }
+    if (group.tabs.empty()) d.prune(group_id);
     d.layout();
+    if (held_focus) d.recover_focus(replacement);
     return true;
 }
 
 bool DockArea::close_group(DockPaneId group) {
     auto& d = *impl_;
-    if (!d.group(group)) return false;
-    while (auto* g = d.group(group)) {
-        if (g->tabs.empty()) {
-            d.prune(group);
-            d.layout();
-            break;
+    auto* g = d.group(group);
+    if (!g) return false;
+    const bool held_focus = d.in_scope(d.current_focus(), g->node);
+    const bool only_group = d.panes.at(group).parent == 0;
+    for (const auto id : g->tabs) {
+        const auto& tab = d.tabs.at(id);
+        if (only_group) {
+            unmount(d.window, tab.mount.button);
+            unmount(d.window, tab.mount.panel);
         }
-        close(g->tabs.front());
+        if (d.dragged == id) d.dragged.reset();
+        d.tabs.erase(id);
     }
+    g->tabs.clear();
+    g->active.reset();
+    d.prune(group);
+    d.layout();
+    if (held_focus) d.recover_focus({});
     return true;
 }
 
@@ -406,10 +431,10 @@ bool DockArea::move(DockTabId id, DockPaneId target, std::optional<DockTabId> be
     const auto replacement = d.mount_tab(id, *destination, tab,
                                          before ? d.tabs.at(*before).mount.button : kNoNode);
     const auto old = tab.mount;
-    const bool held_focus = d.in_scope(d.current_focus(), old.panel);
+    const bool held_focus = d.holds_focus(tab, d.current_focus());
     if (source.active == id) {
-        if (const auto next = d.next(source, tab)) activate(*next, false);
-        else source.active.reset();
+        source.active = d.next(source, tab);
+        if (source.active) d.set_active(d.tabs.at(*source.active), true);
     }
     destination->tabs.splice(position, source.tabs, tab.position);
     tab.group = target;
@@ -417,8 +442,8 @@ bool DockArea::move(DockTabId id, DockPaneId target, std::optional<DockTabId> be
     unmount(d.window, old.button);
     unmount(d.window, old.panel);
     if (source.tabs.empty()) d.prune(source_id);
-    activate(id, held_focus);
     d.layout();
+    activate(id, held_focus);
     return true;
 }
 

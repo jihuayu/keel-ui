@@ -165,7 +165,16 @@ void dock_area() {
         check(target && *target != start && dock.active_tab(*target) == other);
         check(dock.move(other, start, base) && dock.pane_count() == 1);
         check(subtree_size(window.layout(), dock.node()) == retained);
+        const auto extra = dock.split(start, Direction::Row, true);
+        check(extra.has_value());
+        const auto keep = dock.add_tab(start, "Keep");
+        const auto closing = dock.add_tab(extra->group, "Closing");
+        check(dock.activate(closing) && focused == dock.tab_panel(closing));
+        check(dock.close_group(extra->group) && dock.pane_count() == 1);
+        check(window.is_interactive(focused) && focused == dock.tab_panel(other));
+        check(dock.activate(keep));
         check(dock.close_group(start) && dock.pane_count() == 1 && dock.tab_count() == 0);
+        check(focused == kNoNode);
         (void)window.commit();
         check(subtree_size(window.layout(), dock.node()) == 4);
     }
