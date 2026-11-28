@@ -44,16 +44,19 @@ struct KviewAgentArtifact {
 [[nodiscard]] std::vector<AgentSchemaNode> project_agent_schema(
     const ViewHirUnit& unit, bool include_source_spans = false);
 
-// Takes the sorted projection from project_agent_schema.
+// Takes the sorted projection from project_agent_schema. Hidden nodes
+// participate in the policy digest only.
 [[nodiscard]] AgentSchemaDigests compute_agent_schema_digests(
+    std::span<const AgentSchemaNode> nodes);
+[[nodiscard]] std::array<uint8_t, 32> compute_agent_policy_digest(
     std::span<const AgentSchemaNode> nodes);
 [[nodiscard]] std::string serialize_agent_sidecar(
     std::span<const AgentSchemaNode> nodes, std::string_view view_artifact);
 [[nodiscard]] std::string generate_view_hir_agent_sidecar(
     std::string_view view_hir_json, bool include_source_spans = false);
 
-// Checks the JSON and its internal digests. Loaders must also compare the
-// returned digests to the projection committed by a trusted view artifact.
+// Checks the JSON, view_digest and schema_digest. The policy digest also
+// covers Hidden nodes and must be authenticated against the trusted view.
 [[nodiscard]] AgentSidecar read_agent_sidecar(
     std::string_view view_artifact, std::string_view sidecar_json);
 [[nodiscard]] AgentSidecar verify_view_hir_agent_sidecar(

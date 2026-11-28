@@ -510,11 +510,11 @@ void verify_programs(const KviewSection& section, const ProgramContext& context,
     verify_template_graph(templates);
 }
 
-void verify_agents(const KviewSection& section, const AgentSidecar& sidecar,
+void verify_agents(const KviewSection& section, AgentSidecar sidecar,
                    std::span<const std::string_view> strings, const AgentSlots& slots,
                    std::span<const CallbackContract* const> callbacks) {
     require(section.count != 0 && section.count <= section.length / kKviewAgentRecordSize &&
-            section.count == sidecar.nodes.size(), "invalid KVW1 AGNT record count");
+            section.count >= sidecar.nodes.size(), "invalid KVW1 AGNT record count");
     const auto table_size = section.count * kKviewAgentRecordSize;
     KviewCursor records(section.bytes.first(table_size));
     KviewCursor payload(section.bytes.subspan(table_size));
@@ -527,23 +527,43 @@ void verify_agents(const KviewSection& section, const AgentSidecar& sidecar,
         check_index(index, strings.size(), "KVW1 AGNT STRP index out of bounds");
         require(strings[index] == expected, "KVW1 AGNT text differs from agent sidecar");
     };
-    for (const auto& node : sidecar.nodes) {
-        const auto& d = node.descriptor;
+    std::vector<AgentSchemaNode> policy_nodes;
+    std::optional<uint64_t> previous;
+    size_t visible = 0;
+    for (uint32_t i = 0; i < section.count; ++i) {
         const auto record = read_kview_agent(records);
-        require(slots.contains(agent_slot_key(record.template_id, record.structural_slot_id)),
+        const auto key = agent_slot_key(record.template_id, record.structural_slot_id);
+        require(slots.contains(key),
                 "KVW1 AGNT template or node slot out of bounds");
+        require(!previous || key > *previous, "duplicate or unsorted KVW1 AGNT slot");
+        previous = key;
+
+        const auto policy = static_cast<AgentPolicy>(record.policy_and_flags & 0xff);
+        const auto flags = static_cast<uint8_t>(record.policy_and_flags >> 8);
+        auto& node = policy_nodes.emplace_back();
+        if (policy == AgentPolicy::Hidden) {
+            require(record.kind_str_idx == kNoIndex && record.label_prog_or_str == kNoIndex &&
+                    record.row_slot_id == kNoIndex && flags <= 15, "invalid Hidden KVW1 AGNT record");
+            node.descriptor.template_id = record.template_id;
+            node.descriptor.structural_slot_id = record.structural_slot_id;
+            node.descriptor.policy_kind = policy;
+            node.descriptor.agent_flags = flags;
+        } else {
+            require(visible < sidecar.nodes.size(), "KVW1 AGNT record missing from sidecar");
+            node = std::move(sidecar.nodes[visible++]);
+            check_text(record.kind_str_idx, node.descriptor.component_kind);
+            check_text(record.label_prog_or_str, node.descriptor.label);
+        }
+        const auto& d = node.descriptor;
         require(record.template_id == d.template_id && record.structural_slot_id == d.structural_slot_id,
-                "KVW1 AGNT slot order or identity mismatch");
-        check_text(record.kind_str_idx, d.component_kind);
-        check_text(record.label_prog_or_str, d.label);
+                "KVW1 AGNT slot identity mismatch");
         if (record.row_slot_id != kNoIndex) {
             const auto row = slots.find(agent_slot_key(record.template_id, record.row_slot_id));
             require(row != slots.end() && row->second == PrimitiveKind::Text,
                     "KVW1 AGNT row text slot out of bounds or not Text");
         }
         require(record.row_slot_id == d.row_text_slot.value_or(kNoIndex), "KVW1 AGNT row slot mismatch");
-        require((record.policy_and_flags & 0xff) == static_cast<uint8_t>(*d.policy_kind) &&
-                (record.policy_and_flags >> 8) == d.agent_flags, "KVW1 AGNT policy or flags mismatch");
+        require(policy == d.policy_kind && flags == d.agent_flags, "KVW1 AGNT policy or flags mismatch");
         require(record.section_list_idx == section.length - payload.remaining(),
                 "invalid KVW1 AGNT section list offset");
         require(payload.read<uint32_t>() == d.section_chain.size(), "KVW1 AGNT section list count mismatch");
@@ -567,6 +587,9 @@ void verify_agents(const KviewSection& section, const AgentSidecar& sidecar,
         }
     }
     require_end(payload);
+    require(visible == sidecar.nodes.size(), "agent sidecar descriptor missing from KVW1 AGNT");
+    require(compute_agent_policy_digest(policy_nodes) == sidecar.digests.policy,
+            "agent policy_digest differs from KVW1 AGNT records");
 }
 
 } // namespace
@@ -607,9 +630,14 @@ KviewVerificationResult verify_kview_module(
                          agents ? &agent_slots : nullptr}, source_map);
         if (!sidecar_json.empty()) {
             const std::string_view view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-            const auto sidecar = read_agent_sidecar(view, sidecar_json);
-            if (agents) verify_agents(*agents, sidecar, string_pool, agent_slots, callbacks);
-            else require(sidecar.nodes.empty(), "KVW1 agent sidecar requires an AGNT section");
+            auto sidecar = read_agent_sidecar(view, sidecar_json);
+            if (agents) {
+                verify_agents(*agents, std::move(sidecar), string_pool, agent_slots, callbacks);
+            } else {
+                require(sidecar.nodes.empty(), "KVW1 agent sidecar requires an AGNT section");
+                require(sidecar.digests.policy == compute_agent_policy_digest({}),
+                        "agent policy_digest mismatch for KVW1 without AGNT");
+            }
         }
         return {module, {}};
     } catch (const std::runtime_error& error) {

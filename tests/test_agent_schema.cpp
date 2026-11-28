@@ -105,7 +105,7 @@ void generates_settings_sidecar() {
     check(json.at("schema_digest").text().size() == 64 && json.at("policy_digest").text().size() == 64);
 
     const auto& nodes = json.at("nodes").items();
-    check(nodes.size() == 5);
+    check(nodes.size() == 3);
     check(nodes[0].at("ref_id").text() == "d:4:1");
     check(nodes[0].at("label").text() == "设置");
     check(nodes[0].at("value_domain").at("items").items().size() == 2);
@@ -115,8 +115,7 @@ void generates_settings_sidecar() {
     check(nodes[1].at("source_span").at("file").text() == "/keel-ws/keel-ui/settings.keel");
     check(nodes[2].at("policy_kind").text() == "Confirm");
     check(nodes[2].at("label").text() == "Save\nchanges");
-    check(nodes[4].at("policy_kind").text() == "Hidden");
-    check(nodes[4].at("actions").items().empty());
+    check(sidecar_json.find("Recovery") == sidecar_json.npos);
 
     auto reordered = unit;
     std::ranges::reverse(reordered.agent_descriptors);
@@ -124,7 +123,7 @@ void generates_settings_sidecar() {
     const auto reordered_sidecar = keel::common::JsonReader(reordered_json).read();
     check(reordered_sidecar.at("schema_digest").text() == json.at("schema_digest").text());
     check(reordered_sidecar.at("policy_digest").text() == json.at("policy_digest").text());
-    check(verify_view_hir_agent_sidecar(hir, sidecar_json).nodes.size() == 5);
+    check(verify_view_hir_agent_sidecar(hir, sidecar_json).nodes.size() == 3);
     rejects([&] { (void)verify_view_hir_agent_sidecar(hir + "\n", sidecar_json); }, "view_digest");
 }
 
@@ -144,6 +143,10 @@ void hides_unknown_origin() {
     const auto projected = project_agent_schema(unit);
     check(projected[2].descriptor.policy_kind == Hidden);
     check(projected[2].descriptor.actions.empty());
+    const auto hir = serialize_view_hir_json(unit);
+    const auto sidecar = generate_view_hir_agent_sidecar(hir);
+    const auto json = keel::common::JsonReader(sidecar).read();
+    check(json.at("nodes").items().size() == 2 && sidecar.find("d:4:3") == sidecar.npos);
 }
 
 void authenticates_numeric_domains() {
@@ -151,12 +154,12 @@ void authenticates_numeric_domains() {
     unit.agent_descriptors[2].value_domain = {AgentDomainKind::Number, -0.5, 1, 0.25, {}};
     const auto hir = serialize_view_hir_json(unit);
     const auto json = generate_view_hir_agent_sidecar(hir);
-    check(verify_view_hir_agent_sidecar(hir, json).nodes.size() == 5);
+    check(verify_view_hir_agent_sidecar(hir, json).nodes.size() == 3);
     const auto max = json.find("\"max\":1");
     check(max != json.npos);
     auto alternate_spelling = json;
     alternate_spelling.replace(max + 6, 1, "1.0e+00");
-    check(verify_view_hir_agent_sidecar(hir, alternate_spelling).nodes.size() == 5);
+    check(verify_view_hir_agent_sidecar(hir, alternate_spelling).nodes.size() == 3);
     auto different_number = json;
     different_number.replace(max + 6, 1, "1.00000000000000000001");
     rejects([&] { (void)verify_view_hir_agent_sidecar(hir, different_number); }, "loses precision");
@@ -300,6 +303,40 @@ void rejects_invalid_agent_records() {
                          "private to the host");
 }
 
+void authenticates_hidden_records_without_publishing_them() {
+    auto unit = settings();
+    const auto registry = settings_registry(unit);
+    const auto artifact = encode_kview_agent_artifact(unit);
+    const auto module = KviewModuleView::read(artifact.view);
+    const auto agents = *module.section(SectionTag::AGNT);
+    KviewCursor records(agents.bytes.subspan(3 * kKviewAgentRecordSize));
+    const auto hidden = read_kview_agent(records);
+    check(hidden.structural_slot_id == 4 && hidden.policy_and_flags == static_cast<uint8_t>(Hidden));
+    check(hidden.kind_str_idx == kNoIndex && hidden.label_prog_or_str == kNoIndex && hidden.action_count == 0);
+    check(artifact_bytes(artifact.view).find("Recovery") == std::string_view::npos);
+
+    auto nodes = project_agent_schema(unit);
+    const auto digests = compute_agent_schema_digests(nodes);
+    nodes.resize(3);
+    const auto without_hidden = compute_agent_schema_digests(nodes);
+    check(digests.schema == without_hidden.schema && digests.policy != without_hidden.policy);
+    const auto forged = serialize_agent_sidecar(nodes, artifact_bytes(artifact.view));
+    rejects_before_mount(verify_kview_module(artifact.view, registry, false, forged), "policy_digest");
+
+    auto changed = artifact.view;
+    changed[agents.offset + 3 * kKviewAgentRecordSize + 25] ^= FLAG_REVEALS_CHILDREN;
+    const auto rebound = serialize_agent_sidecar(project_agent_schema(unit), artifact_bytes(changed));
+    rejects_before_mount(verify_kview_module(changed, registry, false, rebound),
+                         "policy_digest differs from KVW1 AGNT records");
+
+    auto& parent = unit.agent_descriptors.back();
+    parent.policy_kind = Hidden;
+    parent.confirmation_prompt.clear();
+    const auto all_hidden = encode_kview_agent_artifact(unit);
+    check(read_agent_sidecar(artifact_bytes(all_hidden.view), all_hidden.sidecar).nodes.empty());
+    check(verify_kview_module(all_hidden.view, registry, false, all_hidden.sidecar).module.has_value());
+}
+
 } // namespace
 
 int main() {
@@ -311,6 +348,7 @@ int main() {
         inherits_policy_across_templates();
         binds_kview_to_its_sidecar();
         rejects_invalid_agent_records();
+        authenticates_hidden_records_without_publishing_them();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

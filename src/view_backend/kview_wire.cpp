@@ -298,11 +298,13 @@ SectionData encode_agents(StringPool& strings, std::span<const AgentSchemaNode> 
     size_t offset = 0;
     for (const auto& node : nodes) {
         const auto& d = node.descriptor;
+        const bool hidden = d.policy_kind == AgentPolicy::Hidden;
         if (d.actions.size() > std::numeric_limits<uint16_t>::max())
             throw std::runtime_error("too many KVW1 agent actions");
         const auto section_list = wire_size(data.bytes.size());
-        write(data.bytes, wire_size(d.section_chain.size()));
-        for (const auto& section : d.section_chain) write(data.bytes, strings.intern(section));
+        const auto sections = hidden ? std::span<const std::string>{} : std::span(d.section_chain);
+        write(data.bytes, wire_size(sections.size()));
+        for (const auto& section : sections) write(data.bytes, strings.intern(section));
         const auto actions = wire_size(data.bytes.size());
         for (const auto& action : d.actions) {
             write(data.bytes, strings.intern(action.name));
@@ -314,8 +316,8 @@ SectionData encode_agents(StringPool& strings, std::span<const AgentSchemaNode> 
             static_cast<uint8_t>(*d.policy_kind) | (uint32_t{d.agent_flags} << 8);
         patch_u32(data.bytes, offset, d.template_id);
         patch_u32(data.bytes, offset + 4, d.structural_slot_id);
-        patch_u32(data.bytes, offset + 8, strings.intern(d.component_kind));
-        patch_u32(data.bytes, offset + 12, strings.intern(d.label));
+        patch_u32(data.bytes, offset + 8, hidden ? kNoIndex : strings.intern(d.component_kind));
+        patch_u32(data.bytes, offset + 12, hidden ? kNoIndex : strings.intern(d.label));
         patch_u32(data.bytes, offset + 16, section_list);
         patch_u32(data.bytes, offset + 20, d.row_text_slot.value_or(kNoIndex));
         patch_u32(data.bytes, offset + 24, policy_and_flags | (static_cast<uint32_t>(d.actions.size()) << 16));

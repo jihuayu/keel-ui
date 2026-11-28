@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <ranges>
 #include <set>
 
 namespace keel::view_backend {
@@ -43,6 +44,19 @@ std::string hex_digest(const std::array<uint8_t, 32>& digest) {
     for (const auto byte : digest) {
         out += hex[byte >> 4];
         out += hex[byte & 15];
+    }
+    return out;
+}
+
+std::array<uint8_t, 32> read_policy_digest(std::string_view text) {
+    constexpr std::string_view hex = "0123456789abcdef";
+    std::array<uint8_t, 32> out;
+    require(text.size() == 2 * out.size(), "invalid agent policy_digest");
+    for (size_t i = 0; i < out.size(); ++i) {
+        const auto hi = hex.find(text[2 * i]);
+        const auto lo = hex.find(text[2 * i + 1]);
+        require(hi != hex.npos && lo != hex.npos, "invalid agent policy_digest");
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
     }
     return out;
 }
@@ -86,7 +100,7 @@ std::string object_json(const JsonFields& fields) {
     return out;
 }
 
-std::string array_json(const auto& values, auto encode) {
+std::string array_json(auto&& values, auto encode) {
     std::string out = "[";
     for (const auto& value : values) {
         if (out.size() != 1) out += ',';
@@ -150,8 +164,15 @@ std::string span_json(const std::optional<SourceSpan>& span) {
 
 enum class Projection { Full, Schema, Policy };
 
+bool visible(const AgentSchemaNode& node) {
+    return node.descriptor.policy_kind != Hidden;
+}
+
 std::string nodes_json(std::span<const AgentSchemaNode> nodes, Projection projection) {
-    return array_json(nodes, [projection](const AgentSchemaNode& node) {
+    auto projected = nodes | std::views::filter([projection](const AgentSchemaNode& node) {
+        return projection == Projection::Policy || visible(node);
+    });
+    return array_json(projected, [projection](const AgentSchemaNode& node) {
         const auto& d = node.descriptor;
         JsonFields fields{
             {"template_id", std::to_string(d.template_id)},
@@ -570,7 +591,11 @@ std::vector<AgentSchemaNode> project_agent_schema(const ViewHirUnit& unit, bool 
 
 AgentSchemaDigests compute_agent_schema_digests(std::span<const AgentSchemaNode> nodes) {
     return {common::sha256_bytes(nodes_json(nodes, Projection::Schema)),
-            common::sha256_bytes(nodes_json(nodes, Projection::Policy))};
+            compute_agent_policy_digest(nodes)};
+}
+
+std::array<uint8_t, 32> compute_agent_policy_digest(std::span<const AgentSchemaNode> nodes) {
+    return common::sha256_bytes(nodes_json(nodes, Projection::Policy));
 }
 
 std::string serialize_agent_sidecar(std::span<const AgentSchemaNode> nodes, std::string_view view_artifact) {
@@ -600,13 +625,14 @@ AgentSidecar read_agent_sidecar(std::string_view view_artifact, std::string_view
     AgentSidecar sidecar;
     for (const auto& value : array(json.at("nodes"))) {
         auto node = read_node(value);
+        require(visible(node), "Hidden agent node in sidecar");
         validate_node(node);
         sidecar.nodes.push_back(std::move(node));
     }
     sort_nodes(sidecar.nodes);
-    sidecar.digests = compute_agent_schema_digests(sidecar.nodes);
+    sidecar.digests.schema = common::sha256_bytes(nodes_json(sidecar.nodes, Projection::Schema));
     require(json.at("schema_digest").text() == hex_digest(sidecar.digests.schema), "agent schema_digest mismatch");
-    require(json.at("policy_digest").text() == hex_digest(sidecar.digests.policy), "agent policy_digest mismatch");
+    sidecar.digests.policy = read_policy_digest(json.at("policy_digest").text());
     return sidecar;
 }
 
@@ -614,12 +640,14 @@ AgentSidecar verify_view_hir_agent_sidecar(std::string_view trusted_view_hir_jso
     auto sidecar = read_agent_sidecar(trusted_view_hir_json, sidecar_json);
     const auto trusted = project_agent_schema(parse_view_hir_json(trusted_view_hir_json), true);
     const auto expected = compute_agent_schema_digests(trusted);
-    require(sidecar.nodes.size() == trusted.size() && sidecar.digests.schema == expected.schema,
+    require(sidecar.nodes.size() == static_cast<size_t>(std::ranges::count_if(trusted, visible)) &&
+            sidecar.digests.schema == expected.schema,
             "agent schema_digest differs from trusted ViewHIR");
     require(sidecar.digests.policy == expected.policy, "agent policy_digest differs from trusted ViewHIR");
-    for (size_t i = 0; i < trusted.size(); ++i) {
-        if (sidecar.nodes[i].source_span)
-            require(sidecar.nodes[i].source_span == trusted[i].source_span, "agent source span differs from trusted ViewHIR");
+    size_t i = 0;
+    for (const auto& node : trusted | std::views::filter(visible)) {
+        const auto& span = sidecar.nodes[i++].source_span;
+        if (span) require(span == node.source_span, "agent source span differs from trusted ViewHIR");
     }
     return sidecar;
 }

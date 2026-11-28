@@ -186,6 +186,7 @@ struct KviewChildRecord {
 // record order with no padding. Offsets are relative to the start of AGNT.
 // A section list is {count:u32, str_idxs:u32[count]}. Each action is
 // {name_str_idx:u32, callback_import:u32, arg_count:u32, args:u32[arg_count]}.
+// Hidden records use kNoIndex for kind, label and row slot, and empty lists.
 struct KviewAgentRecord {
     uint32_t template_id;
     uint32_t structural_slot_id;
