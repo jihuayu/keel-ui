@@ -277,8 +277,18 @@ test("cancellation while publishing RUNNING prevents guest dispatch", async (t) 
   assert.equal(first.dispatched, false);
   assert.equal(worker.stats.compileRequests, 0);
   assert.equal(worker.stats.activeRequestId, null);
+  assert.equal(worker.stats.staleCancellations, 0);
   assert.equal(controller.state.status, RUN_STATUS.CANCELLED);
-  assert.equal(controller.state.cancellation.reason, "manual");
+  assert.equal(controller.state.active, false);
+  assert.equal(controller.state.guestState, "terminated");
+  assert.deepEqual(controller.state.cancellation, {
+    reason: "manual",
+    revision: first.revision,
+    requestId: first.requestId,
+    acknowledged: true,
+  });
+  assert.equal(controller.state.diagnosticsRevision, first.revision);
+  assert.match(controller.state.diagnostics.at(-1).message, /before dispatch/);
 
   const recovery = controller.run(runOptions(counterFixture, 0));
   assert.ok(recovery.dispatched);
@@ -288,6 +298,29 @@ test("cancellation while publishing RUNNING prevents guest dispatch", async (t) 
     (candidate) => candidate.status === RUN_STATUS.SUCCESS,
   );
   assert.equal(state.revision, recovery.revision);
+});
+
+test("cancellation on the synchronous compile heartbeat reaches the worker", (t) => {
+  const worker = new MockWorker();
+  const controller = new PlaygroundController({ worker, watchdogMs: 0 });
+  t.after(() => {
+    controller.dispose();
+    worker.dispose();
+  });
+
+  const unsubscribe = controller.subscribe((state) => {
+    if (state.guestState === "compiling") {
+      assert.equal(controller.stop(), true);
+    }
+  });
+  const run = controller.run(runOptions(infiniteGuestFixture));
+  unsubscribe();
+
+  assert.equal(run.dispatched, true);
+  assert.equal(worker.stats.cancelled.manual, 1);
+  assert.equal(worker.stats.activeRequestId, null);
+  assert.equal(controller.state.guestState, "terminated");
+  assert.equal(controller.state.cancellation.acknowledged, true);
 });
 
 test("malformed diagnostics use the malformed-message rejection path", (t) => {

@@ -200,6 +200,7 @@ export function createCancellationDiagnostic({
   reason,
   revision,
   watchdogMs,
+  beforeDispatch = false,
 }) {
   if (!Object.hasOwn(CANCELLATION_CODES, reason)) {
     throw new TypeError(`unsupported cancellation reason: ${reason}`);
@@ -220,7 +221,9 @@ export function createCancellationDiagnostic({
       severity: "warning",
       mode: "lifetime",
       title: titles[reason],
-      message: messages[reason],
+      message: beforeDispatch
+        ? "Execution cancelled before dispatch."
+        : messages[reason],
       span: { line: 1, column: 1, endLine: 1, endColumn: 1 },
       hint:
         reason === "watchdog"

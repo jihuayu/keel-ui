@@ -69,6 +69,7 @@ export class PlaygroundController {
   #clock;
   #listeners = new Set();
   #gate = new RevisionGate();
+  #dispatchedRequestId = null;
   #watchdogTimer = null;
   #defaultWatchdogMs;
   #requestCounter = 0;
@@ -147,11 +148,11 @@ export class PlaygroundController {
 
     let superseded = null;
     if (this.#gate.active) {
-      superseded = {
-        revision: this.#gate.revision,
-        requestId: this.#gate.requestId,
-      };
-      this.#gate.settle(superseded.requestId);
+      const { revision, requestId } = this.#gate;
+      if (requestId === this.#dispatchedRequestId) {
+        superseded = { revision, requestId };
+      }
+      this.#gate.settle(requestId);
     }
     this.#clearWatchdog();
 
@@ -180,7 +181,7 @@ export class PlaygroundController {
       {
         kind: "compile_request",
         revision,
-        message: `Revision ${revision} dispatched as ${requestId}.`,
+        message: `Revision ${revision} prepared for dispatch as ${requestId}.`,
       },
     );
 
@@ -193,15 +194,16 @@ export class PlaygroundController {
     }
 
     try {
-      this.#worker.postMessage(
-        createCompileRequest({
-          revision,
-          requestId,
-          source,
-          presetId,
-          watchdogMs,
-        }),
-      );
+      const request = createCompileRequest({
+        revision,
+        requestId,
+        source,
+        presetId,
+        watchdogMs,
+      });
+      // The mock worker can publish a heartbeat synchronously in postMessage.
+      this.#dispatchedRequestId = requestId;
+      this.#worker.postMessage(request);
     } catch (error) {
       this.#gate.settle(requestId);
       this.#transition({
@@ -237,6 +239,7 @@ export class PlaygroundController {
 
     const revision = this.#gate.revision;
     const requestId = this.#gate.requestId;
+    const dispatched = requestId === this.#dispatchedRequestId;
     const watchdogMs = this.state.watchdogMs;
     this.#clearWatchdog();
     this.#gate.settle(requestId);
@@ -245,40 +248,45 @@ export class PlaygroundController {
       reason,
       revision,
       requestId,
-      acknowledged: false,
+      acknowledged: !dispatched,
     });
     const diagnostic = createCancellationDiagnostic({
       reason,
       revision,
       watchdogMs,
+      beforeDispatch: !dispatched,
     });
     const diagnostics = Object.freeze([
       ...this.state.diagnostics,
       diagnostic,
     ]);
+    const localSummary = `Revision ${revision} cancelled before dispatch.`;
+    const dispatchedSummary = reason === "watchdog"
+      ? `Watchdog cancelled revision ${revision} after ${watchdogMs} ms.`
+      : `Revision ${revision} cancelled by user.`;
+    const cancellationLabel =
+      reason === "watchdog" ? "Watchdog cancellation" : "Manual cancellation";
     this.#transition(
       {
         status: RUN_STATUS.CANCELLED,
         active: false,
-        guestState: "terminating",
+        guestState: dispatched ? "terminating" : "terminated",
         diagnostics,
         diagnosticsRevision: revision,
         cancellation,
-        summary:
-          reason === "watchdog"
-            ? `Watchdog cancelled revision ${revision} after ${watchdogMs} ms.`
-            : `Revision ${revision} cancelled by user.`,
+        summary: dispatched ? dispatchedSummary : localSummary,
       },
       {
         kind: "cancel",
         revision,
-        message:
-          reason === "watchdog"
-            ? `Watchdog cancellation sent for revision ${revision}.`
-            : `Manual cancellation sent for revision ${revision}.`,
+        message: dispatched
+          ? `${cancellationLabel} sent for revision ${revision}.`
+          : localSummary,
       },
     );
-    this.#postCancel({ revision, requestId }, reason);
+    if (dispatched) {
+      this.#postCancel({ revision, requestId }, reason);
+    }
     return true;
   }
 
@@ -298,6 +306,7 @@ export class PlaygroundController {
     const oldRevision = this.state.revision;
     const oldRequestId = this.state.requestId;
     const wasActive = this.#gate.active;
+    const shouldCancel = wasActive && oldRequestId === this.#dispatchedRequestId;
     this.#clearWatchdog();
     if (wasActive) {
       this.#gate.settle(oldRequestId);
@@ -329,7 +338,7 @@ export class PlaygroundController {
       },
     );
 
-    if (wasActive) {
+    if (shouldCancel) {
       this.#postCancel(
         { revision: oldRevision, requestId: oldRequestId },
         "superseded",
