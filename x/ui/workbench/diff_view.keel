@@ -33,6 +33,9 @@ pub struct DiffViewProps {
     pub unified: ListItems[DiffRow],
     pub side_by_side: ListItems[DiffRow],
     pub mode: DiffMode = DiffMode.Unified,
+    // The window uses indices in the selected projection.
+    pub first_row: i64 = 0,
+    pub row_count: i64 = 64,
     pub row_height: i32 = 20,
     pub style: Style = Style {},
 }
@@ -64,7 +67,8 @@ fn diff_pane(line: Option[DiffPaneLine]) -> UiNode {
 pub fn DiffView(props: DiffViewProps) -> UiNode {
     let rows = match props.mode { .Unified => props.unified, .SideBySide => props.side_by_side }
     return VirtualList(VirtualListProps[DiffRow, i64] {
-        items: Rx.const (rows), key: |row| row.index, row_height: props.row_height,
+        items: Rx.const (rows.window(props.first_row, props.row_count)),
+        key: |row| row.index, row_height: props.row_height,
         style: props.style, role: Role.List,
         render_row: |row| {
             if let Some(heading) = row.heading {

@@ -12,6 +12,9 @@ pub struct EditorLine {
 
 pub struct CodeEditorProps {
     pub lines: ListItems[EditorLine],
+    // Set the line window from the scroll position and viewport height.
+    pub first_line: i64 = 0,
+    pub line_count: i64 = 64,
     // Supply syntax, selection, and composition runs for each requested line.
     pub render_line: Option[fn(EditorLine) -> UiNode] = None,
     pub line_height: i32 = 20,
@@ -22,7 +25,7 @@ pub struct CodeEditorProps {
 pub fn CodeEditor(props: CodeEditorProps) -> UiNode {
     return VirtualList(VirtualListProps[EditorLine, i64] {
         style: props.style, role: Role.TextBox,
-        items: Rx.const (props.lines), key: |line| line.index,
+        items: Rx.const (props.lines.window(props.first_line, props.line_count)), key: |line| line.index,
         row_height: props.line_height,
         render_row: |line| {
             let body = match props.render_line {

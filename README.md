@@ -46,7 +46,10 @@ At runtime, `KEELC_BIN` overrides the compiler used by `keel-ui`.
 
 The workbench engines are available through the `keel_ui_workbench` CMake
 target and `keel/ui/workbench.hpp`. Keel view builders live in
-`x.ui.workbench` subpackages.
+`x.ui.workbench` subpackages. Their table, editor and diff lists start with
+at most 64 rows. Controllers can set `first_row` and `row_count` (or
+`first_line` and `line_count` for the editor) from the viewport and logical
+scroll position to keep the mounted row source bounded.
 
 ```sh
 ./build/keel-ui sim --trace --workbench data-table

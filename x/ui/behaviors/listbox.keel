@@ -16,14 +16,7 @@ pub struct VirtualDataSource[T, K] {
 
 impl[T, K] VirtualDataSource[T, K] {
     pub fn page(self, offset: i64, limit: i64) -> ListItems[T] {
-        let start = if offset < 0 { 0 } else if offset > self.items.len { self.items.len } else { offset }
-        let remaining = self.items.len - start
-        let count = if limit <= 0 { 0 } else if limit < remaining { limit } else { remaining }
-        let at = self.items.at
-        return ListItems[T] { len: count, at: |index: i64| {
-            assert(index >= 0 && index < count)
-            at(start + index)
-        } }
+        return self.items.window(offset, limit)
     }
 }
 

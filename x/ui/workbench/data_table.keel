@@ -12,6 +12,9 @@ pub struct VirtualTableProps {
     pub first_column: i64 = 0,
     // Negative shows the remaining columns. Pass the visible count when scrolling horizontally.
     pub column_count: i64 = -1,
+    // Set the row window from the body's scroll position and viewport height.
+    pub first_row: i64 = 0,
+    pub row_count: i64 = 64,
     pub row_height: i32 = 24,
     pub header_height: i32 = 24,
     pub style: Style = Style {},
@@ -71,7 +74,7 @@ pub fn VirtualDataTable(props: VirtualTableProps) -> UiNode {
                 })],
             }),
             VirtualList(VirtualListProps[TableRow, i64] {
-                items: Rx.const (props.source.items), key: props.source.key,
+                items: Rx.const (props.source.page(props.first_row, props.row_count)), key: props.source.key,
                 row_height: props.row_height, style: Style { flex: 1.0 },
                 render_row: |item| row(props, indices, item),
             }),
