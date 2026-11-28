@@ -476,13 +476,48 @@ fn spec() -> SettingsAgentSpec {
     }), std::source_location::current());
 }
 
-std::size_t token_count(std::string_view text) {
+// Deliberately pessimistic bound for the vocabulary's 3,500-token budget.
+// Whitespace alone undercounts BPE tokens, so split snake_case, camelCase,
+// digit boundaries, and punctuation, then charge every subword at least one
+// token per two bytes. Non-ASCII bytes are charged individually.
+std::size_t subword_token_bound(std::string_view text) {
     std::size_t count = 0;
-    bool word = false;
-    for (const auto ch : text) {
-        const bool space = std::isspace(static_cast<unsigned char>(ch));
-        if (!space && !word) ++count;
-        word = !space;
+    for (std::size_t i = 0; i < text.size();) {
+        const auto ch = static_cast<unsigned char>(text[i]);
+        if (std::isspace(ch)) {
+            ++i;
+            continue;
+        }
+        if (!std::isalnum(ch)) {
+            ++count;
+            ++i;
+            continue;
+        }
+        auto end = i;
+        while (end < text.size() &&
+               (std::isalnum(static_cast<unsigned char>(text[end])) || text[end] == '_'))
+            ++end;
+        for (auto first = i; first < end;) {
+            if (text[first] == '_') {
+                ++first;
+                continue;
+            }
+            auto current = first + 1;
+            while (current < end && text[current] != '_') {
+                const auto previous = static_cast<unsigned char>(text[current - 1]);
+                const auto next = static_cast<unsigned char>(text[current]);
+                const auto after = current + 1 < end
+                    ? static_cast<unsigned char>(text[current + 1]) : 0;
+                if ((std::islower(previous) && std::isupper(next)) ||
+                    (std::isdigit(previous) != std::isdigit(next)) ||
+                    (std::isupper(previous) && std::isupper(next) && std::islower(after)))
+                    break;
+                ++current;
+            }
+            count += (current - first + 1) / 2;
+            first = current;
+        }
+        i = end;
     }
     return count;
 }
@@ -540,7 +575,7 @@ void test_vocab(const fs::path& tool) {
     const auto second = run_process(tool, {"vocab"});
     check(first.status == 0 && second.status == 0, std::source_location::current());
     check(first.out == second.out);
-    check(token_count(first.out) <= 3500, std::source_location::current());
+    check(subword_token_bound(first.out) <= 3500, std::source_location::current());
     check(first.out.find("AgentPolicy") != std::string::npos);
     check(first.out.find("set_value") != std::string::npos);
     check(first.out.find("restore") != std::string::npos);
