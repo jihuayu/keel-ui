@@ -194,6 +194,17 @@ LayoutFlags layout_flags(NSView* view) {
     return flags;
 }
 
+NSWindow* make_human_window(NSRect frame, NSView* content) {
+    NSWindow* window = [[NSWindow alloc] initWithContentRect:frame
+                                                   styleMask:NSWindowStyleMaskTitled
+                                                     backing:NSBackingStoreBuffered
+                                                       defer:NO];
+    window.contentView = content;
+    window.releasedWhenClosed = NO;
+    [window makeKeyWindow];
+    return window;
+}
+
 void check_composite(CALayer* layer, const Composite& c) {
     const auto expected = CGAffineTransformMake(c.a, c.b, c.c, c.d, c.tx, c.ty);
     check(CATransform3DEqualToTransform(layer.transform, CATransform3DMakeAffineTransform(expected)));
@@ -470,6 +481,144 @@ void test_spring_120hz() {
     check(!ws.host.step_animations(dt), "removal retires running animations");
 }
 
+void test_non_activating_confirmation_preserves_focus() {
+    @autoreleasepool {
+        MacOsNativeHost host;
+        NSView* content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 260)];
+        NSWindow* human = make_human_window(NSMakeRect(0, 0, 420, 260), content);
+        NSTextField* field = [[NSTextField alloc] initWithFrame:NSMakeRect(20, 190, 260, 28)];
+        field.editable = YES;
+        field.selectable = YES;
+        [content addSubview:field];
+        check([human makeFirstResponder:field]);
+        NSTextView* editor = (NSTextView*)[field currentEditor];
+        check(editor != nil);
+        [editor setMarkedText:@"確認" selectedRange:NSMakeRange(2, 0)
+             replacementRange:NSMakeRange(NSNotFound, 0)];
+        [editor setSelectedRange:NSMakeRange(2, 0)];
+        NSResponder* responder = human.firstResponder;
+        const NSRange marked = editor.markedRange;
+        const NSRange selected = editor.selectedRange;
+
+        host.show_panel();
+        auto* host_panel = (__bridge NSWindow*)host.native_panel();
+        check([host_panel isKindOfClass:NSPanel.class]);
+        check(host.panel_non_activating());
+        check((host_panel.styleMask & NSWindowStyleMaskNonactivatingPanel) != 0);
+        check(![host_panel canBecomeKeyWindow]);
+        check(!host.panel_can_become_key_window());
+        check(human.firstResponder == responder);
+
+        size_t resolutions = 0;
+        bool approved = false;
+        host.present_confirmation("Delete this project member?", [&](bool value) {
+            ++resolutions;
+            approved = value;
+        });
+        auto* panel = (__bridge NSWindow*)host.native_confirmation_panel();
+        check([panel isKindOfClass:NSPanel.class]);
+        check((panel.styleMask & NSWindowStyleMaskNonactivatingPanel) != 0);
+        check(![panel canBecomeKeyWindow]);
+        check(!host.confirmation_can_become_key_window());
+        check(host.confirmation_visible());
+        check(host.confirmation_prompt() == "Delete this project member?");
+        check(!panel.isKeyWindow, "agent confirmation stole key status");
+        check(human.firstResponder == responder, "agent confirmation stole firstResponder");
+        check(editor.hasMarkedText && NSEqualRanges(editor.markedRange, marked) &&
+                  NSEqualRanges(editor.selectedRange, selected),
+              "agent confirmation changed the human IME state");
+
+        host.resolve_confirmation(true);
+        check(resolutions == 1 && approved);
+        check(!host.confirmation_visible());
+        check(human.firstResponder == responder);
+        check([human makeFirstResponder:nil]);
+        check([human makeFirstResponder:field]);
+        [human close];
+    }
+}
+
+void test_ime_and_selection_survive_agent_updates() {
+    @autoreleasepool {
+        Workspace ws;
+        const NodeId notes = add(ws.sim, ws.root, Input, Role::TextBox, "Notes", 180, 30, "other");
+        ws.host.apply(ws.sim.commit());
+
+        NSView* content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 360)];
+        NSWindow* human = make_human_window(NSMakeRect(0, 0, 420, 360), content);
+        ws.host.attach_to_view((__bridge void*)content);
+        auto* focused = (NSTextField*)native(ws.host, ws.input);
+        [human makeFirstResponder:focused];
+        NSTextView* editor = (NSTextView*)[focused currentEditor];
+        check(editor != nil);
+        [editor setMarkedText:@"設定中" selectedRange:NSMakeRange(3, 0)
+             replacementRange:NSMakeRange(NSNotFound, 0)];
+        [editor setSelectedRange:NSMakeRange(1, 2)];
+        const NSResponder* responder = human.firstResponder;
+        const NSRange marked = editor.markedRange;
+        const NSRange selected = editor.selectedRange;
+        const std::string editor_before = editor.string.UTF8String;
+
+        auto wider = ws.sim.layout().node(ws.input).style;
+        wider.width = 188;
+        wider.paint.bg = 0x102030ff;
+        ws.sim.set_style(ws.input, wider);
+        ws.sim.set_text(ws.title, "Agent-updated heading");
+        ws.sim.set_text(notes, "other control updated");
+        ws.host.apply(ws.sim.commit());
+        check(human.firstResponder == responder, "unrelated update changed firstResponder");
+        check(editor.hasMarkedText && NSEqualRanges(editor.markedRange, marked) &&
+                  NSEqualRanges(editor.selectedRange, selected),
+              "unrelated update changed IME or selection");
+        check(editor.string.UTF8String == editor_before);
+        check(ws.host.is_human_editing() && ws.host.has_marked_text());
+        check(ws.host.focused_editing_node() == ws.input);
+
+        // Updates to the human-focused control are held until editing ends.
+        ws.sim.set_text(ws.input, "Agent project");
+        ws.host.apply(ws.sim.commit());
+        check(ws.host.deferred_text_updates() == 1);
+        check(![focused.stringValue isEqualToString:@"Agent project"],
+              "deferred text was written into the active field editor");
+        check(editor.hasMarkedText && NSEqualRanges(editor.markedRange, marked) &&
+                  NSEqualRanges(editor.selectedRange, selected),
+              "focused text replacement cancelled the composition");
+        check(human.firstResponder == responder);
+
+        ws.host.set_human_editing(true);
+        check(ws.host.human_editing() && ws.host.is_human_editing());
+        ws.host.set_human_editing(false);
+        check(ws.host.is_human_editing(), "active field editor must still guard the human");
+
+        [editor insertText:@"設定中" replacementRange:editor.markedRange];
+        check([human makeFirstResponder:nil]);
+        check([human makeFirstResponder:native(ws.host, notes)]);
+        ws.host.flush_deferred_text();
+        check(ws.host.deferred_text_updates() == 0);
+        check([focused.stringValue isEqualToString:@"Agent project"]);
+        check([native(ws.host, notes) isKindOfClass:NSTextField.class]);
+
+        // A standalone NSTextView uses the same active-editor guard.
+        NSTextView* standalone = [[NSTextView alloc] initWithFrame:NSMakeRect(10, 10, 180, 80)];
+        [content addSubview:standalone];
+        check([human makeFirstResponder:standalone]);
+        [standalone setMarkedText:@"入力" selectedRange:NSMakeRange(2, 0)
+                replacementRange:NSMakeRange(NSNotFound, 0)];
+        [standalone setSelectedRange:NSMakeRange(1, 1)];
+        const NSResponder* standalone_responder = human.firstResponder;
+        const NSRange standalone_marked = standalone.markedRange;
+        const NSRange standalone_selected = standalone.selectedRange;
+        ws.sim.set_text(ws.title, "Another heading update");
+        ws.host.apply(ws.sim.commit());
+        check(human.firstResponder == standalone_responder);
+        check(standalone.hasMarkedText &&
+                  NSEqualRanges(standalone.markedRange, standalone_marked) &&
+                  NSEqualRanges(standalone.selectedRange, standalone_selected));
+        check(ws.host.is_human_editing() && ws.host.has_marked_text());
+        [human close];
+    }
+}
+
 } // namespace
 
 int main() {
@@ -482,6 +631,10 @@ int main() {
         std::cout << "PASS dirty updates, keyed reorder, and teardown\n";
         test_spring_120hz();
         std::cout << "PASS 120 Hz spring animation\n";
-        std::cout << "4/4 macOS native host contracts passed\n";
+        test_non_activating_confirmation_preserves_focus();
+        std::cout << "PASS non-activating confirmation preserves focus\n";
+        test_ime_and_selection_survive_agent_updates();
+        std::cout << "PASS IME and selection survive agent updates\n";
+        std::cout << "6/6 macOS native host contracts passed\n";
     }
 }

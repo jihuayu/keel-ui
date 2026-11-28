@@ -1,5 +1,6 @@
 #include "keel/ui_host/macos_host.hpp"
 
+#include "keel/common/json.hpp"
 #include "keel/ui/paint_color.hpp"
 
 #import <Cocoa/Cocoa.h>
@@ -8,7 +9,10 @@
 
 #include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <cmath>
+#include <ranges>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -39,6 +43,38 @@
 }
 @end
 
+@interface KeelPanel : NSPanel
+@property (nonatomic, assign) BOOL keelNonActivating;
+@end
+@implementation KeelPanel
+- (BOOL)canBecomeKeyWindow {
+    return !self.keelNonActivating && [super canBecomeKeyWindow];
+}
+- (BOOL)canBecomeMainWindow {
+    return NO;
+}
+@end
+
+@interface KeelConfirmationTarget : NSObject
+@property (nonatomic, copy, nullable) void (^resolution)(BOOL approved);
+- (void)approve:(id)sender;
+- (void)deny:(id)sender;
+@end
+@implementation KeelConfirmationTarget
+- (void)approve:(id)sender {
+    (void)sender;
+    void (^completion)(BOOL) = self.resolution;
+    self.resolution = nil;
+    if (completion) completion(YES);
+}
+- (void)deny:(id)sender {
+    (void)sender;
+    void (^completion)(BOOL) = self.resolution;
+    self.resolution = nil;
+    if (completion) completion(NO);
+}
+@end
+
 namespace keel::ui_host {
 namespace {
 
@@ -56,6 +92,32 @@ constexpr float Composite::* spring_fields[] = {
 
 void require_main_thread() {
     if (![NSThread isMainThread]) throw std::logic_error("AppKit host requires the main thread");
+}
+
+std::string json_quote(std::string_view value) {
+    constexpr char hex[] = "0123456789abcdef";
+    std::string out = "\"";
+    for (const unsigned char ch : value) {
+        switch (ch) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\t': out += "\\t"; break;
+        case '\n': out += "\\n"; break;
+        case '\f': out += "\\f"; break;
+        case '\r': out += "\\r"; break;
+        default:
+            if (ch < 32) {
+                out += "\\u00";
+                out += hex[ch >> 4];
+                out += hex[ch & 15];
+            } else {
+                out += static_cast<char>(ch);
+            }
+        }
+    }
+    out += '"';
+    return out;
 }
 
 class LayerTransaction {
@@ -246,10 +308,13 @@ struct Node {
     }
 
     void set_text(NSString* string, const KeelMountText& spec) {
+        set_text(string, spec.font_token, spec.font_size);
+    }
+
+    void set_text(NSString* string, uint32_t font_token, float font_size) {
         if (field) {
-            NSFont* font = CFBridgingRelease(create_font(spec.font_token, spec.font_size));
+            NSFont* font = CFBridgingRelease(create_font(font_token, font_size));
             if (![field.font isEqual:font]) field.font = font;
-            // Leave the native field editor alone on identical updates.
             if (![field.stringValue isEqualToString:string]) field.stringValue = string;
         } else {
             text = string;
@@ -289,14 +354,71 @@ struct Node {
     }
 };
 
+NSTextView* active_text_editor(NSView* root) {
+    NSWindow* window = root.window ?: [NSApp keyWindow];
+    if (!window) return nil;
+    NSResponder* responder = window.firstResponder;
+    if ([responder isKindOfClass:NSTextView.class]) return (NSTextView*)responder;
+    if ([responder isKindOfClass:NSTextField.class]) {
+        return (NSTextView*)((NSTextField*)responder).currentEditor;
+    }
+    return nil;
+}
+
+bool node_is_editing(const Node& node) {
+    if (!node.field) return false;
+    if (node.field.currentEditor != nil) return true;
+    return node.view.window != nil && node.view.window.firstResponder == node.field;
+}
+
 } // namespace
 
 struct MacOsNativeHost::State {
+    struct DeferredText {
+        std::string text;
+        uint32_t font_token = 0;
+        float font_size = 14;
+    };
+
+    explicit State(MacOsHostOptions value) : options(std::move(value)) {}
+
+    MacOsHostOptions options;
     Node root;
     std::unordered_map<NodeId, Node> nodes;
     std::unordered_set<NodeId> animating;
+    bool human_editing = false;
+    std::unordered_map<NodeId, DeferredText> deferred_text;
+    KeelPanel* panel = nil;
+    bool panel_non_activating = true;
+    KeelPanel* confirmation_panel = nil;
+    KeelConfirmationTarget* confirmation_target = nil;
+    std::function<void(bool)> confirmation_resolution;
+    std::string confirmation_text;
 
     Node& get(NodeId id) { return id == kNoNode ? root : nodes.at(id); }
+
+    bool is_editing(NodeId id) const {
+        if (id == kNoNode) return false;
+        const auto found = nodes.find(id);
+        return found != nodes.end() && node_is_editing(found->second);
+    }
+
+    void flush_deferred_text() {
+        if (deferred_text.empty()) return;
+        @autoreleasepool {
+            const LayerTransaction transaction;
+            for (auto it = deferred_text.begin(); it != deferred_text.end();) {
+                const auto found = nodes.find(it->first);
+                if (found == nodes.end() || is_editing(it->first)) {
+                    ++it;
+                    continue;
+                }
+                found->second.set_text(copy_string(it->second.text), it->second.font_token,
+                                       it->second.font_size);
+                it = deferred_text.erase(it);
+            }
+        }
+    }
 
     void place(NodeId id, Node& node, Node& parent, NodeId before) {
         auto& siblings = parent.children;
@@ -371,6 +493,7 @@ struct MacOsNativeHost::State {
         [node.view removeFromSuperview];
         for (NodeId removed : subtree) {
             animating.erase(removed);
+            deferred_text.erase(removed);
             nodes.erase(removed);
         }
     }
@@ -389,18 +512,41 @@ struct MacOsNativeHost::State {
     }
 };
 
-MacOsNativeHost::MacOsNativeHost() {
+MacOsNativeHost::MacOsNativeHost(MacOsHostOptions options) {
     require_main_thread();
     [NSApplication sharedApplication];
-    state_ = std::make_unique<State>();
+    if (options.activation_policy == MacOsActivationPolicy::Accessory) {
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    } else if (options.activation_policy == MacOsActivationPolicy::Prohibited) {
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    } else {
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    }
+    state_ = std::make_unique<State>(std::move(options));
     state_->root.view = [[KeelFlippedView alloc] initWithFrame:NSZeroRect];
     state_->root.view.wantsLayer = YES;
 }
 
 MacOsNativeHost::~MacOsNativeHost() {
     assert([NSThread isMainThread]);
+    if (state_->confirmation_panel) {
+        state_->confirmation_target.resolution = nil;
+        [state_->confirmation_panel orderOut:nil];
+        state_->confirmation_panel = nil;
+    }
+    if (state_->panel) {
+        [state_->panel orderOut:nil];
+        if (state_->root.view.superview == state_->panel.contentView) {
+            [state_->root.view removeFromSuperview];
+        }
+        state_->panel = nil;
+    }
     [state_->root.view removeFromSuperview];
     for (NodeId id : state_->root.children) [state_->nodes.at(id).view removeFromSuperview];
+}
+
+const MacOsHostOptions& MacOsNativeHost::options() const noexcept {
+    return state_->options;
 }
 
 void MacOsNativeHost::attach_to_view(void* parent_view) {
@@ -428,8 +574,252 @@ void MacOsNativeHost::attach_to_view(void* parent_view) {
     for (const auto& entry : state_->nodes) entry.second.apply_transform();
 }
 
+void MacOsNativeHost::set_human_editing(bool editing) noexcept {
+    state_->human_editing = editing;
+}
+
+bool MacOsNativeHost::human_editing() const noexcept {
+    return state_->human_editing;
+}
+
+bool MacOsNativeHost::is_human_editing() const {
+    require_main_thread();
+    if (state_->human_editing) return true;
+    NSWindow* window = state_->root.view.window ?: [NSApp keyWindow];
+    NSResponder* responder = window.firstResponder;
+    if ([responder isKindOfClass:NSTextView.class]) return YES;
+    if ([responder isKindOfClass:NSTextField.class]) {
+        return ((NSTextField*)responder).editable;
+    }
+    return active_text_editor(state_->root.view) != nil;
+}
+
+bool MacOsNativeHost::has_marked_text() const {
+    require_main_thread();
+    NSTextView* editor = active_text_editor(state_->root.view);
+    return editor != nil && editor.hasMarkedText;
+}
+
+std::optional<ui::NodeId> MacOsNativeHost::focused_editing_node() const {
+    require_main_thread();
+    NSWindow* window = state_->root.view.window ?: [NSApp keyWindow];
+    NSResponder* responder = window.firstResponder;
+    NSText* editor = nil;
+    if ([responder isKindOfClass:NSTextView.class]) editor = (NSTextView*)responder;
+    else if ([responder isKindOfClass:NSTextField.class]) {
+        editor = ((NSTextField*)responder).currentEditor;
+        if (!editor && ((NSTextField*)responder).editable) {
+            for (const auto& [id, node] : state_->nodes) {
+                if (node.field == responder) return id;
+            }
+        }
+    }
+    if (!editor) return std::nullopt;
+    for (const auto& [id, node] : state_->nodes) {
+        if (node.field && node.field.currentEditor == editor) return id;
+    }
+    return std::nullopt;
+}
+
+void MacOsNativeHost::end_human_editing() {
+    state_->human_editing = false;
+    flush_deferred_text();
+}
+
+void MacOsNativeHost::flush_deferred_text() {
+    require_main_thread();
+    state_->flush_deferred_text();
+}
+
+size_t MacOsNativeHost::deferred_text_updates() const noexcept {
+    return state_->deferred_text.size();
+}
+
+void* MacOsNativeHost::create_panel() {
+    require_main_thread();
+    if (state_->panel) return (__bridge void*)state_->panel;
+
+    NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                              NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable;
+    if (state_->options.non_activating_panel) style |= NSWindowStyleMaskNonactivatingPanel;
+    KeelPanel* panel = [[KeelPanel alloc]
+        initWithContentRect:NSMakeRect(0, 0, state_->options.width, state_->options.height)
+                  styleMask:style
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    panel.keelNonActivating = state_->options.non_activating_panel;
+    panel.title = copy_string(state_->options.title);
+    panel.level = NSFloatingWindowLevel;
+    panel.hidesOnDeactivate = NO;
+    panel.releasedWhenClosed = NO;
+    panel.becomesKeyOnlyIfNeeded = YES;
+    panel.collectionBehavior |= NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                NSWindowCollectionBehaviorIgnoresCycle |
+                                NSWindowCollectionBehaviorTransient;
+    panel.contentView = [[KeelFlippedView alloc]
+        initWithFrame:NSMakeRect(0, 0, state_->options.width, state_->options.height)];
+    panel.initialFirstResponder = nil;
+    state_->panel = panel;
+    state_->panel_non_activating = state_->options.non_activating_panel;
+    attach_to_view((__bridge void*)panel.contentView);
+    return (__bridge void*)panel;
+}
+
+void MacOsNativeHost::destroy_panel() {
+    require_main_thread();
+    if (!state_->panel) return;
+    [state_->panel orderOut:nil];
+    if (state_->root.view.superview == state_->panel.contentView) {
+        [state_->root.view removeFromSuperview];
+    }
+    state_->panel = nil;
+}
+
+void* MacOsNativeHost::native_panel() const {
+    require_main_thread();
+    return (__bridge void*)state_->panel;
+}
+
+bool MacOsNativeHost::panel_created() const noexcept {
+    return state_->panel != nil;
+}
+
+bool MacOsNativeHost::panel_non_activating() const {
+    require_main_thread();
+    return state_->panel ? state_->panel.keelNonActivating : state_->panel_non_activating;
+}
+
+bool MacOsNativeHost::panel_can_become_key_window() const {
+    require_main_thread();
+    return state_->panel && [state_->panel canBecomeKeyWindow];
+}
+
+void MacOsNativeHost::show_panel() {
+    require_main_thread();
+    create_panel();
+    // orderFrontRegardless displays without activating the process or asking
+    // the window server for key status.
+    [state_->panel orderFrontRegardless];
+}
+
+void MacOsNativeHost::hide_panel() {
+    require_main_thread();
+    if (state_->panel) [state_->panel orderOut:nil];
+}
+
+bool MacOsNativeHost::panel_visible() const {
+    require_main_thread();
+    return state_->panel && state_->panel.visible;
+}
+
+void MacOsNativeHost::present_confirmation(std::string prompt,
+                                           std::function<void(bool)> resolution) {
+    require_main_thread();
+    @autoreleasepool {
+        if (!state_->confirmation_panel) {
+            constexpr CGFloat width = 440;
+            constexpr CGFloat height = 168;
+            NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable;
+            if (state_->options.non_activating_panel) {
+                style |= NSWindowStyleMaskNonactivatingPanel;
+            }
+            KeelPanel* panel = [[KeelPanel alloc]
+                initWithContentRect:NSMakeRect(0, 0, width, height)
+                          styleMask:style
+                            backing:NSBackingStoreBuffered
+                              defer:NO];
+            panel.keelNonActivating = state_->options.non_activating_panel;
+            panel.title = @"Keel agent confirmation";
+            panel.level = NSFloatingWindowLevel;
+            panel.hidesOnDeactivate = NO;
+            panel.releasedWhenClosed = NO;
+            panel.becomesKeyOnlyIfNeeded = YES;
+            panel.collectionBehavior |= NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                        NSWindowCollectionBehaviorIgnoresCycle |
+                                        NSWindowCollectionBehaviorTransient;
+
+            NSView* content = [[KeelFlippedView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
+            NSTextField* label = [NSTextField labelWithString:@""];
+            label.frame = NSMakeRect(20, 86, width - 40, 54);
+            label.lineBreakMode = NSLineBreakByWordWrapping;
+            label.maximumNumberOfLines = 3;
+            label.accessibilityElement = YES;
+            label.accessibilityRole = NSAccessibilityStaticTextRole;
+            label.accessibilityLabel = @"Agent confirmation prompt";
+            [content addSubview:label];
+
+            KeelConfirmationTarget* target = [[KeelConfirmationTarget alloc] init];
+            NSButton* deny = [NSButton buttonWithTitle:@"Deny" target:target action:@selector(deny:)];
+            deny.frame = NSMakeRect(width - 200, 30, 80, 32);
+            deny.refusesFirstResponder = YES;
+            deny.keyEquivalent = @"";
+            [content addSubview:deny];
+            NSButton* allow = [NSButton buttonWithTitle:@"Allow" target:target action:@selector(approve:)];
+            allow.frame = NSMakeRect(width - 108, 30, 88, 32);
+            allow.refusesFirstResponder = YES;
+            allow.keyEquivalent = @"";
+            [content addSubview:allow];
+
+            panel.contentView = content;
+            panel.initialFirstResponder = nil;
+            state_->confirmation_panel = panel;
+            state_->confirmation_target = target;
+        }
+
+        if (state_->confirmation_target.resolution) {
+            [state_->confirmation_target deny:nil];
+        }
+        state_->confirmation_text = std::move(prompt);
+        NSTextField* label = (NSTextField*)state_->confirmation_panel.contentView.subviews.firstObject;
+        label.stringValue = copy_string(state_->confirmation_text);
+        state_->confirmation_resolution = std::move(resolution);
+        __weak KeelPanel* panel = state_->confirmation_panel;
+        KeelConfirmationTarget* target = state_->confirmation_target;
+        target.resolution = ^(BOOL approved) {
+            auto completion = std::move(state_->confirmation_resolution);
+            state_->confirmation_resolution = {};
+            state_->confirmation_text.clear();
+            [panel orderOut:nil];
+            if (completion) completion(approved == YES);
+        };
+        [state_->confirmation_panel orderFrontRegardless];
+    }
+}
+
+void MacOsNativeHost::resolve_confirmation(bool approved) {
+    require_main_thread();
+    if (!state_->confirmation_target) return;
+    if (approved) [state_->confirmation_target approve:nil];
+    else [state_->confirmation_target deny:nil];
+}
+
+void MacOsNativeHost::dismiss_confirmation() {
+    resolve_confirmation(false);
+}
+
+bool MacOsNativeHost::confirmation_visible() const {
+    require_main_thread();
+    return state_->confirmation_panel && state_->confirmation_panel.visible;
+}
+
+std::string MacOsNativeHost::confirmation_prompt() const {
+    require_main_thread();
+    return state_->confirmation_text;
+}
+
+void* MacOsNativeHost::native_confirmation_panel() const {
+    require_main_thread();
+    return (__bridge void*)state_->confirmation_panel;
+}
+
+bool MacOsNativeHost::confirmation_can_become_key_window() const {
+    require_main_thread();
+    return state_->confirmation_panel && [state_->confirmation_panel canBecomeKeyWindow];
+}
+
 void MacOsNativeHost::apply(ui::MountBatch batch) {
     require_main_thread();
+    state_->flush_deferred_text();
     @autoreleasepool {
         const LayerTransaction transaction;
         std::unordered_set<NodeId> resized_scrolls;
@@ -471,9 +861,16 @@ void MacOsNativeHost::apply(ui::MountBatch batch) {
                 note_scroll(id);
                 note_scroll(node.parent);
                 break;
-            case SetText:
-                node.set_text(copy_string(batch.string(op.payload.text.text)), op.payload.text);
+            case SetText: {
+                const auto text = copy_string(batch.string(op.payload.text.text));
+                if (state_->is_editing(id)) {
+                    state_->deferred_text[id] = {
+                        utf8(text), op.payload.text.font_token, op.payload.text.font_size};
+                } else {
+                    node.set_text(text, op.payload.text);
+                }
                 break;
+            }
             case SetRepaintLayer:
                 node.set_repaint_boundary(op.payload.repaint_layer != 0);
                 break;
@@ -575,6 +972,38 @@ bool MacOsNativeHost::has_visual_effect_backdrop(NodeId id) const {
     require_main_thread();
     const auto& node = state_->nodes.at(id);
     return node.backdrop && node.backdrop.superview == node.view;
+}
+
+std::string MacOsNativeHost::accessibility_tree_json() const {
+    require_main_thread();
+    const auto encode_node = [&](NodeId id, auto&& self) -> std::string {
+        const auto& node = state_->nodes.at(id);
+        const auto frame = node.view.frame;
+        std::string children;
+        for (const NodeId child : node.children) {
+            if (!children.empty()) children += ',';
+            children += self(child, self);
+        }
+        std::string out = "{\"node_id\":" + std::to_string(id);
+        out += ",\"role\":" + json_quote(node.view.isAccessibilityElement
+                                             ? utf8(node.view.accessibilityRole)
+                                             : std::string{});
+        out += ",\"label\":" + json_quote(utf8(node.view.accessibilityLabel ?: @""));
+        out += ",\"bounds\":{";
+        out += "\"x\":" + std::to_string(frame.origin.x);
+        out += ",\"y\":" + std::to_string(frame.origin.y);
+        out += ",\"w\":" + std::to_string(frame.size.width);
+        out += ",\"h\":" + std::to_string(frame.size.height);
+        out += "},\"children\":[" + children + "]}";
+        return out;
+    };
+
+    std::string children;
+    for (const NodeId child : state_->root.children) {
+        if (!children.empty()) children += ',';
+        children += encode_node(child, encode_node);
+    }
+    return "{\"role\":\"AXGroup\",\"label\":\"\",\"children\":[" + children + "]}";
 }
 
 ui::ShapedText MacOsNativeHost::measure_text(std::string_view text, uint32_t font_token,
