@@ -189,6 +189,7 @@ target_link_libraries(keel_ui_sim PRIVATE keel_ui)
 
 add_subdirectory(conformance/runner)
 add_subdirectory(tools/keel_ui)
+add_subdirectory(benchmarks)
 
 install(FILES std/wasm/loader/keel-ui-resume.mjs std/wasm/loader/keel-ui-resume.src.mjs
     std/wasm/loader/keel-ui-agent.mjs std/wasm/loader/keel-ui-agent.src.mjs
