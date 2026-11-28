@@ -8,6 +8,7 @@ set(KEEL_UI_SIM_CASE_RESULTS "${PROJECT_BINARY_DIR}/.keel-cache/sim-case-results
 set(KEEL_UI_SIM_EVIDENCE "${PROJECT_BINARY_DIR}/.keel-cache/ui-evidence.jsonl")
 
 keel_ui_test(keel_ui_conformance_tests test_ui_conformance.cpp keel_ui_conformance)
+keel_ui_test(keel_ui_canvas_tests test_ui_canvas.cpp keel_ui)
 target_compile_definitions(keel_ui_conformance_tests PRIVATE
     KEEL_UI_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
