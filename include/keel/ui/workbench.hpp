@@ -73,4 +73,57 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+using DockPaneId = uint64_t;
+using DockTabId = uint64_t;
+using DockContent = std::function<void(SimWindow&, NodeId)>;
+
+enum class DockDrop { Into, Left, Right, Top, Bottom };
+
+struct DockSplit {
+    DockPaneId sash, group;
+};
+
+struct DockFocusHooks {
+    std::function<NodeId()> current;
+    std::function<void(NodeId)> request;
+};
+
+class DockArea {
+public:
+    DockArea(SimWindow& window, NodeId parent, Viewport viewport, DockFocusHooks focus = {});
+    ~DockArea();
+    DockArea(const DockArea&) = delete;
+    DockArea& operator=(const DockArea&) = delete;
+
+    void resize(Viewport viewport);
+    [[nodiscard]] DockPaneId root_group() const noexcept;
+    // Row splits allocate left/right panes, Column splits top/bottom panes.
+    std::optional<DockSplit> split(DockPaneId group, Direction axis, bool before = false,
+                                   float first_fraction = 0.5f);
+    bool resize_sash(DockPaneId sash, float first_fraction);
+    bool drag_sash(DockPaneId sash, float delta);
+    // Mounts the content once per group placement. Keep application state in
+    // the caller so it survives moves between groups.
+    DockTabId add_tab(DockPaneId group, std::string title, DockContent content = {});
+    bool activate(DockTabId tab, bool restore_focus = true);
+    bool close(DockTabId tab);
+    bool close_group(DockPaneId group);
+    bool move(DockTabId tab, DockPaneId group, std::optional<DockTabId> before = {});
+    bool begin_drag(DockTabId tab);
+    void cancel_drag() noexcept;
+    bool drop(DockPaneId group, DockDrop target = DockDrop::Into);
+
+    [[nodiscard]] std::optional<DockTabId> active_tab(DockPaneId group) const;
+    [[nodiscard]] std::optional<DockPaneId> group_of(DockTabId tab) const;
+    [[nodiscard]] NodeId tab_panel(DockTabId tab) const;
+    [[nodiscard]] NodeId sash_node(DockPaneId sash) const;
+    [[nodiscard]] NodeId node() const noexcept;
+    [[nodiscard]] size_t pane_count() const noexcept;
+    [[nodiscard]] size_t tab_count() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 } // namespace keel::ui

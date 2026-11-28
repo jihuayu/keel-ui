@@ -1,0 +1,66 @@
+//! View building blocks for dock groups and a host-managed split tree.
+
+package x.ui.workbench.dock_area
+
+import x.ui.{Column, ColumnProps, Container, ContainerProps, Each, EachProps, ListItems, Role, Row, RowProps, Rx, Scroll, ScrollProps, Style, Text, TextProps, UiNode}
+import x.ui.behaviors.focus.{DualFocusChannel}
+import x.ui.controller.{ChangeSource}
+
+pub struct DockTab {
+    pub id: i64,
+    pub title: String,
+    pub content: fn() -> UiNode,
+}
+
+pub struct DockGroupProps {
+    pub tabs: ListItems[DockTab],
+    // The controller resolves the active tab by its stable key.
+    pub active: Option[DockTab] = None,
+    pub on_activate: fn(i64) -> void,
+    pub on_close: fn(i64) -> void,
+    pub style: Style = Style {},
+}
+
+pub fn focus_dock_tab(
+    channel: DualFocusChannel, target: Option[i64], source: ChangeSource,
+    request_platform_focus: fn(Option[i64]) -> void,
+) -> void {
+    channel.request(target, source, request_platform_focus)
+}
+
+pub fn DockGroup(props: DockGroupProps) -> UiNode {
+    let active = match props.active {
+        Some(tab) => Container(ContainerProps { role: Role.TabPanel, children: [tab.content()] }),
+        None => Container(ContainerProps { children: [] }),
+    }
+    let bar = Scroll(ScrollProps {
+        role: Role.TabList, style: Style { height: 28 },
+        children: [Row(RowProps { children: [Each(EachProps[DockTab, i64] {
+            items: Rx.const (props.tabs), key: |tab| tab.id,
+            render: |tab| Row(RowProps { children: [
+                Text(TextProps { role: Role.Tab, text: Rx.const (tab.title), on_click: Some(|| props.on_activate(tab.id)) }),
+                Text(TextProps { role: Role.Button, text: Rx.const ("×"), on_click: Some(|| props.on_close(tab.id)) }),
+            ] }),
+        })] })],
+    })
+    return Column(ColumnProps { style: props.style, children: [bar, active] })
+}
+
+pub struct DockSplitProps {
+    pub horizontal: bool = true,
+    pub fraction: f32 = 0.5,
+    pub first: UiNode,
+    pub second: UiNode,
+    pub sash: UiNode,
+    pub style: Style = Style {},
+}
+
+pub fn DockArea(props: DockSplitProps) -> UiNode {
+    let fraction = if props.fraction > 0.0 && props.fraction < 1.0 { props.fraction } else { 0.5 as f32 }
+    let first = Container(ContainerProps { style: Style { flex: fraction }, children: [props.first] })
+    let second = Container(ContainerProps { style: Style { flex: 1.0 - fraction }, children: [props.second] })
+    if props.horizontal {
+        return Row(RowProps { style: props.style, children: [first, props.sash, second] })
+    }
+    return Column(ColumnProps { style: props.style, children: [first, props.sash, second] })
+}

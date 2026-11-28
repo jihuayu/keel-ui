@@ -1,11 +1,14 @@
 package conformance.ui_workbench
 
-import x.ui.{ListItems, PrimitiveKind, Role}
+import x.ui.{ListItems, PrimitiveKind, Role, UiNode}
 import x.ui.base.{TableColumn, TableRow}
 import x.ui.behaviors.listbox.{VirtualDataSource}
 import x.ui.workbench.data_table.{VirtualDataTable, VirtualTableProps}
 
+import x.ui.workbench.dock_area.{DockArea, DockGroup, DockGroupProps, DockSplitProps, DockTab}
+
 fn main() -> void {
+    dock_area()
     let cells = ListItems[String] { len: 3, at: |_| "cell" }
     let source = VirtualDataSource[TableRow, i64] {
         items: ListItems[TableRow] { len: 100000, at: |i| TableRow { id: i, cells: cells } },
@@ -24,4 +27,18 @@ fn main() -> void {
     }
     let body = table.children.get(1) orelse { assert(false); return }
     assert(body.kind == PrimitiveKind.VirtualList)
+}
+
+fn dock_area() -> void {
+    let tab = DockTab { id: 5, title: "Console", content: || UiNode { kind: .View } }
+    let group = DockGroup(DockGroupProps {
+        tabs: ListItems[DockTab] { len: 1, at: |_| tab },
+        active: Some(tab), on_activate: |_| {}, on_close: |_| {},
+    })
+    let split = DockArea(DockSplitProps {
+        first: group, second: group, sash: UiNode { kind: .View }, fraction: 0.25,
+    })
+    assert(split.children.len() == 3)
+    let first = split.children.get(0) orelse { assert(false); return }
+    assert(first.style.flex == (0.25 as f32))
 }

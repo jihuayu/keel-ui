@@ -207,21 +207,27 @@ void json_string(std::ostream& out, std::string_view value) {
 std::string_view role_name(Role role) {
     constexpr std::string_view names[] = {
         "None", "Group", "Heading", "Text", "Button", "Link", "Image", "List",
-        "ListItem", "Option", "TextBox", "Dialog", "Status", "Table", "Row", "Cell", "ColumnHeader",
+        "ListItem", "Option", "TextBox", "Dialog", "Status", "Menu", "MenuItem",
+        "TabList", "Tab", "TabPanel", "Tree", "TreeItem", "Table", "Row", "Cell",
+        "ColumnHeader", "Separator",
     };
     return static_cast<size_t>(role) < std::size(names) ? names[static_cast<size_t>(role)] : names[0];
 }
 
-void accessibility_json(std::ostream& out, const LayoutPipeline& layout, NodeId id) {
+void accessibility_json(std::ostream& out, const SimWindow& window, NodeId id) {
+    const auto& layout = window.layout();
     const auto& n = layout.node(id);
     out << "{\"node_id\":" << id << ",\"role\":";
     json_string(out, role_name(n.role));
     out << ",\"name\":";
     json_string(out, n.name);
     out << ",\"children\":[";
+    bool first = true;
     for (NodeId child = n.first_child; child != kNoNode; child = layout.node(child).next_sibling) {
-        if (child != n.first_child) out << ',';
-        accessibility_json(out, layout, child);
+        if (!window.is_interactive(child)) continue;
+        if (!first) out << ',';
+        first = false;
+        accessibility_json(out, window, child);
     }
     out << "]}";
 }
@@ -373,7 +379,7 @@ struct SimWindow::State {
         std::vector<std::pair<uint32_t, CallbackImport>> events;
         std::vector<SubscriptionId> subscriptions;
         std::vector<Group> groups;
-        bool hir = false;
+        bool hir = false, inactive = false;
     };
     struct Subscription {
         NodeId node;
@@ -964,11 +970,27 @@ void SimWindow::on(NodeId id, EventKind event, EventHandler handler) {
     slot = handler ? std::make_shared<EventHandler>(std::move(handler)) : nullptr;
 }
 
+void SimWindow::set_subtree_inactive(NodeId id, bool inactive) {
+    (void)layout().node(id);
+    state_->runtime[id].inactive = inactive;
+}
+
+bool SimWindow::is_interactive(NodeId id) const {
+    if (!layout().contains(id)) return false;
+    for (; id != kNoNode; id = layout().node(id).parent) {
+        const auto it = state_->runtime.find(id);
+        if (it != state_->runtime.end() && it->second.inactive) return false;
+    }
+    return true;
+}
+
 bool SimWindow::click_by_role(Role role, std::string_view name) {
     const auto start = std::chrono::steady_clock::now();
     require(!state_->dispatching && !state_->updating_frame, "nested SimWindow event");
     NodeId match = kNoNode;
     const auto search = [&](const auto& self, NodeId id) -> bool {
+        const auto it = state_->runtime.find(id);
+        if (it != state_->runtime.end() && it->second.inactive) return true;
         const auto& n = layout().node(id);
         if (n.role == role && n.name == name) {
             if (match != kNoNode) return false;
@@ -989,7 +1011,7 @@ bool SimWindow::click_by_role(Role role, std::string_view name) {
 void SimWindow::click_node(NodeId id) {
     const auto start = std::chrono::steady_clock::now();
     require(!state_->dispatching && !state_->updating_frame, "nested SimWindow event");
-    require(layout().contains(id), "SimWindow click requires a mounted node");
+    if (!is_interactive(id)) return;
     state_->dispatch(*this, {EventKind::Click, id, {}});
     (void)state_->finish_frame(start);
 }
@@ -997,6 +1019,7 @@ void SimWindow::click_node(NodeId id) {
 void SimWindow::input_text(NodeId id, std::string_view text) {
     const auto start = std::chrono::steady_clock::now();
     require(!state_->dispatching && !state_->updating_frame, "nested SimWindow event");
+    if (!is_interactive(id) && layout().contains(id)) return;
     require(layout().node(id).primitive == PrimitiveKind::Input, "SimWindow input requires an Input node");
     const std::string value(text);
     set_text(id, value);
@@ -1007,6 +1030,7 @@ void SimWindow::input_text(NodeId id, std::string_view text) {
 void SimWindow::scroll_node(NodeId id, float dx, float dy) {
     const auto start = std::chrono::steady_clock::now();
     require(!state_->dispatching && !state_->updating_frame, "nested SimWindow event");
+    if (!is_interactive(id) && layout().contains(id)) return;
     const auto& node = layout().node(id);
     require(node.primitive == PrimitiveKind::Scroll || node.primitive == PrimitiveKind::VirtualList,
             "SimWindow scroll requires a scrolling node");
@@ -1172,7 +1196,8 @@ std::string SimWindow::accessibility_tree_json() const {
     if (layout().root() == kNoNode) return "null";
     std::ostringstream out;
     out.imbue(std::locale::classic());
-    accessibility_json(out, layout(), layout().root());
+    if (is_interactive(layout().root())) accessibility_json(out, *this, layout().root());
+    else out << "null";
     return out.str();
 }
 

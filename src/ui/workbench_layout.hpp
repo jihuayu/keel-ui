@@ -40,6 +40,13 @@ inline Style box(float width, float height, Direction direction = Direction::Col
     return s;
 }
 
+inline Style positioned(Rect rect, Direction direction = Direction::Column) {
+    auto style = box(rect.w, rect.h, direction);
+    style.overlay_x = rect.x;
+    style.overlay_y = rect.y;
+    return style;
+}
+
 inline NodeId mount(SimWindow& window, NodeId parent, PrimitiveKind kind, Role role,
                     Style style, std::string text = {}, std::string name = {}) {
     return window.create_node(parent, {.primitive = kind, .style = style, .role = role,

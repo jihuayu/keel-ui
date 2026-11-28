@@ -18,7 +18,8 @@ using Paint = KeelMountPaint;
 
 enum class Role : uint8_t {
     None, Group, Heading, Text, Button, Link, Image, List, ListItem, Option,
-    TextBox, Dialog, Status, Table, Row, Cell, ColumnHeader,
+    TextBox, Dialog, Status, Menu, MenuItem, TabList, Tab, TabPanel, Tree, TreeItem,
+    Table, Row, Cell, ColumnHeader, Separator,
 };
 enum class Direction : uint8_t { Row, Column };
 enum class Align : uint8_t { Stretch, Start, Center, End, Baseline };

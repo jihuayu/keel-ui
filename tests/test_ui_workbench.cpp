@@ -104,11 +104,80 @@ void data_table() {
     check(window.layout().root() == started);
 }
 
+size_t subtree_size(const LayoutPipeline& layout, NodeId node) {
+    size_t count = 1;
+    for (auto child = layout.node(node).first_child; child; child = layout.node(child).next_sibling)
+        count += subtree_size(layout, child);
+    return count;
+}
+
+void dock_area() {
+    SimWindow window({900, 600});
+    NodeId focused = kNoNode;
+    const DockFocusHooks focus{[&] { return focused; }, [&](NodeId id) { focused = id; }};
+    {
+        DockArea dock(window, kNoNode, {900, 600}, focus);
+        const auto start = dock.root_group();
+        const auto base = dock.add_tab(start, "Base", [](SimWindow& win, NodeId node) {
+            win.create_node(node, {.primitive = PrimitiveKind::Input, .role = Role::TextBox, .name = "Query"});
+        });
+        const auto base_panel = dock.tab_panel(base);
+        const auto input = window.layout().node(base_panel).first_child;
+        const auto other = dock.add_tab(start, "Other");
+        for (size_t i = 0; i < 256; ++i) dock.add_tab(start, "Hidden");
+        (void)window.commit();
+        check(dock.active_tab(start) == base);
+        focused = input;
+        check(window.click_by_role(Role::Tab, "Other"));
+        check(dock.active_tab(start) == other && focused == dock.tab_panel(other));
+        check(window.last_commit_mount_ops() == 4 && window.last_commit_relayout_nodes() == 0);
+        check(!window.is_interactive(input));
+        check(window.accessibility_tree_json().find("Query") == std::string::npos);
+        window.input_text(input, "discarded");
+        check(window.layout().node(input).text.empty());
+        check(dock.activate(base) && focused == input && window.is_interactive(input));
+        (void)window.commit();
+        check(window.last_commit_mount_ops() == 4 && window.last_commit_relayout_nodes() == 0);
+
+        const auto retained = subtree_size(window.layout(), dock.node());
+        for (int i = 0; i < 50; ++i) {
+            const auto left_right = dock.split(start, Direction::Row, false, 0.4f);
+            check(left_right.has_value() && dock.pane_count() == 3);
+            const auto sash = dock.sash_node(left_right->sash);
+            const auto top_bottom = dock.split(left_right->group, Direction::Column, true);
+            check(top_bottom.has_value() && dock.pane_count() == 5);
+            const auto second_sash = dock.sash_node(top_bottom->sash);
+            const auto temp = dock.add_tab(top_bottom->group, "Temporary");
+            check(dock.drag_sash(left_right->sash, 23));
+            (void)window.commit();
+            check(window.layout().node(sash).bounds.x > 360);
+            check(window.layout().node(second_sash).bounds.y > 290);
+            check(dock.begin_drag(temp) && dock.drop(left_right->group));
+            check(dock.pane_count() == 3 && !window.layout().contains(second_sash));
+            check(window.click_by_role(Role::Button, "Close Temporary"));
+            check(dock.pane_count() == 1 && !window.layout().contains(sash));
+            (void)window.commit();
+            check(subtree_size(window.layout(), dock.node()) == retained);
+        }
+        check(dock.begin_drag(other) && dock.drop(start, DockDrop::Bottom));
+        const auto target = dock.group_of(other);
+        check(target && *target != start && dock.active_tab(*target) == other);
+        check(dock.move(other, start, base) && dock.pane_count() == 1);
+        check(subtree_size(window.layout(), dock.node()) == retained);
+        check(dock.close_group(start) && dock.pane_count() == 1 && dock.tab_count() == 0);
+        (void)window.commit();
+        check(subtree_size(window.layout(), dock.node()) == 4);
+    }
+    (void)window.commit();
+    check(window.layout().root() == kNoNode);
+}
+
 } // namespace
 
 int main() {
     try {
         data_table();
+        dock_area();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

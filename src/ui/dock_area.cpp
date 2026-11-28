@@ -1,0 +1,487 @@
+#include "workbench_layout.hpp"
+
+#include <list>
+#include <unordered_map>
+#include <variant>
+
+namespace keel::ui {
+namespace {
+using namespace workbench;
+
+constexpr float tab_height = 28, tab_width = 120, close_width = 24, sash_width = 6;
+
+struct Group {
+    NodeId node = kNoNode, bar = kNoNode, body = kNoNode;
+    std::list<DockTabId> tabs;
+    std::optional<DockTabId> active;
+    Viewport content{};
+};
+
+struct Split {
+    NodeId sash;
+    DockPaneId first, second;
+    Direction axis;
+    float fraction, usable = 0;
+};
+
+struct Pane {
+    DockPaneId parent;
+    std::variant<Group, Split> data;
+};
+
+struct TabPlacement {
+    NodeId button = kNoNode, panel = kNoNode, remembered = kNoNode;
+};
+
+struct Tab {
+    DockPaneId group;
+    std::string title;
+    DockContent content;
+    std::list<DockTabId>::iterator position;
+    TabPlacement mount;
+};
+
+bool valid_fraction(float fraction) {
+    return std::isfinite(fraction) && fraction > 0 && fraction < 1;
+}
+}
+
+struct DockArea::Impl {
+    SimWindow& window;
+    DockArea& dock;
+    DockFocusHooks focus;
+    Viewport viewport;
+    NodeId root = kNoNode;
+    DockPaneId tree = 0;
+    uint64_t next_id = 1;
+    std::unordered_map<DockPaneId, Pane> panes;
+    std::unordered_map<DockTabId, Tab> tabs;
+    std::optional<DockTabId> dragged;
+
+    Impl(SimWindow& window, DockArea& dock, Viewport viewport, DockFocusHooks focus)
+        : window(window), dock(dock), focus(std::move(focus)), viewport(viewport) {}
+    ~Impl() { unmount(window, root); }
+
+    Group* group(DockPaneId id) {
+        const auto it = panes.find(id);
+        return it == panes.end() ? nullptr : std::get_if<Group>(&it->second.data);
+    }
+
+    Split* split(DockPaneId id) {
+        const auto it = panes.find(id);
+        return it == panes.end() ? nullptr : std::get_if<Split>(&it->second.data);
+    }
+
+    DockPaneId make_group(DockPaneId parent);
+    void replace_child(DockPaneId parent, DockPaneId old, DockPaneId replacement);
+    void prune(DockPaneId group);
+    void layout(DockPaneId id, Rect rect);
+    void layout() {
+        patch(window, root, box(viewport.w, viewport.h));
+        layout(tree, {0, 0, viewport.w, viewport.h});
+    }
+    TabPlacement mount_tab(DockTabId id, Group& group, const Tab& tab, NodeId before = kNoNode);
+    void set_active(Tab& tab, bool active);
+    bool in_scope(NodeId node, NodeId panel) const;
+    NodeId current_focus() const { return focus.current ? focus.current() : kNoNode; }
+    void remember(Tab& tab, NodeId node);
+    void restore(const Tab& tab) const;
+    std::optional<DockTabId> next(const Group& group, const Tab& tab) const;
+};
+
+DockPaneId DockArea::Impl::make_group(DockPaneId parent) {
+    const auto id = next_id++;
+    const auto node = mount(window, root, PrimitiveKind::Overlay, Role::Group, {});
+    try {
+        const auto bar = mount(window, node, PrimitiveKind::Scroll, Role::TabList, {});
+        const auto body = mount(window, node, PrimitiveKind::Scroll, Role::Group, {});
+        Group group;
+        group.node = node;
+        group.bar = bar;
+        group.body = body;
+        panes.emplace(id, Pane{parent, std::move(group)});
+    } catch (...) {
+        unmount(window, node);
+        throw;
+    }
+    return id;
+}
+
+void DockArea::Impl::replace_child(DockPaneId parent, DockPaneId old, DockPaneId replacement) {
+    if (auto* p = split(parent)) {
+        (p->first == old ? p->first : p->second) = replacement;
+    } else {
+        tree = replacement;
+    }
+    panes.at(replacement).parent = parent;
+}
+
+void DockArea::Impl::prune(DockPaneId id) {
+    const auto parent = panes.at(id).parent;
+    if (!parent) return;
+    const auto branch = *split(parent);
+    replace_child(panes.at(parent).parent, parent, branch.first == id ? branch.second : branch.first);
+    unmount(window, group(id)->node);
+    unmount(window, branch.sash);
+    panes.erase(id);
+    panes.erase(parent);
+}
+
+void DockArea::Impl::layout(DockPaneId id, Rect rect) {
+    if (auto* g = group(id)) {
+        patch(window, g->node, positioned(rect));
+        const auto height = std::min(tab_height, rect.h);
+        auto bar_style = box(rect.w, height, Direction::Row);
+        bar_style.paint.bg = 0xe2e8f0ff;
+        const auto current = window.layout().node(g->bar).style.composite.scroll_x;
+        bar_style.composite.scroll_x = static_cast<float>(
+            scroll_offset(current, double(g->tabs.size()) * tab_width, rect.w));
+        patch(window, g->bar, bar_style);
+        g->content = {rect.w, rect.h - height};
+        patch(window, g->body, box(g->content.w, g->content.h));
+        for (auto tab : g->tabs) {
+            auto& mounted = tabs.at(tab).mount;
+            auto style = window.layout().node(mounted.panel).style;
+            style.width = g->content.w;
+            style.height = g->content.h;
+            patch(window, mounted.panel, style);
+        }
+        return;
+    }
+    auto& s = *split(id);
+    const bool horizontal = s.axis == Direction::Row;
+    const float total = horizontal ? rect.w : rect.h;
+    const float gap = std::min(total, sash_width);
+    s.usable = total - gap;
+    const float first = s.usable * s.fraction;
+    Rect a = rect, b = rect, sash = rect;
+    if (horizontal) {
+        a.w = first;
+        sash.x += first;
+        sash.w = gap;
+        b.x += first + gap;
+        b.w = s.usable - first;
+    } else {
+        a.h = first;
+        sash.y += first;
+        sash.h = gap;
+        b.y += first + gap;
+        b.h = s.usable - first;
+    }
+    auto style = positioned(sash);
+    style.paint.bg = 0x94a3b8ff;
+    patch(window, s.sash, style);
+    layout(s.first, a);
+    layout(s.second, b);
+}
+
+TabPlacement DockArea::Impl::mount_tab(DockTabId id, Group& g, const Tab& tab, NodeId before) {
+    TabPlacement result;
+    result.button = window.create_node(g.bar, {.style = box(tab_width, tab_height, Direction::Row)}, before);
+    try {
+        auto title_style = box(tab_width - close_width, tab_height);
+        title_style.paint.color = 0x172033ff;
+        const auto title = mount(window, result.button, PrimitiveKind::Text, Role::Tab,
+                                 title_style, tab.title, tab.title);
+        window.on(title, EventKind::Click, [this, id](SimWindow&, const SimEvent&) { dock.activate(id); });
+        auto close_style = box(close_width, tab_height);
+        close_style.paint.color = title_style.paint.color;
+        const auto close = mount(window, result.button, PrimitiveKind::Text, Role::Button,
+                                 close_style, "×", "Close " + tab.title);
+        window.on(close, EventKind::Click, [this, id](SimWindow&, const SimEvent&) { dock.close(id); });
+        auto panel_style = box(g.content.w, g.content.h);
+        panel_style.composite.opacity = 0;
+        result.panel = mount(window, g.body, PrimitiveKind::Overlay, Role::TabPanel,
+                             panel_style, {}, tab.title);
+        window.set_subtree_inactive(result.panel, true);
+        if (tab.content) tab.content(window, result.panel);
+    } catch (...) {
+        unmount(window, result.button);
+        unmount(window, result.panel);
+        throw;
+    }
+    return result;
+}
+
+void DockArea::Impl::set_active(Tab& tab, bool active) {
+    const auto panel = tab.mount.panel;
+    window.set_subtree_inactive(panel, !active);
+    auto style = window.layout().node(panel).style;
+    style.composite.opacity = active ? 1 : 0;
+    patch(window, panel, style);
+    auto button = window.layout().node(tab.mount.button).style;
+    button.paint.bg = active ? 0xbfdbfeff : 0;
+    patch(window, tab.mount.button, button);
+}
+
+bool DockArea::Impl::in_scope(NodeId node, NodeId panel) const {
+    if (!window.layout().contains(node)) return false;
+    for (; node != kNoNode; node = window.layout().node(node).parent) {
+        if (node == panel) return true;
+    }
+    return false;
+}
+
+void DockArea::Impl::remember(Tab& tab, NodeId node) {
+    if (in_scope(node, tab.mount.panel)) tab.mount.remembered = node;
+}
+
+void DockArea::Impl::restore(const Tab& tab) const {
+    if (!focus.request) return;
+    const auto& mounted = tab.mount;
+    focus.request(window.is_interactive(mounted.remembered) ? mounted.remembered : mounted.panel);
+}
+
+std::optional<DockTabId> DockArea::Impl::next(const Group& group, const Tab& tab) const {
+    if (const auto following = std::next(tab.position); following != group.tabs.end()) return *following;
+    if (tab.position != group.tabs.begin()) return *std::prev(tab.position);
+    return {};
+}
+
+DockArea::DockArea(SimWindow& window, NodeId parent, Viewport viewport, DockFocusHooks focus)
+    : impl_(std::make_unique<Impl>(window, *this, viewport, std::move(focus))) {
+    validate_viewport(viewport);
+    auto& d = *impl_;
+    d.root = mount(window, parent, PrimitiveKind::View, Role::Group, box(viewport.w, viewport.h));
+    d.tree = d.make_group(0);
+    d.layout();
+}
+
+DockArea::~DockArea() = default;
+
+void DockArea::resize(Viewport viewport) {
+    validate_viewport(viewport);
+    impl_->viewport = viewport;
+    impl_->layout();
+}
+
+DockPaneId DockArea::root_group() const noexcept {
+    auto& d = *impl_;
+    auto id = d.tree;
+    while (const auto* s = d.split(id)) id = s->first;
+    return id;
+}
+
+std::optional<DockSplit> DockArea::split(DockPaneId group, Direction axis, bool before, float fraction) {
+    auto& d = *impl_;
+    if (!d.group(group) || !valid_fraction(fraction)) return {};
+    const auto parent = d.panes.at(group).parent;
+    const auto id = d.next_id++;
+    const auto fresh = d.make_group(id);
+    NodeId sash = kNoNode;
+    try {
+        sash = mount(d.window, d.root, PrimitiveKind::Overlay, Role::Separator, {});
+        d.panes.emplace(id, Pane{parent, Split{sash, before ? fresh : group,
+                                             before ? group : fresh, axis, fraction}});
+    } catch (...) {
+        unmount(d.window, sash);
+        unmount(d.window, d.group(fresh)->node);
+        d.panes.erase(fresh);
+        throw;
+    }
+    d.replace_child(parent, group, id);
+    d.panes.at(group).parent = id;
+    d.layout();
+    return DockSplit{id, fresh};
+}
+
+bool DockArea::resize_sash(DockPaneId sash, float fraction) {
+    auto* s = impl_->split(sash);
+    if (!s || !valid_fraction(fraction)) return false;
+    s->fraction = fraction;
+    impl_->layout();
+    return true;
+}
+
+bool DockArea::drag_sash(DockPaneId sash, float delta) {
+    const auto* s = impl_->split(sash);
+    if (!s || s->usable <= 0 || !std::isfinite(delta)) return false;
+    return resize_sash(sash, std::clamp(s->fraction + delta / s->usable, 0.05f, 0.95f));
+}
+
+DockTabId DockArea::add_tab(DockPaneId group, std::string title, DockContent content) {
+    auto& d = *impl_;
+    auto* g = d.group(group);
+    if (!g) return 0;
+    const auto id = d.next_id++;
+    const auto position = g->tabs.insert(g->tabs.end(), id);
+    try {
+        auto& tab = d.tabs.emplace(id, Tab{group, std::move(title), std::move(content), position, {}}).first->second;
+        tab.mount = d.mount_tab(id, *g, tab);
+    } catch (...) {
+        d.tabs.erase(id);
+        g->tabs.erase(position);
+        throw;
+    }
+    if (!g->active) activate(id, false);
+    return id;
+}
+
+bool DockArea::activate(DockTabId id, bool restore_focus) {
+    auto& d = *impl_;
+    const auto it = d.tabs.find(id);
+    if (it == d.tabs.end()) return false;
+    auto& tab = it->second;
+    auto& group = *d.group(tab.group);
+    if (group.active != id) {
+        if (group.active) {
+            auto& old = d.tabs.at(*group.active);
+            const auto current = d.current_focus();
+            d.remember(old, current);
+            d.set_active(old, false);
+            if (!restore_focus && d.focus.request && d.in_scope(current, old.mount.panel))
+                d.focus.request(kNoNode);
+        }
+        group.active = id;
+        d.set_active(tab, true);
+    }
+    if (restore_focus) d.restore(tab);
+    return true;
+}
+
+bool DockArea::close(DockTabId id) {
+    auto& d = *impl_;
+    const auto it = d.tabs.find(id);
+    if (it == d.tabs.end()) return false;
+    auto& tab = it->second;
+    const auto group_id = tab.group;
+    auto& group = *d.group(group_id);
+    const bool held_focus = d.in_scope(d.current_focus(), tab.mount.panel);
+    if (group.active == id) {
+        if (const auto next = d.next(group, tab)) {
+            activate(*next, held_focus);
+        } else {
+            group.active.reset();
+        }
+    }
+    group.tabs.erase(tab.position);
+    unmount(d.window, tab.mount.button);
+    unmount(d.window, tab.mount.panel);
+    if (d.dragged == id) d.dragged.reset();
+    d.tabs.erase(it);
+    if (group.tabs.empty()) {
+        d.prune(group_id);
+        if (held_focus && d.focus.request) {
+            if (const auto replacement = active_tab(root_group())) d.restore(d.tabs.at(*replacement));
+            else d.focus.request(kNoNode);
+        }
+    }
+    d.layout();
+    return true;
+}
+
+bool DockArea::close_group(DockPaneId group) {
+    auto& d = *impl_;
+    if (!d.group(group)) return false;
+    while (auto* g = d.group(group)) {
+        if (g->tabs.empty()) {
+            d.prune(group);
+            d.layout();
+            break;
+        }
+        close(g->tabs.front());
+    }
+    return true;
+}
+
+bool DockArea::move(DockTabId id, DockPaneId target, std::optional<DockTabId> before) {
+    auto& d = *impl_;
+    const auto it = d.tabs.find(id);
+    auto* destination = d.group(target);
+    if (it == d.tabs.end() || !destination) return false;
+    auto& tab = it->second;
+    if (before && group_of(*before) != target) return false;
+    const auto position = before ? d.tabs.at(*before).position : destination->tabs.end();
+    const auto source_id = tab.group;
+    if (source_id == target) {
+        if (before == id) return true;
+        destination->tabs.splice(position, destination->tabs, tab.position);
+        std::vector<NodeId> buttons;
+        buttons.reserve(destination->tabs.size());
+        for (auto t : destination->tabs) buttons.push_back(d.tabs.at(t).mount.button);
+        d.window.reorder_children(destination->bar, buttons);
+        return true;
+    }
+    auto& source = *d.group(source_id);
+    const auto replacement = d.mount_tab(id, *destination, tab,
+                                         before ? d.tabs.at(*before).mount.button : kNoNode);
+    const auto old = tab.mount;
+    const bool held_focus = d.in_scope(d.current_focus(), old.panel);
+    if (source.active == id) {
+        if (const auto next = d.next(source, tab)) activate(*next, false);
+        else source.active.reset();
+    }
+    destination->tabs.splice(position, source.tabs, tab.position);
+    tab.group = target;
+    tab.mount = replacement;
+    unmount(d.window, old.button);
+    unmount(d.window, old.panel);
+    if (source.tabs.empty()) d.prune(source_id);
+    activate(id, held_focus);
+    d.layout();
+    return true;
+}
+
+bool DockArea::begin_drag(DockTabId tab) {
+    if (!impl_->tabs.contains(tab)) return false;
+    impl_->dragged = tab;
+    return true;
+}
+
+void DockArea::cancel_drag() noexcept { impl_->dragged.reset(); }
+
+bool DockArea::drop(DockPaneId group, DockDrop target) {
+    auto& d = *impl_;
+    if (!d.dragged || !d.group(group)) return false;
+    const auto id = *d.dragged;
+    if (target == DockDrop::Into) {
+        const bool moved = move(id, group);
+        if (moved) cancel_drag();
+        return moved;
+    }
+    if (group_of(id) == group && d.group(group)->tabs.size() == 1) {
+        cancel_drag();
+        return true;
+    }
+    const bool horizontal = target == DockDrop::Left || target == DockDrop::Right;
+    const auto split_pane = split(group, horizontal ? Direction::Row : Direction::Column,
+                                  target == DockDrop::Left || target == DockDrop::Top);
+    try {
+        if (move(id, split_pane->group)) {
+            cancel_drag();
+            return true;
+        }
+    } catch (...) {
+        close_group(split_pane->group);
+        throw;
+    }
+    close_group(split_pane->group);
+    return false;
+}
+
+std::optional<DockTabId> DockArea::active_tab(DockPaneId id) const {
+    const auto* g = impl_->group(id);
+    return g ? g->active : std::nullopt;
+}
+
+std::optional<DockPaneId> DockArea::group_of(DockTabId id) const {
+    const auto it = impl_->tabs.find(id);
+    if (it == impl_->tabs.end()) return {};
+    return it->second.group;
+}
+
+NodeId DockArea::tab_panel(DockTabId id) const {
+    const auto it = impl_->tabs.find(id);
+    return it == impl_->tabs.end() ? kNoNode : it->second.mount.panel;
+}
+
+NodeId DockArea::sash_node(DockPaneId id) const {
+    const auto* s = impl_->split(id);
+    return s ? s->sash : kNoNode;
+}
+
+NodeId DockArea::node() const noexcept { return impl_->root; }
+size_t DockArea::pane_count() const noexcept { return impl_->panes.size(); }
+size_t DockArea::tab_count() const noexcept { return impl_->tabs.size(); }
+
+} // namespace keel::ui
