@@ -91,6 +91,9 @@ function listen(state, type) {
   state.listeners.set(type, listener)
 }
 
+const resumedRoots = new WeakMap()
+const gpuOwners = new WeakMap()
+
 export function dispose(state) {
   if (!state || state.disposed) return
   state.disposed = true
@@ -108,12 +111,30 @@ function inRoot(state, node) {
   return false
 }
 
+function containsForeignNode(state, node) {
+  const root = resumedRoots.get(node), gpu = gpuOwners.get(node)
+  if ((root && !root.disposed && root !== state) || (gpu && gpu !== state)) return true
+  for (const child of node.childNodes) if (containsForeignNode(state, child)) return true
+  return false
+}
+
+function crossesRoot(state, node) {
+  for (let parent = node.parentNode; parent; parent = parent.parentNode) {
+    const owner = resumedRoots.get(parent)
+    if (owner && !owner.disposed) {
+      if (owner !== state) return true
+      break
+    }
+  }
+  return containsForeignNode(state, node)
+}
+
 // The app owns the device and CSS layout. Resize the backing buffer with CSS
 // dimensions before drawing. The current texture is valid for one frame.
 export function attachWebGpuCanvas(state, canvas, configuration) {
   if (canvas?.tagName !== "CANVAS" || !inRoot(state, canvas)) return null
   const attached = state.gpuCanvases ??= new Map()
-  if (attached.has(canvas)) throw new Error("keel: canvas already has a WebGPU adapter")
+  if (gpuOwners.has(canvas)) throw new Error("keel: canvas already has a WebGPU adapter")
   const context = canvas.getContext?.("webgpu")
   if (!context) return null
   const limit = configuration.device.limits.maxTextureDimension2D
@@ -132,10 +153,12 @@ export function attachWebGpuCanvas(state, canvas, configuration) {
     dispose() {
       if (attached.get(canvas) !== adapter) return
       attached.delete(canvas)
+      gpuOwners.delete(canvas)
       context.unconfigure()
     },
   }
   attached.set(canvas, adapter)
+  gpuOwners.set(canvas, state)
   return adapter
 }
 
@@ -372,6 +395,7 @@ export function resumeKeelRoot(root, options = {}) {
   state.dispose = () => dispose(state)
   trackComposition(state)
   indexSubtree(state, [root], [])
+  resumedRoots.set(root, state)
   return state
 }
 
@@ -514,6 +538,9 @@ function changeTree(state, op) {
     const input = op.nodes ?? op.children ?? op.node ?? op.value
     const added = (Array.isArray(input) ? input : [input])
       .flatMap(node => node?.nodeType === 11 ? children(node) : node?.nodeType ? [node] : [])
+    // Validate every input before mutating the destination slot or its indexes.
+    if (added.some(node => crossesRoot(state, node)))
+      throw new Error("keel: node belongs to another Keel root")
     if (replacing) removeNodes(state, parent, nodes)
     else if (!added.length) return
     for (const node of added) {
