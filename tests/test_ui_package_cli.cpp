@@ -217,11 +217,15 @@ void package_cli(const fs::path& self, const fs::path& built_tool) {
     const auto output = root / "dist & more";
     make_file(source, "// mocked app\n");
 
-    const auto package = [&](std::string_view target, Arguments extra = {}) {
+    const auto package_to = [&](std::string_view target, const fs::path& destination,
+                                Arguments extra = {}) {
         Arguments args{"package", "--target", std::string(target), "--input", source.string(),
-                       "--out", output.string()};
+                       "--out", destination.string()};
         args.insert(args.end(), extra.begin(), extra.end());
         return run_process(tool, args);
+    };
+    const auto package = [&](std::string_view target, Arguments extra = {}) {
+        return package_to(target, output, std::move(extra));
     };
 
     const auto help = run_process(tool, {"package", "--help"});
@@ -278,6 +282,14 @@ void package_cli(const fs::path& self, const fs::path& built_tool) {
         check(read_file(input / "keep.txt") == (input == exact_input ? "exact" : "ancestor"),
               "overlapping package input is preserved");
     }
+    const auto linked_output = root / "linked output";
+    const auto outside = root / "outside target";
+    fs::create_directory(linked_output);
+    make_file(outside / "demo-package" / "keep.txt", "outside");
+    fs::create_directory_symlink(outside, linked_output / "web");
+    status(package_to("web", linked_output), 1);
+    check(read_file(outside / "demo-package" / "keep.txt") == "outside",
+          "linked package target is not replaced");
 
     const auto built = package("all", {"--json"});
     status(built, 0);

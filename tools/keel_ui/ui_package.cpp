@@ -8,6 +8,13 @@
 #include <ranges>
 #include <set>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace keel::ui_tool {
 namespace fs = std::filesystem;
 namespace {
@@ -460,6 +467,31 @@ struct Publication {
     bool published = false;
 };
 
+bool linked_path(const fs::path& path) {
+#if defined(_WIN32)
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+    std::error_code error;
+    return fs::symlink_status(path, error).type() == fs::file_type::symlink;
+#endif
+}
+
+void require_unlinked_destination(const fs::path& root, const fs::path& destination) {
+    const auto relative = destination.lexically_normal().lexically_relative(root);
+    if (relative.empty() || relative.is_absolute() || *relative.begin() == "..")
+        throw std::runtime_error("package destination escapes output root: " + destination.string());
+    for (auto parent = destination.parent_path(); parent != root; parent = parent.parent_path()) {
+        if (parent.empty())
+            throw std::runtime_error("package destination escapes output root: " + destination.string());
+        if (linked_path(parent))
+            throw std::runtime_error("package destination has a linked parent: " + parent.string());
+    }
+    if (linked_path(destination))
+        throw std::runtime_error("package destination is a link: " + destination.string());
+}
+
 class PublicationLock {
 public:
     explicit PublicationLock(const fs::path& output) : path_(output / ".keel-package-publishing") {
@@ -476,13 +508,16 @@ private:
     fs::path path_;
 };
 
-void publish(std::vector<Publication>& entries, const fs::path& work) {
+void publish(std::vector<Publication>& entries, const fs::path& output, const fs::path& work) {
     const PublicationLock lock(work.parent_path());
+    const auto root = fs::weakly_canonical(fs::absolute(output));
     for (auto& entry : entries) {
         if (entry.directory ? !fs::is_directory(entry.staged)
                             : !fs::is_regular_file(entry.staged) || fs::file_size(entry.staged) == 0)
             throw std::runtime_error("packager did not produce " + entry.destination.string());
+        require_unlinked_destination(root, entry.destination);
         fs::create_directories(entry.destination.parent_path());
+        require_unlinked_destination(root, entry.destination);
         std::error_code error;
         const auto status = fs::symlink_status(entry.destination, error);
         if (status.type() != fs::file_type::not_found &&
@@ -492,18 +527,26 @@ void publish(std::vector<Publication>& entries, const fs::path& work) {
     try {
         for (size_t i = 0; i < entries.size(); ++i) {
             auto& entry = entries[i];
+            require_unlinked_destination(root, entry.destination);
             if (fs::exists(entry.destination)) {
                 auto backup = work / ("previous-" + std::to_string(i));
                 fs::rename(entry.destination, backup);
                 entry.backup = std::move(backup);
             }
+            require_unlinked_destination(root, entry.destination);
             fs::rename(entry.staged, entry.destination);
             entry.published = true;
         }
     } catch (...) {
         for (auto& entry : entries | std::views::reverse) {
             std::error_code ignored;
-            if (entry.published) fs::rename(entry.destination, entry.staged, ignored);
+            if (entry.published) {
+                try {
+                    require_unlinked_destination(root, entry.destination);
+                    fs::rename(entry.destination, entry.staged);
+                } catch (...) {
+                }
+            }
             if (!entry.backup.empty()) fs::rename(entry.backup, entry.destination, ignored);
         }
         throw;
@@ -559,7 +602,7 @@ int run_package(const Arguments& args, const fs::path& executable) {
         const auto staged_manifest = staging.path() / "package-manifest.json";
         write_file(staged_manifest, json);
         publications.push_back({staged_manifest, options.out / staged_manifest.filename()});
-        publish(publications, staging.path());
+        publish(publications, options.out, staging.path());
     }
     if (options.json) std::cout << json;
     else print_plan(builds, options.dry_run);
