@@ -95,6 +95,9 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endif()
 endif()
 
+keel_ui_test(keel_ui_host_gpui_tests test_ui_host_gpui.cpp keel_ui_host_gpui)
+set_tests_properties(keel_ui_host_gpui_tests PROPERTIES TIMEOUT 20)
+
 keel_ui_test(keel_ui_host_gtk4_tests test_ui_host_gtk4.cpp keel_ui_host_gtk4)
 keel_ui_test(keel_ui_host_win32_tests test_ui_host_win32.cpp keel_ui_host_win32)
 target_compile_definitions(keel_ui_host_win32_tests PRIVATE
