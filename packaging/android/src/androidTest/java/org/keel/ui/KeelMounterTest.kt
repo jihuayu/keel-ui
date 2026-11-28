@@ -1,6 +1,11 @@
 package org.keel.ui
 
+import android.app.Activity
+import android.content.Intent
+import android.hardware.HardwareBuffer
+import android.os.Build
 import android.text.Editable
+import android.view.SurfaceHolder
 import android.view.inputmethod.BaseInputConnection
 import android.widget.EditText
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -10,6 +15,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+class KeelTestActivity : Activity()
 
 @RunWith(AndroidJUnit4::class)
 class KeelMounterTest {
@@ -69,7 +78,121 @@ class KeelMounterTest {
         assertNull(wide.layout.paint.fontFeatureSettings)
     }
 
-    private fun batch(vararg commands: Pair<Int, Int>, text: String = ""): ByteBuffer {
+    @Test
+    fun scrollRetainsPhysicalPixelsAcrossLayoutAndAcceptsExplicitResync() {
+        lateinit var view: KeelView
+        instrumentation.runOnMainSync { view = KeelView(instrumentation.targetContext) }
+        view.mountBatch(batch(0 to 1, 0 to 4, 5 to 1, 5 to 4, 3 to 1,
+            rootKind = 3, scrollY = 53.6f))
+        instrumentation.waitForIdleSync()
+
+        lateinit var scroll: PixelScroll
+        fun layout() {
+            view.measure(exact(100), exact(100))
+            view.layout(0, 0, 100, 100)
+        }
+        instrumentation.runOnMainSync {
+            scroll = checkNotNull(view.hatch(1, PixelScroll::class.java))
+            layout()
+            assertEquals(54, scroll.scrollY)
+            scroll.scrollTo(0, 81)
+        }
+
+        view.mountBatch(batch(3 to 1, scrollY = 53.6f))
+        instrumentation.waitForIdleSync()
+        instrumentation.runOnMainSync { assertEquals(81, scroll.scrollY) }
+
+        view.mountBatch(batch(5 to 4, childHeight = 100f))
+        instrumentation.waitForIdleSync()
+        instrumentation.runOnMainSync {
+            layout()
+            assertEquals(0, scroll.scrollY)
+        }
+        view.mountBatch(batch(5 to 4))
+        instrumentation.waitForIdleSync()
+        instrumentation.runOnMainSync {
+            layout()
+            assertEquals(81, scroll.scrollY)
+        }
+
+        // The engine's explicit Scroll operation can resync the same target
+        // value after a user scroll. This enters through JNI's frame receiver.
+        extension(view, 8, 9) { putFloat(0f).putFloat(53.6f).put(1) }
+        instrumentation.runOnMainSync { assertEquals(54, scroll.scrollY) }
+    }
+
+    @Test
+    fun dialogsReparentContentAndGpuSurfaceAcceptsAHardwareBuffer() {
+        val screen = instrumentation.startActivitySync(
+            Intent(instrumentation.targetContext, KeelTestActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        try {
+            lateinit var view: KeelView
+            instrumentation.runOnMainSync {
+                view = KeelView(screen)
+                screen.setContentView(view)
+            }
+            view.mountBatch(batch(0 to 1, 0 to 2, 5 to 1, 5 to 2, 6 to 2, text = "Native content"))
+            instrumentation.waitForIdleSync()
+
+            lateinit var label: KeelLabel
+            instrumentation.runOnMainSync {
+                label = checkNotNull(view.hatch(2, KeelLabel::class.java))
+                assertSame(screen.window.decorView, label.rootView)
+            }
+            for (mode in listOf(1, 2)) {
+                extension(view, 9, 10) { put(mode.toByte()).putInt(5).put("Title".toByteArray()) }
+                instrumentation.runOnMainSync {
+                    assertSame(label, view.hatch(2, KeelLabel::class.java))
+                    assertNotSame(screen.window.decorView, label.rootView)
+                }
+                extension(view, 9, 5) { put(0).putInt(0) }
+                instrumentation.runOnMainSync { assertSame(screen.window.decorView, label.rootView) }
+            }
+
+            extension(view, 10, 1) { put(1) }
+            lateinit var gpu: KeelGpuView
+            val ready = CountDownLatch(1)
+            instrumentation.runOnMainSync {
+                gpu = checkNotNull(view.gpuView(1))
+                gpu.holder.addCallback(object : SurfaceHolder.Callback {
+                    override fun surfaceCreated(holder: SurfaceHolder) {}
+                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                        ready.countDown()
+                    }
+                    override fun surfaceDestroyed(holder: SurfaceHolder) {}
+                })
+                if (gpu.holder.surface.isValid) ready.countDown()
+            }
+            assertTrue("GPU surface created", ready.await(5, TimeUnit.SECONDS))
+            if (Build.VERSION.SDK_INT >= 29) {
+                HardwareBuffer.create(100, 100, HardwareBuffer.RGBA_8888, 1,
+                    HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_COMPOSER_OVERLAY).use {
+                    assertTrue("native SurfaceControl accepted HardwareBuffer", gpu.present(it))
+                }
+            }
+            extension(view, 10, 1) { put(0) }
+            instrumentation.runOnMainSync { assertNull(view.gpuView(1)) }
+        } finally {
+            instrumentation.runOnMainSync { screen.finish() }
+        }
+    }
+
+    private fun extension(view: KeelView, opcode: Int, payloadSize: Int, payload: ByteBuffer.() -> Unit) {
+        val size = 21 + payloadSize
+        val frame = ByteBuffer.allocateDirect(size).order(ByteOrder.LITTLE_ENDIAN)
+        frame.putInt(0x314d414b).putInt(size).putInt(1).putInt(0).put(opcode.toByte()).putInt(1)
+        frame.payload()
+        frame.flip()
+        val receiver = KeelView::class.java.getDeclaredMethod("submitKeelFrame", ByteBuffer::class.java)
+        receiver.isAccessible = true
+        receiver.invoke(view, frame)
+        instrumentation.waitForIdleSync()
+    }
+
+    private fun batch(vararg commands: Pair<Int, Int>, text: String = "", rootKind: Int = 0,
+                      scrollY: Float = 0f, childHeight: Float = 300f): ByteBuffer {
         val utf8 = text.toByteArray()
         val size = 16 + 44 * commands.size + utf8.size
         val buffer = ByteBuffer.allocateDirect(size).order(ByteOrder.LITTLE_ENDIAN)
@@ -79,7 +202,11 @@ class KeelMounterTest {
             buffer.putInt(opcode).putInt(id)
             when (opcode) {
                 0 -> buffer.putInt(if (id == 1) 0 else 1).putInt(0).putInt(id)
-                    .put(when (id) { 2 -> 1; 3 -> 5; else -> 0 }.toByte())
+                    .put(when (id) { 1 -> rootKind; 2 -> 1; 3 -> 5; else -> 0 }.toByte())
+                3 -> buffer.putFloat(1f).putFloat(0f).putFloat(0f).putFloat(1f).putFloat(0f).putFloat(0f)
+                    .putFloat(1f).putFloat(0f).putFloat(scrollY)
+                5 -> buffer.putFloat(0f).putFloat(0f).putFloat(100f)
+                    .putFloat(if (id == 1) 100f else childHeight).putFloat(0f)
                 6 -> buffer.putInt(utf8.size).putInt(utf8.size).putInt(Int.MIN_VALUE).putFloat(16f)
             }
             buffer.position(start + 44)
