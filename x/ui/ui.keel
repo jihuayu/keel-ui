@@ -228,7 +228,6 @@ pub fn View(props: ViewProps) -> UiNode {
         linux: props.linux,
         web: props.web,
         on_click: props.on_click,
-        on_click_ctx: props.on_click_ctx,
         children: copy_children(props.children),
     }
 }
@@ -247,7 +246,6 @@ pub fn Column(props: ColumnProps) -> UiNode {
         linux: props.linux,
         web: props.web,
         on_click: props.on_click,
-        on_click_ctx: props.on_click_ctx,
         children: copy_children(props.children),
     }
 }
