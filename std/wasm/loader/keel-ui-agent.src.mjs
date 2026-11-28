@@ -67,6 +67,7 @@ export function createAgent(state, {
           if (approval !== true) return fail(index, approval)
         }
         if (stopped()) return fail(index, "cancelled")
+        if (!alive(ref)) return fail(index, "stale_ref")
         if (!expects && state.isHumanEditing()) return fail(index, "human_editing")
         const {code, committed = !expects && !code, value} =
           guard(() => plan.commit({kind: "Agent", turn_id}))

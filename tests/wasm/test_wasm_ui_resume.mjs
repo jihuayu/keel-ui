@@ -1147,6 +1147,31 @@ test("agent receipts reject stale refs and omit values for refs that expire", as
   assert.deepEqual(partial.failed_step, {index: 1, code: "stale_ref"})
   assert.deepEqual(Object.entries(partial.values), [["first", "first"]])
   assert.equal(commits, beforeStale + 1)
+
+  live.add("approval")
+  let approvedCommits = 0
+  const approvalAgent = await createAgent(state, {
+    snapshot: () => [],
+    query: () => [],
+    isLive: ref => live.has(ref),
+    prepareAct: () => ({
+      steps: [{
+        ref: "approval",
+        policy_kind: "Confirm",
+        confirmation_prompt: "Approve?",
+        commit: () => ({value: ++approvedCommits}),
+      }],
+    }),
+    allow({reason}) {
+      if (reason === "confirm") live.delete("approval")
+      return true
+    },
+  })
+  const expiredDuringApproval = await approvalAgent.act({
+    steps: [{ref: "approval", action: "press", args: []}],
+  })
+  assert.deepEqual(expiredDuringApproval.failed_step, {index: 0, code: "stale_ref"})
+  assert.equal(approvedCommits, 0)
   state.dispose()
 })
 
