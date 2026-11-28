@@ -341,6 +341,46 @@ void test_texture_retain_reentrancy() {
     check(surface.hit_test(25, 10) == 2);
 }
 
+void test_pointer_capture_cancel() {
+    auto view = new_view();
+    auto& surface = gpui_embed_surface(*view);
+    check(keel_gpui_view_set_bounds(view.get(), {0, 0, 100, 100}) == KEEL_GPUI_OK);
+    FrameArena frame;
+    create(frame, 1, 0, PrimitiveKind::View);
+    bounds(frame, 1, {0, 0, 100, 100});
+    create(frame, 2, 1, PrimitiveKind::Input);
+    bounds(frame, 2, {10, 10, 20, 20});
+    check(apply(view.get(), frame.seal()) == KEEL_GPUI_OK);
+
+    struct InputLog {
+        std::vector<uint32_t> kinds;
+        std::vector<NodeId> nodes;
+        std::pair<float, float> local;
+    } log;
+    const KeelGpuiInput input{&log,
+        [](void* ctx, NodeId node, const KeelGpuiPointerEvent* event, float x, float y) -> int {
+            auto& log = *static_cast<InputLog*>(ctx);
+            log.kinds.push_back(event->kind);
+            log.nodes.push_back(node);
+            log.local = {x, y};
+            return node == 2;
+        },
+        nullptr};
+    check(keel_gpui_view_set_input(view.get(), &input) == KEEL_GPUI_OK);
+
+    KeelGpuiPointerEvent pointer{.kind = KEEL_GPUI_POINTER_DOWN, .pointer_id = 7, .button = 1, .x = 15, .y = 15};
+    check(keel_gpui_view_pointer(view.get(), &pointer) == KEEL_GPUI_OK);
+    FrameArena hide;
+    composite(hide, 2, {1, 0, 0, 1, 0, 0, 0, 0, 0});
+    check(apply(view.get(), hide.seal()) == KEEL_GPUI_OK);
+
+    pointer = {.kind = KEEL_GPUI_POINTER_UP, .pointer_id = 7, .button = 1, .x = 80, .y = 70};
+    check(keel_gpui_view_pointer(view.get(), &pointer) == KEEL_GPUI_OK);
+    check(log.kinds == std::vector<uint32_t>{KEEL_GPUI_POINTER_DOWN, KEEL_GPUI_POINTER_CANCEL});
+    check(log.nodes == std::vector<NodeId>{2, 2} && log.local == std::pair{70.f, 60.f});
+    check(keel_gpui_view_pointer(view.get(), &pointer) == KEEL_GPUI_UNHANDLED);
+}
+
 ViewHirUnit view_fixture() {
     ViewHirUnit view;
     view.view_id = 142;
@@ -505,5 +545,6 @@ int main() {
     test_mount_and_paint();
     test_input();
     test_texture_retain_reentrancy();
+    test_pointer_capture_cancel();
     test_agent_conformance();
 }

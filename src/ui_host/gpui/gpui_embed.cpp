@@ -239,7 +239,12 @@ struct GpuiEmbedSurface::Impl {
     Bounds bounds{};
     KeelGpuiInput input{};
     NodeId focused = kNoNode;
-    std::unordered_map<uint32_t, NodeId> captures;
+    struct Capture {
+        NodeId node;
+        uint64_t generation;
+        Composite transform;
+    };
+    std::unordered_map<uint32_t, Capture> captures;
     struct Region {
         KeelGpuiPaintContext paint;
         bool visible;
@@ -256,7 +261,7 @@ struct GpuiEmbedSurface::Impl {
 
     void retire(NodeId id) {
         if (focused == id) focused = kNoNode;
-        std::erase_if(captures, [&](const auto& capture) { return capture.second == id; });
+        std::erase_if(captures, [&](const auto& capture) { return capture.second.node == id; });
         if (const auto mount = mounts.find(id); mount != mounts.end()) {
             agent->unmount(mount->second);
             mounts.erase(mount);
@@ -463,34 +468,46 @@ bool GpuiEmbedSurface::pointer(const KeelGpuiPointerEvent& event) {
     if (!input.pointer) return false;
     s.compute_regions();
     const auto captured = s.captures.find(event.pointer_id);
+    std::optional<Impl::Capture> capture;
+    if (captured != s.captures.end()) capture = captured->second;
     const bool capture_event = event.kind == KEEL_GPUI_POINTER_MOVE || event.kind == KEEL_GPUI_POINTER_UP ||
                                event.kind == KEEL_GPUI_POINTER_CANCEL;
     const Impl::Region* region = nullptr;
-    if (capture_event && captured != s.captures.end()) {
-        const auto it = s.region_index.find(captured->second);
+    std::optional<Composite> lost_capture;
+    if (capture_event && capture) {
+        const auto it = s.region_index.find(capture->node);
         if (it != s.region_index.end()) region = &s.regions[it->second];
-        if (event.kind != KEEL_GPUI_POINTER_MOVE) s.captures.erase(captured);
+        else lost_capture = capture->transform;
+        if (event.kind != KEEL_GPUI_POINTER_MOVE || lost_capture) s.captures.erase(event.pointer_id);
     } else if (event.kind != KEEL_GPUI_POINTER_CANCEL) {
         region = s.hit(event.x, event.y);
     }
-    if (!region) return false;
-    const auto& ctx = region->paint;
-    const auto local = local_point(ctx.transform, event.x, event.y);
+    if (!region && !lost_capture) return false;
+    const auto id = region ? region->paint.node : capture->node;
+    const auto transform = region ? region->paint.transform : *lost_capture;
+    const auto local = local_point(transform, event.x, event.y);
     if (!local) return false;
-    const auto id = ctx.node;
     const auto old_focus = s.focused;
     const auto generation = s.scene.nodes.at(id).generation;
-    const bool handled = input.pointer(input.context, id, &event, local->first, local->second) != 0;
+    auto delivered = event;
+    if (!region) delivered.kind = KEEL_GPUI_POINTER_CANCEL;
+    const bool handled = input.pointer(input.context, id, &delivered, local->first, local->second) != 0;
     const auto current = s.scene.nodes.find(id);
     if (handled && event.kind == KEEL_GPUI_POINTER_DOWN &&
         current != s.scene.nodes.end() && current->second.generation == generation) {
-        s.captures[event.pointer_id] = id;
+        s.captures[event.pointer_id] = {id, generation, transform};
         if (s.focused == old_focus) {
             for (auto node = id; node != kNoNode; node = s.scene.nodes.at(node).parent) {
                 if (!s.scene.nodes.at(node).focusable()) continue;
                 s.focused = node;
                 break;
             }
+        }
+    } else if (handled && event.kind == KEEL_GPUI_POINTER_MOVE && region) {
+        const auto active = s.captures.find(event.pointer_id);
+        if (active != s.captures.end() && current != s.scene.nodes.end() &&
+            current->second.generation == generation) {
+            active->second.transform = transform;
         }
     }
     return handled;
