@@ -46,9 +46,17 @@ impl Typeahead {
         return fold(text)
     }
 
+    fn expire(mut self, now_ms: u64) -> void {
+        if self.prefix.len > 0 && now_ms >= self.typed_at &&
+           now_ms - self.typed_at >= self.timeout_ms {
+            self.prefix = ""
+        }
+    }
+
     pub fn clear(mut self) -> void { self.prefix = "" }
 
     pub fn advance(mut self, input: String, now_ms: u64) -> String {
+        self.expire(now_ms)
         if input.len == 0 { return self.prefix }
         let token = self.folded(input)
         if token.len == 0 { return self.prefix }
@@ -80,7 +88,14 @@ impl[T, K] ListboxEngine[T, K] {
     }
 
     pub fn search(mut self, input: String, now_ms: u64, current: i64) -> Option[i64] {
-        if input.len == 0 { return None }
+        if input.len == 0 {
+            self.typeahead.expire(now_ms)
+            return None
+        }
+        if self.typeahead.folded(input).len == 0 {
+            self.typeahead.expire(now_ms)
+            return None
+        }
         let prefix = self.typeahead.advance(input, now_ms)
         if prefix.len == 0 { return None }
         let count = self.source.items.len

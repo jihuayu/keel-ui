@@ -406,7 +406,10 @@ fn check_form_and_options() {
     }
     assert(list.search("é", 0, -1) == Some(0))
     assert(list.search("STRASS", 1000, 0) == Some(1))
+    assert(list.search("́", 1100, 1).is_none())
     assert(list.search("ΚΑΛΑ", 2000, 1) == Some(2))
+    assert(list.search("́", 5000, 2).is_none())
+    assert(list.search("e", 5001, -1) == Some(0))
     let page = list.source.page(1, 8)
     assert_eq(page.len, 2)
     assert_eq(page.at(0), "Straße")
