@@ -822,6 +822,66 @@ void test_prepared_text() {
 #endif
 }
 
+#if defined(KEEL_HAVE_GTK4)
+void test_native_text_typography() {
+    SimWindow sim({300, 180});
+    auto spec = primitive_box(Text, 300, 180);
+    spec.text = "Typography";
+    const auto id = sim.create_node(kNoNode, std::move(spec));
+    (void)sim.commit();
+    Gtk4NativeHost host({300, 180});
+    host.apply(sim.last_batch());
+    if (!host.initialize_native()) return;
+
+    auto* widget = host.native_widget(id);
+    auto* display = gtk_widget_get_display(widget);
+    auto* provider = gtk_css_provider_new();
+    constexpr char css[] =
+        "label.large-type { font-family: monospace; font-size: 32px; font-weight: 700; }"
+        "label.small-type { font-family: serif; font-size: 16px; font-weight: 400; }";
+#if GTK_CHECK_VERSION(4, 12, 0)
+    gtk_css_provider_load_from_string(provider, css);
+#else
+    gtk_css_provider_load_from_data(provider, css, -1);
+#endif
+    gtk_style_context_add_provider_for_display(display, GTK_STYLE_PROVIDER(provider),
+                                              GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    const auto check_drawn_font = [&](float expected_size, PangoWeight weight) {
+        auto* mount = gtk_widget_get_parent(widget);
+        gtk_test_widget_wait_for_draw(mount);
+        auto* snapshot = gtk_snapshot_new();
+        gtk_widget_snapshot_child(mount, widget, snapshot);
+        auto* render = gtk_snapshot_free_to_node(snapshot);
+        float size = 0;
+        check(render_tree_contains(render, [&](auto* node) {
+            if (gsk_render_node_get_node_type(node) != GSK_TEXT_NODE) return false;
+            auto* font = pango_font_describe_with_absolute_size(gsk_text_node_get_font(node));
+            const bool matches = pango_font_description_get_weight(font) == weight;
+            size = pango_font_description_get_size(font) / float(PANGO_SCALE);
+            pango_font_description_free(font);
+            return matches;
+        }), "native text glyphs use the wrong font weight");
+        gsk_render_node_unref(render);
+        check(close(size, expected_size, 0.1f), "native text glyph size was " + std::to_string(size) +
+              " px, expected " + std::to_string(expected_size) + " px");
+    };
+    host.present_native();
+    check_drawn_font(host.node(id).font_size, PANGO_WEIGHT_NORMAL);
+    const auto base = host.native_text_measurement(id);
+    host.set_linux_props(id, {.gtk_css_class = "large-type"});
+    check_drawn_font(32, PANGO_WEIGHT_BOLD);
+    const auto large = host.native_text_measurement(id);
+    check(large.width > base.width && large.height > base.height);
+    host.set_linux_props(id, {.gtk_css_class = "small-type"});
+    check_drawn_font(16, PANGO_WEIGHT_NORMAL);
+    check(host.native_text_measurement(id).width < large.width);
+    gtk_style_context_remove_provider_for_display(display, GTK_STYLE_PROVIDER(provider));
+    g_object_unref(provider);
+    check_drawn_font(host.node(id).font_size, PANGO_WEIGHT_NORMAL);
+    check(host.native_text_measurement(id).width == base.width);
+}
+#endif
+
 void test_ime_deferral() {
     SimWindow sim({300, 160});
     auto spec = primitive_box(Input, 220, 40, Role::TextBox);
@@ -1418,6 +1478,9 @@ int main() {
         test_spring_clock,
         test_invalid_operations,
         test_prepared_text,
+#if defined(KEEL_HAVE_GTK4)
+        test_native_text_typography,
+#endif
         test_ime_deferral,
         test_scroll_offsets,
         test_portal_backend,
