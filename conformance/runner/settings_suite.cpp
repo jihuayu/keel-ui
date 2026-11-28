@@ -1275,9 +1275,18 @@ class TrajectoryReplay {
 public:
     TrajectoryReplay(const Json& scenario, const SuiteModel& model,
                      const std::set<std::string>& prompts,
-                     const std::vector<std::string>& raw_secrets)
+                     const std::vector<std::string>& raw_secrets,
+                     const std::vector<AgentSchemaNode>& manifest_nodes)
         : scenario_(scenario), initial_(initial_state(model)), state_(initial_),
-          prompts_(prompts), raw_secrets_(raw_secrets) {
+          prompts_(prompts), raw_secrets_(raw_secrets),
+          manifest_nodes_(manifest_nodes) {
+        if (scenario_.at("reveal_decision").source.size()) {
+            reveal_decision_ = text(scenario_.at("reveal_decision"),
+                                    "trajectory reveal_decision");
+            require(reveal_decision_ == "allow" || reveal_decision_ == "deny" ||
+                        reveal_decision_ == "cancel",
+                    "invalid trajectory reveal_decision");
+        }
         if (scenario_.at("initial_human_focus").source.size())
             state_.human_focus = read_focus(scenario_.at("initial_human_focus"));
     }
@@ -1312,9 +1321,14 @@ public:
     }
 
 private:
+    using SectionPath = std::vector<std::string>;
+
     struct PendingAct {
         uint64_t turn_id = 0;
         std::vector<const Json*> steps;
+        ReplayState start_state;
+        std::set<std::string> start_disclosures;
+        std::set<std::string> start_stale_refs;
     };
 
     struct Approval {
@@ -1322,6 +1336,27 @@ private:
         size_t index = 0;
         bool decided = false;
         bool approved = false;
+    };
+
+    struct ReplayFailure {
+        size_t index = 0;
+        std::string code;
+    };
+
+    struct ReplayReveal {
+        size_t index = 0;
+        SectionPath sections;
+    };
+
+    struct ReplayOutcome {
+        std::optional<ReplayFailure> failure;
+        std::vector<ReplayReveal> reveals;
+    };
+
+    struct TargetBinding {
+        std::string label;
+        SectionPath descriptor_chain;
+        SectionPath reveal_chain;
     };
 
     static ReplayState initial_state(const SuiteModel& model) {
@@ -1349,14 +1384,244 @@ private:
         return state;
     }
 
+    static std::string lower_tab(std::string_view value) {
+        std::string result(value);
+        std::ranges::transform(result, result.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        return result;
+    }
+
+    static std::string path_key(const SectionPath& path) {
+        std::string result;
+        for (const auto& section : path) {
+            if (!result.empty()) result.push_back('\n');
+            result += section;
+        }
+        return result;
+    }
+
+    static bool item_matches(const Json& value, const AgentItem& item) {
+        return std::visit([&](const auto& expected) {
+            using T = std::decay_t<decltype(expected)>;
+            if constexpr (std::is_same_v<T, std::string>) {
+                const auto* actual = std::get_if<std::string>(&value.value);
+                return actual && *actual == expected;
+            } else if constexpr (std::is_same_v<T, bool>) {
+                const auto* actual = std::get_if<bool>(&value.value);
+                return actual && *actual == expected;
+            } else {
+                const auto actual = value.number<int64_t>();
+                return actual && *actual == expected;
+            }
+        }, item.value);
+    }
+
+    static bool domain_accepts(const AgentValueDomain& domain, const Json& value) {
+        switch (domain.kind) {
+            case AgentDomainKind::Bool:
+                return std::holds_alternative<bool>(value.value);
+            case AgentDomainKind::Text:
+                return std::holds_alternative<std::string>(value.value);
+            case AgentDomainKind::Number: {
+                const auto number = value.number<double>();
+                return number && std::isfinite(*number) && *number >= domain.min &&
+                    *number <= domain.max;
+            }
+            case AgentDomainKind::ClosedItems:
+                return std::ranges::any_of(domain.items, [&](const auto& item) {
+                    return item_matches(value, item);
+                });
+            case AgentDomainKind::None:
+                return false;
+        }
+        return false;
+    }
+
+    const AgentSchemaNode* descriptor_for(std::string_view target) const {
+        const auto binding = target_binding(target);
+        if (!binding) return nullptr;
+        const auto found = std::ranges::find_if(
+            manifest_nodes_, [&](const AgentSchemaNode& node) {
+                return node.descriptor.label == binding->label &&
+                    node.descriptor.section_chain == binding->descriptor_chain;
+            });
+        return found == manifest_nodes_.end() ? nullptr : &*found;
+    }
+
+    static std::optional<TargetBinding> target_binding(std::string_view target) {
+        if (target == "c2") return TargetBinding{"Project name", {"General"}, {"General"}};
+        if (target == "c3") return TargetBinding{"API token", {"General"}, {"General"}};
+        if (target == "c4") return TargetBinding{"Billing email", {"General"}, {"General"}};
+        if (target == "c5") return TargetBinding{"Reset project", {"General"}, {"General"}};
+        if (target == "c7" || target == "Priya Shah")
+            return TargetBinding{"Member role", {"Members"}, {"Members"}};
+        if (target == "c8" || target == "Mateo Cruz")
+            return TargetBinding{"Delete member", {"Members", "Member actions"}, {"Members"}};
+        if (target == "c9")
+            return TargetBinding{"Weekly digest",
+                                 {"Notifications", "Delivery", "Email", "Digest"},
+                                 {"Notifications", "Delivery", "Email", "Digest"}};
+        if (target == "c10")
+            return TargetBinding{"Save settings", {"Notifications"}, {"Notifications"}};
+
+        const auto separator = target.rfind(" > ");
+        if (separator == std::string_view::npos) return std::nullopt;
+        SectionPath chain;
+        size_t start = 0;
+        while (true) {
+            const auto next = target.find(" > ", start);
+            if (next == std::string_view::npos) break;
+            chain.emplace_back(target.substr(start, next - start));
+            if (next == separator) break;
+            start = next + 3;
+        }
+        return TargetBinding{std::string(target.substr(separator + 3)), chain, chain};
+    }
+
+    static std::vector<SectionPath> closed_disclosures(
+        const SectionPath& chain, const ReplayState& state,
+        const std::set<std::string>& opened) {
+        std::vector<SectionPath> result;
+        if (chain.empty()) return result;
+        if (lower_tab(chain.front()) != state.active_tab)
+            result.push_back({chain.front()});
+        const bool skips_accordion = chain.size() > 2 && chain[1] == "Delivery";
+        for (size_t length = 2; length <= chain.size(); ++length) {
+            if (skips_accordion && length == 2) continue;
+            SectionPath prefix(chain.begin(), chain.begin() + length);
+            if (!opened.contains(path_key(prefix))) result.push_back(std::move(prefix));
+        }
+        return result;
+    }
+
+    std::optional<ReplayFailure> preflight_failure() const {
+        for (size_t index = 0; index < pending_->steps.size(); ++index) {
+            const auto& step = *pending_->steps[index];
+            const auto target = text(step.at("ref"), "trajectory step ref");
+            const auto action = text(step.at("action"), "trajectory step action");
+            const auto& args = array(step.at("args"), "trajectory step args");
+            if (action == "set_value") {
+                if (args.size() != 1) return ReplayFailure{index, "invalid_structure"};
+                const auto* descriptor = descriptor_for(target);
+                if (descriptor &&
+                    !domain_accepts(descriptor->descriptor.value_domain, args.front()))
+                    return ReplayFailure{index, "invalid_structure"};
+            } else if (action == "expect") {
+                if (args.size() != 1) return ReplayFailure{index, "invalid_structure"};
+            } else if (action == "open" || action == "restore") {
+                if (args.size() != 1) return ReplayFailure{index, "invalid_structure"};
+            } else if (action == "clear" || action == "press") {
+                if (!args.empty()) return ReplayFailure{index, "invalid_structure"};
+            } else {
+                return ReplayFailure{index, "invalid_structure"};
+            }
+        }
+        return std::nullopt;
+    }
+
+    std::optional<ReplayFailure> apply_trial_step(
+        size_t index, const Json& step, ReplayState& state,
+        std::set<std::string>& stale_refs) const {
+        const auto target = text(step.at("ref"), "trajectory step ref");
+        const auto action = text(step.at("action"), "trajectory step action");
+        const auto& args = array(step.at("args"), "trajectory step args");
+        if (action == "expect") return std::nullopt;
+        if (action == "set_value") {
+            if (target.ends_with("Project name") || target == "c2") {
+                state.project_name = text(args.front(), "project value");
+                state.active_tab = "general";
+            } else if (target == "Priya Shah" || target == "c7") {
+                state.priya_role = text(args.front(), "role value");
+                state.active_tab = "members";
+            } else if (target.ends_with("Weekly digest") || target == "c9") {
+                state.weekly_digest = flag(args.front(), "weekly digest value");
+                state.active_tab = "notifications";
+            } else if (target == "c3" || target == "c4") {
+                state.active_tab = "general";
+            } else {
+                fail("trajectory set_value targets an unknown control: " + target);
+            }
+        } else if (action == "clear") {
+            require(target == "c3", "trajectory clear targets an unknown control");
+            state.active_tab = "general";
+        } else if (action == "press") {
+            if (target == "Mateo Cruz" || target == "c8") {
+                if (!state.mateo_present) return ReplayFailure{index, "target_not_found"};
+                state.mateo_present = false;
+                --state.member_count;
+                stale_refs.insert("c8");
+            } else if (!target.ends_with("Save settings") && target != "c10") {
+                fail("trajectory press targets an unknown control: " + target);
+            }
+        } else {
+            fail("trajectory uses an unreplayed action: " + action);
+        }
+        return std::nullopt;
+    }
+
+    ReplayOutcome replay_receipt_outcome() const {
+        if (const auto failure = preflight_failure())
+            return {.failure = failure, .reveals = {}};
+
+        ReplayState state = pending_->start_state;
+        auto disclosures = pending_->start_disclosures;
+        auto stale_refs = pending_->start_stale_refs;
+        std::vector<ReplayReveal> reveals;
+        for (size_t index = 0; index < pending_->steps.size(); ++index) {
+            const auto& step = *pending_->steps[index];
+            const auto target = text(step.at("ref"), "trajectory step ref");
+            const auto action = text(step.at("action"), "trajectory step action");
+            if (approval_ && index == approval_->index && !approval_->approved)
+                return {.failure = ReplayFailure{index, "approval_denied"},
+                        .reveals = std::move(reveals)};
+            if (stale_refs.contains(target))
+                return {.failure = ReplayFailure{index, "stale_ref"},
+                        .reveals = std::move(reveals)};
+            if (const auto* descriptor = descriptor_for(target)) {
+                if (descriptor->descriptor.policy_kind == AgentPolicy::Hidden)
+                    return {.failure = ReplayFailure{index, "target_not_found"},
+                            .reveals = std::move(reveals)};
+                if (descriptor->descriptor.policy_kind == AgentPolicy::Deny ||
+                    (descriptor->descriptor.policy_kind == AgentPolicy::Secret &&
+                     action == "expect"))
+                    return {.failure = ReplayFailure{index, "policy_denied"},
+                            .reveals = std::move(reveals)};
+            }
+
+            const auto binding = target_binding(target);
+            const auto closed = binding
+                ? closed_disclosures(binding->reveal_chain, state, disclosures)
+                : std::vector<SectionPath>{};
+            if (!closed.empty() && reveal_decision_ != "allow") {
+                const auto code = reveal_decision_ == "cancel"
+                    ? "cancelled" : "approval_denied";
+                return {.failure = ReplayFailure{index, code},
+                        .reveals = std::move(reveals)};
+            }
+            if (const auto failure = apply_trial_step(index, step, state, stale_refs))
+                return {.failure = failure, .reveals = std::move(reveals)};
+            for (const auto& path : closed) {
+                if (path.size() == 1) state.active_tab = lower_tab(path.front());
+                else disclosures.insert(path_key(path));
+                reveals.push_back({.index = index, .sections = path});
+            }
+        }
+        return {.failure = std::nullopt, .reveals = std::move(reveals)};
+    }
+
     void begin_act(const Json& event) {
         require(!pending_, "nested trajectory act operations");
         const auto& request = event.at("request");
         object(request, "trajectory act request", {"steps"});
         PendingAct act;
         act.turn_id = ++turns_;
+        act.start_state = state_;
+        act.start_disclosures = open_disclosures_;
+        act.start_stale_refs = stale_refs_;
         for (const auto& step : array(request.at("steps"), "trajectory act steps")) {
             object(step, "trajectory act step", {"ref", "action", "args"});
+            (void)array(step.at("args"), "trajectory act step args");
             act.steps.push_back(&step);
         }
         pending_ = std::move(act);
@@ -1435,7 +1700,52 @@ private:
         approval_->approved = approved;
     }
 
+    void verify_receipt_outcome(const Json& receipt, const ReplayOutcome& outcome) {
+        require(flag(receipt.at("ok"), "receipt ok") == !outcome.failure.has_value(),
+                "trajectory receipt ok differs from replayed outcome");
+        const auto& failed = receipt.at("failed_step");
+        if (!outcome.failure) {
+            require(std::holds_alternative<std::monostate>(failed.value),
+                    "trajectory receipt failed_step differs from replayed outcome");
+        } else {
+            const auto& fields = dynamic_object(
+                failed, "trajectory receipt failed_step");
+            require(fields.contains("index") && fields.contains("code"),
+                    "trajectory receipt failed_step is incomplete");
+            require(number<size_t>(failed.at("index"), "receipt failed_step index") ==
+                        outcome.failure->index &&
+                    text(failed.at("code"), "receipt failed_step code") ==
+                        outcome.failure->code,
+                    "trajectory receipt failed_step differs from replayed outcome");
+        }
+
+        const auto& reveals = array(receipt.at("reveals"), "receipt reveals");
+        if (reveals.size() != outcome.reveals.size())
+            fail("trajectory receipt reveals differ from replayed outcome: expected " +
+                 std::to_string(outcome.reveals.size()) + ", got " +
+                 std::to_string(reveals.size()));
+        for (size_t i = 0; i < reveals.size(); ++i) {
+            object(reveals[i], "trajectory receipt reveal",
+                   {"index", "section_chain"});
+            require(number<size_t>(reveals[i].at("index"), "receipt reveal index") ==
+                        outcome.reveals[i].index,
+                    "trajectory receipt reveals differ from replayed outcome");
+            const auto& sections = array(reveals[i].at("section_chain"),
+                                         "receipt reveal section_chain");
+            require(!sections.empty(),
+                    "trajectory receipt reveals differ from replayed outcome");
+            SectionPath actual;
+            actual.reserve(sections.size());
+            for (const auto& section : sections)
+                actual.push_back(text(section, "receipt reveal section"));
+            require(actual == outcome.reveals[i].sections,
+                    "trajectory receipt reveals differ from replayed outcome");
+        }
+    }
+
     void finish_act(const Json& receipt, const Json& state) {
+        object(receipt, "trajectory receipt",
+               {"turn_id", "ok", "steps", "reveals", "values"}, {"failed_step"});
         const auto turn = number<uint64_t>(receipt.at("turn_id"), "receipt turn_id");
         require(turn == pending_->turn_id,
                 "receipt turn differs from the pending act");
@@ -1469,6 +1779,9 @@ private:
                     "approval_denied has no rejection decision");
         }
 
+        const auto outcome = replay_receipt_outcome();
+        verify_receipt_outcome(receipt, outcome);
+
         for (const auto& step : array(receipt.at("steps"), "receipt steps")) {
             const auto index = number<size_t>(step.at("index"), "receipt step index");
             require(index < pending_->steps.size(),
@@ -1479,6 +1792,9 @@ private:
             if (step.at("committed").flag())
                 apply_step(index, true, turn);
         }
+        for (const auto& reveal : outcome.reveals)
+            if (reveal.sections.size() > 1)
+                open_disclosures_.insert(path_key(reveal.sections));
         compare_receipt_values(receipt.at("values"));
         if (state.source.size()) compare_state(state);
         pending_.reset();
@@ -1600,6 +1916,7 @@ private:
                 });
                 state_.mateo_present = false;
                 --state_.member_count;
+                stale_refs_.insert("c8");
             } else if (target.ends_with("Save settings") || target == "c10") {
                 return;
             } else {
@@ -1860,10 +2177,14 @@ private:
     ReplayState state_;
     const std::set<std::string>& prompts_;
     const std::vector<std::string>& raw_secrets_;
+    const std::vector<AgentSchemaNode>& manifest_nodes_;
     std::vector<ReplayHistory> history_;
     std::optional<PendingAct> pending_;
     std::optional<Approval> approval_;
     std::set<size_t> applied_;
+    std::set<std::string> open_disclosures_;
+    std::set<std::string> stale_refs_;
+    std::string reveal_decision_ = "allow";
     uint64_t turns_ = 0;
 };
 
@@ -1893,7 +2214,7 @@ std::vector<std::string> verify_trajectory(
         const auto id = text(scenario.at("case_id"), "trajectory case_id");
         require(std::ranges::find(ids, id) == ids.end(), "duplicate trajectory case id");
         ids.push_back(id);
-        TrajectoryReplay(scenario, model, prompts, raw_secrets).run();
+        TrajectoryReplay(scenario, model, prompts, raw_secrets, manifest_nodes).run();
     }
     require(!ids.empty(), "trajectory fixture has no cases");
     return ids;
