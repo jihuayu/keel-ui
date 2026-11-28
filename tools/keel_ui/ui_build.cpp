@@ -271,7 +271,8 @@ int run_check(const KeelcClient& client, const Arguments& args) {
         }
         return result.status;
     }
-    const auto lowered = lower_analysis_file(analysis);
+    const auto libraries = client.ui_library_roots();
+    const auto lowered = lower_analysis_file(analysis, {.entry = opts.input, .ui_library_roots = libraries});
     if (!lowered.ok()) {
         print_diagnostics(lowered.diagnostics, opts.json);
         return 1;
@@ -298,7 +299,8 @@ int run_build(const KeelcClient& client, const Arguments& args, const fs::path& 
             std::cerr << result.out << result.err;
             return result.status;
         }
-        const auto lowered = lower_analysis_file(analysis);
+        const auto libraries = client.ui_library_roots();
+        const auto lowered = lower_analysis_file(analysis, {.entry = opts.input, .ui_library_roots = libraries});
         if (!lowered.ok()) {
             print_diagnostics(lowered.diagnostics, false);
             return 1;

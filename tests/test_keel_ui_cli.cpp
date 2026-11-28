@@ -584,7 +584,7 @@ void test_worker(const fs::path& fixture) {
     legacy_view.set("1");
     const auto recovered = old_compiler.check(entry, output, "x.ui.view,x.ui.state");
     status(recovered, 0);
-    require(recovered.legacy_bundled_sources.has_value() &&
+    require(recovered.legacy_bare_views &&
             JsonReader(read_file(output)).read().at("functions").items().size() == 1,
             "legacy annotation was dropped");
 }

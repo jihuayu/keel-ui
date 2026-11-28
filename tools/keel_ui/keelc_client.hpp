@@ -18,8 +18,7 @@ using SourceOverlays = std::map<std::string, std::string>;
 struct ProcessOutput {
     int status;
     std::string out, err;
-    // Present only when the bare-filter retry recovered legacy view functions.
-    std::optional<std::vector<int64_t>> legacy_bundled_sources = {};
+    bool legacy_bare_views = false;
 };
 
 std::filesystem::path executable_directory(const char* argv0);
@@ -49,9 +48,11 @@ public:
                         std::string_view target = {}, std::string_view filter = {},
                         bool json = false) const;
     const std::filesystem::path& executable() const { return executable_; }
+    std::vector<std::filesystem::path> ui_library_roots() const;
 
 private:
     std::filesystem::path executable_;
+    std::filesystem::path tool_directory_;
 };
 
 class KeelcAnalysisWorker {

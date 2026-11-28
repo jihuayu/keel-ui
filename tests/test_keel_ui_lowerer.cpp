@@ -172,7 +172,7 @@ void check_legacy_view() {
     legacy.erase(legacy.find(provenance), provenance.size());
     check(lower_analysis_json(legacy).views.empty(), "bare identity accepted without confirmed fallback");
     const int64_t bundled[] = {1};
-    check_controls(lower_analysis_json(legacy, {.legacy_bundled_sources = std::span(bundled)}));
+    check_controls(lower_analysis_json(legacy, {.legacy_bare_views = true, .trusted_ui_source_ids = bundled}));
 }
 
 void check_diagnostics() {
