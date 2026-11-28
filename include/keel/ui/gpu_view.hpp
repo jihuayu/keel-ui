@@ -4,6 +4,9 @@
 #include <memory>
 #include <optional>
 #include <stop_token>
+#include <thread>
+#include <type_traits>
+#include <utility>
 
 namespace keel::ui {
 
@@ -58,5 +61,87 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Tags shared with x.ui.hatch at the native bridge.
+enum class NativeViewKind : uint32_t { AppKit = 1, Win32, Gtk4, Html };
+using AppKitView = std::integral_constant<NativeViewKind, NativeViewKind::AppKit>;
+using Win32View = std::integral_constant<NativeViewKind, NativeViewKind::Win32>;
+using Gtk4View = std::integral_constant<NativeViewKind, NativeViewKind::Gtk4>;
+using HtmlView = std::integral_constant<NativeViewKind, NativeViewKind::Html>;
+
+class HatchRegistry;
+
+template <typename T>
+class Hatch {
+public:
+    Hatch() = default;
+    // The opaque key used by the typed Keel FFI binding.
+    [[nodiscard]] int64_t key() const noexcept { return generation_; }
+
+private:
+    explicit Hatch(int64_t generation) : generation_(generation) {}
+    int64_t generation_ = 0;
+    friend class HatchRegistry;
+};
+
+// The raw SDK handle is borrowed. Use it synchronously inside with_view.
+// A saved HatchView yields zero after the lease ends or the node is revoked.
+template <typename T>
+class HatchView {
+public:
+    [[nodiscard]] uintptr_t raw() const noexcept;
+
+private:
+    explicit HatchView(int64_t lease) : lease_(lease) {}
+    int64_t lease_;
+    friend class HatchRegistry;
+};
+
+// Construct, publish, revoke, and destroy on the native UI thread. Keys and
+// leases presented on any other thread fail validation.
+class HatchRegistry {
+public:
+    HatchRegistry() = default;
+    ~HatchRegistry();
+    HatchRegistry(const HatchRegistry&) = delete;
+    HatchRegistry& operator=(const HatchRegistry&) = delete;
+
+    template <typename T>
+    [[nodiscard]] Hatch<T> publish(uintptr_t sdk_view) {
+        return Hatch<T>(publish(sdk_view, T::value));
+    }
+
+    template <typename T>
+    bool revoke(Hatch<T> hatch) noexcept { return revoke(hatch.key()); }
+
+    void clear() noexcept;
+
+    template <typename T, typename F>
+    static bool with_view(Hatch<T> hatch, F&& visit) {
+        const int64_t id = acquire(hatch.key(), T::value);
+        if (!id) return false;
+        const Lease lease{id};
+        std::forward<F>(visit)(HatchView<T>(id));
+        return true;
+    }
+
+private:
+    struct Lease {
+        int64_t id;
+        ~Lease() { release(id); }
+    };
+    int64_t publish(uintptr_t sdk_view, NativeViewKind kind);
+    bool revoke(int64_t generation) noexcept;
+    static int64_t acquire(int64_t generation, NativeViewKind kind) noexcept;
+    static uintptr_t resolve(int64_t lease, NativeViewKind kind) noexcept;
+    static void release(int64_t lease) noexcept;
+
+    const std::thread::id owner_ = std::this_thread::get_id();
+    template <typename T> friend class HatchView;
+    friend struct HatchBridge;
+};
+
+template <typename T>
+uintptr_t HatchView<T>::raw() const noexcept { return HatchRegistry::resolve(lease_, T::value); }
 
 } // namespace keel::ui

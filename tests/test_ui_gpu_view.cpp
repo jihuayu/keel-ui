@@ -7,6 +7,10 @@
 #include <semaphore>
 #include <thread>
 
+extern "C" int64_t keel_ui_hatch_acquire(int64_t key, uint32_t kind) noexcept;
+extern "C" uint64_t keel_ui_hatch_resolve(int64_t lease, uint32_t kind) noexcept;
+extern "C" void keel_ui_hatch_release(int64_t lease) noexcept;
+
 using namespace keel::ui;
 using namespace std::chrono_literals;
 
@@ -106,8 +110,52 @@ void test_render_thread() {
     check(!host.take_frame() && frame.surface, "shutdown did not preserve the presented frame");
 }
 
+void test_hatch() {
+    static_assert(!std::is_convertible_v<Hatch<AppKitView>, Hatch<Win32View>>);
+    static_assert(!std::is_convertible_v<HatchView<AppKitView>, HatchView<Win32View>>);
+    int native = 0;
+    const auto raw = reinterpret_cast<uintptr_t>(&native);
+    HatchRegistry registry;
+    const auto key = registry.publish<AppKitView>(raw);
+    HatchRegistry other_registry;
+    check(!other_registry.revoke(key), "foreign registry revoked a view");
+
+    std::optional<HatchView<AppKitView>> escaped;
+    check(HatchRegistry::with_view(key, [&](HatchView<AppKitView> view) {
+        check(view.raw() == raw, "live hatch resolved incorrectly");
+        escaped = view;
+        std::thread other([&] {
+            check(!view.raw() && !HatchRegistry::with_view(key, [](auto) {}),
+                  "hatch crossed UI thread affinity");
+        });
+        other.join();
+    }), "live hatch failed to acquire");
+    check(escaped->raw() == 0, "hatch lease survived its scope");
+
+    const auto appkit = static_cast<uint32_t>(NativeViewKind::AppKit);
+    const auto win32 = static_cast<uint32_t>(NativeViewKind::Win32);
+    check(!keel_ui_hatch_acquire(key.key(), win32), "wrong native kind was accepted at the ABI");
+    const auto lease = keel_ui_hatch_acquire(key.key(), appkit);
+    check(lease && keel_ui_hatch_resolve(lease, appkit) == raw &&
+              !keel_ui_hatch_resolve(lease, win32), "ABI lease did not check its kind");
+    check(registry.revoke(key) && !keel_ui_hatch_resolve(lease, appkit),
+          "unmount left an active lease valid");
+    keel_ui_hatch_release(lease);
+    const auto replacement = registry.publish<AppKitView>(raw);
+    check(replacement.key() != key.key() && !HatchRegistry::with_view(key, [](auto) {}),
+          "stale hatch resolved a replacement view");
+
+    Hatch<Gtk4View> destroyed;
+    {
+        HatchRegistry temporary;
+        destroyed = temporary.publish<Gtk4View>(raw);
+    }
+    check(!HatchRegistry::with_view(destroyed, [](auto) {}), "destroyed registry left a live key");
+}
+
 } // namespace
 
 int main() {
     test_render_thread();
+    test_hatch();
 }
