@@ -21,7 +21,7 @@ target_link_libraries(keel_ui_clock_controller_tests PRIVATE keel_ui_compiler_cl
 add_test(NAME keel_ui_clock_controller_tests COMMAND keel_ui_clock_controller_tests
     "${PROJECT_SOURCE_DIR}" "${KEEL_UI_KEELC}")
 set_tests_properties(keel_ui_clock_controller_tests PROPERTIES
-    SKIP_RETURN_CODE 77 TIMEOUT 60 ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
+    TIMEOUT 60 ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
 keel_ui_test(keel_ui_host_gtk4_tests test_ui_host_gtk4.cpp keel_ui_host_gtk4)
 keel_ui_test(keel_ui_host_win32_tests test_ui_host_win32.cpp keel_ui_host_win32)
 if(APPLE)

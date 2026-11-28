@@ -36,6 +36,10 @@ struct TimerQueue {
     state: Vec[ClockState],
 }
 
+// Bound callback work per drive so a zero-delay rearm loop cannot wedge a
+// driver operation. Any remaining timers stay visible through is_quiescent().
+const MAX_CALLBACKS_PER_DRIVE: u64 = 512
+
 @no_suspend fn time_after(now: u64, delay: u64) -> u64 {
     return now.checked_add(delay) orelse ~(0 as u64)
 }
@@ -106,7 +110,8 @@ impl TimerQueue {
 
     // Pop before invoking so the callback can schedule or cancel other timers.
     fn drain(self, until: u64, seek: bool) -> void {
-        while true {
+        let mut callbacks: u64 = 0
+        while callbacks < MAX_CALLBACKS_PER_DRIVE {
             let timer = self.timers.last() orelse { return }
             if timer.deadline > until {
                 return
@@ -116,6 +121,7 @@ impl TimerQueue {
                 self.set_time(timer.deadline)
             }
             let callback = timer.callback
+            callbacks += 1
             callback()
         }
     }
@@ -168,7 +174,7 @@ impl UiClock for SystemFrameClock {
 }
 
 // Like SystemFrameClock, a SeekableClock is shared by its UI-thread users.
-// Repeating work must progress to a later timestamp to consume settle budget.
+// Driver operations bound callback work even when zero-delay work re-arms.
 pub struct SeekableClock {
     queue: TimerQueue,
 }
