@@ -2,6 +2,7 @@
 #include "keel/ui_host/tui_host.hpp"
 #include "keelc_client.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
@@ -350,9 +351,10 @@ void test_agent_policy_and_overlay() {
 
     TuiNativeHost clocked(36, 8);
     clocked.present(layout);
-    auto fake_now = AgentHost::Time{};
+    std::atomic<int64_t> fake_ms{0};
     auto& clocked_bridge = clocked.install_agent_bridge(hir, sidecar,
-        {.monotonic_now = [&] { return fake_now; }, .max_approval_age = 2s}, true);
+        {.monotonic_now = [&] { return AgentHost::Time{} + std::chrono::milliseconds(fake_ms.load()); },
+         .max_approval_age = 2s}, true);
     const auto clocked_section = clocked_bridge.mount({.template_id = 1, .structural_slot_id = 1,
         .read = [] { return AgentState{.is_open = true}; }});
     clocked.mount_agent_node(save, {.template_id = 1, .structural_slot_id = 2, .parent = clocked_section,
@@ -370,6 +372,26 @@ void test_agent_policy_and_overlay() {
     check(clocked.handle({.key = TuiKey::Text, .text = "y", .ctrl = true}));
     clocked_worker.join();
     check(JsonReader(clocked_receipt).read().at("ok").flag());
+
+    std::atomic<bool> expired = false;
+    std::string expired_receipt;
+    std::jthread expired_worker([&](std::stop_token stop) {
+        expired_receipt = clocked_bridge.act(action("Save", "press"), stop);
+        expired = true;
+    });
+    const auto expired_prompt_deadline = std::chrono::steady_clock::now() + 2s;
+    while (clocked.confirmation() != "Save changes?" &&
+           std::chrono::steady_clock::now() < expired_prompt_deadline)
+        std::this_thread::yield();
+    check(clocked.confirmation() == "Save changes?");
+    fake_ms.store(3000);
+    const auto expired_deadline = std::chrono::steady_clock::now() + 1s;
+    while (!expired && std::chrono::steady_clock::now() < expired_deadline)
+        std::this_thread::sleep_for(5ms);
+    check(expired);
+    expired_worker.join();
+    check(!clocked.confirmation());
+    check(JsonReader(expired_receipt).read().at("failed_step").at("code").text() == "approval_expired");
 
     layout.remove_node(save);
     (void)layout.commit();

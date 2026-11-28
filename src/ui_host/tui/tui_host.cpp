@@ -1005,10 +1005,18 @@ TuiAgentBridge& TuiNativeHost::install_agent_bridge(std::string_view hir, std::s
             const auto decide = [&]() {
                 if (allow) return allow(invocation, prompt, deadline, cancel);
                 std::unique_lock lock(s.approval_mutex);
-                const auto remaining = deadline - monotonic_now();
-                if (remaining > std::chrono::steady_clock::duration::zero())
-                    s.approval_changed.wait_for(lock, cancel, remaining,
-                                                [&] { return s.approval->decision.has_value(); });
+                constexpr auto poll_interval = std::chrono::milliseconds(10);
+                while (!cancel.stop_requested() && !s.approval->decision) {
+                    const auto remaining = deadline - monotonic_now();
+                    if (remaining <= AgentHost::Time::duration::zero()) break;
+                    s.approval_changed.wait_for(
+                        lock, cancel,
+                        std::min(remaining, std::chrono::duration_cast<AgentHost::Time::duration>(poll_interval)),
+                        [&] {
+                            return s.approval->decision.has_value() || cancel.stop_requested() ||
+                                   monotonic_now() >= deadline;
+                        });
+                }
                 if (cancel.stop_requested()) return AgentDecision::Cancel;
                 return s.approval->decision.value_or(AgentDecision::Deny);
             };
