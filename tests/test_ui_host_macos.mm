@@ -1,3 +1,4 @@
+#include "keel/ui_host/apple_common.hpp"
 #include "keel/ui/sim_window.hpp"
 #include "keel/ui_host/macos_host.hpp"
 #include "keel/common/json.hpp"
@@ -468,6 +469,12 @@ void test_core_text_cache() {
     check(MacOsNativeHost::measure_text("", 0, font_size, 40) == ShapedText{});
     check(MacOsNativeHost::measure_text("one\r\n二\n", 0, font_size, unbounded).lines == 3);
     check(MacOsNativeHost::measure_text("🦀", 0, font_size, 0).lines == 1);
+
+    // A measurement and render token can request CoreText's tabular figures.
+    constexpr auto tabular = keel::ui_host::apple_common::tabular_nums;
+    const auto ones = MacOsNativeHost::measure_text("1111", tabular, font_size, unbounded);
+    const auto eights = MacOsNativeHost::measure_text("8888", tabular, font_size, unbounded);
+    check(ones.w == eights.w && ones.w > 0);
 
     ShapedTextCache cache(4, MacOsNativeHost::measure_text);
     check(cache.measure(text, 0, font_size, unbounded) == expected);
@@ -1017,7 +1024,7 @@ void test_agent_actions_policies_and_generations() {
         bind(deny_field, deny);
         bind(confirm_field, confirm, "Mateo Cruz");
         bind(tabs_field, tabs);
-        bind(hidden_field, hidden);
+        const auto hidden_handle = bind(hidden_field, hidden);
 
         JsonReply before(bridge.snapshot());
         check(before.entry("Recovery codes") == nullptr, "Hidden descriptor leaked");
@@ -1029,6 +1036,34 @@ void test_agent_actions_policies_and_generations() {
         check(query.at("entries").items()[0].at("label").text() == "Project name");
         query = JsonReader(bridge.query(R"({"text":"Recovery"})")).read();
         check(query.at("entries").items().empty());
+        const std::string hidden_ref = "c" + std::to_string(hidden_handle.generation);
+        JsonReply hidden_within(bridge.query(
+            "{\"within\":\"" + hidden_ref + "\"}"));
+        JsonReply missing_within(bridge.query(R"({"within":"c0"})"));
+        check(hidden_within.wire == missing_within.wire);
+        check(hidden_within.at("code").text() == "stale_ref");
+        JsonReply hidden_object_within(bridge.query(
+            "{\"within\":{\"idx\":" + std::to_string(hidden_handle.idx) +
+            ",\"generation\":" + std::to_string(hidden_handle.generation) + "}}"));
+        JsonReply missing_object_within(bridge.query(
+            R"({"within":{"idx":999,"generation":999999}})"));
+        check(hidden_object_within.wire == missing_object_within.wire);
+        check(hidden_object_within.at("code").text() == "stale_ref");
+        JsonReply hidden_exact(bridge.act(
+            "{\"steps\":[{\"ref\":\"" + hidden_ref +
+            "\",\"action\":\"set_value\",\"args\":[\"x\"]}]}"));
+        JsonReply missing_exact(bridge.act(
+            R"({"steps":[{"ref":"c999999","action":"set_value","args":["x"]}]})"));
+        check(hidden_exact.code() == "stale_ref" && missing_exact.code() == "stale_ref");
+        JsonReply hidden_object_exact(bridge.act(
+            "{\"steps\":[{\"ref\":{\"idx\":" + std::to_string(hidden_handle.idx) +
+            ",\"generation\":" + std::to_string(hidden_handle.generation) +
+            "},\"action\":\"set_value\",\"args\":[\"x\"]}]}"));
+        JsonReply missing_object_exact(bridge.act(
+            R"({"steps":[{"ref":{"idx":999,"generation":999999},"action":"set_value","args":["x"]}]})"));
+        check(hidden_object_exact.code() == "stale_ref" &&
+              missing_object_exact.code() == "stale_ref" &&
+              hidden_field.writes == 0);
 
         JsonReply invalid(bridge.act(R"({"steps":[
             {"ref":"General > Project name","action":"set_value","args":["Would apply"]},
@@ -1442,6 +1477,367 @@ void test_agent_expect_authorization_and_disclosures() {
     }
 }
 
+void test_agent_human_editing_rechecks() {
+    @autoreleasepool {
+        MacOsNativeHost host;
+        MacOsAgentBridge bridge(&host);
+        bool open = false;
+        size_t openings = 0;
+        size_t restores = 0;
+        size_t writes = 0;
+        std::function<void()> after_target_read;
+
+        AgentNodeDescriptor section;
+        section.template_id = 200;
+        section.structural_slot_id = 1;
+        section.component_kind = "Accordion";
+        section.label = "Advanced";
+        section.policy_kind = AgentPolicy::Allow;
+        section.agent_flags = FLAG_REVEALS_CHILDREN;
+        const auto disclosure = bridge.mount({
+            .descriptor = section,
+            .read = [&] {
+                return MacOsAgentState{.is_open = open};
+            },
+            .disclose = [&](const MacOsAgentInvocation& step) -> std::function<void()> {
+                check(step.reveal && step.action == "reveal");
+                open = true;
+                ++openings;
+                return [&] {
+                    open = false;
+                    ++restores;
+                };
+            },
+        });
+
+        AgentNodeDescriptor control;
+        control.template_id = 201;
+        control.structural_slot_id = 2;
+        control.component_kind = "input";
+        control.label = "Agent value";
+        control.section_chain = {"Advanced"};
+        control.policy_kind = AgentPolicy::Allow;
+        control.value_domain.kind = AgentDomainKind::Text;
+        control.actions.push_back({"set_value", kNoIndex, {CodecId::GermanString24}});
+        const auto target = bridge.mount({
+            .descriptor = control,
+            .parent = disclosure,
+            .read = [&] {
+                if (after_target_read) {
+                    auto callback = std::move(after_target_read);
+                    after_target_read = {};
+                    callback();
+                }
+                return MacOsAgentState{.value = text_value("initial")};
+            },
+            .dispatch = [&](const MacOsAgentInvocation&) {
+                ++writes;
+                return MacOsAgentDispatch{true, {}};
+            },
+        });
+        const std::string set =
+            "{\"steps\":[{\"ref\":\"c" + std::to_string(target.generation) +
+            "\",\"action\":\"set_value\",\"args\":[\"next\"]}]}";
+
+        bridge.set_options({
+            .confirm = [&](std::string_view, const MacOsAgentInvocation& step) {
+                check(step.reveal);
+                host.set_human_editing(true);
+                return MacOsAgentDecision::Allow;
+            },
+        });
+        check(JsonReply(bridge.act(set)).code() == "human_editing");
+        check(!open && openings == 0 && restores == 0 && writes == 0);
+        host.end_human_editing();
+
+        bridge.set_options({
+            .confirm = [](std::string_view, const MacOsAgentInvocation& step) {
+                check(step.reveal);
+                return MacOsAgentDecision::Allow;
+            },
+        });
+        after_target_read = [&] { host.set_human_editing(true); };
+        check(JsonReply(bridge.act(set)).code() == "human_editing");
+        check(!open && openings == 1 && restores == 1 && writes == 0);
+        host.end_human_editing();
+    }
+}
+
+void test_agent_closed_query_authorization() {
+    @autoreleasepool {
+        struct Panel {
+            bool open = false;
+            size_t openings = 0;
+            size_t restores = 0;
+        };
+        const auto mount_panel = [](MacOsAgentBridge& owner, std::string label, Panel& state,
+                                    std::optional<MacOsAgentHandle> parent = std::nullopt) {
+            AgentNodeDescriptor panel_descriptor;
+            panel_descriptor.template_id = 400;
+            panel_descriptor.structural_slot_id = 1;
+            panel_descriptor.component_kind = "Accordion";
+            panel_descriptor.label = std::move(label);
+            panel_descriptor.policy_kind = AgentPolicy::Allow;
+            panel_descriptor.agent_flags = FLAG_REVEALS_CHILDREN;
+            return owner.mount({
+                .descriptor = std::move(panel_descriptor),
+                .parent = parent,
+                .read = [&] { return MacOsAgentState{.is_open = state.open}; },
+                .disclose = [&](const MacOsAgentInvocation& step) -> std::function<void()> {
+                    check(step.reveal && !state.open);
+                    state.open = true;
+                    ++state.openings;
+                    return [&] {
+                        state.open = false;
+                        ++state.restores;
+                    };
+                },
+            });
+        };
+        const auto mount_row = [](MacOsAgentBridge& owner, std::string label,
+                                  MacOsAgentHandle parent) {
+            AgentNodeDescriptor row;
+            row.template_id = 401;
+            row.structural_slot_id = 3;
+            row.component_kind = "input";
+            row.label = std::move(label);
+            row.policy_kind = AgentPolicy::Allow;
+            row.value_domain.kind = AgentDomainKind::Text;
+            row.actions.push_back({"set_value", kNoIndex, {CodecId::GermanString24}});
+            return owner.mount({
+                .descriptor = std::move(row),
+                .parent = parent,
+                .read = [] { return MacOsAgentState{.value = text_value("row")}; },
+            });
+        };
+
+        MacOsNativeHost host;
+        MacOsAgentBridge bridge(&host);
+        Panel outer;
+        Panel inner;
+        const auto outer_handle = mount_panel(bridge, "Outer", outer);
+        const auto inner_handle = mount_panel(bridge, "Inner", inner, outer_handle);
+        mount_row(bridge, "Deep value", inner_handle);
+
+        size_t approvals = 0;
+        bridge.set_options({
+            .confirm = [&](std::string_view, const MacOsAgentInvocation& step) {
+                check(step.reveal);
+                ++approvals;
+                return MacOsAgentDecision::Allow;
+            },
+        });
+        JsonReply plain(bridge.query(R"({"text":"Deep value"})"));
+        check(plain.at("entries").items().empty());
+        check(approvals == 0 && !outer.open && !inner.open &&
+              outer.openings == 0 && inner.openings == 0);
+
+        JsonReply closed(bridge.query(R"({"text":"Deep value","closed":true})"));
+        const auto& entries = closed.at("entries").items();
+        check(entries.size() == 1 && entries.front().at("label").text() == "Deep value");
+        check(approvals == 2 && !outer.open && !inner.open &&
+              outer.openings == 1 && inner.openings == 1 &&
+              outer.restores == 1 && inner.restores == 1);
+
+        size_t denied = 0;
+        bridge.set_options({
+            .confirm = [&](std::string_view, const MacOsAgentInvocation& step) {
+                check(step.reveal);
+                ++denied;
+                return MacOsAgentDecision::Deny;
+            },
+        });
+        JsonReply rejected(bridge.query(R"({"text":"Deep value","closed":true})"));
+        check(rejected.at("code").text() == "approval_denied");
+        check(denied == 1 && !outer.open && !inner.open &&
+              outer.restores == 1 && inner.restores == 1);
+
+        MacOsAgentBridge sampling(&host);
+        Panel rows;
+        const auto rows_handle = mount_panel(sampling, "Rows", rows);
+        for (int index = 1; index <= 4; ++index) {
+            mount_row(sampling, "Row " + std::to_string(index), rows_handle);
+        }
+        size_t sampling_approvals = 0;
+        sampling.set_options({
+            .confirm = [&](std::string_view, const MacOsAgentInvocation& step) {
+                check(step.reveal);
+                ++sampling_approvals;
+                return MacOsAgentDecision::Allow;
+            },
+        });
+        JsonReply sampled(sampling.query(R"({"closed":true})"));
+        check(sampled.at("entries").items().size() == 4);
+        check(sampled.at("entries").source.find("Row 4") == std::string_view::npos);
+        check(sampling_approvals == 1 && !rows.open &&
+              rows.openings == 1 && rows.restores == 1);
+
+        MacOsAgentBridge limited(&host);
+        std::vector<Panel> panels(25);
+        for (size_t index = 0; index < panels.size(); ++index) {
+            const auto panel = mount_panel(
+                limited, "Panel " + std::to_string(index), panels[index]);
+            mount_row(limited, "Child " + std::to_string(index), panel);
+        }
+        size_t limit_approvals = 0;
+        limited.set_options({
+            .confirm = [&](std::string_view, const MacOsAgentInvocation& step) {
+                check(step.reveal);
+                ++limit_approvals;
+                return MacOsAgentDecision::Allow;
+            },
+        });
+        JsonReply bounded(limited.query(R"({"closed":true})"));
+        check(bounded.at("entries").items().size() == 49);
+        check(bounded.at("entries").source.find("Child 24") == std::string_view::npos);
+        size_t openings = 0;
+        size_t restores = 0;
+        for (const auto& panel : panels) {
+            openings += panel.openings;
+            restores += panel.restores;
+            check(!panel.open);
+        }
+        check(limit_approvals == 24 && openings == 24 && restores == 24 &&
+              panels.back().openings == 0);
+    }
+}
+
+void test_agent_closed_integer_domain() {
+    @autoreleasepool {
+        MacOsNativeHost host;
+        MacOsAgentBridge bridge(&host);
+        struct Field {
+            CodecId codec = CodecId::I64;
+            uint64_t bits = 0;
+            size_t writes = 0;
+        };
+        const auto mount_field = [&](Field& field, CodecId codec, int64_t option,
+                                     uint64_t initial, std::string label) {
+            AgentNodeDescriptor control;
+            control.template_id = 500;
+            control.structural_slot_id = 5;
+            control.component_kind = "input";
+            control.label = std::move(label);
+            control.policy_kind = AgentPolicy::Allow;
+            control.value_domain.kind = AgentDomainKind::ClosedItems;
+            control.value_domain.items.push_back(AgentItem{option, "Only"});
+            control.actions.push_back({"set_value", kNoIndex, {codec}});
+            field.codec = codec;
+            field.bits = initial;
+            return bridge.mount({
+                .descriptor = std::move(control),
+                .read = [&field] {
+                    return MacOsAgentState{.value = Literal{field.codec, field.bits, {}}};
+                },
+                .dispatch = [&field](const MacOsAgentInvocation& step) {
+                    field.bits = step.args.front().bits;
+                    ++field.writes;
+                    return MacOsAgentDispatch{true, {}};
+                },
+            });
+        };
+        const auto set_request = [](MacOsAgentHandle handle, std::string_view value) {
+            return "{\"steps\":[{\"ref\":\"c" + std::to_string(handle.generation) +
+                "\",\"action\":\"set_value\",\"args\":[\"" + std::string(value) + "\"]}]}";
+        };
+
+        Field signed_field;
+        constexpr uint64_t signed_option = uint64_t{9007199254740993ULL};
+        const auto signed_handle = mount_field(
+            signed_field, CodecId::I64, int64_t{9007199254740993LL},
+            signed_option, "Signed integer");
+        check(JsonReply(bridge.act(set_request(signed_handle, "9007199254740992"))).code() ==
+                  "invalid_structure" &&
+              signed_field.writes == 0);
+        check(JsonReply(bridge.act(set_request(signed_handle, "9007199254740993")))
+                  .at("ok").flag());
+        check(signed_field.writes == 1 && signed_field.bits == signed_option);
+
+        Field unsigned_field;
+        constexpr uint64_t unsigned_option = 9223372036854775807ULL;
+        const auto unsigned_handle = mount_field(
+            unsigned_field, CodecId::U64, std::numeric_limits<int64_t>::max(),
+            unsigned_option, "Unsigned integer");
+        check(JsonReply(bridge.act(set_request(unsigned_handle, "9223372036854775806"))).code() ==
+                  "invalid_structure" &&
+              unsigned_field.writes == 0);
+        check(JsonReply(bridge.act(set_request(unsigned_handle, "9223372036854775807")))
+                  .at("ok").flag());
+        check(unsigned_field.writes == 1 && unsigned_field.bits == unsigned_option);
+    }
+}
+
+void test_agent_dispatch_generation_recheck() {
+    @autoreleasepool {
+        MacOsNativeHost host;
+        MacOsAgentBridge bridge(&host);
+        MacOsAgentHandle target{};
+        bool open = false;
+        bool retire_after_open = false;
+        size_t opened_reads = 0;
+        size_t openings = 0;
+        size_t restores = 0;
+        size_t writes = 0;
+
+        AgentNodeDescriptor section;
+        section.template_id = 300;
+        section.structural_slot_id = 1;
+        section.component_kind = "Accordion";
+        section.label = "Advanced";
+        section.policy_kind = AgentPolicy::Allow;
+        section.agent_flags = FLAG_REVEALS_CHILDREN;
+        const auto disclosure = bridge.mount({
+            .descriptor = section,
+            .read = [&] {
+                if (open && retire_after_open && ++opened_reads == 2) {
+                    check(bridge.unmount(target));
+                }
+                return MacOsAgentState{.is_open = open};
+            },
+            .disclose = [&](const MacOsAgentInvocation& step) -> std::function<void()> {
+                check(step.reveal);
+                open = true;
+                ++openings;
+                return [&] {
+                    open = false;
+                    ++restores;
+                };
+            },
+        });
+
+        AgentNodeDescriptor control;
+        control.template_id = 301;
+        control.structural_slot_id = 2;
+        control.component_kind = "input";
+        control.label = "Agent value";
+        control.section_chain = {"Advanced"};
+        control.policy_kind = AgentPolicy::Allow;
+        control.value_domain.kind = AgentDomainKind::Text;
+        control.actions.push_back({"set_value", kNoIndex, {CodecId::GermanString24}});
+        target = bridge.mount({
+            .descriptor = control,
+            .parent = disclosure,
+            .read = [] { return MacOsAgentState{.value = text_value("initial")}; },
+            .dispatch = [&](const MacOsAgentInvocation&) {
+                ++writes;
+                return MacOsAgentDispatch{true, {}};
+            },
+        });
+        bridge.set_options({
+            .confirm = [](std::string_view, const MacOsAgentInvocation& step) {
+                check(step.reveal);
+                return MacOsAgentDecision::Allow;
+            },
+        });
+        const std::string set =
+            "{\"steps\":[{\"ref\":\"c" + std::to_string(target.generation) +
+            "\",\"action\":\"set_value\",\"args\":[\"next\"]}]}";
+        retire_after_open = true;
+        check(JsonReply(bridge.act(set)).code() == "stale_ref");
+        check(!open && openings == 1 && restores == 1 && writes == 0);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1466,6 +1862,14 @@ int main() {
         std::cout << "PASS agent policies, confirmations, and generations\n";
         test_agent_expect_authorization_and_disclosures();
         std::cout << "PASS agent assertion authorization and disclosures\n";
-        std::cout << "10/10 macOS native host contracts passed\n";
+        test_agent_human_editing_rechecks();
+        std::cout << "PASS agent human-editing rechecks\n";
+        test_agent_closed_query_authorization();
+        std::cout << "PASS agent closed-query authorization and limits\n";
+        test_agent_closed_integer_domain();
+        std::cout << "PASS agent exact closed integer domains\n";
+        test_agent_dispatch_generation_recheck();
+        std::cout << "PASS agent dispatch generation recheck\n";
+        std::cout << "13/13 macOS native host contracts passed\n";
     }
 }

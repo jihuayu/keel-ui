@@ -27,6 +27,49 @@ if(BUILD_TESTING)
         find_package(Python3 QUIET COMPONENTS Interpreter)
     endif()
 endif()
+
+if(APPLE)
+    enable_language(OBJCXX)
+    set(CMAKE_OBJCXX_STANDARD 20)
+    set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+    set(CMAKE_OBJCXX_EXTENSIONS OFF)
+    add_library(keel_apple_common STATIC src/ui_host/apple_common/apple_common.mm)
+    target_include_directories(keel_apple_common PUBLIC include)
+    target_compile_features(keel_apple_common PUBLIC cxx_std_20)
+    target_compile_options(keel_apple_common PRIVATE -fobjc-arc)
+    target_link_libraries(keel_apple_common PRIVATE
+        "-framework Foundation" "-framework CoreText" "-framework CoreGraphics" "-framework ImageIO")
+
+    function(keel_add_apple_public_api_gate host sdk)
+        find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+        set(command "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/inspect_public_api.py"
+            --sdk "${sdk}" "$<TARGET_FILE:keel_apple_common>" "$<TARGET_FILE:${host}>")
+        add_custom_target(inspect-public-api COMMAND ${command}
+            DEPENDS keel_apple_common "${host}" VERBATIM)
+        if(BUILD_TESTING)
+            add_test(NAME inspect-public-api COMMAND ${command})
+        endif()
+    endfunction()
+endif()
+
+# The UIKit host consumes the MountBatch and agent schema headers. Desktop
+# tools and their host ICU dependency are outside the iOS build.
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    add_library(keel_ui_host_ios STATIC src/ui_host/ios/ios_host.mm)
+    target_compile_options(keel_ui_host_ios PRIVATE -fobjc-arc)
+    target_link_libraries(keel_ui_host_ios PUBLIC keel_apple_common
+        PRIVATE "-framework UIKit" "-framework QuartzCore" "-framework IOSurface")
+    if(CMAKE_OSX_SYSROOT MATCHES "[Ii][Pp]hone[Ss]imulator")
+        keel_add_apple_public_api_gate(keel_ui_host_ios iphonesimulator)
+    else()
+        keel_add_apple_public_api_gate(keel_ui_host_ios iphoneos)
+    endif()
+    if(BUILD_TESTING)
+        add_subdirectory(tests)
+    endif()
+    return()
+endif()
+
 find_package(Threads REQUIRED)
 
 add_library(keel_obs STATIC src/obs/agent_stream.cpp)
@@ -209,17 +252,15 @@ if(WIN32)
 endif()
 
 if(APPLE)
-    enable_language(OBJCXX)
-    set(CMAKE_OBJCXX_STANDARD 20)
-    set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
-    set(CMAKE_OBJCXX_EXTENSIONS OFF)
     target_sources(keel_ui PRIVATE src/ui/prepared_text_coretext.mm)
     set_source_files_properties(src/ui/prepared_text_coretext.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(keel_ui PRIVATE "-framework Foundation" "-framework CoreText")
+
     add_library(keel_ui_host_macos STATIC src/ui_host/macos/macos_host.mm)
     target_compile_options(keel_ui_host_macos PRIVATE -fobjc-arc)
     target_link_libraries(keel_ui_host_macos PUBLIC keel_ui
-        PRIVATE "-framework Cocoa" "-framework QuartzCore" "-framework CoreText" "-framework IOSurface")
+        PRIVATE keel_apple_common "-framework Cocoa" "-framework QuartzCore" "-framework CoreText" "-framework IOSurface")
+    keel_add_apple_public_api_gate(keel_ui_host_macos macosx)
 endif()
 
 add_library(keel_ui_host_tui STATIC src/ui_host/tui/tui_host.cpp)
