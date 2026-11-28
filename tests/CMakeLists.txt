@@ -104,6 +104,23 @@ add_executable(keel_stage1_state_snap_migration test_stage1_state_snap_migration
 target_link_libraries(keel_stage1_state_snap_migration PRIVATE keel_dev keel_ui_runtime)
 
 if(KEEL_UI_KEELC)
+    set(canvas_link_args "--link-lib=$<TARGET_LINKER_FILE:keel_canvas>")
+    if(APPLE)
+        list(APPEND canvas_link_args "--link-lib=-Wl,-rpath,$<TARGET_FILE_DIR:keel_canvas>")
+    elseif(UNIX)
+        list(APPEND canvas_link_args "--link-lib=--rpath=$<TARGET_FILE_DIR:keel_canvas>")
+    endif()
+    add_test(NAME keelc_ui_canvas COMMAND "${KEEL_UI_KEELC}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/ui_canvas.keel" ${canvas_link_args})
+    set_tests_properties(keelc_ui_canvas PROPERTIES
+        TIMEOUT 60
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+        ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
+    if(WIN32)
+        string(REPLACE ";" "\\;" canvas_test_path "$ENV{PATH}")
+        set_property(TEST keelc_ui_canvas APPEND PROPERTY
+            ENVIRONMENT "PATH=$<TARGET_FILE_DIR:keel_canvas>\\;${canvas_test_path}")
+    endif()
     add_test(NAME keel_ui_agent_keel_tests COMMAND keel_ui_agent_bridge_tests --keel
         "${PROJECT_SOURCE_DIR}" "${KEEL_UI_KEELC}")
     set_tests_properties(keel_ui_agent_keel_tests PROPERTIES

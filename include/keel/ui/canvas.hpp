@@ -96,9 +96,12 @@ class CanvasRecorder {
 public:
     explicit CanvasRecorder(size_t byte_capacity = 4096,
                             std::pmr::memory_resource* memory = std::pmr::get_default_resource());
+    CanvasRecorder(const CanvasRecorder&) = delete;
+    CanvasRecorder& operator=(const CanvasRecorder&) = delete;
 
-    void reset() noexcept { bytes_.clear(); }
+    void reset() noexcept;
     [[nodiscard]] CanvasFrame frame() const noexcept { return bytes_; }
+    [[nodiscard]] uint64_t revision() const noexcept { return revision_; }
 
     void begin_path();
     void move_to(CanvasValue x, CanvasValue y);
@@ -143,6 +146,7 @@ private:
     void ellipse_to(float rx, float ry, float rotation, bool large, bool sweep, float x, float y);
     void add_stops(std::span<const ColorStop> stops);
     std::pmr::vector<std::byte> bytes_;
+    uint64_t revision_ = 0;
 };
 
 // These synchronous queries run on the caller's thread. The point is in canvas
@@ -193,20 +197,41 @@ struct CanvasExportRequest {
     std::future<CanvasExport> result;
 };
 
-// Record on the engine thread. Each export snapshots its own frame and slots
-// so it can finish after the recorder has been reset or destroyed.
-class OffscreenCanvas {
+// A retained canvas has one engine-owned recording and a persistent backing
+// store. A frame driver can call repaint() after supplying animation samples.
+class Canvas {
 public:
-    OffscreenCanvas(int width, int height);
+    Canvas(int width, int height);
+    virtual ~Canvas() = default;
     [[nodiscard]] CanvasRecorder& context() noexcept { return recorder_; }
+    [[nodiscard]] const CanvasRecorder& context() const noexcept { return recorder_; }
     [[nodiscard]] AnimSlots& animations() noexcept { return animations_; }
-    [[nodiscard]] CanvasExportRequest export_image(CanvasImageFormat format) const;
-    [[nodiscard]] bool probe_far_corner(RgbaPixel expected) const;
+    [[nodiscard]] const AnimSlots& animations() const noexcept { return animations_; }
+
+    void resize(int width, int height);
+    [[nodiscard]] std::vector<Rect> repaint();
+    [[nodiscard]] const CanvasRaster& raster() const;
+
+protected:
+    [[nodiscard]] int width() const noexcept { return width_; }
+    [[nodiscard]] int height() const noexcept { return height_; }
 
 private:
     int width_, height_;
     CanvasRecorder recorder_;
     AnimSlots animations_;
+    std::unique_ptr<CanvasRaster> raster_;
+    uint64_t painted_revision_ = 0;
+    std::vector<float> painted_slots_;
+};
+
+// Record on the engine thread. Each export snapshots its own frame and slots
+// so it can finish after the recorder has been reset or destroyed.
+class OffscreenCanvas final : public Canvas {
+public:
+    using Canvas::Canvas;
+    [[nodiscard]] CanvasExportRequest export_image(CanvasImageFormat format) const;
+    [[nodiscard]] bool probe_far_corner(RgbaPixel expected) const;
 };
 
 } // namespace keel::ui

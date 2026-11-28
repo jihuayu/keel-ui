@@ -96,6 +96,11 @@ CanvasRecorder::CanvasRecorder(size_t byte_capacity, std::pmr::memory_resource* 
     bytes_.reserve(byte_capacity);
 }
 
+void CanvasRecorder::reset() noexcept {
+    bytes_.clear();
+    ++revision_;
+}
+
 void CanvasRecorder::reserve_append(size_t size) {
     if (size > bytes_.max_size() - bytes_.size()) throw std::length_error("canvas frame is too large");
     const size_t end = bytes_.size() + size;
@@ -119,6 +124,7 @@ void CanvasRecorder::emit(CanvasOpcode opcode, std::initializer_list<CanvasValue
         if (operand.slot.id != 0) append(bytes_, operand.slot.id);
         else append(bytes_, operand.value);
     }
+    ++revision_;
 }
 
 void CanvasRecorder::begin_path() { emit(CanvasOpcode::BeginPath, {}); }
@@ -149,6 +155,7 @@ void CanvasRecorder::rounded_rect(CanvasValue x, CanvasValue y, CanvasValue w, C
 void CanvasRecorder::close_path() { emit(CanvasOpcode::ClosePath, {}); }
 void CanvasRecorder::append_path(const Path2D& path) {
     bytes_.insert(bytes_.end(), path.commands_.begin(), path.commands_.end());
+    ++revision_;
 }
 
 void CanvasRecorder::save() { emit(CanvasOpcode::Save, {}); }

@@ -270,14 +270,51 @@ std::vector<uint8_t> CanvasRaster::encode(CanvasImageFormat format) const {
     return {encoded.get(), encoded.get() + length};
 }
 
-OffscreenCanvas::OffscreenCanvas(int width, int height) : width_(width), height_(height) {
+Canvas::Canvas(int width, int height) : width_(width), height_(height) {
     validate_size(width, height);
+}
+
+void Canvas::resize(int width, int height) {
+    validate_size(width, height);
+    if (width == width_ && height == height_) return;
+    width_ = width;
+    height_ = height;
+    raster_.reset();
+}
+
+std::vector<Rect> Canvas::repaint() {
+    auto slots = animations_.snapshot();
+    const auto revision = recorder_.revision();
+    const Rect area{0, 0, static_cast<float>(width_), static_cast<float>(height_)};
+    std::vector<Rect> damage;
+    if (!raster_ || painted_revision_ != revision) {
+        auto raster = std::make_unique<CanvasRaster>(width_, height_);
+        raster->render(recorder_.frame(), slots);
+        damage.push_back(area);
+        raster_ = std::move(raster);
+    } else {
+        damage = compute_damage_rects(recorder_.frame(), painted_slots_, slots, area);
+        try {
+            raster_->redraw(recorder_.frame(), slots, damage);
+        } catch (...) {
+            raster_.reset();
+            throw;
+        }
+    }
+    painted_revision_ = revision;
+    painted_slots_ = std::move(slots);
+    return damage;
+}
+
+const CanvasRaster& Canvas::raster() const {
+    if (!raster_) throw std::logic_error("canvas needs a repaint");
+    return *raster_;
 }
 
 CanvasExportRequest OffscreenCanvas::export_image(CanvasImageFormat format) const {
     const auto id = new_request_id();
-    const auto frame = recorder_.frame();
-    auto job = [id, width = width_, height = height_, format, slots = animations_.snapshot(),
+    const auto frame = context().frame();
+    auto job = [id, width = width(), height = height(), format, slots = animations().snapshot(),
                 bytes = std::vector(frame.begin(), frame.end())] {
         CanvasRaster raster(width, height);
         raster.render(bytes, slots);
@@ -288,8 +325,8 @@ CanvasExportRequest OffscreenCanvas::export_image(CanvasImageFormat format) cons
 }
 
 bool OffscreenCanvas::probe_far_corner(RgbaPixel expected) const {
-    CanvasRaster raster(width_, height_);
-    raster.render(recorder_.frame(), animations_.snapshot());
+    CanvasRaster raster(width(), height());
+    raster.render(context().frame(), animations().snapshot());
     return raster.probe_far_corner(expected);
 }
 
