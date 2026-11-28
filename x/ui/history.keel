@@ -1,0 +1,58 @@
+//! Committed semantic history and guarded restoration by change source.
+
+package x.ui
+
+import controller
+import observe
+import std.collections.{Vec}
+
+pub struct HistoryEntry {
+    pub id: u64,
+    pub ref_id: String,
+    pub label: String,
+    pub key: String,
+    pub previous: UiValue,
+    pub value: UiValue,
+    pub source: ChangeSource,
+    pub reason: ChangeReason,
+    pub reverted: bool = false,
+    pub redacted: bool = false,
+}
+
+pub enum UndoSource {
+    Agent,
+}
+
+pub struct UndoSkip {
+    pub entry_id: u64,
+    pub code: String,
+}
+
+pub struct UndoRestoration {
+    pub entry_id: u64,
+    pub ref_id: String,
+    pub key: String,
+    pub action: String,
+    pub generation: u64,
+}
+
+pub struct UndoResult {
+    pub reverted_entry_ids: Vec[u64],
+    pub skipped: Vec[UndoSkip],
+    pub restored_keyed_items: Vec[UndoRestoration],
+}
+
+pub struct History {
+    read: fn() -> []HistoryEntry,
+    undo: fn(UndoSource) -> UndoResult,
+}
+
+impl History {
+    pub fn create(read: fn() -> []HistoryEntry, undo: fn(UndoSource) -> UndoResult) -> History {
+        return History { read: read, undo: undo }
+    }
+
+    pub fn entries(self) -> []HistoryEntry { return self.read() }
+
+    pub fn undo_source(self, source: UndoSource) -> UndoResult { return self.undo(source) }
+}

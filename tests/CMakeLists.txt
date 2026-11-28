@@ -19,6 +19,8 @@ keel_ui_test(keelc_rt_kview_vm_tests test_rt_kview_vm.cpp keel_kview_rt keel_vie
 keel_ui_test(keelc_ed25519_sandbox_tests test_ed25519_sandbox.cpp keel_kview_rt)
 keel_ui_test(test_keel_ui_lowerer test_keel_ui_lowerer.cpp keel_ui_lowerer keel_ui keel_kview_rt)
 keel_ui_test(keel_ui_sim_pipeline_tests test_ui_sim_pipeline.cpp keel_ui)
+keel_ui_test(keel_ui_agent_bridge_tests test_ui_agent_bridge.cpp keel_ui keel_ui_compiler_client Threads::Threads)
+set_tests_properties(keel_ui_agent_bridge_tests PROPERTIES TIMEOUT 30)
 add_executable(keel_ui_clock_controller_tests test_ui_clock_controller.cpp)
 target_link_libraries(keel_ui_clock_controller_tests PRIVATE keel_ui_compiler_client)
 add_test(NAME keel_ui_clock_controller_tests COMMAND keel_ui_clock_controller_tests
@@ -46,6 +48,10 @@ add_executable(keel_stage1_state_snap_migration test_stage1_state_snap_migration
 target_link_libraries(keel_stage1_state_snap_migration PRIVATE keel_dev keel_ui_runtime)
 
 if(KEEL_UI_KEELC)
+    add_test(NAME keel_ui_agent_keel_tests COMMAND keel_ui_agent_bridge_tests --keel
+        "${PROJECT_SOURCE_DIR}" "${KEEL_UI_KEELC}")
+    set_tests_properties(keel_ui_agent_keel_tests PROPERTIES
+        TIMEOUT 60 ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     add_test(NAME test_keel_ui_cli COMMAND test_keel_ui_cli
         "$<TARGET_FILE:keel-ui>" "${KEEL_UI_KEELC}" "$<TARGET_FILE:keel_ui_sim>")

@@ -138,8 +138,17 @@ if(WIN32)
     target_link_libraries(keel_dev PRIVATE ws2_32)
 endif()
 
-add_library(keel_ui STATIC src/ui/layout_pipeline.cpp src/ui/sim_window.cpp)
-target_link_libraries(keel_ui PUBLIC keel_view_backend)
+# ICU supplies locale-independent Unicode normalization and word boundaries for agent search.
+if(APPLE AND NOT ICU_ROOT)
+    find_path(KEEL_UI_ICU_ROOT NAMES include/unicode/utypes.h
+        PATHS /opt/homebrew/opt/icu4c /usr/local/opt/icu4c NO_DEFAULT_PATH)
+    if(KEEL_UI_ICU_ROOT)
+        set(ICU_ROOT "${KEEL_UI_ICU_ROOT}")
+    endif()
+endif()
+find_package(ICU REQUIRED COMPONENTS uc i18n)
+add_library(keel_ui STATIC src/ui/agent_bridge.cpp src/ui/layout_pipeline.cpp src/ui/sim_window.cpp)
+target_link_libraries(keel_ui PUBLIC keel_view_backend PRIVATE keel_obs ICU::uc ICU::i18n Threads::Threads)
 
 add_library(keel_ui_host_gtk4 STATIC src/ui_host/gtk4/gtk4_host.cpp)
 target_link_libraries(keel_ui_host_gtk4 PUBLIC keel_ui)
