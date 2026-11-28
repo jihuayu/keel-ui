@@ -1033,6 +1033,12 @@ const AgentBridge& SimWindow::agent() const {
 AgentHandle SimWindow::mount_agent(AgentMount mount) {
     const auto bridge = state_->agent;
     require(bool(bridge), "SimWindow has no AgentBridge");
+    if (mount.preview_node && !mount.preview_rect) {
+        mount.preview_rect = [this, node = *mount.preview_node]() -> std::optional<Rect> {
+            if (!layout().contains(node)) return {};
+            return layout().node(node).hitbox.rect;
+        };
+    }
     return bridge->mount(std::move(mount));
 }
 
@@ -1040,6 +1046,15 @@ bool SimWindow::unmount_agent(AgentHandle handle) {
     const auto bridge = state_->agent;
     require(bool(bridge), "SimWindow has no AgentBridge");
     return bridge->unmount(handle);
+}
+
+std::optional<GhostPreviewOverlay> SimWindow::ghost_preview() const {
+    return state_->agent ? state_->agent->ghost_preview() : std::nullopt;
+}
+
+bool SimWindow::cancel_ghost_preview() {
+    const auto bridge = state_->agent;
+    return bridge && bridge->cancel_ghost_preview();
 }
 
 void SimWindow::record_agent_change(AgentHandle handle, std::optional<Literal> previous,

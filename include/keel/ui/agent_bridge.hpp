@@ -1,5 +1,6 @@
 #pragma once
 
+#include "keel/ui/mount_batch.hpp"
 #include "keel/view_backend/agent_schema.hpp"
 
 #include <chrono>
@@ -53,6 +54,21 @@ struct AgentDispatch {
 enum class AgentDecision { Deny, Allow, Cancel };
 enum class UndoSource { Agent };
 
+struct GhostPreviewOverlay {
+    AgentHandle target;
+    std::optional<NodeId> anchor_node;
+    std::optional<Rect> anchor_rect;
+    std::string target_label;
+    std::string action_label;
+    std::string prompt;
+    std::optional<view_backend::Literal> previous_value;
+    std::optional<view_backend::Literal> proposed_value;
+    bool clears_value = false;
+    bool redacted = false;
+    bool non_focus_stealing = true;
+    std::stop_token cancel;
+};
+
 struct AgentHost {
     // Trusted human decision for this exact invocation. The renderer anchors
     // the ghost banner without moving human focus and keeps it out of the mount
@@ -65,6 +81,9 @@ struct AgentHost {
     bool require_approval = false;
     // Pure check of existing authorization for a guarded, read-only assertion.
     std::function<bool(const AgentInvocation&)> authorize_expect;
+    // Trusted overlay layer, outside the semantic mount registry. Called for
+    // publication and removal. Render without changing the human focus channel.
+    std::function<void(const std::optional<GhostPreviewOverlay>&)> ghost_preview_changed;
 };
 
 struct AgentState {
@@ -116,6 +135,8 @@ struct AgentMount {
     std::function<std::function<void()>(const AgentInvocation&)> disclose;
     // Semantic field name, independent of the stable key of a repeated node.
     std::string history_key = "value";
+    std::optional<NodeId> preview_node;
+    std::function<std::optional<Rect>()> preview_rect;
 };
 
 struct AgentQuery {
@@ -154,6 +175,8 @@ public:
     // The first generation the next mount will allocate. Hosts carrying the
     // allocation across bridge lifetimes use this as the next base.
     [[nodiscard]] uint64_t next_generation() const;
+    [[nodiscard]] std::optional<GhostPreviewOverlay> ghost_preview() const;
+    bool cancel_ghost_preview();
 
     // Call from committed host controller callbacks, including human input.
     // A removal is recorded before unmount and names its owning collection.

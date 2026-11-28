@@ -594,6 +594,9 @@ struct AgentBridge::Impl {
     uint64_t issued = 1;
     uint64_t serving = 1;
     uint64_t next_mutation_turn = 1;
+    std::optional<GhostPreviewOverlay> preview;
+    std::optional<std::stop_source> preview_cancel;
+    bool preview_cancel_requested = false;
 
     struct Turn {
         explicit Turn(Impl& state, bool may_mutate = false)
@@ -947,13 +950,51 @@ struct AgentBridge::Impl {
         const auto before = stamp(node);
         const auto start = host.monotonic_now();
         if (host.max_approval_age.count() == 0) return failed("approval_expired", *node);
+        std::stop_source stop;
+        // Link caller cancellation and banner cancellation to the same approval.
+        std::stop_callback propagate(cancel, [&] { stop.request_stop(); });
+        GhostPreviewOverlay overlay{.target = node->handle, .anchor_node = node->binding.preview_node,
+            .target_label = node->descriptor().label, .action_label = std::string(call.action),
+            .prompt = node->policy.prompt, .redacted = node->policy.mask.has_value(),
+            .cancel = stop.get_token()};
+        if (node->binding.preview_rect) {
+            try { overlay.anchor_rect = node->binding.preview_rect(); }
+            catch (...) { /* The semantic handle still identifies the anchor. */ }
+        }
+        if (!overlay.redacted) {
+            overlay.clears_value = call.action == "clear";
+            if (overlay.clears_value || (call.action.starts_with("set_") && call.args.size() == 1)) {
+                overlay.previous_value = node->read().value;
+                if (!call.args.empty()) overlay.proposed_value = call.args.front();
+            }
+        }
+        const auto notify = [&](const std::optional<GhostPreviewOverlay>& state) {
+            if (!host.ghost_preview_changed) return;
+            try { host.ghost_preview_changed(state); }
+            catch (...) { /* Rendering failures must not leave a pending preview. */ }
+        };
+        preview = overlay;
+        preview_cancel = stop;
         auto decision = AgentDecision::Deny;
         turn.lock.unlock();
-        try { decision = host.allow(call, node->policy.prompt, start + host.max_approval_age, cancel); }
+        notify(preview);
+        try {
+            if (!stop.stop_requested())
+                decision = host.allow(call, node->policy.prompt, start + host.max_approval_age, overlay.cancel);
+        }
         catch (...) { /* An absent or interrupted host decision denies the operation. */ }
         turn.lock.lock();
+        const bool banner_cancelled = std::exchange(preview_cancel_requested, false);
+        preview.reset();
+        preview_cancel.reset();
+        if (host.ghost_preview_changed) {
+            turn.lock.unlock();
+            notify(std::nullopt);
+            turn.lock.lock();
+        }
 
-        if (cancel.stop_requested() || decision == AgentDecision::Cancel) return failed("cancelled", *node);
+        if (banner_cancelled || stop.stop_requested() || decision == AgentDecision::Cancel)
+            return failed("cancelled", *node);
         if (host.monotonic_now() - start >= host.max_approval_age) return failed("approval_expired", *node);
         if (decision != AgentDecision::Allow) return failed("approval_denied", *node);
         if (!live(node->handle)) return failed("stale_ref", *node);
@@ -1320,6 +1361,22 @@ bool AgentBridge::unmount(AgentHandle handle) {
 uint64_t AgentBridge::next_generation() const {
     const std::lock_guard lock(impl_->mutex);
     return impl_->next_generation;
+}
+
+std::optional<GhostPreviewOverlay> AgentBridge::ghost_preview() const {
+    const std::lock_guard lock(impl_->mutex);
+    return impl_->preview;
+}
+
+bool AgentBridge::cancel_ghost_preview() {
+    std::optional<std::stop_source> stop;
+    {
+        const std::lock_guard lock(impl_->mutex);
+        if (!impl_->preview_cancel || std::exchange(impl_->preview_cancel_requested, true)) return false;
+        stop = impl_->preview_cancel;
+    }
+    stop->request_stop();
+    return true;
 }
 
 void AgentBridge::record_change(AgentHandle handle, std::optional<Literal> previous,

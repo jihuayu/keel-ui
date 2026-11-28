@@ -97,11 +97,84 @@ void surgical_undo() {
     for (const auto index : {1, 3, 5}) check(!history.json.items()[index].at("reverted").flag());
 }
 
+void ghost_preview() {
+    Fixture fixture;
+    const auto slot = fixture.add("Input", "Project name");
+    fixture.action(slot, "set_value", {CodecId::GermanString24});
+    auto& descriptor = fixture.hir.agent_descriptors.front();
+    descriptor.policy_kind = AgentPolicy::Confirm;
+    descriptor.confirmation_prompt = "Rename project?";
+
+    SimWindow sim({640, 480});
+    const auto input = sim.create_node(kNoNode,
+        {.primitive = PrimitiveKind::Input, .role = Role::TextBox, .name = "Project name"});
+    const auto human_target = sim.create_node(input,
+        {.primitive = PrimitiveKind::Input, .role = Role::TextBox, .name = "Human editor"});
+    (void)sim.commit();
+    // The host owns the human focus channel and the composing input.
+    NodeId human_focus = human_target;
+    std::string composition = "draft";
+    sim.on(human_target, EventKind::Input, [&](auto&, const auto& event) { composition += event.text; });
+    const auto focus_before = sim.accessibility_tree_json();
+    const auto mount_ops = sim.last_commit_mount_ops();
+    const auto anchor = sim.layout().node(input).hitbox.rect;
+    AgentState state{.value = Literal{CodecId::GermanString24, 0, "old"}};
+    size_t publications = 0;
+    size_t removals = 0;
+    size_t approvals = 0;
+    bool valid_preview = false;
+    bool received_cancel = false;
+    bool cancel_next = true;
+    fixture.attach(sim, {
+        .allow = [&](const AgentInvocation&, std::string_view, AgentHost::Time, std::stop_token token) {
+            ++approvals;
+            if (cancel_next) {
+                received_cancel = sim.cancel_ghost_preview() && token.stop_requested();
+                return AgentDecision::Allow;
+            }
+            sim.input_text(human_focus, "!");
+            return AgentDecision::Allow;
+        },
+        .ghost_preview_changed = [&](const std::optional<GhostPreviewOverlay>& overlay) {
+            if (!overlay) {
+                ++removals;
+                return;
+            }
+            ++publications;
+            const auto current = sim.ghost_preview();
+            valid_preview = current && current->target == overlay->target && overlay->anchor_node == input &&
+                overlay->anchor_rect == anchor && overlay->non_focus_stealing &&
+                overlay->action_label == "set_value" && overlay->prompt == "Rename project?" &&
+                overlay->previous_value && overlay->previous_value->text == "old" &&
+                overlay->proposed_value && overlay->proposed_value->text == "new" &&
+                human_focus == human_target && sim.accessibility_tree_json() == focus_before &&
+                sim.last_commit_mount_ops() == mount_ops;
+        }});
+    sim.mount_agent({.template_id = 1, .structural_slot_id = slot, .read = [&] { return state; },
+        .dispatch = [&](const AgentInvocation& call, std::stop_token) {
+            state.value = call.args.front();
+            ++state.version;
+            return AgentDispatch{.committed = true};
+        },
+        .preview_node = input});
+
+    constexpr auto request = R"({"steps":[{"ref":"Project name","action":"set_value","args":["new"]}]})";
+    const Reply cancelled(sim.act(request));
+    check(cancelled.json.at("failed_step").at("code").text() == "cancelled");
+    check(valid_preview && received_cancel && state.value->text == "old" && !sim.ghost_preview());
+    cancel_next = false;
+    const Reply allowed(sim.act(request));
+    check(allowed.json.at("ok").flag() && state.value->text == "new");
+    check(valid_preview && publications == 2 && removals == 2 && approvals == 2 && !sim.ghost_preview());
+    check(human_focus == human_target && composition == "draft!");
+}
+
 } // namespace
 
 int main() {
     try {
         surgical_undo();
+        ghost_preview();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
