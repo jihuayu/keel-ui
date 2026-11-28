@@ -207,7 +207,7 @@ void json_string(std::ostream& out, std::string_view value) {
 std::string_view role_name(Role role) {
     constexpr std::string_view names[] = {
         "None", "Group", "Heading", "Text", "Button", "Link", "Image", "List",
-        "ListItem", "Option", "TextBox", "Dialog", "Status",
+        "ListItem", "Option", "TextBox", "Dialog", "Status", "Table", "Row", "Cell", "ColumnHeader",
     };
     return static_cast<size_t>(role) < std::size(names) ? names[static_cast<size_t>(role)] : names[0];
 }
@@ -984,6 +984,14 @@ bool SimWindow::click_by_role(Role role, std::string_view name) {
     state_->dispatch(*this, {EventKind::Click, match, {}});
     (void)state_->finish_frame(start);
     return true;
+}
+
+void SimWindow::click_node(NodeId id) {
+    const auto start = std::chrono::steady_clock::now();
+    require(!state_->dispatching && !state_->updating_frame, "nested SimWindow event");
+    require(layout().contains(id), "SimWindow click requires a mounted node");
+    state_->dispatch(*this, {EventKind::Click, id, {}});
+    (void)state_->finish_frame(start);
 }
 
 void SimWindow::input_text(NodeId id, std::string_view text) {

@@ -876,7 +876,10 @@ void LayoutPipeline::check_overlap(NodeId id) {
         const auto rect = get(child).hitbox.rect;
         return row ? rect.x : rect.y;
     };
-    std::sort(visible.begin(), visible.end(), [&](NodeId a, NodeId b) { return start(a) < start(b); });
+    const auto before = [&](NodeId a, NodeId b) { return start(a) < start(b); };
+    if (!std::is_sorted(visible.begin(), visible.end(), before)) {
+        std::sort(visible.begin(), visible.end(), before);
+    }
     bool overlap = false;
     for (size_t i = 0; i < visible.size() && !overlap; ++i) {
         const auto a = get(visible[i]).hitbox.rect;

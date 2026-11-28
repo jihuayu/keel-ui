@@ -115,6 +115,7 @@ public:
     // Events dispatch synchronously and commit once after their handlers.
     // A missing or ambiguous role/name match returns false without a commit.
     bool click_by_role(Role role, std::string_view name);
+    void click_node(NodeId id);
     void input_text(NodeId id, std::string_view text);
     void scroll_node(NodeId id, float dx, float dy);
 
