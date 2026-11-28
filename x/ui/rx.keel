@@ -15,6 +15,16 @@ pub struct SignalHandle {
     pub generation: u32,
 }
 
+pub struct SelectorHandle {
+    pub idx: u32,
+    pub generation: u32,
+}
+
+pub enum Modality {
+    Keyboard,
+    Pointer,
+}
+
 pub struct MemoHandle {
     pub idx: u32,
     pub generation: u32,
@@ -44,6 +54,9 @@ pub enum RxBinding {
     Static,
     Signal(SignalHandle),
     Slot(u32),
+    Selected { selector: SelectorHandle, key: u64 },
+    LiveComposite(SignalHandle),
+    LivePaint(SignalHandle),
 }
 
 pub struct Rx[T] {
@@ -60,6 +73,21 @@ impl[T] Rx[T] {
     @pure @no_alloc @no_suspend
     pub fn from_signal(handle: SignalHandle, initial: T) -> Rx[T] {
         return Rx[T] { binding: RxBinding.Signal(handle), initial: initial }
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn selected(sel: SelectorHandle, key: u64, initial: T) -> Rx[T] {
+        return Rx[T] { binding: RxBinding.Selected { selector: sel, key: key }, initial: initial }
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn live_composite(handle: SignalHandle, initial: T) -> Rx[T] {
+        return Rx[T] { binding: RxBinding.LiveComposite(handle), initial: initial }
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn live_paint(handle: SignalHandle, initial: T) -> Rx[T] {
+        return Rx[T] { binding: RxBinding.LivePaint(handle), initial: initial }
     }
 
     @pure @no_alloc @no_suspend
