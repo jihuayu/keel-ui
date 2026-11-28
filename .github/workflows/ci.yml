@@ -22,3 +22,10 @@ jobs:
       - run: cmake -S . -B build -DKEEL_UI_KEELC=
       - run: cmake --build build --parallel
       - run: ctest --test-dir build --output-on-failure
+      - run: >-
+          ./build/keel-ui verify
+          --fixtures conformance/fixtures
+          --evidence build/.keel-cache/ui-evidence.jsonl
+          --host-binary sim=build/tests/keel_ui_sim_pipeline_tests
+          --require-hosts sim
+          --format=json

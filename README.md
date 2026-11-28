@@ -41,3 +41,40 @@ KEELC=/path/to/keelc ./scripts/test.sh
 
 The script builds in a temporary directory, runs CTest, and checks the CLI.
 At runtime, `KEELC_BIN` overrides the compiler used by `keel-ui`.
+
+## Conformance verification
+
+`keel-ui verify` cross-checks the Settings view, agent sidecar, snapshot,
+trajectory and platform-parity fixtures as one policy-bound suite. It can also
+record and validate `keel.ui.evidence.v1` results produced by an executed test:
+
+```sh
+./build/keel-ui verify --format=json
+./build/tests/keel_ui_sim_pipeline_tests \
+  --case-results build/.keel-cache/sim-case-results.json
+./build/keel-ui verify \
+  --evidence build/.keel-cache/ui-evidence.jsonl \
+  --case-results sim=build/.keel-cache/sim-case-results.json \
+  --record-host sim \
+  --host-binary sim=build/tests/keel_ui_sim_pipeline_tests \
+  --format=json
+./build/keel-ui verify \
+  --evidence build/.keel-cache/ui-evidence.jsonl \
+  --host-binary sim=build/tests/keel_ui_sim_pipeline_tests \
+  --require-hosts sim --format=json
+```
+
+Recording accepts only complete, digest-current result files emitted by the
+test that executed the cases. Evidence includes the observed approval outcome
+and trace measurements, is bound to the exact host executable and Settings
+input digests, and is upserted by host and case. A recording-only call reports
+partial coverage and preserves other rows. Run the publication check with
+`--require-hosts` as a separate command; it validates all required coverage
+before considering a store publishable. A publication check with
+`--require-hosts sim,web,macos,windows` fails when a host's build credentials
+or case records are absent.
+
+Installed builds load Settings fixtures from
+`share/keel-ui/conformance/fixtures`. The default evidence store is
+`$KEEL_CACHE_DIR/ui-evidence.jsonl` when set, otherwise a per-user state
+directory. `KEEL_UI_FIXTURES` and `KEEL_UI_EVIDENCE` override both defaults.

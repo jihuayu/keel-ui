@@ -3,14 +3,16 @@
   "title": "keel.ui.evidence.v1 conformance run record",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema", "build_digest", "policy_digest", "host", "case_id", "status", "trace"],
+  "required": ["schema", "input_digest", "build_digest", "policy_digest", "host", "case_id", "status", "approval", "trace"],
   "properties": {
     "schema": { "const": "keel.ui.evidence.v1" },
+    "input_digest": { "$ref": "#/$defs/digest" },
     "build_digest": { "$ref": "#/$defs/digest" },
     "policy_digest": { "$ref": "#/$defs/digest" },
     "host": { "enum": ["sim", "web", "macos", "windows", "linux", "ios", "android"] },
     "case_id": { "type": "string", "minLength": 1 },
     "status": { "enum": ["pass", "fail", "stale"] },
+    "approval": { "enum": ["not_required", "approved", "denied", "not_observed"] },
     "trace": {
       "type": "object",
       "additionalProperties": false,
