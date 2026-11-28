@@ -1418,6 +1418,20 @@ struct AgentNode {
     AgentPolicyState policy;
 };
 
+bool secret_action(std::string_view action) {
+    return action == "set_value" || action == "clear";
+}
+
+bool supports_action(const AgentNode& node, std::string_view action) {
+    if (node.policy.hidden || node.policy.denied) return false;
+    if (action.empty()) return true;
+    if (node.policy.mask == AgentPolicy::Secret && !secret_action(action)) return false;
+    return action == "expect" ||
+        std::ranges::find(node.mount.descriptor.actions, action,
+                          &view_backend::AgentAction::name) !=
+            node.mount.descriptor.actions.end();
+}
+
 MacOsAgentState read_state(const AgentNode& node) {
     if (!node.mount.read) return {};
     try {
@@ -1475,9 +1489,11 @@ std::string agent_entry_json(const AgentNode& node, bool off_page = false) {
     if (descriptor.value_domain.kind == AgentDomainKind::ClosedItems) {
         fields.emplace_back("items", array_json(descriptor.value_domain.items, item_json));
     }
-    fields.emplace_back("actions", array_json(descriptor.actions, [](const auto& action) {
-        return json_quote(action.name);
-    }));
+    std::vector<std::string> actions;
+    for (const auto& action : descriptor.actions) {
+        if (supports_action(node, action.name)) actions.push_back(action.name);
+    }
+    fields.emplace_back("actions", array_json(actions, json_quote));
     if (off_page) fields.emplace_back("off_page", "true");
     return object_json(fields);
 }
@@ -1566,6 +1582,9 @@ struct MacOsAgentBridge::Impl {
             binding.descriptor.policy_kind == AgentPolicy::Allow) {
             throw std::invalid_argument("E_UI_SENSITIVE_EXPOSED");
         }
+        if (binding.parent && !live_node(*binding.parent)) {
+            throw std::invalid_argument("stale agent parent");
+        }
         const auto policy = policy_for(binding);
         const uint32_t idx = free_indices.empty() ? next_idx++ : free_indices.back();
         if (!free_indices.empty()) free_indices.pop_back();
@@ -1579,9 +1598,17 @@ struct MacOsAgentBridge::Impl {
 
     bool unmount(MacOsAgentHandle handle) {
         if (!is_live(handle)) return false;
-        nodes.erase(handle.idx);
-        live_generations.erase(handle.generation);
-        free_indices.push_back(handle.idx);
+        std::vector<MacOsAgentHandle> retired;
+        for (const auto& [_, node] : nodes) {
+            if (node->handle == handle || descendant_of(*node, handle)) {
+                retired.push_back(node->handle);
+            }
+        }
+        for (const auto current : retired) {
+            nodes.erase(current.idx);
+            live_generations.erase(current.generation);
+            free_indices.push_back(current.idx);
+        }
         return true;
     }
 
@@ -1591,19 +1618,6 @@ struct MacOsAgentBridge::Impl {
         for (const auto& [_, node] : nodes) result.push_back(node);
         std::ranges::sort(result, {}, &AgentNode::order);
         return result;
-    }
-
-    bool supports_action(const AgentNode& node, std::string_view action) const {
-        if (node.policy.hidden) return false;
-        if (node.policy.denied) return true;
-        if (action.empty() || action == "expect") return true;
-        if (node.policy.mask == AgentPolicy::Secret &&
-            action != "set_value" && action != "clear") {
-            return false;
-        }
-        return std::ranges::find(node.mount.descriptor.actions, action,
-                                 &view_backend::AgentAction::name) !=
-            node.mount.descriptor.actions.end();
     }
 
     Resolved semantic(std::string_view address, std::string_view action) const {
@@ -1699,10 +1713,10 @@ struct MacOsAgentBridge::Impl {
     bool descendant_of(const AgentNode& node, MacOsAgentHandle ancestor) const {
         auto parent = node.mount.parent;
         for (size_t depth = 0; parent && depth < 1024; ++depth) {
-            if (parent->idx == ancestor.idx) return true;
-            const auto found = nodes.find(parent->idx);
-            if (found == nodes.end() || found->second->handle != *parent) break;
-            parent = found->second->mount.parent;
+            if (*parent == ancestor) return true;
+            const auto found = live_node(*parent);
+            if (!found) break;
+            parent = found->mount.parent;
         }
         return false;
     }
@@ -1913,9 +1927,9 @@ struct MacOsAgentBridge::Impl {
 
             Prepared current{node, action, action == "expect", {}};
             if (node->policy.denied ||
-                (node->policy.mask == AgentPolicy::Secret && current.expects)) {
-                prepared.push_back(std::move(current));
-                continue;
+                (node->policy.mask == AgentPolicy::Secret &&
+                 (current.expects || !secret_action(action)))) {
+                return receipt(turn, {}, {}, AgentFailure{"policy_denied", index, {}});
             }
 
             const auto invalid = [&](std::optional<CodecId> codec,
@@ -2087,8 +2101,9 @@ struct MacOsAgentBridge::Impl {
                 step_entries.push_back(step_json(index, *step.node, step.action, true));
             }
             if (outcome.error) {
-                return fail(index, *outcome.error,
-                            outcome.committed ? JsonFields{} : JsonFields{});
+                return fail(index, "validation_failed",
+                            {{"diagnostic", json_quote(step.node->policy.mask
+                                ? std::string("[redacted]") : *outcome.error)}});
             }
             record_value(values, *step.node);
         }

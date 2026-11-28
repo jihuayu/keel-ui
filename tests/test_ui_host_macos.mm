@@ -1031,6 +1031,32 @@ void test_agent_actions_policies_and_generations() {
         check(secret_clear.at("ok").flag() && secret_field.writes == 2);
         check(secret_clear.wire.find("[redacted]") != std::string::npos);
 
+        AgentNodeDescriptor secret_actions = project;
+        secret_actions.template_id = 901;
+        secret_actions.structural_slot_id = 1;
+        secret_actions.label = "Secret action";
+        secret_actions.policy_kind = AgentPolicy::Secret;
+        secret_actions.confirmation_prompt.clear();
+        secret_actions.actions.push_back({"press", kNoIndex, {}});
+        Field secret_action_field{.state = {.value = text_value("hidden-action")}};
+        const auto secret_action_handle = bind(secret_action_field, secret_actions);
+        JsonReply secret_action_snapshot(bridge.snapshot());
+        const Json* secret_action_entry = secret_action_snapshot.entry("Secret action");
+        check(secret_action_entry != nullptr);
+        check(std::ranges::none_of(secret_action_entry->at("actions").items(),
+                                   [](const Json& action) {
+                                       return action.text() == "press";
+                                   }),
+              "Secret action serialization exposed a direct action");
+        JsonReply secret_direct(bridge.act(
+            "{\"steps\":[{\"ref\":\"c" +
+            std::to_string(secret_action_handle.generation) +
+            "\",\"action\":\"press\",\"args\":[]}]}"));
+        check(secret_direct.code() == "policy_denied" &&
+                  secret_direct.at("steps").items().empty() &&
+                  secret_action_field.writes == 0,
+              "Secret direct action bypassed the blind-write allowlist");
+
         JsonReply redact_predicate(bridge.act(
             R"({"steps":[{"ref":"General > Billing email","action":"expect","args":["is_set"]}]})"));
         check(redact_predicate.at("ok").flag());
@@ -1103,6 +1129,55 @@ void test_agent_actions_policies_and_generations() {
         check(scoped_result.at("ok").flag() && scoped_field.writes == 1);
         check(confirmations == confirmations_before + 1);
         check(confirmation_prompt == "Approve security changes?");
+
+        const auto scoped_child = scoped_field.handle;
+        check(bridge.unmount(parent));
+        check(!bridge.is_live(scoped_child), "unmounting a parent left a live descendant");
+        const auto replacement_parent = bridge.mount(MacOsAgentMount{.descriptor = scoped_parent});
+        check(replacement_parent.idx == parent.idx &&
+                  replacement_parent.generation != parent.generation);
+        bool stale_parent_rejected = false;
+        try {
+            MacOsAgentMount binding;
+            binding.descriptor = scoped;
+            binding.parent = parent;
+            bridge.mount(std::move(binding));
+        } catch (const std::invalid_argument& error) {
+            stale_parent_rejected = std::string_view(error.what()) == "stale agent parent";
+        }
+        check(stale_parent_rejected, "mount accepted a stale parent handle");
+        JsonReply stale_within(bridge.query(
+            "{\"within\":\"c" + std::to_string(parent.generation) + "\"}"));
+        check(stale_within.at("code").text() == "stale_ref");
+        JsonReply replacement_within(bridge.query(
+            "{\"within\":\"c" + std::to_string(replacement_parent.generation) + "\"}"));
+        check(replacement_within.at("entries").items().empty(),
+              "retired descendants survived under a replacement parent");
+
+        AgentNodeDescriptor masked_failure = project;
+        masked_failure.template_id = 902;
+        masked_failure.structural_slot_id = 1;
+        masked_failure.label = "Masked failure";
+        masked_failure.policy_kind = AgentPolicy::Redact;
+        Field masked_failure_field{.state = {.value = text_value("private-state")}};
+        MacOsAgentMount masked_failure_mount;
+        masked_failure_mount.descriptor = masked_failure;
+        masked_failure_mount.read = [&masked_failure_field] {
+            return masked_failure_field.state;
+        };
+        masked_failure_mount.dispatch = [&masked_failure_field](const auto&) {
+            ++masked_failure_field.writes;
+            return MacOsAgentDispatch{false, "raw-dispatch-detail"};
+        };
+        const auto masked_failure_handle = bridge.mount(std::move(masked_failure_mount));
+        JsonReply masked_failure_reply(bridge.act(
+            "{\"steps\":[{\"ref\":\"c" +
+            std::to_string(masked_failure_handle.generation) +
+            "\",\"action\":\"set_value\",\"args\":[\"next\"]}]}"));
+        check(masked_failure_reply.code() == "validation_failed");
+        check(masked_failure_reply.at("failed_step").at("diagnostic").text() == "[redacted]");
+        check(masked_failure_reply.wire.find("raw-dispatch-detail") == std::string::npos,
+              "masked dispatch failure exposed raw diagnostics");
 
         bridge.set_options({});
         JsonReply prompt(bridge.act(R"({"steps":[
