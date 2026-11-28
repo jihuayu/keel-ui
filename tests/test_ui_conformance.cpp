@@ -162,6 +162,39 @@ void test_snapshot_requires_complete_active_inventory() {
     }
 }
 
+void test_trajectory_replays_decisions_state_and_history() {
+    {
+        FixtureCopy copy;
+        const auto trajectory_path = copy.fixture("settings_trajectory.expected.json");
+        auto trajectory = read_text(trajectory_path);
+        trajectory = replace_once(std::move(trajectory),
+            R"({ "op": "reject", "source": "human", "turn_id": 1, "index": 1 })",
+            R"({ "op": "approve", "source": "human", "turn_id": 1, "index": 1 })");
+        write_text(trajectory_path, trajectory);
+        expect_failure(copy.path, "approved trajectory produced approval_denied");
+    }
+    {
+        FixtureCopy copy;
+        const auto trajectory_path = copy.fixture("settings_trajectory.expected.json");
+        auto trajectory = read_text(trajectory_path);
+        trajectory = replace_once(std::move(trajectory),
+            R"("project_name": "Agent project")",
+            R"("project_name": "Wrong state")");
+        write_text(trajectory_path, trajectory);
+        expect_failure(copy.path, "trajectory state.project_name differs");
+    }
+    {
+        FixtureCopy copy;
+        const auto trajectory_path = copy.fixture("settings_trajectory.expected.json");
+        auto trajectory = read_text(trajectory_path);
+        trajectory = replace_once(std::move(trajectory),
+            R"("previous": "Keel UI", "value": "Agent project")",
+            R"("previous": "Keel UI", "value": "Wrong history")");
+        write_text(trajectory_path, trajectory);
+        expect_failure(copy.path, "history differs at value");
+    }
+}
+
 std::vector<keel::conformance::EvidenceRecord> evidence_for(
     const keel::conformance::SettingsConformance& suite,
     std::string_view host, std::string_view build_digest) {
@@ -276,6 +309,7 @@ int main() {
           std::vector<std::string>{"sim", "web", "macos", "windows"});
     test_policy_change_invalidates_sidecar();
     test_snapshot_requires_complete_active_inventory();
+    test_trajectory_replays_decisions_state_and_history();
     test_evidence_policy_and_approval_invalidation();
     std::cout << "Settings conformance suite verified: "
               << suite.policy_digest << '\n';

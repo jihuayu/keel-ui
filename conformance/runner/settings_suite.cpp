@@ -446,6 +446,7 @@ struct ViewNode {
     std::optional<uint32_t> row_template_id;
     std::vector<ActionBinding> bindings;
     std::vector<AgentItem> items;
+    std::vector<std::map<std::string, std::string>> rows;
     struct ChildTemplate {
         std::string key;
         std::string label;
@@ -703,6 +704,15 @@ private:
                 node.items.push_back(std::move(read));
             }
         }
+        if (source.at("rows").source.size()) {
+            for (const auto& row : array(source.at("rows"), "view list rows")) {
+                std::map<std::string, std::string> values;
+                for (const auto& [key, value] :
+                     dynamic_object(row, "view list row"))
+                    values.emplace(key, value.text());
+                node.rows.push_back(std::move(values));
+            }
+        }
         return node;
     }
 
@@ -898,15 +908,6 @@ void verify_manifest_against_view(const SuiteModel& model,
     }
     require(actual.size() == matched_keys.size(),
             "manifest contains a descriptor not projected by the view");
-}
-
-std::map<std::string, const AgentSchemaNode*> manifest_by_label(
-    const std::vector<AgentSchemaNode>& nodes) {
-    std::map<std::string, const AgentSchemaNode*> result;
-    for (const auto& node : nodes)
-        if (node.descriptor.policy_kind != AgentPolicy::Hidden)
-            result.emplace(node.descriptor.label, &node);
-    return result;
 }
 
 std::string policy_name(AgentPolicy policy) {
@@ -1206,8 +1207,669 @@ void verify_secret_projection(const Json& value, std::string_view context,
             verify_secret_projection(item, context, raw_secrets);
 }
 
-std::vector<std::string> trajectory_case_ids(const Json& trajectory,
-                                             const std::vector<AgentSchemaNode>& manifest_nodes) {
+using HistoryValue = std::variant<std::string, bool>;
+
+struct ReplayFocus {
+    std::string ref;
+    std::vector<size_t> selection;
+    std::optional<std::pair<std::string, std::vector<size_t>>> composition;
+};
+
+struct ReplayState {
+    std::string active_tab;
+    std::string project_name;
+    std::string priya_role;
+    bool mateo_present = true;
+    size_t member_count = 0;
+    bool weekly_digest = false;
+    std::vector<std::string> open_row_menus;
+    std::optional<ReplayFocus> human_focus;
+};
+
+struct ReplayHistory {
+    size_t id = 0;
+    std::string ref_id;
+    std::string label;
+    std::string key;
+    HistoryValue previous;
+    HistoryValue value;
+    std::string source;
+    uint64_t turn_id = 0;
+    std::string reason;
+    bool reverted = false;
+    bool redacted = false;
+};
+
+bool same_history_value(const Json& expected, const HistoryValue& actual) {
+    if (const auto* string = std::get_if<std::string>(&expected.value)) {
+        const auto* value = std::get_if<std::string>(&actual);
+        return value && *value == *string;
+    }
+    if (std::holds_alternative<bool>(expected.value)) {
+        const auto* value = std::get_if<bool>(&actual);
+        return value && *value == expected.flag();
+    }
+    return false;
+}
+
+std::string history_text(const HistoryValue& value) {
+    const auto* text = std::get_if<std::string>(&value);
+    return text ? *text : std::string{};
+}
+
+void require_history_field(const Json& expected, std::string_view field,
+                           const HistoryValue& actual, std::string_view context) {
+    require(same_history_value(expected.at(field), actual),
+            std::string(context) + " differs at " + std::string(field));
+}
+
+template<class T>
+std::vector<T> vector_of(const Json& value, std::string_view context) {
+    std::vector<T> result;
+    for (const auto& item : array(value, context))
+        result.push_back(number<T>(item, context));
+    return result;
+}
+
+class TrajectoryReplay {
+public:
+    TrajectoryReplay(const Json& scenario, const SuiteModel& model,
+                     const std::set<std::string>& prompts,
+                     const std::vector<std::string>& raw_secrets)
+        : scenario_(scenario), initial_(initial_state(model)), state_(initial_),
+          prompts_(prompts), raw_secrets_(raw_secrets) {
+        if (scenario_.at("initial_human_focus").source.size())
+            state_.human_focus = read_focus(scenario_.at("initial_human_focus"));
+    }
+
+    void run() {
+        const auto& events = array(scenario_.at("events"), "trajectory events");
+        for (const auto& event : events) {
+            const auto op = event.at("op").text();
+            if (op.empty()) {
+                expectation(event);
+            } else if (op == "act") {
+                begin_act(event);
+            } else if (op == "advance") {
+                advance(event);
+            } else if (op == "approve" || op == "reject") {
+                decide(event, op == "approve");
+            } else if (op == "undo_source") {
+                undo(event);
+            } else if (op == "query" || op == "human_edit" || op == "human_ime_start") {
+                human_or_query(event, op);
+            } else {
+                fail("unknown trajectory operation " + op);
+            }
+        }
+        require(!pending_, "trajectory case ended during an Agent turn");
+        for (const auto key : {"history_after_undo", "expected_history_entries"}) {
+            if (!scenario_.at(key).source.size()) continue;
+            verify_history(array(scenario_.at(key), "trajectory history"));
+        }
+        const auto& expected_state = scenario_.at("state");
+        if (expected_state.source.size()) compare_state(expected_state);
+    }
+
+private:
+    struct PendingAct {
+        uint64_t turn_id = 0;
+        std::vector<const Json*> steps;
+    };
+
+    struct Approval {
+        uint64_t turn_id = 0;
+        size_t index = 0;
+        bool decided = false;
+        bool approved = false;
+    };
+
+    static ReplayState initial_state(const SuiteModel& model) {
+        ReplayState state;
+        for (const auto& view_template : model.templates) {
+            for (const auto& node : view_template.nodes) {
+                if (!node.active_key.empty()) state.active_tab = node.active_key;
+                if (node.label == "Project name" && node.value_text)
+                    state.project_name = *node.value_text;
+                if (node.label == "Weekly digest" && node.value_flag)
+                    state.weekly_digest = *node.value_flag;
+                if (!node.rows.empty()) {
+                    state.member_count = node.rows.size();
+                    for (const auto& row : node.rows) {
+                        if (row.contains("name") && row.at("name") == "Priya Shah" &&
+                            row.contains("role"))
+                            state.priya_role = row.at("role");
+                    }
+                }
+            }
+        }
+        require(!state.active_tab.empty() && !state.project_name.empty() &&
+                !state.priya_role.empty() && state.member_count != 0,
+                "view does not define the initial trajectory state");
+        return state;
+    }
+
+    void begin_act(const Json& event) {
+        require(!pending_, "nested trajectory act operations");
+        const auto& request = event.at("request");
+        object(request, "trajectory act request", {"steps"});
+        PendingAct act;
+        act.turn_id = ++turns_;
+        for (const auto& step : array(request.at("steps"), "trajectory act steps")) {
+            object(step, "trajectory act step", {"ref", "action", "args"});
+            act.steps.push_back(&step);
+        }
+        pending_ = std::move(act);
+        approval_.reset();
+        applied_.clear();
+        if (event.at("expect").source.size()) {
+            verify_secret_projection(event.at("expect"), "trajectory receipt",
+                                     raw_secrets_);
+            finish_act(event.at("expect"), event.at("state"));
+        }
+    }
+
+    void expectation(const Json& event) {
+        const auto expected = text(event.at("expect"), "trajectory expectation");
+        if (expected == "approval_requested") {
+            require(pending_ && !approval_, "approval requested without a pending act");
+            require(!event.at("agent_addressable").flag(),
+                    "approval controls are agent-addressable");
+            const auto prompt = event.at("prompt").text();
+            if (!prompt.empty() && !prompts_.contains(prompt))
+                fail("approval prompt differs from manifest policy: '" + prompt + "'");
+            if (event.at("turn_id").source.size())
+                require(number<uint64_t>(event.at("turn_id"), "approval turn_id") ==
+                            pending_->turn_id,
+                        "approval turn differs from the pending act");
+            const auto index = number<size_t>(event.at("index"), "approval index");
+            require(index < pending_->steps.size(),
+                    "approval index is outside the trajectory act");
+            std::vector<size_t> committed;
+            for (size_t i = 0; i < index; ++i)
+                if (pending_->steps[i]->at("action").text() != "expect")
+                    committed.push_back(i);
+            if (event.at("committed_indices").source.size()) {
+                const auto declared = vector_of<size_t>(
+                    event.at("committed_indices"), "approval committed indices");
+                require(declared == committed,
+                        "approval committed indices differ from the trajectory act");
+            }
+            if (event.at("member_count").source.size())
+                require(number<size_t>(event.at("member_count"),
+                                       "approval member_count") == state_.member_count,
+                        "approval member count differs from the replayed state");
+            if (event.at("human_focus").source.size())
+                compare_focus(event.at("human_focus"), "approval human_focus");
+            for (const auto i : committed)
+                apply_step(i, true, pending_->turn_id);
+            approval_ = Approval{.turn_id = pending_->turn_id, .index = index};
+        } else if (expected == "act_result") {
+            require(pending_.has_value(), "act_result has no pending trajectory act");
+            verify_secret_projection(event.at("receipt"), "trajectory receipt", raw_secrets_);
+            finish_act(event.at("receipt"), event.at("state"));
+        } else {
+            fail("unknown trajectory expectation " + expected);
+        }
+    }
+
+    void advance(const Json& event) {
+        require(approval_ && !approval_->decided,
+                "virtual advance occurred without a live approval");
+        const auto& expected = event.at("expect");
+        require(expected.at("approval_pending").flag() &&
+                expected.at("monotonic_elapsed_ms").number<uint64_t>().value_or(1) == 0,
+                "virtual advance affected the approval lease");
+    }
+
+    void decide(const Json& event, bool approved) {
+        require(text(event.at("source"), "approval source") == "human",
+                "approval was not authenticated as human");
+        require(approval_ && !approval_->decided,
+                "approval decision has no pending approval");
+        require(number<uint64_t>(event.at("turn_id"), "approval turn_id") ==
+                    approval_->turn_id &&
+                number<size_t>(event.at("index"), "approval index") == approval_->index,
+                "approval decision differs from the request");
+        approval_->decided = true;
+        approval_->approved = approved;
+    }
+
+    void finish_act(const Json& receipt, const Json& state) {
+        const auto turn = number<uint64_t>(receipt.at("turn_id"), "receipt turn_id");
+        require(turn == pending_->turn_id,
+                "receipt turn differs from the pending act");
+        const auto& failed = receipt.at("failed_step");
+        const auto failed_code = failed.at("code").text();
+        if (approval_) {
+            require(approval_->decided,
+                    "act_result completed before its approval decision");
+            if (!approval_->approved) {
+                require(!receipt.at("ok").flag() &&
+                        failed_code == "approval_denied" &&
+                        failed.at("index").number<size_t>().value_or(
+                            pending_->steps.size()) == approval_->index,
+                        "rejected approval did not produce approval_denied");
+                for (const auto& step : array(receipt.at("steps"), "receipt steps"))
+                    require(number<size_t>(step.at("index"), "receipt step index") <
+                                approval_->index,
+                            "rejected approval committed its guarded step");
+            } else {
+                require(failed_code != "approval_denied",
+                        "approved trajectory produced approval_denied");
+                bool committed = false;
+                for (const auto& step : array(receipt.at("steps"), "receipt steps"))
+                    if (number<size_t>(step.at("index"), "receipt step index") ==
+                        approval_->index)
+                        committed = step.at("committed").flag();
+                require(committed, "approved trajectory did not commit its guarded step");
+            }
+        } else {
+            require(failed_code != "approval_denied",
+                    "approval_denied has no rejection decision");
+        }
+
+        for (const auto& step : array(receipt.at("steps"), "receipt steps")) {
+            const auto index = number<size_t>(step.at("index"), "receipt step index");
+            require(index < pending_->steps.size(),
+                    "receipt step index is outside the act request");
+            require(step.at("action").text() ==
+                        pending_->steps[index]->at("action").text(),
+                    "receipt step action differs from the request");
+            if (step.at("committed").flag())
+                apply_step(index, true, turn);
+        }
+        compare_receipt_values(receipt.at("values"));
+        if (state.source.size()) compare_state(state);
+        pending_.reset();
+        approval_.reset();
+        applied_.clear();
+    }
+
+    void human_or_query(const Json& event, std::string_view op) {
+        if (op == "query") {
+            const auto expected = event.at("expect");
+            if (expected.source.size())
+                require(expected.items().empty(),
+                        "hidden or policy-projected query returned entries");
+            return;
+        }
+        if (op == "human_ime_start") {
+            require(event.at("composition").source.size(),
+                    "human IME start has no composition");
+            ReplayFocus focus = state_.human_focus.value_or(ReplayFocus{});
+            focus.ref = text(event.at("ref"), "human focus ref");
+            focus.composition = std::pair{
+                text(event.at("composition").at("text"), "IME text"),
+                vector_of<size_t>(event.at("composition").at("selection_utf16"),
+                                  "IME selection"),
+            };
+            state_.human_focus = std::move(focus);
+            return;
+        }
+
+        require(text(event.at("ref"), "human edit ref") == "c2",
+                "human edit targets an unexpected control");
+        const auto value = text(event.at("value"), "human edit value");
+        const auto previous = state_.project_name;
+        state_.project_name = value;
+        add_history({
+            .ref_id = "c2",
+            .label = "Project name",
+            .key = "value",
+            .previous = previous,
+            .value = value,
+            .source = "Keyboard",
+            .reason = text(event.at("meta").at("reason"), "human edit reason"),
+        });
+        ReplayFocus focus = state_.human_focus.value_or(ReplayFocus{});
+        focus.ref = "c2";
+        if (event.at("selection_utf16").source.size())
+            focus.selection = vector_of<size_t>(
+                event.at("selection_utf16"), "human edit selection");
+        if (event.at("end_composition").flag()) focus.composition.reset();
+        state_.human_focus = std::move(focus);
+    }
+
+    void apply_step(size_t index, bool committed, uint64_t turn) {
+        require(committed, "trajectory replay refuses an uncommitted step");
+        if (!applied_.insert(index).second) return;
+        const auto& step = *pending_->steps[index];
+        const auto target = text(step.at("ref"), "trajectory step ref");
+        const auto action = text(step.at("action"), "trajectory step action");
+        const auto& args = array(step.at("args"), "trajectory step args");
+        if (action == "expect") return;
+        if (action == "set_value") {
+            require(args.size() == 1, "trajectory set_value needs one argument");
+            if (target.ends_with("Project name") || target == "c2") {
+                const auto value = text(args.front(), "project value");
+                add_history({
+                    .ref_id = "c2", .label = "Project name", .key = "value",
+                    .previous = state_.project_name, .value = value,
+                    .source = "Agent", .turn_id = turn, .reason = "InputChange",
+                });
+                state_.project_name = value;
+                state_.active_tab = "general";
+            } else if (target == "Priya Shah" || target == "c7") {
+                const auto value = text(args.front(), "role value");
+                add_history({
+                    .ref_id = "c7", .label = "Member role", .key = "value",
+                    .previous = state_.priya_role, .value = value,
+                    .source = "Agent", .turn_id = turn, .reason = "ItemPress",
+                });
+                state_.priya_role = value;
+                state_.active_tab = "members";
+            } else if (target.ends_with("Weekly digest") || target == "c9") {
+                const auto value = flag(args.front(), "weekly digest value");
+                add_history({
+                    .ref_id = "c9", .label = "Weekly digest", .key = "checked",
+                    .previous = state_.weekly_digest, .value = value,
+                    .source = "Agent", .turn_id = turn, .reason = "Press",
+                });
+                state_.weekly_digest = value;
+                state_.active_tab = "notifications";
+            } else if (target == "c3") {
+                (void)text(args.front(), "secret value");
+                add_history({
+                    .ref_id = "c3", .label = "API token", .key = "value",
+                    .previous = std::string("[redacted]"), .value = std::string("[redacted]"),
+                    .source = "Agent", .turn_id = turn, .reason = "InputChange",
+                    .redacted = true,
+                });
+                state_.active_tab = "general";
+            } else {
+                fail("trajectory set_value targets an unknown control: " + target);
+            }
+        } else if (action == "clear") {
+            require(target == "c3", "trajectory clear targets an unknown control");
+            add_history({
+                .ref_id = "c3", .label = "API token", .key = "value",
+                .previous = std::string("[redacted]"), .value = std::string("[redacted]"),
+                .source = "Agent", .turn_id = turn, .reason = "ClearPress",
+                .redacted = true,
+            });
+            state_.active_tab = "general";
+        } else if (action == "press") {
+            if (target == "Mateo Cruz" || target == "c8") {
+                require(state_.mateo_present && state_.member_count != 0,
+                        "trajectory removed an absent member");
+                add_history({
+                    .ref_id = "c6", .label = "Member list", .key = "m24.present",
+                    .previous = true, .value = false,
+                    .source = "Agent", .turn_id = turn, .reason = "ItemRemoved",
+                });
+                state_.mateo_present = false;
+                --state_.member_count;
+            } else if (target.ends_with("Save settings") || target == "c10") {
+                return;
+            } else {
+                fail("trajectory press targets an unknown control: " + target);
+            }
+        } else {
+            fail("trajectory uses an unreplayed action: " + action);
+        }
+    }
+
+    void compare_receipt_values(const Json& values) {
+        if (!values.source.size()) return;
+        for (const auto& [ref, expected] : dynamic_object(values, "receipt values")) {
+            std::optional<HistoryValue> actual;
+            if (ref == "c2") actual = state_.project_name;
+            else if (ref == "c7") actual = state_.priya_role;
+            else if (ref == "c9") actual = state_.weekly_digest;
+            else if (ref == "c3" || ref == "c4") actual = std::string("[redacted]");
+            require(actual.has_value(), "receipt returned an unknown value ref");
+            require(same_history_value(expected, *actual),
+                    "receipt value differs from the replayed state for " + ref);
+        }
+    }
+
+    void compare_state(const Json& state) {
+        if (state.at("active_tab").source.size())
+            require(state.at("active_tab").text() == state_.active_tab,
+                    "trajectory state.active_tab differs");
+        if (state.at("project_name").source.size())
+            require(state.at("project_name").text() == state_.project_name,
+                    "trajectory state.project_name differs");
+        if (state.at("priya_role").source.size())
+            require(state.at("priya_role").text() == state_.priya_role,
+                    "trajectory state.priya_role differs");
+        if (state.at("mateo_present").source.size())
+            require(state.at("mateo_present").flag() == state_.mateo_present,
+                    "trajectory state.mateo_present differs");
+        if (state.at("member_count").source.size())
+            require(number<size_t>(state.at("member_count"),
+                                   "trajectory member_count") == state_.member_count,
+                    "trajectory state.member_count differs");
+        if (state.at("weekly_digest").source.size())
+            require(state.at("weekly_digest").flag() == state_.weekly_digest,
+                    "trajectory state.weekly_digest differs");
+        if (state.at("open_row_menus").source.size()) {
+            const auto& actual = array(state.at("open_row_menus"),
+                                       "trajectory open_row_menus");
+            require(actual.size() == state_.open_row_menus.size(),
+                    "trajectory state.open_row_menus differs");
+            for (size_t i = 0; i < actual.size(); ++i)
+                require(actual[i].text() == state_.open_row_menus[i],
+                        "trajectory state.open_row_menus differs");
+        }
+        if (state.at("history_entries").source.size())
+            require(number<size_t>(state.at("history_entries"),
+                                   "trajectory history_entries") == history_.size(),
+                    "trajectory state.history_entries differs");
+        if (state.at("human_focus").source.size())
+            compare_focus(state.at("human_focus"), "trajectory state.human_focus");
+    }
+
+    static ReplayFocus read_focus(const Json& expected) {
+        ReplayFocus focus;
+        focus.ref = text(expected.at("ref"), "focus ref");
+        focus.selection = vector_of<size_t>(expected.at("selection_utf16"),
+                                            "focus selection");
+        const auto& composition = expected.at("composition");
+        if (!std::holds_alternative<std::monostate>(composition.value))
+            focus.composition = std::pair{
+                text(composition.at("text"), "focus composition text"),
+                vector_of<size_t>(composition.at("selection_utf16"),
+                                  "focus composition selection"),
+            };
+        return focus;
+    }
+
+    void compare_focus(const Json& expected, std::string_view context) {
+        require(state_.human_focus.has_value(),
+                std::string(context) + " exists without a replayed human focus");
+        const auto& focus = *state_.human_focus;
+        require(text(expected.at("ref"), "focus ref") == focus.ref,
+                std::string(context) + " differs at ref");
+        require(vector_of<size_t>(expected.at("selection_utf16"), "focus selection") ==
+                    focus.selection,
+                std::string(context) + " differs at selection_utf16");
+        const auto& composition = expected.at("composition");
+        if (std::holds_alternative<std::monostate>(composition.value)) {
+            require(!focus.composition.has_value(),
+                    std::string(context) + " retained an IME composition");
+        } else {
+            require(focus.composition.has_value(),
+                    std::string(context) + " lost its IME composition");
+            require(text(composition.at("text"), "focus composition text") ==
+                        focus.composition->first &&
+                    vector_of<size_t>(composition.at("selection_utf16"),
+                                      "focus composition selection") ==
+                        focus.composition->second,
+                    std::string(context) + " differs at composition");
+        }
+    }
+
+    void undo(const Json& event) {
+        require(text(event.at("source"), "undo source") == "Agent",
+                "trajectory undo source differs");
+        require(!pending_ && !approval_, "trajectory undo occurred during an act");
+        const auto& expected = event.at("expect");
+        const auto before = state_;
+        std::set<size_t> reverted;
+        for (const auto& id : vector_of<size_t>(expected.at("reverted_entry_ids"),
+                                                "undo reverted_entry_ids"))
+            reverted.insert(id);
+        for (const auto& item : array(expected.at("skipped"), "undo skipped")) {
+            object(item, "undo skipped entry", {"entry_id", "code"});
+            const auto id = number<size_t>(item.at("entry_id"), "undo skipped id");
+            const auto found = std::ranges::find_if(history_, [&](const auto& entry) {
+                return entry.id == id;
+            });
+            require(found != history_.end(), "undo skipped an unknown history entry");
+            if (text(item.at("code"), "undo skipped code") == "redacted")
+                require(found->redacted, "undo skipped a non-redacted history entry");
+        }
+
+        ReplayState replayed = initial_;
+        for (auto& entry : history_) {
+            if (reverted.contains(entry.id)) {
+                entry.reverted = true;
+                continue;
+            }
+            apply_history_state(replayed, entry);
+        }
+        replayed.active_tab = state_.active_tab;
+        replayed.human_focus = state_.human_focus;
+        state_ = replayed;
+        if (expected.at("state").source.size()) compare_state(expected.at("state"));
+
+        for (size_t id : reverted) {
+            const auto found = std::ranges::find_if(history_, [&](const auto& entry) {
+                return entry.id == id;
+            });
+            require(found != history_.end(), "undo reverted an unknown history entry");
+            if (found->redacted) continue;
+            const auto before_value = field_value(before, *found);
+            const auto after_value = field_value(state_, *found);
+            if (!before_value || !after_value || *before_value == *after_value) continue;
+            add_history({
+                .ref_id = found->ref_id,
+                .label = found->label,
+                .key = found->key,
+                .previous = *before_value,
+                .value = *after_value,
+                .source = "Programmatic",
+                .reason = "Restore",
+            });
+        }
+
+        if (expected.at("restored_keyed_items").source.size()) {
+            for (const auto& item : array(expected.at("restored_keyed_items"),
+                                          "undo restored keyed items")) {
+                object(item, "undo restored item",
+                       {"entry_id", "ref_id", "key", "action", "generation"});
+                const auto id = number<size_t>(item.at("entry_id"), "restored entry_id");
+                const auto found = std::ranges::find_if(history_, [&](const auto& entry) {
+                    return entry.id == id;
+                });
+                require(found != history_.end(),
+                        "undo restored an unknown keyed history entry");
+                require(found->reverted,
+                        "undo restored a keyed item that was not reverted");
+                require(found->ref_id == text(item.at("ref_id"), "restored ref_id"),
+                        "undo restored keyed item has a different ref");
+                require(found->key == text(item.at("key"), "restored key") + ".present",
+                        "undo restored keyed item has a different key");
+                require(text(item.at("action"), "restored action") == "restore",
+                        "undo restored keyed item has a different action");
+            }
+        }
+    }
+
+    void apply_history_state(ReplayState& state, const ReplayHistory& entry) const {
+        if (entry.ref_id == "c2" && entry.key == "value") {
+            state.project_name = history_text(entry.value);
+        } else if (entry.ref_id == "c7" && entry.key == "value") {
+            state.priya_role = history_text(entry.value);
+        } else if (entry.ref_id == "c6" && entry.key == "m24.present") {
+            if (const auto* value = std::get_if<bool>(&entry.value)) {
+                state.mateo_present = *value;
+                state.member_count = initial_.member_count + (*value ? 1 : 0);
+            }
+        } else if (entry.ref_id == "c9" && entry.key == "checked") {
+            if (const auto* value = std::get_if<bool>(&entry.value))
+                state.weekly_digest = *value;
+        }
+    }
+
+    static std::optional<HistoryValue> field_value(const ReplayState& state,
+                                                   const ReplayHistory& entry) {
+        if (entry.ref_id == "c2" && entry.key == "value") return state.project_name;
+        if (entry.ref_id == "c7" && entry.key == "value") return state.priya_role;
+        if (entry.ref_id == "c6" && entry.key == "m24.present") return state.mateo_present;
+        if (entry.ref_id == "c9" && entry.key == "checked") return state.weekly_digest;
+        return std::nullopt;
+    }
+
+    void verify_history(const Json::Array& expected) {
+        require(expected.size() == history_.size(),
+                "trajectory history length differs from the replayed operations");
+        std::set<size_t> seen;
+        for (const auto& entry : expected) {
+            object(entry, "trajectory history entry",
+                   {"id", "ref_id", "label", "key", "previous", "value",
+                    "source", "reason", "reverted", "redacted"});
+            const auto id = number<size_t>(entry.at("id"), "history id");
+            require(seen.insert(id).second, "duplicate trajectory history id");
+            const auto found = std::ranges::find_if(history_, [&](const auto& item) {
+                return item.id == id;
+            });
+            require(found != history_.end(), "trajectory history references an unknown id");
+            require(found->ref_id == text(entry.at("ref_id"), "history ref_id") &&
+                        found->label == text(entry.at("label"), "history label") &&
+                        found->key == text(entry.at("key"), "history key") &&
+                        found->reason == text(entry.at("reason"), "history reason") &&
+                        found->reverted == flag(entry.at("reverted"), "history reverted") &&
+                        found->redacted == flag(entry.at("redacted"), "history redacted"),
+                    "trajectory history entry differs from the replayed operation");
+            require_history_field(entry, "previous", found->previous, "history");
+            require_history_field(entry, "value", found->value, "history");
+            const auto& source = entry.at("source");
+            if (const auto* kind = std::get_if<std::string>(&source.value)) {
+                require(*kind == found->source && found->turn_id == 0,
+                        "trajectory history source differs");
+            } else {
+                dynamic_object(source, "history source");
+                require(text(source.at("kind"), "history source kind") == found->source &&
+                            number<uint64_t>(source.at("turn_id"),
+                                             "history source turn") == found->turn_id,
+                        "trajectory Agent history source differs");
+            }
+            if (std::holds_alternative<Json::Object>(source.value))
+                verify_secret_projection(source, "history.source", raw_secrets_);
+            verify_secret_projection(entry.at("previous"), "history.previous", raw_secrets_);
+            verify_secret_projection(entry.at("value"), "history.value", raw_secrets_);
+            if (found->redacted)
+                require(same_history_value(entry.at("previous"),
+                                           std::string("[redacted]")) &&
+                            same_history_value(entry.at("value"),
+                                               std::string("[redacted]")),
+                        "redacted history exposes a raw value");
+        }
+    }
+
+    void add_history(ReplayHistory entry) {
+        entry.id = history_.size() + 1;
+        history_.push_back(std::move(entry));
+    }
+
+    const Json& scenario_;
+    ReplayState initial_;
+    ReplayState state_;
+    const std::set<std::string>& prompts_;
+    const std::vector<std::string>& raw_secrets_;
+    std::vector<ReplayHistory> history_;
+    std::optional<PendingAct> pending_;
+    std::optional<Approval> approval_;
+    std::set<size_t> applied_;
+    uint64_t turns_ = 0;
+};
+
+std::vector<std::string> verify_trajectory(
+    const Json& trajectory, const SuiteModel& model,
+    const std::vector<AgentSchemaNode>& manifest_nodes) {
     object(trajectory, "trajectory fixture", {"view", "manifest", "reset_before_each_case", "cases"});
     require(text(trajectory.at("view"), "trajectory.view") == "settings_page.view.json",
             "trajectory view reference differs");
@@ -1220,11 +1882,10 @@ std::vector<std::string> trajectory_case_ids(const Json& trajectory,
     for (const auto& node : manifest_nodes)
         if (!node.descriptor.confirmation_prompt.empty())
             prompts.insert(node.descriptor.confirmation_prompt);
-    const std::set<std::string> secret_refs{"c3"};
-    std::vector<std::string> ids;
     const std::vector<std::string> raw_secrets{
         "fixture-token-initial", "billing@example.invalid", "fixture-recovery-code",
     };
+    std::vector<std::string> ids;
     for (const auto& scenario : array(trajectory.at("cases"), "trajectory.cases")) {
         object(scenario, "trajectory case", {"case_id", "events"},
                {"reveal_decision", "initial_human_focus", "history_after_undo",
@@ -1232,74 +1893,7 @@ std::vector<std::string> trajectory_case_ids(const Json& trajectory,
         const auto id = text(scenario.at("case_id"), "trajectory case_id");
         require(std::ranges::find(ids, id) == ids.end(), "duplicate trajectory case id");
         ids.push_back(id);
-        for (const auto& event : array(scenario.at("events"), "trajectory events")) {
-            const auto op = event.at("op").text();
-            if (op.empty()) {
-                const auto expectation = event.at("expect").text();
-                if (expectation == "approval_requested") {
-                    require(!event.at("agent_addressable").flag(),
-                            "approval controls are agent-addressable");
-                    const auto prompt = event.at("prompt").text();
-                    if (!prompt.empty() && !prompts.contains(prompt))
-                        fail("approval prompt differs from manifest policy: '" +
-                             prompt + "'");
-                    if (event.at("committed_indices").source.size())
-                        for (const auto& index : array(event.at("committed_indices"),
-                                                       "approval committed indices"))
-                            (void)number<size_t>(index, "approval committed index");
-                } else if (expectation == "act_result") {
-                    verify_secret_projection(event.at("receipt"), "trajectory receipt",
-                                             raw_secrets);
-                } else {
-                    fail("unknown trajectory expectation " + expectation);
-                }
-                continue;
-            }
-            if (op == "act") {
-                object(event.at("request"), "trajectory act request", {"steps"});
-                for (const auto& step : array(event.at("request").at("steps"),
-                                              "trajectory act steps")) {
-                    object(step, "trajectory act step", {"ref", "action", "args"});
-                    const auto target = text(step.at("ref"), "trajectory step ref");
-                    const auto action = text(step.at("action"), "trajectory step action");
-                    if (action == "expect" && secret_refs.contains(target)) {
-                        const auto code = event.at("expect").at("failed_step").at("code").text();
-                        require(code == "policy_denied",
-                                "Secret expect is not rejected in trajectory");
-                    }
-                }
-            } else if (op == "advance") {
-                const auto& expected = event.at("expect");
-                require(expected.at("approval_pending").flag() &&
-                        expected.at("monotonic_elapsed_ms").number<uint64_t>().value_or(1) == 0,
-                        "virtual advance affected the approval lease");
-            } else if (op == "approve" || op == "reject") {
-                require(text(event.at("source"), "approval source") == "human",
-                        "approval was not authenticated as human");
-            } else if (op == "undo_source") {
-                require(text(event.at("source"), "undo source") == "Agent",
-                        "trajectory undo source differs");
-            } else if (op == "query" || op == "human_edit" || op == "human_ime_start") {
-                continue;
-            } else {
-                fail("unknown trajectory operation " + op);
-            }
-        }
-        for (const auto key : {"history_after_undo", "expected_history_entries"}) {
-            if (!scenario.at(key).source.size()) continue;
-            for (const auto& entry : array(scenario.at(key), "trajectory history")) {
-                object(entry, "trajectory history entry",
-                       {"id", "ref_id", "label", "key", "previous", "value",
-                        "source", "reason", "reverted", "redacted"});
-                verify_secret_projection(entry.at("previous"), "history.previous", raw_secrets);
-                verify_secret_projection(entry.at("value"), "history.value", raw_secrets);
-                if (entry.at("redacted").flag()) {
-                    require(entry.at("previous").text() == "[redacted]" &&
-                            entry.at("value").text() == "[redacted]",
-                            "redacted history exposes a raw value");
-                }
-            }
-        }
+        TrajectoryReplay(scenario, model, prompts, raw_secrets).run();
     }
     require(!ids.empty(), "trajectory fixture has no cases");
     return ids;
@@ -1503,7 +2097,7 @@ SettingsConformance verify_settings_suite(const fs::path& fixtures_directory) {
     verify_snapshot(snapshot, nodes, model, &snapshot_case);
 
     const auto trajectory = JsonReader(trajectory_text).read();
-    const auto trajectory_cases = trajectory_case_ids(trajectory, nodes);
+    const auto trajectory_cases = verify_trajectory(trajectory, model, nodes);
     std::string trace_case;
     verify_parity(JsonReader(parity_text).read(), snapshot_case, trajectory_cases,
                   nodes, &trace_case);
