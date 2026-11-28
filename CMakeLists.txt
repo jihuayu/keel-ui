@@ -33,7 +33,7 @@ if(APPLE)
         "-framework Foundation" "-framework CoreText" "-framework CoreGraphics" "-framework ImageIO")
 
     function(keel_add_apple_public_api_gate host sdk)
-        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
         set(command "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/inspect_public_api.py"
             --sdk "${sdk}" "$<TARGET_FILE:keel_apple_common>" "$<TARGET_FILE:${host}>")
         add_custom_target(inspect-public-api COMMAND ${command}

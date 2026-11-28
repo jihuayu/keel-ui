@@ -44,13 +44,14 @@ BUILD_VERSION = re.compile(r"\bcmd LC_BUILD_VERSION\s+cmdsize \d+\s+platform (\d
 COMPILER_ABI = re.compile(
     r"(?:___cxa_[a-z_]+|___gxx_personality_v0|__Unwind_Resume"
     r"|___CFConstantStringClassReference|__NSConcrete(?:Global|Stack)Block"
-    r"|___(?:chkstk_darwin|stack_chk_fail|stack_chk_guard|kCFBoolean(?:True|False))"
+    r"|___(?:bzero|chkstk_darwin|stack_chk_fail|stack_chk_guard|kCFBoolean(?:True|False))"
     r"|__Block_(?:object_assign|object_dispose)"
     r"|__objc_empty_cache"
     r"|_objc_(?:alloc(?:WithZone|_init)?|autorelease(?:PoolPop|PoolPush|ReturnValue)?"
     r"|copyWeak|destroyWeak|enumerationMutation|initWeak|loadWeak(?:Retained)?|moveWeak"
     r"|msgSend(?:Super2|_stret|_fpret)?|opt_(?:new|class|isKindOfClass|respondsToSelector|self)"
     r"|release|retain(?:Autorelease(?:ReturnValue)?|AutoreleasedReturnValue|Block)?"
+    r"|(?:release|retain)_x[0-9]+"
     r"|setProperty_(?:atomic|nonatomic)(?:_copy)?|storeStrong|storeWeak|unsafeClaimAutoreleasedReturnValue))$"
 )
 
