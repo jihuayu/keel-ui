@@ -429,14 +429,15 @@ struct NativeExternalVisual {
     bool place(const Win32Layer& layer) noexcept {
         const auto& [a, b, c, d, x, y] = layer.transform;
         const D2D_MATRIX_3X2_F matrix = D2D1::Matrix3x2F(a, b, c, d, x, y);
-        const auto& local = layer.local_clip;
+        const auto local = dcomp_rect(layer.local_clip);
         const float radius = layer.radius;
         const HRESULT parent_clip = layer.scroll_clip
             ? parent->SetClip(dcomp_rect(*layer.scroll_clip))
             : parent->SetClip(static_cast<IDCompositionClip*>(nullptr));
         return SUCCEEDED(parent_clip) && SUCCEEDED(effect->SetOpacity(layer.opacity)) &&
                SUCCEEDED(anchor->SetTransform(matrix)) &&
-               SUCCEEDED(clip->SetRight(local.w)) && SUCCEEDED(clip->SetBottom(local.h)) &&
+               SUCCEEDED(clip->SetLeft(local.left)) && SUCCEEDED(clip->SetTop(local.top)) &&
+               SUCCEEDED(clip->SetRight(local.right)) && SUCCEEDED(clip->SetBottom(local.bottom)) &&
                SUCCEEDED(clip->SetTopLeftRadiusX(radius)) && SUCCEEDED(clip->SetTopLeftRadiusY(radius)) &&
                SUCCEEDED(clip->SetTopRightRadiusX(radius)) && SUCCEEDED(clip->SetTopRightRadiusY(radius)) &&
                SUCCEEDED(clip->SetBottomLeftRadiusX(radius)) && SUCCEEDED(clip->SetBottomLeftRadiusY(radius)) &&
@@ -1081,6 +1082,7 @@ struct Win32NativeHost::Impl {
                 }
                 apply_backdrop();
                 sync_composition();
+                InvalidateRect(window, nullptr, FALSE);
             }
             return 0;
         }
