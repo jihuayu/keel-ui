@@ -20,6 +20,7 @@ inline constexpr uint32_t kKviewImportSize = 24;
 inline constexpr uint32_t kKviewProgramEntrySize = 12;
 inline constexpr uint32_t kKviewSourceMapEntrySize = 16;
 inline constexpr uint32_t kKviewAgentRecordSize = 32;
+inline constexpr uint32_t kKviewAgentDigestSize = 32;
 
 enum RequiredFeature : uint32_t {
     FEAT_SSR_SECTION = 1u << 0,
@@ -99,6 +100,7 @@ struct KviewEncodeOptions {
     uint32_t required_features = 0;
     std::optional<KviewHtml> html;
     bool include_source_map = false;
+    bool include_agent_schema = true;
 };
 
 [[nodiscard]] constexpr uint32_t target_abi_id(uint8_t ptr_bytes) noexcept {
@@ -200,9 +202,25 @@ struct KviewAgentRecord {
 };
 static_assert(sizeof(KviewAgentRecord) == kKviewAgentRecordSize);
 
+struct KviewAgentTable {
+    std::span<const uint8_t> records;
+    std::span<const uint8_t> schema_digest;
+    std::span<const uint8_t> policy_digest;
+    std::span<const uint8_t> payload;
+};
+
+struct KviewAgentActionRecord {
+    uint32_t name_str_idx;
+    uint32_t callback_import;
+    uint32_t arg_count;
+    std::span<const uint8_t> arg_codecs; // Packed little-endian u32 CodecIds.
+};
+
 [[nodiscard]] FieldImport read_kview_field(KviewCursor& cursor);
 [[nodiscard]] KviewCallbackRecord read_kview_callback(KviewCursor& cursor);
 [[nodiscard]] KviewChildRecord read_kview_child(KviewCursor& cursor);
+[[nodiscard]] KviewAgentTable read_kview_agents(const KviewSection& section);
 [[nodiscard]] KviewAgentRecord read_kview_agent(KviewCursor& cursor);
+[[nodiscard]] KviewAgentActionRecord read_kview_agent_action(KviewCursor& cursor);
 
 } // namespace keel::view_backend

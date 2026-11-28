@@ -2,6 +2,7 @@
 #include "keel/obs/mcp_bridge.hpp"
 #include "keel/ui/sim_window.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <source_location>
 #include <sstream>
@@ -408,6 +409,73 @@ void mcp_roundtrip() {
     check(denied.json.at("error").at("code").number<int>() == -32001);
 }
 
+void kview_agent_section_roundtrip() {
+    Fixture fixture;
+    fixture.hir.target_abi_id = target_abi_id(8);
+    const auto general = fixture.add("Section", "General");
+    const auto input = fixture.add("Input", "Display name", general);
+    const auto hidden = fixture.add("Input", "Private field", general);
+    fixture.action(input, "set_value", {CodecId::GermanString24});
+    fixture.hir.agent_descriptors[input - 1].section_chain = {"General"};
+    fixture.hir.agent_descriptors[hidden - 1].policy_kind = AgentPolicy::Hidden;
+    const ViewHostRegistry registry{.target_abi_id = fixture.hir.target_abi_id,
+        .callback_imports = {{fixture.hir.callback_imports.front(), {CodecId::GermanString24}}}};
+    const auto artifact = encode_kview_agent_artifact(fixture.hir, {.required_features = FEAT_AGENT_SCHEMA});
+    AgentSidecar projection;
+    const auto verified = verify_kview_module(artifact.view, registry, false, artifact.sidecar, projection);
+    check(bool(verified) && verified.module->header().wire_minor == 1);
+    const auto section = verified.module->section(SectionTag::AGNT);
+    check(section && section->count == 3 && projection.nodes.size() == 3);
+    check(artifact.sidecar.find("Private field") == std::string::npos &&
+          projection.nodes[hidden - 1].descriptor.policy_kind == AgentPolicy::Hidden &&
+          projection.nodes[hidden - 1].descriptor.label.empty());
+    const auto table = read_kview_agents(*section);
+    check(std::ranges::equal(table.policy_digest, projection.digests.policy) &&
+          std::ranges::equal(table.schema_digest, projection.digests.schema));
+    KviewCursor records(table.records);
+    check(read_kview_agent(records).structural_slot_id == general);
+    const auto input_record = read_kview_agent(records);
+    check(input_record.structural_slot_id == input && input_record.action_count == 1);
+    const auto hidden_record = read_kview_agent(records);
+    check(hidden_record.structural_slot_id == hidden && hidden_record.label_prog_or_str == kNoIndex &&
+          records.remaining() == 0);
+    KviewCursor actions(section->bytes.subspan(input_record.action_table_offset));
+    const auto action = read_kview_agent_action(actions);
+    KviewCursor codecs(action.arg_codecs);
+    check(action.callback_import == 0 && action.arg_count == 1 &&
+          codecs.read<uint32_t>() == static_cast<uint32_t>(CodecId::GermanString24));
+
+    AgentBridge bridge(artifact.view, registry, false, artifact.sidecar);
+    const auto root = bridge.mount({.template_id = 1, .structural_slot_id = general});
+    size_t hidden_reads = 0;
+    bridge.mount({.template_id = 1, .structural_slot_id = hidden, .parent = root,
+        .read = [&] { ++hidden_reads; return AgentState{}; }});
+    AgentState state;
+    bridge.mount({.template_id = 1, .structural_slot_id = input, .parent = root, .read = [&] { return state; },
+        .dispatch = [&](const AgentInvocation& call, std::stop_token) {
+            check(call.callback_import == 0);
+            state.value = call.args.front();
+            ++state.version;
+            return AgentDispatch{.committed = true};
+        }});
+    const Reply changed(bridge.act(R"({"steps":[{"ref":"General > Display name","action":"set_value","args":["Keel"]}]})"));
+    check(changed.json.at("ok").flag() && state.value->text == "Keel");
+    const Reply snapshot(bridge.snapshot());
+    check(snapshot.json.items().size() == 2 && hidden_reads == 0);
+
+    auto tampered = artifact.view;
+    tampered[section->offset + input_record.action_table_offset + 12] = static_cast<uint8_t>(CodecId::Bool);
+    const auto rebound = serialize_agent_sidecar(projection.nodes,
+        {reinterpret_cast<const char*>(tampered.data()), tampered.size()});
+    const auto rejected = verify_kview_module(tampered, registry, false, rebound);
+    check(!rejected && rejected.diagnostic.find("argument codec") != std::string::npos);
+
+    const auto stripped = encode_kview_agent_artifact(fixture.hir, {.include_agent_schema = false});
+    const auto plain = verify_kview_module(stripped.view, registry, false, stripped.sidecar, projection);
+    check(bool(plain) && plain.module->header().wire_minor == 0 && projection.nodes.empty() &&
+          !plain.module->section(SectionTag::AGNT));
+}
+
 } // namespace
 
 int main() {
@@ -418,6 +486,7 @@ int main() {
         offscreen_virtual_query();
         closed_probes();
         mcp_roundtrip();
+        kview_agent_section_roundtrip();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

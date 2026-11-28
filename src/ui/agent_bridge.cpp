@@ -565,9 +565,10 @@ struct UndoReceipt {
 
 AgentSidecar load_kview(std::span<const uint8_t> bytes, const ViewHostRegistry& registry,
                         bool sandbox_mode, std::string_view sidecar) {
-    const auto verified = verify_kview_module(bytes, registry, sandbox_mode, sidecar);
+    AgentSidecar agents;
+    const auto verified = verify_kview_module(bytes, registry, sandbox_mode, sidecar, agents);
     if (!verified) throw std::invalid_argument(verified.diagnostic);
-    return read_agent_sidecar({reinterpret_cast<const char*>(bytes.data()), bytes.size()}, sidecar);
+    return agents;
 }
 
 AgentSidecar load_hir(std::string_view hir, std::string_view sidecar) {
