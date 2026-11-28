@@ -1,0 +1,193 @@
+//! Keyed list navigation, virtual pages, typeahead and async request ownership.
+
+package x.ui.behaviors.listbox
+
+import std.text.{starts_with, to_lower}
+import std.collections.{Vec}
+import x.ui.{AsyncSignal, ListItems, OwnerHandle, SignalHandle, WriteCtx}
+import x.ui.controller.{ChangeMeta, Controller}
+import x.ui.behaviors.focus.{FocusKey, FocusMove, RovingFocus}
+
+pub struct VirtualDataSource[T, K] {
+    pub items: ListItems[T],
+    pub key: fn(T) -> K,
+}
+
+impl[T, K] VirtualDataSource[T, K] {
+    pub fn page(self, offset: i64, limit: i64) -> ListItems[T] {
+        let start = if offset < 0 { 0 } else if offset > self.items.len { self.items.len } else { offset }
+        let remaining = self.items.len - start
+        let count = if limit <= 0 { 0 } else if limit < remaining { limit } else { remaining }
+        let at = self.items.at
+        return ListItems[T] { len: count, at: |index: i64| {
+            assert(index >= 0 && index < count)
+            at(start + index)
+        } }
+    }
+}
+
+pub struct Typeahead {
+    pub timeout_ms: u64 = 700,
+    // The host may supply a Unicode case/diacritic folding function shared
+    // with search and accessibility. Apply it equally to input and labels.
+    pub fold: Option[fn(String) -> String] = None,
+    prefix: String = "",
+    typed_at: u64 = 0,
+}
+
+impl Typeahead {
+    fn folded(self, text: String) -> String {
+        let fold = self.fold orelse to_lower
+        return fold(text)
+    }
+
+    pub fn clear(mut self) -> void { self.prefix = "" }
+
+    pub fn advance(mut self, input: String, now_ms: u64) -> String {
+        if input.len == 0 { return self.prefix }
+        let token = self.folded(input)
+        let fresh = self.prefix.len == 0 || now_ms < self.typed_at || now_ms - self.typed_at >= self.timeout_ms
+        // Repeating a character cycles through that prefix.
+        self.prefix = if fresh || self.prefix == token { token } else { self.prefix ++ token }
+        self.typed_at = now_ms
+        return self.prefix
+    }
+
+    pub fn matches(self, label: String) -> bool {
+        return self.prefix.len > 0 && starts_with(self.folded(label), self.prefix)
+    }
+}
+
+pub struct ListboxEngine[T, K] {
+    pub source: VirtualDataSource[T, K],
+    pub label: fn(T) -> String,
+    pub enabled: fn(T) -> bool,
+    pub focus: RovingFocus = RovingFocus {},
+    pub typeahead: Typeahead = Typeahead {},
+}
+
+impl[T, K] ListboxEngine[T, K] {
+    pub fn navigate(self, key: FocusKey, current: i64) -> Option[FocusMove] {
+        let at = self.source.items.at
+        let enabled = self.enabled
+        return self.focus.navigate(key, current, self.source.items.len, |index: i64| enabled(at(index)))
+    }
+
+    pub fn search(mut self, input: String, now_ms: u64, current: i64) -> Option[i64] {
+        if input.len == 0 { return None }
+        let prefix = self.typeahead.advance(input, now_ms)
+        if prefix.len == 0 { return None }
+        let count = self.source.items.len
+        let mut index = if current >= 0 && current < count { current } else { -1 }
+        let mut remaining = count
+        while remaining > 0 {
+            index = if index == count - 1 { 0 } else { index + 1 }
+            let item = self.source.items.at(index)
+            if self.enabled(item) && self.typeahead.matches(self.label(item)) { return Some(index) }
+            remaining -= 1
+        }
+        return None
+    }
+
+    pub fn select(self, index: i64, controller: Controller[K], change: ChangeMeta) -> Result[void, String] {
+        if index < 0 || index >= self.source.items.len { return Err("invalid option") }
+        let item = self.source.items.at(index)
+        if !self.enabled(item) { return Err("disabled option") }
+        return controller.apply_change(self.source.key(item), change)
+    }
+
+    pub fn selection_range(self, anchor: i64, cursor: i64) -> ListItems[T] {
+        let start = if anchor < cursor { anchor } else { cursor }
+        let end = if anchor > cursor { anchor } else { cursor }
+        if start < 0 || end >= self.source.items.len { return self.source.page(0, 0) }
+        return self.source.page(start, end - start + 1)
+    }
+}
+
+struct PendingOptions[T] {
+    generation: u64,
+    options: ListItems[T],
+}
+
+struct OptionsState[T] {
+    current: Option[ListItems[T]] = None,
+    pending: Option[PendingOptions[T]] = None,
+    disposed: bool = false,
+}
+
+// Producers carry only AsyncSignal tokens and post results to the graph
+// thread. The graph rejects stale generations and publishes accepted work
+// at the frame boundary. Pending payloads are held only until superseded
+// or published.
+pub struct AsyncOptions[T] {
+    owner: OwnerHandle,
+    signal: SignalHandle,
+    state: Vec[OptionsState[T]],
+}
+
+impl[T] AsyncOptions[T] {
+    pub fn create(write: WriteCtx) -> AsyncOptions[T] {
+        let mut graph = write
+        let owner = graph.push_owner()
+        let signal = graph.create_i64(0)
+        graph.pop_owner()
+        let state = Vec[OptionsState[T]].with_capacity(1)
+        state.push(OptionsState[T] {})
+        return AsyncOptions[T] { owner: owner, signal: signal, state: state }
+    }
+
+    fn synced(self, graph: WriteCtx) -> OptionsState[T] {
+        let mut state = self.state.index_get(0)
+        let generation = graph.peek_i64(self.signal) orelse {
+            if !state.disposed {
+                state = OptionsState[T] { disposed: true }
+                let _ = self.state.set(0, state)
+            }
+            return state
+        }
+        if let Some(pending) = state.pending {
+            if generation == pending.generation as i64 {
+                state.current = Some(pending.options)
+                state.pending = None
+                let _ = self.state.set(0, state)
+            }
+        }
+        return state
+    }
+
+    pub fn snapshot(self, graph: WriteCtx) -> Option[ListItems[T]] { return self.synced(graph).current }
+
+    pub fn begin(self, mut graph: WriteCtx) -> Option[AsyncSignal] {
+        let mut state = self.synced(graph)
+        if state.disposed { return None }
+        let request = graph.begin_async(self.signal) orelse { return None }
+        state.pending = None
+        let _ = self.state.set(0, state)
+        return Some(request)
+    }
+
+    pub fn cancel(self, graph: WriteCtx) -> bool { return self.begin(graph).is_some() }
+
+    pub fn complete(self, mut graph: WriteCtx, request: AsyncSignal, options: ListItems[T]) -> bool {
+        if request.signal.idx != self.signal.idx || request.signal.generation != self.signal.generation {
+            return false
+        }
+        let mut state = self.synced(graph)
+        if state.disposed || !graph.complete_i64(request, request.generation as i64) { return false }
+        state.pending = Some(PendingOptions[T] { generation: request.generation, options: options })
+        let _ = self.state.set(0, state)
+        return true
+    }
+
+    pub fn unmount(self, mut graph: WriteCtx) -> void {
+        let state = self.state.index_get(0)
+        if state.disposed { return }
+        let _ = self.state.set(0, OptionsState[T] { disposed: true })
+        let _ = graph.dispose_owner(self.owner)
+    }
+
+    pub fn destroy(self, graph: WriteCtx) -> void {
+        self.unmount(graph)
+        self.state.destroy()
+    }
+}

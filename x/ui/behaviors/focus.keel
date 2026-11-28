@@ -1,0 +1,199 @@
+//! Keyboard navigation and separate platform and virtual focus channels.
+
+package x.ui.behaviors.focus
+
+import std.collections.{Vec}
+import x.ui.controller.{ChangeSource}
+
+pub enum FocusKey {
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    Activate,
+}
+
+pub enum FocusAxis {
+    Horizontal,
+    Vertical,
+}
+
+pub enum ActivationMode {
+    Automatic,
+    Manual,
+}
+
+pub struct FocusMove {
+    pub index: i64,
+    pub activate: bool = false,
+}
+
+pub struct RovingFocus {
+    pub axis: FocusAxis = FocusAxis.Vertical,
+    pub rtl: bool = false,
+    pub loop_around: bool = true,
+    pub activation: ActivationMode = ActivationMode.Manual,
+}
+
+impl RovingFocus {
+    pub fn navigate(
+        self, key: FocusKey, current: i64, count: i64, enabled: fn(i64) -> bool,
+    ) -> Option[FocusMove] {
+        if count <= 0 { return None }
+        if let .Activate = key {
+            if current >= 0 && current < count && enabled(current) {
+                return Some(FocusMove { index: current, activate: true })
+            }
+            return None
+        }
+        let horizontal = match self.axis { .Horizontal => true, .Vertical => false }
+        let step: i64 = match key {
+            .Home | .Down => 1,
+            .End | .Up => -1,
+            .Left => if self.rtl { 1 } else { -1 },
+            .Right => if self.rtl { -1 } else { 1 },
+            .Activate => 0,
+        }
+        let mut index = match key {
+            .Home => -1,
+            .End => count,
+            .Left | .Right => {
+                if !horizontal { return None }
+                current
+            },
+            .Up | .Down => {
+                if horizontal { return None }
+                current
+            },
+            .Activate => current,
+        }
+        if index < 0 || index >= count {
+            index = if step > 0 { -1 } else { count }
+        }
+        let mut remaining = count
+        while remaining > 0 {
+            index += step
+            if index < 0 || index >= count {
+                if !self.loop_around { return None }
+                index = if step > 0 { 0 } else { count - 1 }
+            }
+            if enabled(index) {
+                let activate = match self.activation { .Automatic => index != current, .Manual => false }
+                return Some(FocusMove { index: index, activate: activate })
+            }
+            remaining -= 1
+        }
+        return None
+    }
+}
+
+pub struct GridFocus {
+    pub columns: i64,
+    pub rtl: bool = false,
+    pub loop_around: bool = true,
+    pub activation: ActivationMode = ActivationMode.Manual,
+}
+
+impl GridFocus {
+    pub fn navigate(
+        self, key: FocusKey, current: i64, count: i64, enabled: fn(i64) -> bool,
+    ) -> Option[FocusMove] {
+        if self.columns <= 0 || count <= 0 { return None }
+        let row_start = if current >= 0 && current < count { current - current % self.columns } else { 0 }
+        let row_len = if count - row_start < self.columns { count - row_start } else { self.columns }
+        let column = if current >= 0 && current < count { current % self.columns } else { 0 }
+        let horizontal = match key { .Up | .Down => false, _ => true }
+        let roving = RovingFocus {
+            axis: if horizontal { FocusAxis.Horizontal } else { FocusAxis.Vertical },
+            rtl: self.rtl,
+            loop_around: self.loop_around,
+            activation: self.activation,
+        }
+        let start = if horizontal { row_start } else { column }
+        let stride = if horizontal { 1 } else { self.columns }
+        let length = if horizontal { row_len } else { (count - column - 1) / stride + 1 }
+        let relative = if current >= 0 && current < count { (current - start) / stride } else { -1 }
+        let next = roving.navigate(key, relative, length, |i: i64| enabled(start + stride * i)) orelse {
+            return None
+        }
+        return Some(FocusMove { index: start + stride * next.index, activate: next.activate })
+    }
+}
+
+pub struct FocusRecovery {}
+
+impl FocusRecovery {
+    // Ties favor the following item. An index at the former end falls back
+    // to the last remaining item.
+    pub fn nearest(previous: i64, count: i64, enabled: fn(i64) -> bool) -> Option[i64] {
+        if count <= 0 { return None }
+        let origin = if previous < 0 { 0 } else if previous >= count { count - 1 } else { previous }
+        let mut distance = 0
+        while distance < count {
+            if distance < count - origin && enabled(origin + distance) { return Some(origin + distance) }
+            if distance > 0 && distance <= origin && enabled(origin - distance) { return Some(origin - distance) }
+            distance += 1
+        }
+        return None
+    }
+}
+
+pub struct HumanFocus {
+    pub target: Option[i64] = None,
+    pub composing: bool = false,
+}
+
+pub struct AgentFocus {
+    pub target: Option[i64] = None,
+    pub turn_id: u64 = 0,
+}
+
+struct FocusState {
+    human: HumanFocus = HumanFocus {},
+    agent: AgentFocus = AgentFocus {},
+}
+
+pub struct DualFocusChannel {
+    state: Vec[FocusState],
+}
+
+impl DualFocusChannel {
+    pub fn create() -> DualFocusChannel {
+        let state = Vec[FocusState].with_capacity(1)
+        state.push(FocusState {})
+        return DualFocusChannel { state: state }
+    }
+
+    pub fn human(self) -> HumanFocus { return self.state.index_get(0).human }
+
+    pub fn agent(self) -> AgentFocus { return self.state.index_get(0).agent }
+
+    // Hosts report platform focus and composition through this channel.
+    pub fn observe_human(self, focus: HumanFocus) -> void {
+        let state = self.state.index_get(0)
+        let _ = self.state.set(0, FocusState { human: focus, ..state })
+    }
+
+    // The callback is the only route to platform focus in a focus request.
+    pub fn request(
+        self, target: Option[i64], source: ChangeSource, platform_focus: fn(Option[i64]) -> void,
+    ) -> void {
+        match source {
+            .Agent(turn_id) => {
+                let state = self.state.index_get(0)
+                let agent = AgentFocus { target: target, turn_id: turn_id }
+                let _ = self.state.set(0, FocusState { agent: agent, ..state })
+            },
+            _ => {
+                if self.human().target != target {
+                    self.observe_human(HumanFocus { target: target })
+                    platform_focus(target)
+                }
+            },
+        }
+    }
+
+    pub fn destroy(self) -> void { self.state.destroy() }
+}
