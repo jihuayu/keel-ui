@@ -520,6 +520,13 @@ void LayoutPipeline::resize(Viewport viewport) {
     if (root_ != kNoNode) queue(root_, DIRTY_LAYOUT);
 }
 
+void LayoutPipeline::set_subtree_inactive(NodeId id, bool inactive) {
+    auto& n = require_node(id);
+    if (n.inactive == inactive) return;
+    n.inactive = inactive;
+    schedule_prepaint(id);
+}
+
 void LayoutPipeline::queue(NodeId id, DirtyTier tier) {
     auto& n = get(id);
     if (!(n.pending & bit(tier))) {
@@ -827,16 +834,16 @@ void LayoutPipeline::schedule_overlap(NodeId id) {
 void LayoutPipeline::prepaint(NodeId id) {
     const auto& n = get(id);
     if (n.parent == kNoNode) {
-        prepaint(id, identity, {0, 0, viewport_.w, viewport_.h});
+        prepaint(id, identity, {0, 0, viewport_.w, viewport_.h}, false);
     } else {
         const auto& p = get(n.parent);
         const auto& s = p.style.composite;
         const auto origin = multiply(p.world, {1, 0, 0, 1, -s.scroll_x, -s.scroll_y, 1, 0, 0});
-        prepaint(id, origin, p.clip);
+        prepaint(id, origin, p.clip, p.inactive_in_tree);
     }
 }
 
-void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip) {
+void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip, bool parent_inactive) {
     auto& n = get(id);
     auto local = n.style.composite;
     local.tx += n.bounds.x;
@@ -847,8 +854,10 @@ void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip) {
     const bool is_scroll = scrolls(n.primitive);
     n.clip = is_scroll ? visible : clip;
     const auto p = n.parent;
-    if (p != kNoNode && visible != n.hitbox.rect) schedule_overlap(p);
-    n.hitbox.rect = visible;
+    n.inactive_in_tree = parent_inactive || n.inactive;
+    const auto hitbox = n.inactive_in_tree ? Rect{} : visible;
+    if (p != kNoNode && hitbox != n.hitbox.rect) schedule_overlap(p);
+    n.hitbox.rect = hitbox;
     const Rect container = p == kNoNode ? Rect{0, 0, viewport_.w, viewport_.h}
                                         : Rect{0, 0, get(p).bounds.w, get(p).bounds.h};
     const bool overflow = n.text_overflow ||
@@ -859,7 +868,7 @@ void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip) {
     if (n.layout_frame == frame_) schedule_overlap(id);
     const auto scrolled = multiply(n.world, {1, 0, 0, 1, -local.scroll_x, -local.scroll_y, 1, 0, 0});
     for (NodeId child = n.first_child; child != kNoNode; child = get(child).next_sibling) {
-        prepaint(child, scrolled, n.clip);
+        prepaint(child, scrolled, n.clip, n.inactive_in_tree);
     }
 }
 

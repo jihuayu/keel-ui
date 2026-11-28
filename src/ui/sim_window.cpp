@@ -380,7 +380,7 @@ struct SimWindow::State {
         std::vector<std::pair<uint32_t, CallbackImport>> events;
         std::vector<SubscriptionId> subscriptions;
         std::vector<Group> groups;
-        bool hir = false, inactive = false;
+        bool hir = false;
     };
     struct Subscription {
         NodeId node;
@@ -972,15 +972,13 @@ void SimWindow::on(NodeId id, EventKind event, EventHandler handler) {
 }
 
 void SimWindow::set_subtree_inactive(NodeId id, bool inactive) {
-    (void)layout().node(id);
-    state_->runtime[id].inactive = inactive;
+    state_->layout.set_subtree_inactive(id, inactive);
 }
 
 bool SimWindow::is_interactive(NodeId id) const {
     if (!layout().contains(id)) return false;
     for (; id != kNoNode; id = layout().node(id).parent) {
-        const auto it = state_->runtime.find(id);
-        if (it != state_->runtime.end() && it->second.inactive) return false;
+        if (layout().node(id).inactive) return false;
     }
     return true;
 }
@@ -990,9 +988,8 @@ bool SimWindow::click_by_role(Role role, std::string_view name) {
     require(!state_->dispatching && !state_->updating_frame, "nested SimWindow event");
     NodeId match = kNoNode;
     const auto search = [&](const auto& self, NodeId id) -> bool {
-        const auto it = state_->runtime.find(id);
-        if (it != state_->runtime.end() && it->second.inactive) return true;
         const auto& n = layout().node(id);
+        if (n.inactive) return true;
         if (n.role == role && n.name == name) {
             if (match != kNoNode) return false;
             match = id;

@@ -208,7 +208,8 @@ void dock_area() {
         DockArea dock(window, kNoNode, {900, 600}, focus);
         const auto start = dock.root_group();
         const auto base = dock.add_tab(start, "Base", [](SimWindow& win, NodeId node) {
-            win.create_node(node, {.primitive = PrimitiveKind::Input, .role = Role::TextBox, .name = "Query"});
+            win.create_node(node, {.primitive = PrimitiveKind::Input, .style = {.width = 120, .height = 24},
+                                   .role = Role::TextBox, .name = "Query"});
         });
         const auto base_panel = dock.tab_panel(base);
         const auto input = window.layout().node(base_panel).first_child;
@@ -216,16 +217,25 @@ void dock_area() {
         for (size_t i = 0; i < 256; ++i) dock.add_tab(start, "Hidden");
         (void)window.commit();
         check(dock.active_tab(start) == base);
+        check(window.layout().node(input).hitbox.rect.h > 0);
+        check(window.layout().node(dock.tab_panel(other)).hitbox.rect.h == 0);
+        check(!window.has_overlapping_hitboxes());
         focused = input;
         check(window.click_by_role(Role::Tab, "Other"));
         check(dock.active_tab(start) == other && focused == dock.tab_panel(other));
         check(window.last_commit_mount_ops() == 4 && window.last_commit_relayout_nodes() == 0);
         check(!window.is_interactive(input));
+        check(window.layout().node(input).hitbox.rect.h == 0);
+        check(window.layout().node(dock.tab_panel(other)).hitbox.rect.h > 0);
+        check(!window.has_overlapping_hitboxes());
         check(window.accessibility_tree_json().find("Query") == std::string::npos);
         window.input_text(input, "discarded");
         check(window.layout().node(input).text.empty());
         check(dock.activate(base) && focused == input && window.is_interactive(input));
         (void)window.commit();
+        check(window.layout().node(input).hitbox.rect.h > 0);
+        check(window.layout().node(dock.tab_panel(other)).hitbox.rect.h == 0);
+        check(!window.has_overlapping_hitboxes());
         check(window.last_commit_mount_ops() == 4 && window.last_commit_relayout_nodes() == 0);
 
         const auto retained = subtree_size(window.layout(), dock.node());

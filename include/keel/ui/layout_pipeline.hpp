@@ -170,6 +170,7 @@ struct RetainedNode : NodeSpec {
     NodeId parent = kNoNode, first_child = kNoNode, next_sibling = kNoNode;
     Rect bounds{}; // Parent-local layout bounds.
     Hitbox hitbox;
+    bool inactive = false;
 };
 
 struct FrameTrace {
@@ -195,6 +196,7 @@ public:
     void reorder_children(NodeId parent, std::span<const NodeId> order);
     void set_style(NodeId id, Style style);
     void set_text(NodeId id, std::string_view text);
+    void set_subtree_inactive(NodeId id, bool inactive);
     void resize(Viewport viewport);
     void mark_dirty(NodeId id, DirtyTier tier);
 
@@ -221,6 +223,7 @@ private:
         uint8_t pending = 0;
         bool removed = false, mounted = false, text_dirty = true, bounds_dirty = true;
         bool layer_dirty = true, paint_dirty = true, overflow = false, overlap = false, text_overflow = false;
+        bool inactive_in_tree = false;
         NodeId last_child = kNoNode, prev_sibling = kNoNode, repaint_layer = kNoNode;
         uint64_t layout_frame = 0, paint_frame = 0, prepaint_frame = 0, overlap_frame = 0;
         uint64_t measure_frame = 0;
@@ -258,7 +261,7 @@ private:
     void layout(NodeId id, Rect rect);
     Viewport measure(NodeId id, Viewport available);
     void prepaint(NodeId id);
-    void prepaint(NodeId id, const Composite& parent, Rect clip);
+    void prepaint(NodeId id, const Composite& parent, Rect clip, bool parent_inactive);
     void check_overlap(NodeId id);
     bool covered(NodeId id, uint8_t flags) const;
 
