@@ -1,7 +1,4 @@
-//! Structural styles and layout tokens for the functional showcase.
-//!
-//! Keep visual tokens in this module so a dedicated polish pass can adjust
-//! colors, radii, spacing, and preview dimensions without touching behavior.
+//! Layout, color, and spacing tokens for the showcase.
 
 package examples.showcase
 
@@ -10,6 +7,7 @@ import x.ui
 @pure @no_suspend
 pub fn page_style() -> Style {
     return Style {
+        max_width: 928,
         gap: 16,
         padding: Edges.all(24),
         bg: ColorToken.Surface,
@@ -17,15 +15,42 @@ pub fn page_style() -> Style {
 }
 
 @pure @no_suspend
+pub fn header_style() -> Style {
+    return Style { gap: 16, align: Align.Center, justify: Justify.SpaceBetween }
+}
+
+@pure @no_suspend
+pub fn pill_style() -> Style {
+    return Style {
+        align: Align.Center,
+        justify: Justify.Center,
+        padding: Edges.all(8),
+        radius: 16,
+        bg: ColorToken.SurfaceCard,
+    }
+}
+
+@pure @no_suspend
 pub fn card_style() -> Style {
     return Style {
         gap: 12,
-        padding: Edges.all(14),
-        radius: 14,
+        padding: Edges.all(16),
+        radius: 16,
         bg: ColorToken.SurfaceCard,
         border_width: 1,
         border_color: ColorToken.BorderSubtle,
+        shadow: ShadowToken.Sm,
     }
+}
+
+@pure @no_suspend
+pub fn kpi_style() -> Style {
+    return Style { flex: 1.0, ..card_style() }
+}
+
+@pure @no_suspend
+pub fn controls_panel_style() -> Style {
+    return Style { flex: 1.0, min_width: 256, ..card_style() }
 }
 
 @pure @no_suspend
@@ -33,11 +58,16 @@ pub fn control_style() -> Style {
     return Style {
         gap: 8,
         padding: Edges.all(12),
-        radius: 10,
-        bg: ColorToken.SurfaceCard,
+        radius: 8,
+        bg: ColorToken.Surface,
         border_width: 1,
-        border_color: ColorToken.BorderSubtle,
+        border_color: ColorToken.FgSecondary,
     }
+}
+
+@pure @no_suspend
+pub fn toggle_style() -> Style {
+    return Style { align: Align.Center, justify: Justify.SpaceBetween, ..control_style() }
 }
 
 @pure @no_suspend
@@ -45,7 +75,9 @@ pub fn accent_style() -> Style {
     return Style {
         gap: 8,
         padding: Edges.all(12),
-        radius: 10,
+        radius: 8,
+        align: Align.Center,
+        justify: Justify.Center,
         bg: ColorToken.Accent,
     }
 }
@@ -53,23 +85,19 @@ pub fn accent_style() -> Style {
 @pure @no_suspend
 pub fn preview_style() -> Style {
     return Style {
-        width: 520,
+        width: 528,
         height: 180,
-        radius: 12,
+        radius: 8,
         bg: ColorToken.Surface,
-        border_width: 1,
-        border_color: ColorToken.BorderSubtle,
     }
 }
 
 @pure @no_suspend
 pub fn surface_style() -> Style {
     return Style {
-        width: 250,
-        height: 100,
-        radius: 10,
+        width: 256,
+        height: 96,
+        radius: 8,
         bg: ColorToken.Surface,
-        border_width: 1,
-        border_color: ColorToken.BorderSubtle,
     }
 }

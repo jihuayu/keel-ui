@@ -14,7 +14,8 @@ import std.text.{parse_i64}
 import std.ui.gpu_view.{GpuView}
 import x.ui
 import style.{
-    accent_style, card_style, control_style, page_style, preview_style, surface_style,
+    accent_style, card_style, control_style, controls_panel_style, header_style,
+    kpi_style, page_style, pill_style, preview_style, surface_style, toggle_style,
 }
 
 // Initial values are rendered by SSR and replaced by live host signals when
@@ -78,7 +79,7 @@ pub fn showcase(state: ref ShowcaseState) -> UiNode {
         style: page_style(),
         children: [
             Row(RowProps {
-                style: Style { justify: Justify.SpaceBetween, gap: 16 },
+                style: header_style(),
                 children: [
                     Column(ColumnProps {
                         gap: 4,
@@ -97,7 +98,9 @@ pub fn showcase(state: ref ShowcaseState) -> UiNode {
                     }),
                     Text(TextProps {
                         text: Rx.const("functional preview"),
+                        font: FontToken.Caption,
                         color: ColorToken.Accent,
+                        style: pill_style(),
                     }),
                 ],
             }),
@@ -106,10 +109,11 @@ pub fn showcase(state: ref ShowcaseState) -> UiNode {
                 children: [
                     Column(ColumnProps {
                         gap: 4,
-                        style: card_style(),
+                        style: kpi_style(),
                         children: [
                             Text(TextProps {
                                 text: Rx.const("Live count"),
+                                font: FontToken.Caption,
                                 color: ColorToken.FgSecondary,
                             }),
                             Text(TextProps {
@@ -121,20 +125,23 @@ pub fn showcase(state: ref ShowcaseState) -> UiNode {
                     }),
                     Column(ColumnProps {
                         gap: 4,
-                        style: card_style(),
+                        style: kpi_style(),
                         children: [
                             Text(TextProps {
                                 text: Rx.const("Runtime"),
+                                font: FontToken.Caption,
                                 color: ColorToken.FgSecondary,
                             }),
                             When(WhenProps {
                                 cond: running,
                                 then_view: || Text(TextProps {
                                     text: Rx.const("Running"),
+                                    font: FontToken.TitleMd,
                                     color: ColorToken.Accent,
                                 }),
                                 else_view: || Text(TextProps {
                                     text: Rx.const("Paused"),
+                                    font: FontToken.TitleMd,
                                     color: ColorToken.FgPrimary,
                                 }),
                             }),
@@ -142,10 +149,11 @@ pub fn showcase(state: ref ShowcaseState) -> UiNode {
                     }),
                     Column(ColumnProps {
                         gap: 4,
-                        style: card_style(),
+                        style: kpi_style(),
                         children: [
                             Text(TextProps {
                                 text: Rx.const("Surface"),
+                                font: FontToken.Caption,
                                 color: ColorToken.FgSecondary,
                             }),
                             Text(TextProps {
@@ -161,7 +169,7 @@ pub fn showcase(state: ref ShowcaseState) -> UiNode {
                 children: [
                     Column(ColumnProps {
                         gap: 12,
-                        style: card_style(),
+                        style: controls_panel_style(),
                         children: [
                             Text(TextProps {
                                 text: Rx.const("Controls"),
@@ -176,7 +184,7 @@ pub fn showcase(state: ref ShowcaseState) -> UiNode {
                                 })],
                             }),
                             Row(RowProps {
-                                style: control_style(),
+                                style: toggle_style(),
                                 on_click: Some(toggle_running),
                                 children: [
                                     Text(TextProps {
@@ -217,11 +225,21 @@ pub fn showcase(state: ref ShowcaseState) -> UiNode {
                                     text: Rx.const("GpuView lane"),
                                 })],
                             }),
-                            Input(InputProps {
-                                value: note,
-                                placeholder: "Add a note",
-                                on_input: Some(update_note),
-                                style: control_style(),
+                            Column(ColumnProps {
+                                gap: 4,
+                                children: [
+                                    Text(TextProps {
+                                        text: Rx.const("Note"),
+                                        font: FontToken.Caption,
+                                        color: ColorToken.FgSecondary,
+                                    }),
+                                    Input(InputProps {
+                                        value: note,
+                                        placeholder: "Add a note",
+                                        on_input: Some(update_note),
+                                        style: control_style(),
+                                    }),
+                                ],
                             }),
                         ],
                     }),
@@ -233,28 +251,58 @@ pub fn showcase(state: ref ShowcaseState) -> UiNode {
                                 text: Rx.const("Canvas · Shader · GpuView"),
                                 font: FontToken.TitleMd,
                             }),
-                            ShaderView(shader_source, ShaderProps {
-                                style: preview_style(),
-                                uniforms: [
-                                    ShaderUniform {
-                                        name: "tint",
-                                        value: ShaderUniformValue.Vec4f(
-                                            [0.18, 0.42, 0.92, 1.0],
-                                        ),
-                                    },
+                            Column(ColumnProps {
+                                gap: 4,
+                                children: [
+                                    Text(TextProps {
+                                        text: Rx.const("ShaderView"),
+                                        font: FontToken.Caption,
+                                        color: ColorToken.FgSecondary,
+                                    }),
+                                    ShaderView(shader_source, ShaderProps {
+                                        style: preview_style(),
+                                        uniforms: [
+                                            ShaderUniform {
+                                                name: "tint",
+                                                value: ShaderUniformValue.Vec4f(
+                                                    [0.18, 0.42, 0.92, 1.0],
+                                                ),
+                                            },
+                                        ],
+                                        children: [],
+                                    }),
                                 ],
-                                children: [],
                             }),
                             Row(RowProps {
-                                gap: 12,
+                                gap: 16,
                                 children: [
-                                    Canvas(CanvasProps {
-                                        style: surface_style(),
-                                        on_click: Some(choose_canvas),
+                                    Column(ColumnProps {
+                                        gap: 4,
+                                        children: [
+                                            Text(TextProps {
+                                                text: Rx.const("Canvas"),
+                                                font: FontToken.Caption,
+                                                color: ColorToken.FgSecondary,
+                                            }),
+                                            Canvas(CanvasProps {
+                                                style: surface_style(),
+                                                on_click: Some(choose_canvas),
+                                            }),
+                                        ],
                                     }),
-                                    GpuView(CanvasProps {
-                                        style: surface_style(),
-                                        on_click: Some(choose_gpu),
+                                    Column(ColumnProps {
+                                        gap: 4,
+                                        children: [
+                                            Text(TextProps {
+                                                text: Rx.const("GpuView"),
+                                                font: FontToken.Caption,
+                                                color: ColorToken.FgSecondary,
+                                            }),
+                                            GpuView(CanvasProps {
+                                                style: surface_style(),
+                                                on_click: Some(choose_gpu),
+                                            }),
+                                        ],
                                     }),
                                 ],
                             }),
@@ -264,8 +312,9 @@ pub fn showcase(state: ref ShowcaseState) -> UiNode {
             }),
             Text(TextProps {
                 text: Rx.const(
-                    "Signals drive labels and branches; exported callbacks are ready for host dispatch.",
+                    "Host events update the signals behind these controls.",
                 ),
+                font: FontToken.Caption,
                 color: ColorToken.FgSecondary,
             }),
         ],
@@ -330,7 +379,8 @@ fn render_status(kpis: UiNode, input: UiNode) {
 fn preview(root: UiNode) {
     let kpis = child(root, 1)
     let controls = child(child(root, 2), 0)
-    let input = child(controls, controls.children.len() - 1)
+    let note_field = child(controls, controls.children.len() - 1)
+    let input = child(note_field, 1)
     let on_input = input.on_input orelse { assert_msg(false, "missing note input callback"); return }
     render_status(kpis, input)
     click(child(controls, 1))

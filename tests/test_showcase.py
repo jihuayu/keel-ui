@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -65,12 +66,25 @@ def main():
         assert "Keel UI Showcase" in html
         assert "Ship the perceptual review." in html
         assert "Canvas · Shader · GpuView" in html
+        for label in ("ShaderView", "Canvas", "GpuView", "Note"):
+            assert f">{label}</span>" in html, label
         assert "data-keel-on-click=" in html
         assert "data-keel-on-input=" in html
         assert "data-keel-wgsl=" in html
         assert "<canvas" in html
         assert (web / "keel-ui-shader.mjs").is_file()
-        assert (web / "app.css").is_file() and "display:flex" in css
+        rules = dict(re.findall(r"\.([\w-]+)\{([^}]+)\}", css))
+        for token in (
+            "display:flex", "flex:1", "gap:16px", "max-width:928px", "min-width:256px",
+            "width:528px", "width:256px", "padding:16px", "border-radius:8px",
+            "box-shadow:0 1px 2px #0003", "align-items:center", "justify-content:center",
+            "justify-content:space-between", "font-size:12px", "font-size:20px",
+        ):
+            assert token in rules.values(), token
+        inputs = re.findall(r'<input\b[^>]*\bclass="([^"]+)"', html)
+        note_classes, = inputs
+        note_styles = {rules[token] for token in note_classes.split()}
+        assert {"background-color:#f5f7fbff", "border-color:#526078ff", "border-width:1px"} <= note_styles
         assert any(web.glob("*.kview")), "web build did not emit a KView module"
 
         dev = run(
