@@ -51,6 +51,8 @@ public:
                         bool json = false) const;
     std::vector<int64_t> trusted_ui_sources(const std::filesystem::path& entry,
                                             const std::filesystem::path& analysis) const;
+    std::vector<int64_t> verified_ui_sources(const std::filesystem::path& entry,
+                                             std::string_view analysis) const;
     const std::filesystem::path& executable() const { return executable_; }
 
 private:

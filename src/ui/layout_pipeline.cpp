@@ -51,10 +51,25 @@ Viewport clamp_size(const Style& s, Viewport size) {
     return {limit(size.w, s.min_width, s.max_width), limit(size.h, s.min_height, s.max_height)};
 }
 
-Rect inset(Rect box, Edges padding, float border) {
-    return {box.x + padding.left + border, box.y + padding.top + border,
-            std::max(0.0f, box.w - padding.left - padding.right - 2 * border),
-            std::max(0.0f, box.h - padding.top - padding.bottom - 2 * border)};
+float quantize_inset(float value, float unit) {
+    if (!(unit > 0) || value == 0) return value;
+    return std::ceil(std::min(1e8f, value / unit)) * unit;
+}
+
+float border_inset(float border, float unit) {
+    if (border <= 0) return 0;
+    return unit > 0 ? unit : border;
+}
+
+Edges quantized_padding(Edges padding, Viewport quantum) {
+    return {quantize_inset(padding.top, quantum.h), quantize_inset(padding.right, quantum.w),
+            quantize_inset(padding.bottom, quantum.h), quantize_inset(padding.left, quantum.w)};
+}
+
+Rect inset(Rect box, Edges padding, float border_x, float border_y) {
+    return {box.x + padding.left + border_x, box.y + padding.top + border_y,
+            std::max(0.0f, box.w - padding.left - padding.right - 2 * border_x),
+            std::max(0.0f, box.h - padding.top - padding.bottom - 2 * border_y)};
 }
 
 bool is_row(Direction direction) {
@@ -320,13 +335,20 @@ void LayoutPipeline::FrameMemory::do_deallocate(void* p, size_t bytes, size_t al
 }
 
 LayoutPipeline::LayoutPipeline(Viewport viewport, size_t cache_capacity, TextMeasure measure,
-                               TextBackend backend)
+                               TextBackend backend, Viewport quantum)
     : viewport_(viewport),
+      quantum_(quantum),
       dirty_{std::pmr::vector<NodeId>{&frame_memory_}, std::pmr::vector<NodeId>{&frame_memory_},
              std::pmr::vector<NodeId>{&frame_memory_}, std::pmr::vector<NodeId>{&frame_memory_}},
       text_cache_(cache_capacity, measure, backend), text_backend_(backend) {
     validate_viewport(viewport);
+    if (!std::isfinite(quantum.w) || !std::isfinite(quantum.h) || quantum.w < 0 || quantum.h < 0)
+        throw std::invalid_argument("invalid UI layout quantum");
 }
+
+LayoutPipeline::LayoutPipeline(Viewport viewport, size_t cache_capacity, TextMeasure measure,
+                               Viewport quantum)
+    : LayoutPipeline(viewport, cache_capacity, measure, TextBackend::Deterministic, quantum) {}
 
 LayoutPipeline::Node& LayoutPipeline::require_node(NodeId id) {
     auto& n = get(id);
@@ -506,11 +528,15 @@ void LayoutPipeline::set_style(NodeId id, Style style) {
         update_layers(id, n.parent == kNoNode ? id : get(n.parent).repaint_layer);
         queue(id, DIRTY_PAINT);
     }
-    if (old.paint != style.paint) mark_dirty(id, DIRTY_PAINT);
+    if (old.paint != style.paint) {
+        if (old.paint.radius != style.paint.radius) n.update_shader_geometry();
+        mark_dirty(id, DIRTY_PAINT);
+    }
     if (old.composite != style.composite) {
         const auto& a = old.composite;
         const auto& b = style.composite;
-        if (std::tie(a.a, a.b, a.c, a.d, a.tx, a.ty, a.scroll_x, a.scroll_y) !=
+        if ((a.opacity > 0) != (b.opacity > 0)
+            || std::tie(a.a, a.b, a.c, a.d, a.tx, a.ty, a.scroll_x, a.scroll_y) !=
             std::tie(b.a, b.b, b.c, b.d, b.tx, b.ty, b.scroll_x, b.scroll_y)) schedule_prepaint(id);
         queue(id, DIRTY_COMPOSITE);
     }
@@ -525,6 +551,25 @@ void LayoutPipeline::set_style(NodeId id, Style style) {
         // internal dirtiness still stops at the first rigid ancestor.
         mark_dirty(external && n.parent != kNoNode ? n.parent : id, DIRTY_LAYOUT);
     }
+}
+
+void LayoutPipeline::Node::update_shader_geometry() noexcept {
+    if (shader) shader->set_geometry({0, 0, bounds.w, bounds.h},
+                                    composite_visible ? hitbox.rect : Rect{}, style.paint.radius);
+}
+
+void LayoutPipeline::set_shader(NodeId id, std::unique_ptr<ShaderView> shader) {
+    auto& node = require_node(id);
+    node.shader = std::move(shader);
+    node.update_shader_geometry();
+    mark_dirty(id, DIRTY_PAINT);
+}
+
+ShaderView* LayoutPipeline::shader(NodeId id) { return require_node(id).shader.get(); }
+
+const ShaderView* LayoutPipeline::shader(NodeId id) const {
+    (void)node(id);
+    return get(id).shader.get();
 }
 
 void LayoutPipeline::set_text(NodeId id, std::string_view text) {
@@ -732,10 +777,10 @@ Viewport LayoutPipeline::measure(NodeId id, Viewport available, Viewport forced)
     }
     const bool auto_w = result.w < 0, auto_h = result.h < 0;
     if (auto_w || auto_h) {
-        const auto padding = effective_padding(s);
-        const float pad_x = padding.left + padding.right + 2 * s.border_width;
-        const float pad_y = padding.top + padding.bottom + 2 * s.border_width;
         const Viewport limit_box = clamp_size(s, {auto_w ? available.w : result.w, auto_h ? available.h : result.h});
+        const auto padding = quantized_padding(effective_padding(s), quantum_);
+        const float pad_x = padding.left + padding.right + 2 * border_inset(s.border_width, quantum_.w);
+        const float pad_y = padding.top + padding.bottom + 2 * border_inset(s.border_width, quantum_.h);
         const Viewport inner{std::max(0.0f, limit_box.w - pad_x), std::max(0.0f, limit_box.h - pad_y)};
         Viewport content{};
         if (has_text(n.primitive)) {
@@ -808,7 +853,10 @@ void LayoutPipeline::layout(NodeId id, Rect rect) {
     ++trace_.relayout_nodes;
     if (n.bounds != rect || n.sent_border_width != s.border_width) n.bounds_dirty = true;
     n.bounds = rect;
-    const Rect inner = inset({0, 0, rect.w, rect.h}, effective_padding(s), s.border_width);
+    const auto padding = quantized_padding(effective_padding(s), quantum_);
+    const Rect inner = inset({0, 0, rect.w, rect.h}, padding,
+                             border_inset(s.border_width, quantum_.w),
+                             border_inset(s.border_width, quantum_.h));
     if (has_text(n.primitive)) update_prepared_text(n, inner);
     if (n.bounds_dirty) {
         emit(id, SetBounds);
@@ -833,7 +881,10 @@ float LayoutPipeline::flex_baseline(NodeId id, float width, float height) {
     const auto& node = get(id);
     if (!has_text(node.primitive) || node.text.empty()) return height;
     const auto& s = node.style;
-    const auto inner = inset({0, 0, width, height}, effective_padding(s), s.border_width);
+    const auto padding = quantized_padding(effective_padding(s), quantum_);
+    const auto inner = inset({0, 0, width, height}, padding,
+                             border_inset(s.border_width, quantum_.w),
+                             border_inset(s.border_width, quantum_.h));
     if (text_backend_ == TextBackend::Native) {
         return inner.y + text_cache_.prepare(node.text, node.fingerprint, s.font_token, s.font_size,
                                              inner.w, s.font_variant_numeric)->first_baseline;
@@ -1229,16 +1280,16 @@ void LayoutPipeline::schedule_overlap(NodeId id) {
 void LayoutPipeline::prepaint(NodeId id) {
     const auto& n = get(id);
     if (n.parent == kNoNode) {
-        prepaint(id, identity, {0, 0, viewport_.w, viewport_.h});
+        prepaint(id, identity, {0, 0, viewport_.w, viewport_.h}, true);
     } else {
         const auto& p = get(n.parent);
         const auto& s = p.style.composite;
         const auto origin = multiply(p.world, {1, 0, 0, 1, -s.scroll_x, -s.scroll_y, 1, 0, 0});
-        prepaint(id, origin, p.clip);
+        prepaint(id, origin, p.clip, p.composite_visible);
     }
 }
 
-void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip) {
+void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip, bool parent_visible) {
     auto& n = get(id);
     auto local = n.style.composite;
     local.tx += n.bounds.x;
@@ -1251,6 +1302,8 @@ void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip) {
     const auto p = n.parent;
     if (p != kNoNode && visible != n.hitbox.rect) schedule_overlap(p);
     n.hitbox.rect = visible;
+    n.composite_visible = parent_visible && local.opacity > 0;
+    n.update_shader_geometry();
     const Rect container = p == kNoNode ? Rect{0, 0, viewport_.w, viewport_.h}
                                         : Rect{0, 0, get(p).bounds.w, get(p).bounds.h};
     const bool overflow = n.text_overflow ||
@@ -1261,7 +1314,7 @@ void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip) {
     if (n.layout_frame == frame_) schedule_overlap(id);
     const auto scrolled = multiply(n.world, {1, 0, 0, 1, -local.scroll_x, -local.scroll_y, 1, 0, 0});
     for (NodeId child = n.first_child; child != kNoNode; child = get(child).next_sibling) {
-        prepaint(child, scrolled, n.clip);
+        prepaint(child, scrolled, n.clip, n.composite_visible);
     }
 }
 

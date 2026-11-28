@@ -35,7 +35,8 @@ struct SignalHandlers {
     }
 };
 
-std::vector<dev::DevViewInput> lower_views(KeelcAnalysisWorker& worker, const std::set<fs::path>& entries,
+std::vector<dev::DevViewInput> lower_views(const KeelcClient& client, KeelcAnalysisWorker& worker,
+                                          const std::set<fs::path>& entries,
                                           const fs::path& analysis, const dev::DevCompileTarget& target,
                                           const SourceOverlays& overlays = {},
                                           const std::vector<fs::path>& changed = {},
@@ -47,10 +48,12 @@ std::vector<dev::DevViewInput> lower_views(KeelcAnalysisWorker& worker, const st
         if (checked.status != 0) {
             throw std::runtime_error("could not analyze " + entry.string() + "\n" + checked.err + checked.out);
         }
-        LowerOptions options{.emit_view_hir_jsonl = false};
+        const auto document = read_file(analysis);
+        const auto verified = client.verified_ui_sources(entry, document);
+        LowerOptions options{.emit_view_hir_jsonl = false, .verified_ui_sources = verified};
         if (checked.legacy_bundled_sources) options.legacy_bundled_sources = *checked.legacy_bundled_sources;
         options.trusted_ui_sources = checked.trusted_ui_sources;
-        auto lowered = lower_analysis_file(analysis, options);
+        auto lowered = lower_analysis_json(document, options);
         if (!lowered.ok()) {
             std::string message = "could not lower ViewHIR for " + entry.string();
             for (const auto& diagnostic : lowered.diagnostics)
@@ -143,7 +146,7 @@ int run_preview(const KeelcClient& client, const fs::path& root, uint16_t port, 
                 return edit.kind == dev::WorkspaceEditKind::ViewHir;
             });
             initial_views = has_artifacts ? std::vector<dev::DevViewInput>{}
-                : lower_views(*worker, entries, analysis, target, {}, {}, &resolved, workspace);
+                : lower_views(client, *worker, entries, analysis, target, {}, {}, &resolved, workspace);
         } catch (const std::runtime_error&) {
             error = std::current_exception();
         }
@@ -176,13 +179,16 @@ int run_preview(const KeelcClient& client, const fs::path& root, uint16_t port, 
         }
         SourceOverlays overlays;
         if (edit.contents) overlays.emplace(path.string(), *edit.contents);
-        return lower_views(*worker, sources, analysis, edit.target, overlays, {path});
+        return lower_views(client, *worker, sources, analysis, edit.target, overlays, {path});
     };
 
     dev::DevPatchEngine engine(std::move(watcher), std::move(options));
     engine.initialize(initial_views);
     if (stop_requested) return 0;
-    dev::DevPreviewServer preview(engine, {.resume_module = resume_loader()});
+    dev::DevPreviewServer preview(engine, {
+        .resume_module = resume_loader(),
+        .shader_module = shader_loader(),
+    });
     const auto bound = preview.start(port);
     if (agent_stream) {
         (void)stream.emit("dev_ready", JsonValue::object({{"port", JsonValue::integer(bound)},

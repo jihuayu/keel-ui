@@ -121,6 +121,7 @@ add_library(keel_view_backend STATIC
     src/view_backend/agent_schema.cpp
     src/view_backend/view_hir.cpp
     src/view_backend/grid_style.cpp
+    src/view_backend/wgsl.cpp
     src/view_backend/html_emitter.cpp
     src/view_backend/kview_wire.cpp
     src/view_backend/kview_verifier.cpp
@@ -148,7 +149,8 @@ if(APPLE AND NOT ICU_ROOT)
     endif()
 endif()
 find_package(ICU REQUIRED COMPONENTS uc i18n)
-add_library(keel_ui STATIC src/ui/gpu_view.cpp src/ui/hatch.cpp src/ui/agent_bridge.cpp src/ui/layout_pipeline.cpp src/ui/prepared_text.cpp src/ui/sim_window.cpp)
+add_library(keel_ui STATIC src/ui/gpu_view.cpp src/ui/hatch.cpp src/ui/agent_bridge.cpp
+    src/ui/layout_pipeline.cpp src/ui/prepared_text.cpp src/ui/shader_view.cpp src/ui/sim_window.cpp)
 target_link_libraries(keel_ui PUBLIC keel_view_backend PRIVATE keel_obs ICU::uc ICU::i18n Threads::Threads)
 
 add_library(keel_ui_host_gtk4 STATIC src/ui_host/gtk4/gtk4_host.cpp)
@@ -185,6 +187,12 @@ if(APPLE)
         PRIVATE "-framework Cocoa" "-framework QuartzCore" "-framework CoreText" "-framework IOSurface")
 endif()
 
+add_library(keel_ui_host_tui STATIC src/ui_host/tui/tui_host.cpp)
+target_link_libraries(keel_ui_host_tui PUBLIC keel_ui PRIVATE ICU::uc ICU::i18n Threads::Threads)
+
+add_library(keel_ui_host_gpui STATIC src/ui_host/gpui/gpui_embed.cpp)
+target_link_libraries(keel_ui_host_gpui PUBLIC keel_ui PRIVATE Threads::Threads)
+
 add_executable(keel_ui_sim src/ui/sim_main.cpp)
 target_link_libraries(keel_ui_sim PRIVATE keel_ui)
 
@@ -193,7 +201,7 @@ add_subdirectory(tools/keel_ui)
 
 install(FILES std/wasm/loader/keel-ui-resume.mjs std/wasm/loader/keel-ui-resume.src.mjs
     std/wasm/loader/keel-ui-agent.mjs std/wasm/loader/keel-ui-agent.src.mjs
-    std/wasm/loader/keel-ui-hatch.c
+    std/wasm/loader/keel-ui-shader.mjs std/wasm/loader/keel-ui-hatch.c
     DESTINATION std/wasm/loader)
 install(FILES std/ui/gpu_view.keel DESTINATION std/ui)
 install(DIRECTORY x/ui DESTINATION x)

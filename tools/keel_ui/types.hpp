@@ -28,6 +28,7 @@ struct LowerOptions {
     bool emit_state_schemas = true;
     bool check_policy = true;
     bool emit_view_hir_jsonl = true;
+    std::span<const int64_t> verified_ui_sources = {};
     std::optional<std::span<const int64_t>> legacy_bundled_sources = {};
     std::span<const int64_t> trusted_ui_sources = {};
 };

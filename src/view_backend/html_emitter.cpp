@@ -4,6 +4,7 @@
 #include "keel/common/sha256.hpp"
 #include "keel/runtime/rt_types.h"
 #include "keel/view_backend/kview_verifier.hpp"
+#include "keel/view_backend/wgsl.hpp"
 #include "utf8.hpp"
 
 #include <algorithm>
@@ -749,6 +750,10 @@ private:
         if (primitive == PrimitiveKind::Scroll || primitive == PrimitiveKind::VirtualList)
             add_class(classes, "overflow:auto");
         if (primitive == PrimitiveKind::Overlay) add_class(classes, "position:absolute");
+        if (properties.contains(PropertyId::ShaderSource)) {
+            add_class(classes, "position:relative");
+            add_class(classes, "isolation:isolate");
+        }
         if (node.boundary_flags & BOUNDARY_RELAYOUT_RIGID) {
             add_class(classes, node.boundary_flags & BOUNDARY_REPAINT_LAYER
                                ? "contain:size layout paint" : "contain:size layout");
@@ -801,6 +806,36 @@ private:
             }
         }
         if (!classes.empty()) html += " class=\"" + classes + '"';
+    }
+
+    void emit_shader(std::string& html, const PropertySet& properties, PrimitiveKind primitive) {
+        const auto source = properties.find(PropertyId::ShaderSource);
+        const auto uniforms = properties.find(PropertyId::ShaderUniforms);
+        if (source == properties.end()) {
+            require(uniforms == properties.end(), "SSR shader uniforms require a source");
+            return;
+        }
+        const auto& wgsl = *source->second;
+        require(primitive == PrimitiveKind::View && wgsl.codec_id == CodecId::GermanString24 &&
+                detail::valid_utf8(wgsl.text), "invalid SSR shader source");
+        const auto checked = validate_wgsl(wgsl.text);
+        require(static_cast<bool>(checked), "invalid SSR WGSL");
+        std::string packed;
+        if (uniforms != properties.end()) {
+            require(uniforms->second->codec_id == CodecId::GermanString24 &&
+                    decode_shader_uniforms(uniforms->second->text).size() == checked.uniform_size,
+                    "invalid SSR shader uniform buffer");
+            packed = uniforms->second->text;
+        } else {
+            packed.resize(checked.uniform_size * 2, '0');
+        }
+        std::string classes;
+        add_class(classes, "position:absolute;inset:0;width:100%;height:100%;z-index:-1;pointer-events:none");
+        html += "<canvas aria-hidden=\"true\" class=\"" + classes + "\" data-keel-wgsl=\"";
+        write_html_string(HoleContext::Attribute, wgsl.text, append_to(html));
+        html += "\" data-keel-uniforms=\"" + packed + '"';
+        if (checked.is_static) html += " data-keel-shader-static";
+        html += "></canvas>";
     }
 
     void compile_node(TemplateBuild& build, uint32_t index, uint32_t depth) {
@@ -879,6 +914,7 @@ private:
         html += tag;
         if (options_.enable_agent && depth == 1 && &build.view == &unit_.templates.front())
             html += " data-keel-agent";
+        if (properties.contains(PropertyId::ShaderSource)) html += " data-keel-shader";
         emit_classes(html, node, slot, properties,
                      properties.contains(PropertyId::Direction) || reactive_styles.contains(PropertyId::Direction),
                      properties.contains(PropertyId::BorderWidth) || reactive_styles.contains(PropertyId::BorderWidth));
@@ -924,6 +960,7 @@ private:
             html += '"';
         }
         if (!void_element) html += '>';
+        emit_shader(html, properties, node.primitive);
         const auto text = properties.find(PropertyId::Text);
         if (text_binding || text != properties.end()) {
             const bool anchor_text = dynamic_text && !void_element;

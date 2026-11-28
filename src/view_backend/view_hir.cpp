@@ -152,6 +152,8 @@ constexpr std::array kProperties{
     PropertySchema{GridRow, "grid_row", DIRTY_LAYOUT, GermanString24},
     PropertySchema{UseSafeArea, "use_safe_area", DIRTY_LAYOUT, Bool},
     PropertySchema{UseKeyboardInset, "use_keyboard_inset", DIRTY_LAYOUT, Bool},
+    PropertySchema{ShaderSource, "shader_source", DIRTY_PAINT, GermanString24},
+    PropertySchema{ShaderUniforms, "shader_uniforms", DIRTY_PAINT, GermanString24},
 };
 
 static_assert([] {

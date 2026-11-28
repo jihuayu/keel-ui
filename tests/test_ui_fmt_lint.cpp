@@ -641,7 +641,8 @@ void test_vocab(const fs::path& tool) {
 
     const fs::path root = KEEL_UI_SOURCE_ROOT;
     const auto ui_source = TempDirectory::read(root / "x/ui/ui.keel") +
-        TempDirectory::read(root / "x/ui/base.keel");
+        TempDirectory::read(root / "x/ui/base.keel") +
+        TempDirectory::read(root / "x/ui/shader.keel");
     const auto controls = public_node_controls(ui_source);
     check(!controls.empty());
     for (const auto& control : controls)

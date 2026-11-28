@@ -197,6 +197,43 @@ ProcessOutput KeelcClient::check(const fs::path& entry, const fs::path& output,
     return result;
 }
 
+std::vector<int64_t> KeelcClient::verified_ui_sources(const fs::path& entry,
+                                                     std::string_view analysis) const {
+    const auto document = sema::JsonReader(analysis).read();
+    // A separately built compiler may resolve keel-ui's extension while
+    // reporting it as an ordinary source. Verify provenance against the
+    // installed or build-tree UI package and the compiler's content hash.
+    std::vector<fs::path> libraries;
+    for (const auto& root : {fs::weakly_canonical(executable_).parent_path().parent_path(),
+                             executable_directory("keel-ui").parent_path(),
+                             fs::path(KEEL_UI_SOURCE_ROOT)}) {
+        std::error_code error;
+        auto library = fs::canonical(root / "x/ui", error);
+        if (!error) libraries.push_back(std::move(library));
+    }
+    const auto directory = fs::absolute(fs::is_directory(entry) ? entry : entry.parent_path());
+    std::vector<int64_t> verified;
+    for (const auto& source : document.at("sources").items()) {
+        const auto id = source.at("id").number<int64_t>();
+        if (!id || source.at("package").text() != "x.ui" || source.at("from_dependency").flag()
+            || source.at("from_bundled").flag()) continue;
+        const auto filename = fs::path(source.at("path").text());
+        for (auto base = directory;; base = base.parent_path()) {
+            std::error_code error;
+            const auto path = fs::canonical(base / filename, error);
+            if (!error && fs::is_regular_file(path, error) && std::ranges::any_of(libraries, [&](const auto& library) {
+                const auto relative = path.lexically_relative(library);
+                return !relative.empty() && *relative.begin() != ".." && relative != ".";
+            }) && common::sha256_hex(read_file(path)) == source.at("content_sha256").text()) {
+                verified.push_back(*id);
+                break;
+            }
+            if (filename.is_absolute() || base == base.parent_path()) break;
+        }
+    }
+    return verified;
+}
+
 struct KeelcAnalysisWorker::Session {
     using Clock = std::chrono::steady_clock;
     uint64_t id = 0;
@@ -506,8 +543,18 @@ ProcessOutput KeelcAnalysisWorker::check(const fs::path& entry, const fs::path& 
             if (legacy.at("schema").text() != "keel.analysis.v1" ||
                 !std::ranges::any_of(legacy.at("functions").items(), bare_view)) return result;
 
+            auto legacy_sources = client_.verified_ui_sources(entry, legacy_bytes);
             retry.trusted_ui_sources = client_.trusted_ui_sources(entry, alternate);
-            retry.legacy_bundled_sources = retry.trusted_ui_sources;
+            legacy_sources.insert(legacy_sources.end(), retry.trusted_ui_sources.begin(),
+                                  retry.trusted_ui_sources.end());
+            if (retry.legacy_bundled_sources) {
+                legacy_sources.insert(legacy_sources.end(), retry.legacy_bundled_sources->begin(),
+                                      retry.legacy_bundled_sources->end());
+            }
+            std::sort(legacy_sources.begin(), legacy_sources.end());
+            legacy_sources.erase(std::unique(legacy_sources.begin(), legacy_sources.end()),
+                                 legacy_sources.end());
+            retry.legacy_bundled_sources = std::move(legacy_sources);
             write_file(output, legacy_bytes);
             return retry;
         } catch (const std::runtime_error&) {

@@ -2,10 +2,12 @@
 
 #include "keel/ui/mount_batch.hpp"
 #include "keel/ui/prepared_text.hpp"
+#include "keel/ui/shader_view.hpp"
 #include "keel/view_backend/view_hir.hpp"
 #include "keel/view_backend/grid_style.hpp"
 
 #include <array>
+#include <memory>
 #include <unordered_map>
 
 namespace keel::ui {
@@ -122,8 +124,14 @@ struct FrameTrace {
 
 class LayoutPipeline {
 public:
+    // Non-zero quantum axes round padding and border insets up to whole
+    // terminal cells before intrinsic layout and painting metrics diverge.
     explicit LayoutPipeline(Viewport viewport, size_t text_cache_capacity = 256,
-                            TextMeasure measure = nullptr, TextBackend backend = TextBackend::Deterministic);
+                            TextMeasure measure = nullptr,
+                            TextBackend backend = TextBackend::Deterministic,
+                            Viewport quantum = {});
+    explicit LayoutPipeline(Viewport viewport, size_t text_cache_capacity, TextMeasure measure,
+                            Viewport quantum);
     LayoutPipeline(const LayoutPipeline&) = delete;
     LayoutPipeline& operator=(const LayoutPipeline&) = delete;
 
@@ -135,6 +143,9 @@ public:
     void reorder_children(NodeId parent, std::span<const NodeId> order);
     void set_style(NodeId id, Style style);
     void set_text(NodeId id, std::string_view text);
+    void set_shader(NodeId id, std::unique_ptr<ShaderView> shader);
+    [[nodiscard]] ShaderView* shader(NodeId id);
+    [[nodiscard]] const ShaderView* shader(NodeId id) const;
     void resize(Viewport viewport);
     void set_environment(LayoutEnvironment environment);
     void mark_dirty(NodeId id, DirtyTier tier);
@@ -160,6 +171,7 @@ private:
         uint8_t pending = 0;
         bool removed = false, mounted = false, text_dirty = true, bounds_dirty = true;
         bool layer_dirty = true, paint_dirty = true, overflow = false, overlap = false, text_overflow = false;
+        bool composite_visible = true;
         NodeId last_child = kNoNode, prev_sibling = kNoNode, repaint_layer = kNoNode;
         uint64_t layout_frame = 0, paint_frame = 0, prepaint_frame = 0, overlap_frame = 0;
         uint64_t measure_frame = 0;
@@ -171,6 +183,9 @@ private:
         Rect clip{};
         Composite world{};
         TextFingerprint fingerprint{};
+        std::unique_ptr<ShaderView> shader;
+
+        void update_shader_geometry() noexcept;
     };
 
     struct FlexItem {
@@ -226,7 +241,7 @@ private:
     void update_prepared_text(Node& node, Rect inner);
     Viewport measure(NodeId id, Viewport available, Viewport forced = {-1, -1});
     void prepaint(NodeId id);
-    void prepaint(NodeId id, const Composite& parent, Rect clip);
+    void prepaint(NodeId id, const Composite& parent, Rect clip, bool parent_visible);
     void check_overlap(NodeId id);
     bool covered(NodeId id, uint8_t flags) const;
 
@@ -244,6 +259,7 @@ private:
 
     Viewport viewport_;
     LayoutEnvironment environment_;
+    Viewport quantum_;
     NodeId root_ = kNoNode, next_id_ = 1;
     std::unordered_map<NodeId, Node> nodes_;
     FrameMemory frame_memory_;

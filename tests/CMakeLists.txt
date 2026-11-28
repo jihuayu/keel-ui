@@ -39,6 +39,7 @@ set_tests_properties(keelc_dev_daemon_tests PROPERTIES WORKING_DIRECTORY "${PROJ
 keel_ui_test(keelc_view_wire_tests test_view_wire.cpp keel_view_backend)
 keel_ui_test(keelc_agent_schema_tests test_agent_schema.cpp keel_view_backend)
 keel_ui_test(keelc_view_ssr_html_tests test_view_ssr_html.cpp keel_view_backend)
+keel_ui_test(keel_ui_shader_tests test_ui_shader.cpp keel_ui keel_ui_compiler_client)
 target_compile_definitions(keelc_view_ssr_html_tests PRIVATE $<$<CONFIG:Release>:KEEL_SSR_BENCHMARK>)
 keel_ui_test(keel_ui_web_publish_tests test_web_publish.cpp)
 target_include_directories(keel_ui_web_publish_tests PRIVATE "${PROJECT_SOURCE_DIR}/tools/keel_ui")
@@ -83,6 +84,23 @@ set_tests_properties(keel_ui_gpu_view_tests PROPERTIES TIMEOUT 20)
 if(KEEL_ENABLE_GTK4_NATIVE)
     target_link_libraries(keel_ui_gpu_view_tests PRIVATE keel_ui_host_gtk4)
 endif()
+add_executable(keel_ui_host_tui_tests test_ui_host_tui.cpp)
+target_link_libraries(keel_ui_host_tui_tests PRIVATE
+    keel_ui_host_tui keel_ui_compiler_client Threads::Threads)
+add_dependencies(keel_ui_host_tui_tests keel-ui)
+add_test(NAME keel_ui_host_tui_tests COMMAND keel_ui_host_tui_tests)
+add_test(NAME keel_ui_run_tui_tests COMMAND keel_ui_host_tui_tests "$<TARGET_FILE:keel-ui>")
+set_tests_properties(keel_ui_host_tui_tests keel_ui_run_tui_tests PROPERTIES TIMEOUT 20)
+if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(keel_ui_host_tui_tests PRIVATE KEEL_TUI_TEST_PTY=1)
+    if(NOT APPLE)
+        target_link_libraries(keel_ui_host_tui_tests PRIVATE util)
+    endif()
+endif()
+
+keel_ui_test(keel_ui_host_gpui_tests test_ui_host_gpui.cpp keel_ui_host_gpui)
+set_tests_properties(keel_ui_host_gpui_tests PROPERTIES TIMEOUT 20)
+
 keel_ui_test(keel_ui_host_gtk4_tests test_ui_host_gtk4.cpp keel_ui_host_gtk4)
 keel_ui_test(keel_ui_host_win32_tests test_ui_host_win32.cpp keel_ui_host_win32)
 target_compile_definitions(keel_ui_host_win32_tests PRIVATE
@@ -117,6 +135,9 @@ add_executable(keel_stage1_state_snap_migration test_stage1_state_snap_migration
 target_link_libraries(keel_stage1_state_snap_migration PRIVATE keel_dev keel_ui_runtime)
 
 if(KEEL_UI_KEELC)
+    add_test(NAME keel_ui_shader_cli COMMAND keel_ui_shader_tests "$<TARGET_FILE:keel-ui>")
+    set_tests_properties(keel_ui_shader_cli PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+        ENVIRONMENT "KEELC_BIN=${KEEL_UI_KEELC};KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
     add_test(NAME keel_ui_agent_keel_tests COMMAND keel_ui_agent_bridge_tests --keel
         "${PROJECT_SOURCE_DIR}" "${KEEL_UI_KEELC}")
     set_tests_properties(keel_ui_agent_keel_tests PROPERTIES
@@ -164,6 +185,8 @@ endif()
 
 find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)
 if(KEEL_NODE_EXECUTABLE)
+    add_test(NAME keelc_wasm_ui_shader COMMAND "${KEEL_NODE_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_wasm_ui_shader.mjs")
     add_test(NAME keelc_wasm_ui_resume COMMAND "${KEEL_NODE_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_wasm_ui_resume.mjs")
     set_tests_properties(keelc_wasm_ui_resume PROPERTIES
