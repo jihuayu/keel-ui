@@ -268,6 +268,28 @@ fn Input(props: InputProps) -> UiNode {
           std::string_view("AgentPolicy.Allow").size());
 }
 
+void test_accessibility_name_satisfies_w1225(const fs::path& tool,
+                                             const TempDirectory& fixture) {
+    constexpr std::string_view source = R"(
+package fixture.accessibility
+
+import x.ui
+
+@x.ui.view fn panel(value: Rx[String]) -> UiNode {
+    return Input(InputProps {
+        value: value,
+        web: Some(WebProps { aria_label: "Account name", test_id: "account-name" }),
+    })
+}
+)";
+    const auto file = fixture.write("accessibility.keel", source);
+    const auto result = run_process(tool, {"lint", "--format=json", file.string()});
+    check(result.status == 0, std::source_location::current());
+    const auto report = JsonReader(result.out).read();
+    check(diagnostic_count(report, "warnings", "W1225") == 0,
+          std::source_location::current());
+}
+
 std::size_t token_count(std::string_view text) {
     std::size_t count = 0;
     bool word = false;
@@ -520,6 +542,7 @@ int main(int argc, char** argv) {
     test_ui_handler_lint(compiler, tool, fixture);
     test_agent_lint_spans(tool, fixture);
     test_sensitive_error_is_non_waivable(tool, fixture);
+    test_accessibility_name_satisfies_w1225(tool, fixture);
     test_vocab(tool);
     test_formatter_canonical_order(tool, fixture);
     test_formatter_nested_order(tool, fixture);

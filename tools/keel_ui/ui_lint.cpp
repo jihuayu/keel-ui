@@ -900,7 +900,7 @@ void lint_agent_surface(const Tokens& tokens, std::string_view source,
 
             auto label = control_label(tokens, *props);
             if (!label.present) label = field_label;
-            if (!hidden && !label.present) {
+            if (!hidden && !label.present && !accessibility_name(tokens, *props)) {
                 add_warning(warnings, "ui-agent-unnamed-control", "W1225",
                     "`" + std::string(name) +
                     "` has no visible label, accessibility name, or named `Field`; "
