@@ -373,6 +373,29 @@ void diff_mode_scroll_anchor() {
     anchor(13);
 }
 
+void diff_line_endings() {
+    const DiffModel endings("one\ntwo\n", "one\r\ntwo");
+    const auto first = endings.row(DiffMode::SideBySide, 1);
+    const auto last = endings.row(DiffMode::SideBySide, 2);
+    check(first.before->text == "one" && first.after->text == "one");
+    check(first.before->changed_words.empty() && first.after->changed_words.empty());
+    check(first.before->ending == DiffLineEnding::LF && first.after->ending == DiffLineEnding::CRLF);
+    check(last.before->ending == DiffLineEnding::LF && last.after->ending == DiffLineEnding::None);
+    SimWindow window({600, 120});
+    DiffView view(window, kNoNode, {600, 120}, endings);
+    for (const auto mode : {DiffMode::Unified, DiffMode::SideBySide}) {
+        view.set_mode(mode);
+        (void)window.commit();
+        check(has_text(window.layout(), view.node(), " [LF]", 0xffbfc4ff));
+        check(has_text(window.layout(), view.node(), " [CRLF]", 0xb8edc8ff));
+        check(has_text(window.layout(), view.node(), " [No newline]", 0xb8edc8ff));
+    }
+    view.set_model(DiffModel("", "added"));
+    check(has_text(window.layout(), view.node(), " [No newline]", 0xb8edc8ff));
+    view.set_model(DiffModel("old\n", "new\n"));
+    check(!has_text(window.layout(), view.node(), " [LF]", 0xffbfc4ff));
+}
+
 void diff_view() {
     const DiffModel sample("same\nlet café = warm + 1;\ndone\n",
                            "same\nlet thé = cold + 1;\ndone\n");
@@ -455,6 +478,7 @@ int main() {
         dock_area();
         code_editor();
         diff_mode_scroll_anchor();
+        diff_line_endings();
         diff_view();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

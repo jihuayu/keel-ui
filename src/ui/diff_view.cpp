@@ -23,12 +23,24 @@ std::vector<std::string_view> document_lines(std::string_view text) {
     return result;
 }
 
-std::string_view without_line_ending(std::string_view text) {
-    if (text.ends_with('\n')) {
-        text.remove_suffix(1);
-        if (text.ends_with('\r')) text.remove_suffix(1);
+struct SourceLine {
+    std::string_view text;
+    DiffLineEnding ending;
+};
+
+SourceLine split_line_ending(std::string_view text) {
+    if (text.ends_with("\r\n")) return {text.substr(0, text.size() - 2), DiffLineEnding::CRLF};
+    if (text.ends_with('\n')) return {text.substr(0, text.size() - 1), DiffLineEnding::LF};
+    return {text, DiffLineEnding::None};
+}
+
+std::string_view line_ending_marker(DiffLineEnding ending) {
+    switch (ending) {
+    case DiffLineEnding::LF: return " [LF]";
+    case DiffLineEnding::CRLF: return " [CRLF]";
+    case DiffLineEnding::None: return " [No newline]";
     }
-    return text;
+    return {};
 }
 
 struct Match {
@@ -329,14 +341,19 @@ DiffRow DiffModel::row(DiffMode mode, size_t index) const {
         result.heading = impl_->headings[entry.hunk];
         return result;
     }
-    const auto before = entry.before == no_line ? std::string_view{} : without_line_ending(impl_->old_lines[entry.before]);
-    const auto after = entry.after == no_line ? std::string_view{} : without_line_ending(impl_->new_lines[entry.after]);
-    auto spans = entry.before != no_line && entry.after != no_line && entry.kind != DiffRowKind::Context
-        ? word_changes(before, after) : WordChanges{};
-    if (entry.before != no_line && (mode == DiffMode::SideBySide || entry.kind != DiffRowKind::Added))
-        result.before = DiffLine{entry.before + 1, before, std::move(spans.first)};
-    if (entry.after != no_line && (mode == DiffMode::SideBySide || entry.kind != DiffRowKind::Removed))
-        result.after = DiffLine{entry.after + 1, after, std::move(spans.second)};
+    const bool has_before = entry.before != no_line, has_after = entry.after != no_line;
+    const auto before = split_line_ending(has_before ? impl_->old_lines[entry.before] : std::string_view{});
+    const auto after = split_line_ending(has_after ? impl_->new_lines[entry.after] : std::string_view{});
+    const bool paired = has_before && has_after;
+    const bool ending_changed = paired && before.ending != after.ending;
+    auto spans = paired && entry.kind != DiffRowKind::Context
+        ? word_changes(before.text, after.text) : WordChanges{};
+    if (has_before && (mode == DiffMode::SideBySide || entry.kind != DiffRowKind::Added))
+        result.before = DiffLine{entry.before + 1, before.text, std::move(spans.first), before.ending,
+                                 ending_changed || (!paired && before.ending == DiffLineEnding::None)};
+    if (has_after && (mode == DiffMode::SideBySide || entry.kind != DiffRowKind::Removed))
+        result.after = DiffLine{entry.after + 1, after.text, std::move(spans.second), after.ending,
+                                ending_changed || (!paired && after.ending == DiffLineEnding::None)};
     return result;
 }
 
@@ -425,9 +442,8 @@ void DiffView::Impl::render_pane(NodeId row, DiffPane& pane, float width, const 
 
     const auto text = line ? line->text : heading;
     size_t used = 0;
-    const auto span = [&](size_t begin, size_t end, uint32_t bg) {
-        if (begin == end) return;
-        const auto part = text.substr(begin, end - begin);
+    const auto span = [&](std::string_view part, uint32_t bg) {
+        if (part.empty()) return;
         const auto measure = window.measure_text(part, FontToken::Mono, font_size,
                                                  std::numeric_limits<float>::infinity());
         auto span_style = box(measure.w + 0.001f, height);
@@ -443,12 +459,13 @@ void DiffView::Impl::render_pane(NodeId row, DiffPane& pane, float width, const 
     size_t offset = 0;
     if (line) {
         for (const auto& change : line->changed_words) {
-            span(offset, change.begin, 0);
-            span(change.begin, change.end, emphasis);
+            span(text.substr(offset, change.begin - offset), 0);
+            span(text.substr(change.begin, change.end - change.begin), emphasis);
             offset = change.end;
         }
     }
-    span(offset, text.size(), 0);
+    span(text.substr(offset), 0);
+    if (line && line->show_ending) span(line_ending_marker(line->ending), emphasis);
     while (pane.spans.size() > used) {
         window.remove_node(pane.spans.back());
         pane.spans.pop_back();

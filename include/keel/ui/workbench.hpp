@@ -201,6 +201,7 @@ private:
 
 enum class DiffMode { Unified, SideBySide };
 enum class DiffRowKind { HunkHeader, Context, Removed, Added, Modified };
+enum class DiffLineEnding { None, LF, CRLF };
 
 struct DiffHunk {
     WorkbenchRange before, after;
@@ -211,6 +212,8 @@ struct DiffLine {
     size_t number; // One-based source line number.
     std::string_view text; // Borrowed from the DiffModel.
     std::vector<TextRange> changed_words;
+    DiffLineEnding ending = DiffLineEnding::None;
+    bool show_ending = false;
 };
 
 struct DiffRow {
