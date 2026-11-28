@@ -30,6 +30,10 @@ Each(EachProps {items, key, render}).
 
 ## Controls
 Button(ButtonProps {label, disabled, style, role, platform bags, on_click}).
+Switch(SwitchProps {label, checked, disabled, controller, on_change, style}).
+Field(FieldProps {label, input, description, error, disabled, read_only, control, style}).
+Select(SelectProps {label, open, disabled, options, open_controller, on_open_change}).
+RadioList(MenuProps) renders mutually exclusive options.
 Dialog(DialogProps {open, title, modal, style, platform bags, on_close, children}).
 Popover(PopoverProps {open, anchor_id, style, platform bags, on_close, children}).
 Menu(MenuProps {items: []MenuItem{id, label, shortcut, disabled, on_select}, selected_index,
