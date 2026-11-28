@@ -26,16 +26,16 @@ using obs::json_quote;
 using common::Json;
 using Fields = std::vector<std::pair<std::string, std::string>>;
 
-constexpr std::string_view redacted = "[redacted]";
+constexpr std::string_view redaction = "[redacted]";
 constexpr size_t snapshot_limit = 100;
 constexpr size_t virtual_limit = 50;
 constexpr size_t reveal_limit = 24;
 
-std::string array_json(const auto& items, auto encode) {
+std::string array_json(auto&& items, auto encode) {
     std::string out = "[";
     for (const auto& item : items) {
         if (out.size() > 1) out += ',';
-        out += encode(item);
+        out += std::invoke(encode, item);
     }
     return out + ']';
 }
@@ -332,7 +332,8 @@ std::optional<long double> numeric_value(const Literal& value) {
 
 bool equal_value(const std::optional<Literal>& actual, const Literal& expected) {
     if (!actual || actual->codec_id != expected.codec_id) return false;
-    if (const auto numeric = numeric_value(expected)) return numeric_value(*actual) == numeric;
+    if (expected.codec_id == CodecId::F32 || expected.codec_id == CodecId::F64)
+        return numeric_value(*actual) == numeric_value(expected);
     return *actual == expected;
 }
 
@@ -350,7 +351,16 @@ bool in_domain(const Literal& value, const AgentValueDomain& domain) {
                         return value.codec_id == CodecId::GermanString24 && value.text == option;
                     else if constexpr (std::is_same_v<T, bool>)
                         return value.codec_id == CodecId::Bool && (value.bits != 0) == option;
-                    else return numeric && *numeric == static_cast<long double>(option);
+                    else {
+                        switch (value.codec_id) {
+                            case CodecId::I32: return std::bit_cast<int32_t>(uint32_t(value.bits)) == option;
+                            case CodecId::I64: return std::bit_cast<int64_t>(value.bits) == option;
+                            case CodecId::EnumTag32:
+                            case CodecId::U32:
+                            case CodecId::U64: return option >= 0 && value.bits == uint64_t(option);
+                            default: return numeric && *numeric == static_cast<long double>(option);
+                        }
+                    }
                 }, item.value);
             });
         case AgentDomainKind::Number: {
@@ -380,7 +390,7 @@ struct Failure {
 };
 
 Failure failed(std::string_view code, const Node& node, const std::optional<std::string>& detail = {}) {
-    if (node.policy.mask) return {code, {{"diagnostic", json_quote(redacted)}}};
+    if (node.policy.mask) return {code, {{"diagnostic", json_quote(redaction)}}};
     return {code, detail ? Fields{{"diagnostic", json_quote(*detail)}} : Fields{}};
 }
 
@@ -441,12 +451,87 @@ struct Disclosures {
     std::vector<Opened> opened;
     bool retain = false;
 
-    ~Disclosures() {
+    ~Disclosures() { rollback(); }
+
+    void rollback() {
         if (retain) return;
         for (const auto& item : opened | std::views::reverse) {
             try { item.restore(); }
             catch (...) { /* Host cleanup is best effort if a controller has disappeared. */ }
         }
+        opened.clear();
+    }
+};
+
+struct FieldPart {
+    uint32_t template_id;
+    uint32_t structural_slot_id;
+    std::string key;
+    auto operator<=>(const FieldPart&) const = default;
+};
+using Field = std::vector<FieldPart>;
+
+std::string source_json(ChangeMeta meta) {
+    constexpr std::string_view names[]{"Mouse", "Touch", "Pen", "Keyboard", "Shortcut",
+                                       "Virtual", "Programmatic", "Agent"};
+    if (meta.source == ChangeSource::Agent)
+        return object_json({{"kind", json_quote("Agent")}, {"turn_id", std::to_string(meta.turn_id)}});
+    return json_quote(names[static_cast<size_t>(meta.source)]);
+}
+
+std::string_view reason_name(ChangeReason reason) {
+    constexpr std::string_view names[]{"TriggerPress", "TriggerHover", "TriggerFocus", "ItemPress",
+        "Press", "ClosePress", "ClearPress", "RemovePress", "ListNavigation", "InputChange",
+        "OutsidePress", "EscapeKey", "FocusOut", "WindowBlur", "ParentClose", "SubmenuSwitch",
+        "Swipe", "Back", "Shortcut", "CommandPalette", "FindInPage", "ItemRemoved", "Reset",
+        "Restore", "ActionResolved", "Timeout", "Unmount", "Imperative"};
+    return names[static_cast<size_t>(reason)];
+}
+
+ChangeReason reason_for(std::string_view action) {
+    if (action.starts_with("set_")) return ChangeReason::InputChange;
+    if (action == "clear") return ChangeReason::ClearPress;
+    if (action == "press") return ChangeReason::Press;
+    if (action == "remove") return ChangeReason::ItemRemoved;
+    return ChangeReason::Imperative;
+}
+
+struct Change {
+    uint64_t id;
+    Field field;
+    std::optional<Field> collection;
+    uint64_t generation;
+    std::string ref_id;
+    std::string label;
+    std::optional<Literal> previous;
+    std::optional<Literal> value;
+    ChangeMeta meta;
+    bool redacted;
+    bool reverted = false;
+
+    std::string json() const {
+        return object_json({{"id", std::to_string(id)}, {"ref_id", json_quote(ref_id)},
+            {"label", json_quote(label)}, {"key", json_quote(redacted ? redaction : field.back().key)},
+            {"previous", redacted ? json_quote(redaction) : value_json(previous)},
+            {"value", redacted ? json_quote(redaction) : value_json(value)},
+            {"source", source_json(meta)}, {"reason", json_quote(reason_name(meta.reason))},
+            {"reverted", boolean(reverted)}, {"redacted", boolean(redacted)}});
+    }
+};
+
+struct UndoReceipt {
+    std::vector<uint64_t> reverted;
+    std::vector<std::string> skipped;
+    std::vector<std::string> restored;
+
+    void skip(uint64_t id, std::string_view code) {
+        skipped.push_back(object_json({{"entry_id", std::to_string(id)}, {"code", json_quote(code)}}));
+    }
+
+    std::string json() const {
+        return object_json({{"reverted", array_json(reverted, [](uint64_t id) { return std::to_string(id); })},
+                            {"skipped", array_json(skipped, std::identity{})},
+                            {"restored", array_json(restored, std::identity{})}});
     }
 };
 
@@ -506,6 +591,8 @@ struct AgentBridge::Impl {
     std::vector<uint32_t> free_slots;
     std::map<uint64_t, NodePtr> view;
     uint64_t next_generation = 1;
+    std::vector<Change> journal;
+    std::map<Field, uint64_t> revisions;
 
     const AgentSchemaNode* descriptor(uint32_t tid, uint32_t slot) const {
         const auto found = std::ranges::lower_bound(schema, std::pair{tid, slot}, {}, [](const auto& node) {
@@ -532,6 +619,40 @@ struct AgentBridge::Impl {
         }
         std::ranges::reverse(result);
         return result;
+    }
+
+    Field field(const Node& node) const {
+        Field result;
+        auto append = [&](const Node& current) {
+            const auto& d = current.descriptor();
+            result.push_back({d.template_id, d.structural_slot_id, current.binding.key});
+        };
+        for (const auto& parent : ancestors(node)) append(*parent);
+        append(node);
+        return result;
+    }
+
+    NodePtr find_field(const Field& key) const {
+        for (const auto& [generation, node] : view)
+            if (!node->policy.hidden && field(*node) == key) return node;
+        return {};
+    }
+
+    uint64_t revision(const Field& key) const {
+        const auto it = revisions.find(key);
+        return it != revisions.end() ? it->second : 0;
+    }
+
+    void record(const Node& node, Field identity, std::optional<Literal> previous,
+                std::optional<Literal> value, ChangeMeta meta, std::optional<Field> collection = {}) {
+        if (!meta.committed || node.policy.hidden ||
+            (meta.source == ChangeSource::Agent && meta.reason == ChangeReason::Restore)) return;
+        const bool masked = node.policy.mask.has_value();
+        const auto id = uint64_t(journal.size()) + 1;
+        revisions[identity] = id;
+        journal.push_back({id, std::move(identity), std::move(collection), node.handle.generation,
+            descriptor_ref(node.descriptor()), node.descriptor().label, masked ? std::nullopt : std::move(previous),
+            masked ? std::nullopt : std::move(value), meta, masked});
     }
 
     bool within(const Node& node, const NodePtr& root) const {
@@ -562,13 +683,15 @@ struct AgentBridge::Impl {
     }
 
     std::string public_value(const Node& node, const AgentState& state) const {
-        return node.policy.mask ? json_quote(redacted) : value_json(state.value);
+        return node.policy.mask ? json_quote(redaction) : value_json(state.value);
     }
 
     std::string entry(const Node& node, const AgentState& state) const {
         const auto& d = node.descriptor();
         Fields fields{{"ref", json_quote(ref(node.handle))}, {"component", json_quote(d.component_kind)},
                       {"label", json_quote(d.label)}, {"policy_kind", json_quote(policy_name(node.policy))}};
+        if (node.policy.denied && node.policy.mask)
+            fields.emplace_back("output_mask", json_quote(*node.policy.mask == Secret ? "Secret" : "Redact"));
         if (!d.section_chain.empty())
             fields.emplace_back("section_chain", array_json(d.section_chain, json_quote));
         const auto row_text = row(node);
@@ -578,8 +701,8 @@ struct AgentBridge::Impl {
         if (node.policy.mask || (state.value && !is_default)) fields.emplace_back("value", public_value(node, state));
         if (state.is_set) fields.emplace_back("is_set", boolean(*state.is_set));
         if (state.is_open) fields.emplace_back("is_open", boolean(*state.is_open));
-        if (node.policy.mask == Secret) fields.emplace_back("error", json_quote(redacted));
-        else if (state.error) fields.emplace_back("error", json_quote(node.policy.mask ? redacted : *state.error));
+        if (node.policy.mask == Secret) fields.emplace_back("error", json_quote(redaction));
+        else if (state.error) fields.emplace_back("error", json_quote(node.policy.mask ? redaction : *state.error));
         if (!node.policy.prompt.empty()) fields.emplace_back("confirmation_prompt", json_quote(node.policy.prompt));
         std::vector<std::string> actions;
         for (const auto& action : d.actions)
@@ -750,6 +873,7 @@ struct AgentBridge::Impl {
     struct Stamp {
         AgentHandle handle;
         uint64_t version;
+        uint64_t revision;
         std::optional<Literal> value;
         std::optional<bool> open;
         bool shown;
@@ -762,8 +886,8 @@ struct AgentBridge::Impl {
         std::vector<Stamp> result;
         for (const auto& current : path) {
             auto state = current->read();
-            result.push_back({current->handle, state.version, current->policy.mask ? std::nullopt : std::move(state.value),
-                              state.is_open, state.shown});
+            result.push_back({current->handle, state.version, revision(field(*current)),
+                              current->policy.mask ? std::nullopt : std::move(state.value), state.is_open, state.shown});
         }
         return result;
     }
@@ -826,7 +950,7 @@ struct AgentBridge::Impl {
         }
         if (!live(node->handle)) return failed("stale_ref", *node);
         const auto after = stamp(node).back();
-        if (before.version != after.version || before.value != after.value)
+        if (before.version != after.version || before.revision != after.revision || before.value != after.value)
             return failed("validation_failed", *node, "target changed during disclosure");
         return {};
     }
@@ -838,7 +962,8 @@ struct AgentBridge::Impl {
     };
 
     Execution execute(Turn& turn, size_t index, const PreparedStep& step, Disclosures& changes,
-                      std::stop_token cancel, ChangeReason reason = ChangeReason::Imperative) {
+                      std::stop_token cancel, ChangeReason reason,
+                      const std::function<bool()>& guard = {}) {
         const auto& node = *step.node;
         if (!live(node.handle)) return {false, failed("stale_ref", node)};
         if (cancel.stop_requested()) return {false, failed("cancelled", node)};
@@ -861,8 +986,12 @@ struct AgentBridge::Impl {
         if (!active(node, node.read())) return {false, failed("target_not_found", node)};
         const auto call = invocation(step, turn, index, reason);
         if (auto failure = approve(turn, step.node, call, cancel)) return {false, failure};
-        if (!node.binding.dispatch) return {false, failed("validation_failed", node)};
+        if ((guard && !guard()) || !node.binding.dispatch)
+            return {false, failed("validation_failed", node)};
 
+        const auto key = field(node);
+        const auto before_revision = revision(key);
+        const auto before = node.policy.mask == Secret ? std::nullopt : node.read().value;
         AgentDispatch result;
         try {
             if (node.binding.validate) result.error = node.binding.validate(call);
@@ -873,10 +1002,18 @@ struct AgentBridge::Impl {
 
         // Once authorized, acknowledge a blind write independently of its
         // private validation result, commit notification and value readback.
-        if (node.policy.mask == Secret) return {true, {}};
+        if (node.policy.mask == Secret) {
+            record(node, key, {}, {}, call.change);
+            return {true, {}};
+        }
 
         if (!result.committed)
             return {false, failed(cancel.stop_requested() ? "cancelled" : "validation_failed", node, result.error)};
+        const auto current = live(node.handle);
+        const auto after = current ? current->read().value : std::nullopt;
+        if (before != after && revision(key) == before_revision && current)
+            record(node, key, before, after, call.change);
+
         if (result.error) return {true, failed("validation_failed", node, result.error)};
         if (step.action == "set_value" || step.action == "clear" ||
             (step.action.starts_with("set_") && step.args.size() == 1 && step.args[0].codec_id == value_codec(node))) {
@@ -891,11 +1028,114 @@ struct AgentBridge::Impl {
         return {true, {}, result.restored};
     }
 
+    std::string changes_json(uint64_t after_id, bool human_only) const {
+        return array_json(journal | std::views::filter([&](const auto& change) {
+            return change.id > after_id && (!human_only || change.meta.source != ChangeSource::Agent);
+        }), &Change::json);
+    }
+
+    std::vector<std::vector<size_t>> undo_groups() const {
+        std::vector<std::vector<size_t>> groups;
+        std::map<Field, size_t> by_field;
+        for (size_t i = journal.size(); i-- > 0;) {
+            const auto& change = journal[i];
+            if (change.reverted || change.meta.source != ChangeSource::Agent) continue;
+            const auto [it, inserted] = by_field.emplace(change.field, groups.size());
+            if (inserted) groups.emplace_back();
+            groups[it->second].push_back(i);
+        }
+        return groups;
+    }
+
+    std::optional<Literal> surviving_value(const Change& initial) const {
+        for (const auto& change : journal | std::views::reverse) {
+            if (change.field == initial.field && !change.reverted && change.meta.source != ChangeSource::Agent)
+                return change.value;
+        }
+        return initial.previous;
+    }
+
+    std::optional<Failure> restore_field(Turn& turn, size_t index, const Change& first, const Change& latest,
+                                         UndoReceipt& receipt, std::stop_token cancel) {
+        const auto current = find_field(latest.field);
+        const auto wanted = surviving_value(first);
+        const bool removed = latest.collection.has_value();
+        const auto expected_revision = revision(latest.field);
+        auto guard = [&] {
+            return revision(latest.field) == expected_revision && (!removed || !find_field(latest.field));
+        };
+
+        if (removed && current && current->handle.generation != latest.generation) return {};
+        if (removed && !current && expected_revision != latest.id) {
+            // A later committed removal is the surviving human decision.
+            const auto& later = journal[expected_revision - 1];
+            if (later.collection && later.meta.source != ChangeSource::Agent) return {};
+        }
+
+        const auto target = removed ? find_field(*latest.collection) : current;
+        if (!target) return Failure{"unavailable", {}};
+        if (target->policy.mask) return Failure{"redacted", {}};
+        if (removed && !guard()) return Failure{"validation_failed", {}};
+        if (!removed && ((!wanted && !target->read().value) ||
+                          (wanted && equal_value(target->read().value, *wanted)))) return {};
+
+        const std::string action = removed ? "restore" : wanted ? "set_value" : "clear";
+        const auto* declared = declared_action(*target, action);
+        if (removed && (!declared || declared->args != std::vector{CodecId::GermanString24}))
+            return Failure{target->policy.denied ? "policy_denied" : "unavailable", {}};
+        const auto args = removed ? "[" + json_quote(latest.field.back().key) + ']' :
+                          wanted ? "[" + value_json(wanted) + ']' : "[]";
+        const auto request = object_json({{"ref", json_quote(ref(target->handle))},
+                                         {"action", json_quote(action)}, {"args", args}});
+        auto step = prepare(common::JsonReader(request).read());
+        if (const auto* failure = std::get_if<Failure>(&step)) return *failure;
+
+        Disclosures temporary;
+        const auto outcome = execute(turn, index, std::get<PreparedStep>(step), temporary,
+                                     cancel, ChangeReason::Restore, guard);
+        if (outcome.failure) return outcome.failure;
+        if (removed) {
+            const auto restored = outcome.restored ? live(*outcome.restored) : nullptr;
+            if (!restored || restored->handle.generation <= latest.generation || field(*restored) != latest.field)
+                return Failure{"validation_failed", {}};
+            receipt.restored.push_back(object_json({{"entry_id", std::to_string(latest.id)},
+                {"ref_id", json_quote(latest.ref_id)}, {"key", json_quote(latest.field.back().key)},
+                {"action", json_quote("restore")}, {"generation", std::to_string(restored->handle.generation)}}));
+        }
+        return {};
+    }
+
+    UndoReceipt undo(Turn& turn, std::stop_token cancel) {
+        UndoReceipt result;
+        const auto groups = undo_groups();
+        for (size_t index = 0; index < groups.size(); ++index) {
+            const auto& entries = groups[index];
+            const auto latest = journal[entries.front()];
+            const auto first = journal[entries.back()];
+            std::optional<Failure> failure;
+            if (cancel.stop_requested()) failure = Failure{"cancelled", {}};
+            else if (std::ranges::any_of(entries, [&](size_t entry) { return journal[entry].redacted; }))
+                failure = Failure{"redacted", {}};
+            else failure = restore_field(turn, index, first, latest, result, cancel);
+            for (const auto entry : entries | std::views::reverse) {
+                auto& change = journal[entry];
+                if (failure) result.skip(change.id, failure->code);
+                else {
+                    change.reverted = true;
+                    result.reverted.push_back(change.id);
+                }
+            }
+        }
+        return result;
+    }
+
+    std::string query(Turn& turn, const AgentQuery& request, std::stop_token cancel);
+
     Fields receipt_values(const Receipt& result) const {
         Fields values;
         for (const auto handle : result.values) {
             if (const auto node = live(handle)) {
-                values.emplace_back(ref(handle), node->policy.mask ? json_quote(redacted) : value_json(node->read().value));
+                values.emplace_back(ref(handle), node->policy.mask ? json_quote(redaction) : value_json(node->read().value));
             }
         }
         return values;
@@ -918,13 +1158,13 @@ struct AgentBridge::Impl {
             (root->descriptor().agent_flags & FLAG_VIRTUAL_SOURCE) && active(*root, root->read())) {
             const auto page = root->binding.virtual_page(request.from, virtual_limit);
             for (const auto& item : std::span(page.rows).first(std::min(virtual_limit, page.rows.size()))) {
-                if (!request.text.empty() && !match.in(item.label)) continue;
                 const auto node = item.mounted ? live(*item.mounted) : nullptr;
                 if (node && within(*node, root)) {
                     const auto state = node->read();
-                    if (include(*node, state) && (request.kind.empty() || kind_is(*node, request.kind)))
-                        entries.push_back(entry(*node, state));
-                } else if (!item.mounted) {
+                    if (matches_query(*node, state, request, match) ||
+                        (!node->policy.mask && include(*node, state) && match.in(item.label) &&
+                         (request.kind.empty() || kind_is(*node, request.kind)))) entries.push_back(entry(*node, state));
+                } else if (!item.mounted && (request.text.empty() || match.in(item.label))) {
                     const auto* schema = descriptor(item.template_id, item.structural_slot_id);
                     if (!schema || !agent_value_is_public(*schema)) continue;
                     const auto& d = schema->descriptor;
@@ -998,6 +1238,25 @@ bool AgentBridge::unmount(AgentHandle handle) {
     return true;
 }
 
+void AgentBridge::record_change(AgentHandle handle, std::optional<Literal> previous,
+                                std::optional<Literal> value, ChangeMeta change) {
+    const std::lock_guard lock(impl_->mutex);
+    const auto node = impl_->live(handle);
+    if (!node || (node->policy.mask == Secret && change.source == ChangeSource::Agent)) return;
+    impl_->record(*node, impl_->field(*node), std::move(previous), std::move(value), change);
+}
+
+void AgentBridge::record_removal(AgentHandle item, AgentHandle collection, ChangeMeta change) {
+    const std::lock_guard lock(impl_->mutex);
+    const auto node = impl_->live(item);
+    const auto owner = impl_->live(collection);
+    if (!node || node->policy.hidden || !owner || node->binding.key.empty() ||
+        item == collection || !impl_->within(*node, owner)) return;
+    change.reason = ChangeReason::ItemRemoved;
+    impl_->record(*node, impl_->field(*node), node->policy.mask ? std::nullopt : node->read().value,
+                  {}, change, impl_->field(*owner));
+}
+
 std::string AgentBridge::snapshot() {
     const Impl::Turn turn(*impl_);
     std::vector<std::pair<NodePtr, AgentState>> entries;
@@ -1028,6 +1287,7 @@ std::string AgentBridge::snapshot() {
 }
 
 std::string AgentBridge::query(std::string_view request, std::stop_token cancel) {
+    Impl::Turn turn(*impl_);
     AgentQuery query_request;
     try {
         const auto json = common::JsonReader(request).read();
@@ -1056,58 +1316,62 @@ std::string AgentBridge::query(std::string_view request, std::stop_token cancel)
     } catch (const std::invalid_argument&) {
         return object_json({{"code", json_quote("invalid_structure")}});
     }
-    return query(query_request, cancel);
+    return impl_->query(turn, query_request, cancel);
 }
 
 std::string AgentBridge::query(const AgentQuery& request, std::stop_token cancel) {
     Impl::Turn turn(*impl_);
+    return impl_->query(turn, request, cancel);
+}
+
+std::string AgentBridge::Impl::query(Turn& turn, const AgentQuery& request, std::stop_token cancel) {
     NodePtr root;
     if (request.within) {
-        const auto resolved = impl_->resolve(*request.within, {}, true);
+        const auto resolved = resolve(*request.within, {}, true);
         if (!resolved.code.empty()) {
             Fields fields{{"code", json_quote(resolved.code)}};
-            if (resolved.code == "ambiguous_target") fields.emplace_back("candidates", impl_->candidates(resolved));
+            if (resolved.code == "ambiguous_target") fields.emplace_back("candidates", candidates(resolved));
             return object_json(fields);
         }
         root = resolved.matches.front();
     }
-    if (!request.closed) return impl_->query_entries(request, root);
+    if (!request.closed) return query_entries(request, root);
 
     const WordMatch match(request.text);
     std::vector<std::string> entries;
     std::vector<NodePtr> containers;
-    for (const auto& [generation, node] : impl_->view) {
+    for (const auto& [generation, node] : view) {
         if (node->policy.hidden) continue;
         const auto state = node->read();
         if ((node->descriptor().agent_flags & FLAG_REVEALS_CHILDREN) && state.is_open == false &&
-            (impl_->within(*node, root) || (root && impl_->within(*root, node)))) containers.push_back(node);
-        if (impl_->within(*node, root) && impl_->matches_query(*node, state, request, match))
-            entries.push_back(impl_->entry(*node, state));
+            (within(*node, root) || (root && within(*root, node)))) containers.push_back(node);
+        if (within(*node, root) && matches_query(*node, state, request, match))
+            entries.push_back(entry(*node, state));
     }
     Disclosures temporary;
     for (const auto& node : containers) {
         if (cancel.stop_requested()) return object_json({{"code", json_quote("cancelled")}});
         if (temporary.opened.size() == reveal_limit) break;
-        if (!impl_->live(node->handle) || !impl_->active(*node, node->read())) continue;
-        if (const auto failure = impl_->open(turn, temporary.opened.size(), node, temporary, cancel)) {
+        if (!live(node->handle) || !active(*node, node->read())) continue;
+        if (const auto failure = open(turn, temporary.opened.size(), node, temporary, cancel)) {
             auto details = failure->details;
             details.emplace_back("code", json_quote(failure->code));
             return object_json(details);
         }
         size_t sampled = 0;
-        for (const auto& [generation, child] : impl_->view) {
+        for (const auto& [generation, child] : view) {
             if (sampled == 3) break;
-            if (child->policy.hidden || child == node || !impl_->within(*child, node) ||
-                !impl_->within(*child, root)) continue;
+            if (child->policy.hidden || child == node || !within(*child, node) ||
+                !within(*child, root)) continue;
             // A nested closed container is sampled when it is opened.
-            const auto path = impl_->ancestors(*child);
+            const auto path = ancestors(*child);
             const auto nearest = std::ranges::find_if(path | std::views::reverse, [&](const auto& parent) {
                 return std::ranges::find(containers, parent) != containers.end();
             });
             if (nearest == (path | std::views::reverse).end() || *nearest != node) continue;
             const auto state = child->read();
-            if (!impl_->matches_query(*child, state, request, match)) continue;
-            entries.push_back(impl_->entry(*child, state));
+            if (!matches_query(*child, state, request, match)) continue;
+            entries.push_back(entry(*child, state));
             ++sampled;
         }
     }
@@ -1134,8 +1398,9 @@ std::string AgentBridge::act(std::string_view request, std::stop_token cancel) {
     for (size_t index = 0; index < preflight.size(); ++index) {
         const auto& step = preflight[index];
         Disclosures temporary;
-        const auto executed = impl_->execute(turn, index, step, temporary, cancel);
+        const auto executed = impl_->execute(turn, index, step, temporary, cancel, reason_for(step.action));
         if (executed.failure) {
+            temporary.rollback();
             if (executed.committed) result.step(index, step, true, false);
             return result.json(impl_->receipt_values(result), index, executed.failure);
         }
@@ -1147,6 +1412,21 @@ std::string AgentBridge::act(std::string_view request, std::stop_token cancel) {
         result.step(index, step, executed.committed, true);
     }
     return result.json(impl_->receipt_values(result));
+}
+
+std::string AgentBridge::observe(uint64_t after_id) {
+    const Impl::Turn turn(*impl_);
+    return impl_->changes_json(after_id, true);
+}
+
+std::string AgentBridge::history() {
+    const Impl::Turn turn(*impl_);
+    return impl_->changes_json(0, false);
+}
+
+std::string AgentBridge::undo_source(UndoSource, std::stop_token cancel) {
+    Impl::Turn turn(*impl_);
+    return impl_->undo(turn, cancel).json();
 }
 
 } // namespace keel::ui

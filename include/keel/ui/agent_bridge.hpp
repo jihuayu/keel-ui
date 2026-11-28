@@ -50,6 +50,7 @@ struct AgentDispatch {
 };
 
 enum class AgentDecision { Deny, Allow, Cancel };
+enum class UndoSource { Agent };
 
 struct AgentHost {
     // Trusted human decision for this exact invocation. The renderer anchors
@@ -146,10 +147,19 @@ public:
     AgentHandle mount(AgentMount mount);
     bool unmount(AgentHandle handle);
 
+    // Call from committed host controller callbacks, including human input.
+    // A removal is recorded before unmount and names its owning collection.
+    void record_change(AgentHandle handle, std::optional<view_backend::Literal> previous,
+                       std::optional<view_backend::Literal> value, ChangeMeta change);
+    void record_removal(AgentHandle item, AgentHandle collection, ChangeMeta change);
+
     [[nodiscard]] std::string snapshot();
     [[nodiscard]] std::string query(const AgentQuery& request, std::stop_token cancel = {});
     [[nodiscard]] std::string query(std::string_view request, std::stop_token cancel = {});
     [[nodiscard]] std::string act(std::string_view request, std::stop_token cancel = {});
+    [[nodiscard]] std::string observe(uint64_t after_id = 0);
+    [[nodiscard]] std::string history();
+    [[nodiscard]] std::string undo_source(UndoSource source, std::stop_token cancel = {});
 
 private:
     struct Impl;
