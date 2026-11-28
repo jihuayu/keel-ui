@@ -1345,8 +1345,37 @@ struct AgentBridge::Impl {
             }));
     }
 
-    std::optional<std::string> virtual_entries(const AgentQuery& request, const NodePtr& root,
-                                               bool probed = false) const {
+    struct CollectedEntry {
+        std::optional<AgentHandle> handle;
+        std::string json;
+        std::string detached;
+    };
+
+    struct VirtualEntries {
+        std::vector<CollectedEntry> entries;
+        std::optional<size_t> from;
+        std::optional<std::string> failure;
+    };
+
+    std::vector<std::string> resolved_entries(std::vector<CollectedEntry> entries) const {
+        std::vector<std::string> result;
+        for (auto& item : entries) {
+            if (item.handle && !live(*item.handle)) item.json = std::move(item.detached);
+            if (!item.json.empty()) result.push_back(std::move(item.json));
+        }
+        return result;
+    }
+
+    std::string virtual_json(VirtualEntries result) const {
+        if (result.failure) return std::move(*result.failure);
+        auto entries = resolved_entries(std::move(result.entries));
+        Fields fields{{"entries", array_json(entries, std::identity{})}};
+        if (result.from) fields.emplace_back("from", std::to_string(*result.from));
+        return object_json(fields);
+    }
+
+    std::optional<VirtualEntries> virtual_entries(const AgentQuery& request, const NodePtr& root,
+                                                  bool probed = false) const {
         if (!root || !live(root->handle) || root->policy.mask ||
             !(root->binding.virtual_source || root->binding.virtual_page) ||
             !(root->descriptor().agent_flags & FLAG_VIRTUAL_SOURCE)) return {};
@@ -1358,10 +1387,11 @@ struct AgentBridge::Impl {
             page = root->binding.virtual_source ? root->binding.virtual_source->page(request.from, limit)
                                                 : root->binding.virtual_page(request.from, limit);
         } catch (...) {
-            return object_json({{"code", json_quote("source_failed")}});
+            return VirtualEntries{.failure = object_json({{"code", json_quote("source_failed")}})};
         }
         const WordMatch match(request.text);
-        std::vector<std::string> entries;
+        VirtualEntries result;
+        if (page.from && *page.from > request.from) result.from = page.from;
         for (const auto& item : std::span(page.rows).first(std::min(limit, page.rows.size()))) {
             const auto node = item.mounted ? live(*item.mounted) : nullptr;
             if (node && node != root && within(*node, root) &&
@@ -1371,19 +1401,17 @@ struct AgentBridge::Impl {
                 if (matches_query(*node, state, request, match) ||
                     (!node->policy.mask && include(*node, state) && match.in(item.label) &&
                      (request.kind.empty() || kind_is(*node, request.kind))))
-                    entries.push_back(entry(*node, state, !probed));
+                    result.entries.push_back({node->handle, entry(*node, state), entry(*node, state, false)});
             } else if (!item.mounted && (request.text.empty() || match.in(item.label))) {
                 const auto* schema = descriptor(item.template_id, item.structural_slot_id);
                 if (!schema || !agent_value_is_public(*schema)) continue;
                 const auto& d = schema->descriptor;
                 if (!request.kind.empty() && fold(request.kind) != fold(d.component_kind)) continue;
-                entries.push_back(object_json({{"component", json_quote(d.component_kind)},
-                                               {"label", json_quote(item.label)}, {"off_page", "true"}}));
+                result.entries.push_back({{}, object_json({{"component", json_quote(d.component_kind)},
+                    {"label", json_quote(item.label)}, {"off_page", "true"}}), {}});
             }
         }
-        Fields fields{{"entries", array_json(entries, std::identity{})}};
-        if (page.from && *page.from > request.from) fields.emplace_back("from", std::to_string(*page.from));
-        return object_json(fields);
+        return result;
     }
 
     std::string query_entries(const AgentQuery& request, const NodePtr& root) const {
@@ -1633,15 +1661,10 @@ std::string AgentBridge::Impl::query(Turn& turn, const AgentQuery& request, std:
         }
         root = resolved.matches.front();
     }
-    if (auto page = virtual_entries(request, root)) return std::move(*page);
+    if (auto page = virtual_entries(request, root)) return virtual_json(std::move(*page));
     if (!request.closed && !request.probe_closed) return query_entries(request, root);
 
     const WordMatch match(request.text);
-    struct CollectedEntry {
-        AgentHandle handle;
-        std::string json;
-        std::string detached;
-    };
     std::vector<CollectedEntry> entries;
     for (const auto& [generation, node] : view) {
         if (node->policy.hidden) continue;
@@ -1669,7 +1692,10 @@ std::string AgentBridge::Impl::query(Turn& turn, const AgentQuery& request, std:
             details.emplace_back("code", json_quote(failure->code));
             return object_json(details);
         }
-        if (auto page = virtual_entries(request, root, true)) return std::move(*page);
+        if (auto page = virtual_entries(request, root, true)) {
+            temporary.rollback();
+            return virtual_json(std::move(*page));
+        }
         size_t sampled = 0;
         for (const auto& [generation, child] : view) {
             if (sampled == probe_sample_limit) break;
@@ -1683,10 +1709,8 @@ std::string AgentBridge::Impl::query(Turn& turn, const AgentQuery& request, std:
         }
     }
     temporary.rollback();
-    for (auto& item : entries)
-        if (!live(item.handle)) item.json = std::move(item.detached);
-    std::erase_if(entries, [](const auto& item) { return item.json.empty(); });
-    return object_json({{"entries", array_json(entries, [](const auto& item) { return item.json; })}});
+    auto resolved = resolved_entries(std::move(entries));
+    return object_json({{"entries", array_json(resolved, std::identity{})}});
 }
 
 std::string AgentBridge::act(std::string_view request, std::stop_token cancel) {

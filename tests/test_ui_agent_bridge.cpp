@@ -523,6 +523,54 @@ void closed_query_drops_retired_refs() {
     }));
 }
 
+void closed_virtual_probe_keeps_live_refs() {
+    ViewFixture view;
+    auto& list = view.add("VirtualList", "Virtual directory");
+    list.agent_flags = FLAG_VIRTUAL_SOURCE | FLAG_REVEALS_CHILDREN;
+    auto& row = view.add("Button", "Row action");
+    view.action(row, "press");
+    bool open = false;
+    uint64_t version = 0;
+    AgentHandle row_handle{};
+    size_t approvals = 0;
+    auto bridge = view.load({.allow = [&](const AgentInvocation& call, auto, auto, auto) {
+        check(call.reveal);
+        ++approvals;
+        return AgentDecision::Allow;
+    }});
+    AgentMount list_mount{
+        .template_id = ViewFixture::root, .structural_slot_id = 1,
+        .read = [&] { return AgentState{.is_open = open, .version = version}; },
+        .virtual_page = [&](size_t from, size_t limit) {
+            check(from == 0 && limit == 3);
+            AgentVirtualPage page;
+            page.rows.push_back({ViewFixture::root, 2, "Row action", row_handle});
+            return page;
+        },
+        .disclose = [&](const AgentInvocation&) {
+            open = true;
+            const auto opened_at = ++version;
+            return [&, opened_at] {
+                if (version != opened_at) return;
+                open = false;
+                ++version;
+            };
+        },
+    };
+    const auto root = bridge->mount(std::move(list_mount));
+    Controller action;
+    row_handle = bridge->mount(action.bind(2, root, "row"));
+    const Reply query(bridge->query(
+        R"({"within":"Virtual directory","probe_closed":true,"text":"Row action"})"));
+    const auto& entries = query.at("entries").items();
+    check(approvals == 1 && !open);
+    check(entries.size() == 1 && entries.front().at("label").text() == "Row action");
+    check(entries.front().at("off_page").source.empty());
+    check(entries.front().at("ref").text() == "c" + std::to_string(row_handle.generation));
+    check(entries.front().at("actions").items().size() == 1 &&
+          entries.front().at("actions").items().front().text() == "press");
+}
+
 void cross_thread_commit_callback() {
     ViewFixture view;
     view.input("Input", "Remote field", CodecId::GermanString24);
@@ -886,6 +934,7 @@ int main(int argc, char** argv) {
         approval_drift_and_partial_turns();
         a_pending_approval_is_single_flight();
         closed_query_drops_retired_refs();
+        closed_virtual_probe_keeps_live_refs();
         cross_thread_commit_callback();
         committed_postcondition_and_simulator();
         host_read_failures_are_contained();
