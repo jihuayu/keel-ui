@@ -271,7 +271,9 @@ int run_check(const KeelcClient& client, const Arguments& args) {
         }
         return result.status;
     }
-    const auto lowered = lower_analysis_file(analysis);
+    const auto lowered = lower_analysis_file(analysis, {
+        .verify_bundled_source = [&](const auto& source) { return client.verify_bundled_ui_source(opts.input, source); },
+    });
     if (!lowered.ok()) {
         print_diagnostics(lowered.diagnostics, opts.json);
         return 1;
@@ -298,7 +300,9 @@ int run_build(const KeelcClient& client, const Arguments& args, const fs::path& 
             std::cerr << result.out << result.err;
             return result.status;
         }
-        const auto lowered = lower_analysis_file(analysis);
+        const auto lowered = lower_analysis_file(analysis, {
+            .verify_bundled_source = [&](const auto& source) { return client.verify_bundled_ui_source(opts.input, source); },
+        });
         if (!lowered.ok()) {
             print_diagnostics(lowered.diagnostics, false);
             return 1;

@@ -59,8 +59,7 @@ std::string term_key(const Json& term) {
 
 class Analysis {
 public:
-    explicit Analysis(const Json& json, std::span<const int64_t> legacy_bundled_sources)
-        : abi(target_abi(json)), bundled_sources_(legacy_bundled_sources.begin(), legacy_bundled_sources.end()) {
+    explicit Analysis(const Json& json, const LowerOptions& options) : abi(target_abi(json)) {
         for (auto table : {"symbols", "functions"}) {
             for (const auto& function : json.at(table).items())
                 functions_[function.at("link_name").text()] = &function;
@@ -72,7 +71,9 @@ public:
             }
         }
         for (const auto& source : json.at("sources").items()) {
-            if (source.at("from_bundled").flag())
+            const auto& marker = source.at("from_bundled");
+            if (marker.flag() || (std::holds_alternative<std::monostate>(marker.value) &&
+                                  options.verify_bundled_source && options.verify_bundled_source(source)))
                 bundled_sources_.insert(source.at("id").number<int64_t>().value_or(-1));
         }
         for (const auto& package : json.at("packages").items()) {
@@ -874,7 +875,7 @@ LowerResult lower_analysis_json(std::string_view analysis_json, const LowerOptio
             return invalid_analysis("expected keel.analysis.v1");
         const auto width = doc.at("pointer_bytes").number<uint32_t>();
         if (width != 4 && width != 8) return invalid_analysis("invalid analysis pointer width");
-        if (opts.legacy_bundled_sources) normalize_legacy_annotations(doc);
+        if (opts.legacy_bare_view_annotations) normalize_legacy_annotations(doc);
         LowerResult result;
         if (opts.emit_state_schemas) result.state_catalog = build_state_catalog(doc);
         if (opts.check_policy) result.diagnostics = check_ui_policy(doc);
@@ -882,7 +883,7 @@ LowerResult lower_analysis_json(std::string_view analysis_json, const LowerOptio
                                   result.state_catalog.diagnostics.end());
         if (!result.ok()) return result;
 
-        const Analysis analysis(doc, opts.legacy_bundled_sources.value_or(std::span<const int64_t>{}));
+        const Analysis analysis(doc, opts);
         for (const auto& function : doc.at("functions").items()) {
             if (!is_view(function) || function.at("is_generic").flag()
                 || function.at("kir_body").items().empty()) continue;

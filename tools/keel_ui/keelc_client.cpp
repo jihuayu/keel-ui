@@ -142,6 +142,32 @@ ProcessOutput KeelcClient::check(const fs::path& entry, const fs::path& output,
     return run(args);
 }
 
+bool KeelcClient::verify_bundled_ui_source(const fs::path& entry, const sema::Json& source) const {
+    if (!source.at("id").number<int64_t>() || source.at("package").text() != "x.ui" ||
+        source.at("from_dependency").flag()) return false;
+
+    // Some Stage-1 exports include the source path and digest but omit the
+    // bundled marker. Verify against the compiler library or this checkout.
+    std::error_code error;
+    const auto directory = fs::is_directory(entry) ? entry : entry.parent_path();
+    const auto path = fs::canonical(directory / source.at("path").text(), error);
+    if (error) return false;
+    const auto compiler = fs::weakly_canonical(executable_, error);
+    std::vector<fs::path> roots;
+    if (!error) roots.push_back(compiler.parent_path().parent_path());
+#ifdef KEEL_UI_SOURCE_ROOT
+    roots.emplace_back(KEEL_UI_SOURCE_ROOT);
+#endif
+    for (const auto& root : roots) {
+        const auto library = fs::canonical(root / "x/ui", error);
+        if (error) continue;
+        const auto relative = path.lexically_relative(library);
+        if (relative.empty() || *relative.begin() == ".." || !fs::is_regular_file(path, error)) continue;
+        return common::sha256_hex(read_file(path)) == source.at("content_sha256").text();
+    }
+    return false;
+}
+
 struct KeelcAnalysisWorker::Session {
     using Clock = std::chrono::steady_clock;
     uint64_t id = 0;
@@ -391,31 +417,7 @@ ProcessOutput KeelcAnalysisWorker::check(const fs::path& entry, const fs::path& 
             if (legacy.at("schema").text() != "keel.analysis.v1" ||
                 !std::ranges::any_of(legacy.at("functions").items(), bare_view)) return result;
 
-            // Older exports have no bundled marker. Verify against the
-            // compiler's installed library or this checkout's bundled files.
-            std::vector<fs::path> roots{fs::weakly_canonical(client_.executable()).parent_path().parent_path()};
-#ifdef KEEL_UI_SOURCE_ROOT
-            roots.emplace_back(KEEL_UI_SOURCE_ROOT);
-#endif
-            const auto directory = fs::is_directory(entry) ? entry : entry.parent_path();
-            auto& bundled = retry.legacy_bundled_sources.emplace();
-            for (const auto& source : legacy.at("sources").items()) {
-                const auto id = source.at("id").number<int64_t>();
-                if (!id || source.at("package").text() != "x.ui" || source.at("from_dependency").flag()) continue;
-                std::error_code error;
-                const auto path = fs::canonical(directory / source.at("path").text(), error);
-                if (error) continue;
-                for (const auto& root : roots) {
-                    const auto library = fs::canonical(root / "x/ui", error);
-                    if (error) continue;
-                    const auto relative = path.lexically_relative(library);
-                    if (relative.empty() || *relative.begin() == "..") continue;
-                    if (common::sha256_hex(read_file(path)) == source.at("content_sha256").text()) {
-                        bundled.push_back(*id);
-                        break;
-                    }
-                }
-            }
+            retry.legacy_bare_view_annotations = true;
             write_file(output, legacy_bytes);
             return retry;
         } catch (const std::runtime_error&) {

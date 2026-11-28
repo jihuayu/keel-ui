@@ -171,8 +171,12 @@ void check_legacy_view() {
     constexpr std::string_view provenance = R"(,"from_bundled":true)";
     legacy.erase(legacy.find(provenance), provenance.size());
     check(lower_analysis_json(legacy).views.empty(), "bare identity accepted without confirmed fallback");
-    const int64_t bundled[] = {1};
-    check_controls(lower_analysis_json(legacy, {.legacy_bundled_sources = std::span(bundled)}));
+    check_controls(lower_analysis_json(legacy, {
+        .verify_bundled_source = [](const auto& source) {
+            return source.at("id").template number<int64_t>() == 1;
+        },
+        .legacy_bare_view_annotations = true,
+    }));
 }
 
 void check_diagnostics() {

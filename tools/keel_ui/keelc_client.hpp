@@ -10,6 +10,8 @@
 #include <string_view>
 #include <vector>
 
+namespace keel::sema { struct Json; }
+
 namespace keel::ui_tool {
 
 using Arguments = std::vector<std::string>;
@@ -19,7 +21,7 @@ struct ProcessOutput {
     int status;
     std::string out, err;
     // Present only when the bare-filter retry recovered legacy view functions.
-    std::optional<std::vector<int64_t>> legacy_bundled_sources = {};
+    bool legacy_bare_view_annotations = false;
 };
 
 std::filesystem::path executable_directory(const char* argv0);
@@ -48,6 +50,7 @@ public:
     ProcessOutput check(const std::filesystem::path& entry, const std::filesystem::path& output,
                         std::string_view target = {}, std::string_view filter = {},
                         bool json = false) const;
+    bool verify_bundled_ui_source(const std::filesystem::path& entry, const sema::Json& source) const;
     const std::filesystem::path& executable() const { return executable_; }
 
 private:
