@@ -92,7 +92,7 @@ void mount(SimWindow& sim, const LoadedViews& views) {
 class Preview {
 public:
     Preview(const LoadedViews& views, Size size)
-        : size_(size), sim_(size.viewport(), measure_terminal_text),
+        : size_(size), sim_(size.viewport(), measure_terminal_text, {cell_width, cell_height}),
           host_(size.columns, size.rows, {cell_width, cell_height}) {
         mount(sim_, views);
         host_.present(sim_.layout());

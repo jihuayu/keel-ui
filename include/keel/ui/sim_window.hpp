@@ -89,7 +89,7 @@ private:
 
 class SimWindow {
 public:
-    explicit SimWindow(Viewport viewport, TextMeasure measure = nullptr);
+    explicit SimWindow(Viewport viewport, TextMeasure measure = nullptr, Viewport quantum = {});
     ~SimWindow();
     SimWindow(const SimWindow&) = delete;
     SimWindow& operator=(const SimWindow&) = delete;

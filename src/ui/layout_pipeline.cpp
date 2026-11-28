@@ -49,10 +49,28 @@ Viewport clamp_size(const Style& s, Viewport size) {
     return {limit(size.w, s.min_width, s.max_width), limit(size.h, s.min_height, s.max_height)};
 }
 
-Rect inset(Rect box, const Style& s) {
-    return {box.x + s.padding.left + s.border_width, box.y + s.padding.top + s.border_width,
-            std::max(0.0f, box.w - s.padding.left - s.padding.right - 2 * s.border_width),
-            std::max(0.0f, box.h - s.padding.top - s.padding.bottom - 2 * s.border_width)};
+float quantize_inset(float value, float unit) {
+    if (!(unit > 0) || value == 0) return value;
+    return std::ceil(std::min(1e8f, value / unit)) * unit;
+}
+
+float border_inset(float border, float unit) {
+    if (border <= 0) return 0;
+    return unit > 0 ? unit : border;
+}
+
+Edges quantized_padding(const Style& s, Viewport quantum) {
+    return {quantize_inset(s.padding.top, quantum.h), quantize_inset(s.padding.right, quantum.w),
+            quantize_inset(s.padding.bottom, quantum.h), quantize_inset(s.padding.left, quantum.w)};
+}
+
+Rect inset(Rect box, const Style& s, Viewport quantum) {
+    const auto padding = quantized_padding(s, quantum);
+    const auto border_x = border_inset(s.border_width, quantum.w);
+    const auto border_y = border_inset(s.border_width, quantum.h);
+    return {box.x + padding.left + border_x, box.y + padding.top + border_y,
+            std::max(0.0f, box.w - padding.left - padding.right - 2 * border_x),
+            std::max(0.0f, box.h - padding.top - padding.bottom - 2 * border_y)};
 }
 
 struct Axis {
@@ -298,12 +316,16 @@ void LayoutPipeline::FrameMemory::do_deallocate(void* p, size_t bytes, size_t al
     std::pmr::new_delete_resource()->deallocate(p, bytes, alignment);
 }
 
-LayoutPipeline::LayoutPipeline(Viewport viewport, size_t cache_capacity, TextMeasure measure)
+LayoutPipeline::LayoutPipeline(Viewport viewport, size_t cache_capacity, TextMeasure measure,
+                               Viewport quantum)
     : viewport_(viewport),
+      quantum_(quantum),
       dirty_{std::pmr::vector<NodeId>{&frame_memory_}, std::pmr::vector<NodeId>{&frame_memory_},
              std::pmr::vector<NodeId>{&frame_memory_}, std::pmr::vector<NodeId>{&frame_memory_}},
       text_cache_(cache_capacity, measure) {
     validate_viewport(viewport);
+    if (!std::isfinite(quantum.w) || !std::isfinite(quantum.h) || quantum.w < 0 || quantum.h < 0)
+        throw std::invalid_argument("invalid UI layout quantum");
 }
 
 LayoutPipeline::Node& LayoutPipeline::require_node(NodeId id) {
@@ -657,9 +679,10 @@ Viewport LayoutPipeline::measure(NodeId id, Viewport available) {
     }
     const bool auto_w = result.w < 0, auto_h = result.h < 0;
     if (auto_w || auto_h) {
-        const float pad_x = s.padding.left + s.padding.right + 2 * s.border_width;
-        const float pad_y = s.padding.top + s.padding.bottom + 2 * s.border_width;
         const Viewport limit_box = clamp_size(s, {auto_w ? available.w : result.w, auto_h ? available.h : result.h});
+        const auto padding = quantized_padding(s, quantum_);
+        const float pad_x = padding.left + padding.right + 2 * border_inset(s.border_width, quantum_.w);
+        const float pad_y = padding.top + padding.bottom + 2 * border_inset(s.border_width, quantum_.h);
         const Viewport inner{std::max(0.0f, limit_box.w - pad_x), std::max(0.0f, limit_box.h - pad_y)};
         Viewport content{};
         if (has_text(n.primitive)) {
@@ -699,7 +722,7 @@ void LayoutPipeline::layout(NodeId id, Rect rect) {
     ++trace_.relayout_nodes;
     if (n.bounds != rect || n.sent_border_width != s.border_width) n.bounds_dirty = true;
     n.bounds = rect;
-    const Rect inner = inset({0, 0, rect.w, rect.h}, s);
+    const Rect inner = inset({0, 0, rect.w, rect.h}, s, quantum_);
     if (has_text(n.primitive)) {
         const auto shaped = text_cache_.measure(n.text, n.fingerprint, s.font_token, s.font_size, inner.w);
         n.text_overflow = outside({inner.x, inner.y, shaped.w, shaped.h}, inner);

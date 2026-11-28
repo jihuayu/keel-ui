@@ -42,6 +42,13 @@ NodeSpec box(float w, float h, Role role = Role::None, std::string text = {},
             .text = std::move(text)};
 }
 
+ShapedText measure_terminal_text(std::string_view text, uint32_t font, float size, float width) {
+    auto metrics = CellGrid::measure(text, font, size, width / 8.0f);
+    metrics.w *= 8.0f;
+    metrics.h *= 16.0f;
+    return metrics;
+}
+
 void test_cells_and_ansi() {
     CellGrid grid(12, 5);
     const CellStyle border{CellColor::indexed(6), CellColor::indexed(0)};
@@ -192,6 +199,28 @@ void test_focus_and_scroll() {
     open_dialog();
     check(host.handle({.kind = TuiEventKind::PointerDown, .button = 1}));
     check(dismissals == 2 && host.focused_node() == trigger && activations == 3);
+}
+
+void test_terminal_intrinsic_insets() {
+    LayoutPipeline layout({30 * 8.0f, 8 * 16.0f}, 64, measure_terminal_text, {8, 16});
+    NodeSpec root_spec;
+    root_spec.style.width = 30 * 8.0f;
+    root_spec.style.height = 8 * 16.0f;
+    root_spec.style.align = Align::Start;
+    const auto root = layout.create_node(kNoNode, root_spec);
+    NodeSpec label;
+    label.primitive = PrimitiveKind::Text;
+    label.text = "Bordered";
+    label.style.border_width = 1;
+    label.style.padding = Edges::all(4);
+    const auto node = layout.create_node(root, label);
+    (void)layout.commit();
+    check(layout.node(node).bounds == Rect{0, 0, 96, 80});
+
+    TuiNativeHost host(30, 8, {8, 16});
+    host.present(layout);
+    check(host.frame().plain_text().find("Bordered") != std::string::npos);
+    check(host.frame().at(0, 0).grapheme == "┌");
 }
 
 std::string action(std::string_view name, std::string_view verb, std::string_view args = "[]") {
@@ -421,6 +450,7 @@ int main(int argc, char** argv) {
     test_cells_and_ansi();
     test_parser();
     test_focus_and_scroll();
+    test_terminal_intrinsic_insets();
     test_agent_policy_and_overlay();
 #ifdef KEEL_TUI_TEST_PTY
     test_pty_renderer();

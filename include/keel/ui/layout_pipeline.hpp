@@ -179,8 +179,10 @@ struct FrameTrace {
 
 class LayoutPipeline {
 public:
+    // Non-zero quantum axes round padding and border insets up to whole
+    // terminal cells before intrinsic layout and painting metrics diverge.
     explicit LayoutPipeline(Viewport viewport, size_t text_cache_capacity = 256,
-                            TextMeasure measure = nullptr);
+                            TextMeasure measure = nullptr, Viewport quantum = {});
     LayoutPipeline(const LayoutPipeline&) = delete;
     LayoutPipeline& operator=(const LayoutPipeline&) = delete;
 
@@ -270,6 +272,7 @@ private:
     };
 
     Viewport viewport_;
+    Viewport quantum_;
     NodeId root_ = kNoNode, next_id_ = 1;
     std::unordered_map<NodeId, Node> nodes_;
     FrameMemory frame_memory_;
