@@ -21,6 +21,7 @@ namespace keel::ui_tool {
 int run_sim(const Arguments& args) {
     constexpr auto usage =
         "usage: keel-ui sim --trace <view.hir.json-or-jsonl>\n"
+        "       keel-ui sim --trace --workbench <data-table|diff-view>\n"
         "       keel-ui sim --agent <view.hir.json-or-jsonl> --sidecar <manifest.json>\n"
         "                     [--advance <ms>] [--settle <ms>]\n"
         "                     <--snapshot|--query <json>|--act <json>|--observe [id]|\n"
@@ -30,6 +31,9 @@ int run_sim(const Arguments& args) {
         return 0;
     }
 #if KEEL_HAS_UI_SIM
+    if (args.size() == 3 && args[0] == "--trace" && args[1] == "--workbench")
+        return run_workbench_trace(args[2]);
+
     struct LoadedRecord {
         view_backend::ViewHirUnit unit;
         std::string bytes;

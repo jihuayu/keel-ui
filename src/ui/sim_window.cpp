@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <iomanip>
 #include <limits>
 #include <locale>
 #include <map>
@@ -1211,8 +1212,10 @@ void write_trace(std::ostream& out, const SimWindow& sim) {
         "SetText", "SetRepaintLayer",
     };
     const auto batch = sim.last_batch();
+    const auto precision = out.precision();
     out << "{\"mount_ops\":" << sim.last_commit_mount_ops()
-        << ",\"frame_ms\":" << sim.frame_ms()
+        << ",\"frame_ms\":" << std::setprecision(10) << sim.frame_ms()
+        << std::setprecision(static_cast<int>(precision))
         << ",\"frame_budget_ms\":" << SimWindow::frame_budget_ms
         << ",\"frame_within_budget\":" << (sim.frame_within_budget() ? "true" : "false")
         << ",\"relayout_nodes\":" << sim.last_commit_relayout_nodes()

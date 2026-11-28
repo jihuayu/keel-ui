@@ -42,6 +42,22 @@ KEELC=/path/to/keelc ./scripts/test.sh
 The script builds in a temporary directory, runs CTest, and checks the CLI.
 At runtime, `KEELC_BIN` overrides the compiler used by `keel-ui`.
 
+## Workbench frame budgets
+
+The workbench engines are available through the `keel_ui_workbench` CMake
+target and `keel/ui/workbench.hpp`. Keel view builders live in
+`x.ui.workbench` subpackages.
+
+```sh
+./build/keel-ui sim --trace --workbench data-table
+./build/keel-ui sim --trace --workbench diff-view
+```
+
+These simulator scenarios report peak wall-clock frame time in `frame_ms`.
+They include viewport updates and layout/mount commits for a 120,000-row
+table and both modes of a diff over 120,000 source lines. Each command exits
+with status 1 if any measured frame exceeds 8.33 ms.
+
 ## Conformance verification
 
 `keel-ui verify` cross-checks the Settings view, agent sidecar, snapshot,

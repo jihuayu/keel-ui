@@ -18,7 +18,7 @@ int main(int argc, char** argv) {
         "  dev     Start the UI preview and watch for changes\n"
         "  fmt     Format Keel sources and order Props fields\n"
         "  lint    Report compiler and UI lint warnings\n"
-        "  sim     Trace a ViewHIR unit in the headless simulator\n"
+        "  sim     Trace a ViewHIR unit or gate workbench frame times\n"
         "  verify  Verify RFC-0010/0011 Settings conformance and host evidence\n"
         "  build   Build a native UI executable or web assets\n"
         "  vocab   Print the deterministic UI component and agent vocabulary\n";
