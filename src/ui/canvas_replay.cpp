@@ -118,7 +118,9 @@ bool current_user(cairo_t* cr, const PathCursor& cursor, double& x, double& y) {
         cairo_device_to_user(cr, &x, &y);
         return true;
     }
-    return cairo_has_current_point(cr);
+    if (!cairo_has_current_point(cr)) return false;
+    cairo_get_current_point(cr, &x, &y);
+    return true;
 }
 
 void arc_to(cairo_t* cr, PathCursor& cursor, double x1, double y1, double x2, double y2,
