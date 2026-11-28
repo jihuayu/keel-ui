@@ -49,6 +49,7 @@ std::vector<dev::DevViewInput> lower_views(KeelcAnalysisWorker& worker, const st
         }
         LowerOptions options{.emit_view_hir_jsonl = false};
         if (checked.legacy_bundled_sources) options.legacy_bundled_sources = *checked.legacy_bundled_sources;
+        options.trusted_ui_sources = checked.trusted_ui_sources;
         auto lowered = lower_analysis_file(analysis, options);
         if (!lowered.ok()) {
             std::string message = "could not lower ViewHIR for " + entry.string();

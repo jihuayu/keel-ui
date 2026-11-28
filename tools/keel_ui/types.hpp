@@ -29,6 +29,7 @@ struct LowerOptions {
     bool check_policy = true;
     bool emit_view_hir_jsonl = true;
     std::optional<std::span<const int64_t>> legacy_bundled_sources = {};
+    std::span<const int64_t> trusted_ui_sources = {};
 };
 
 struct InitialViewValues {

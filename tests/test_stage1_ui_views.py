@@ -575,7 +575,8 @@ def check_image(temp):
     assert {prop["value"]["text"] for prop in node["props"]} >= {"image.png", "An image"}
 
 
-with TemporaryDirectory(prefix="keel-ui-views-") as work:
+# Generated source files resolve the standalone x.ui package from an ancestor.
+with TemporaryDirectory(prefix=".keel-ui-views-", dir=FIXTURES.parent) as work:
     temp = Path(work)
     check_basic(temp)
     check_base_controls(temp)

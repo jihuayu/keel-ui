@@ -20,6 +20,7 @@ struct ProcessOutput {
     std::string out, err;
     // Present only when the bare-filter retry recovered legacy view functions.
     std::optional<std::vector<int64_t>> legacy_bundled_sources = {};
+    std::vector<int64_t> trusted_ui_sources = {};
 };
 
 std::filesystem::path executable_directory(const char* argv0);
@@ -48,6 +49,8 @@ public:
     ProcessOutput check(const std::filesystem::path& entry, const std::filesystem::path& output,
                         std::string_view target = {}, std::string_view filter = {},
                         bool json = false) const;
+    std::vector<int64_t> trusted_ui_sources(const std::filesystem::path& entry,
+                                            const std::filesystem::path& analysis) const;
     const std::filesystem::path& executable() const { return executable_; }
 
 private:

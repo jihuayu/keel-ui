@@ -357,6 +357,50 @@ struct KeelcAnalysisWorker::Session {
     }
 };
 
+std::vector<int64_t> KeelcClient::trusted_ui_sources(const fs::path& entry, const fs::path& analysis) const {
+    sema::Json document;
+    try {
+        document = sema::JsonReader(read_file(analysis)).read();
+    } catch (const std::runtime_error&) {
+        return {}; // Let the lowerer report invalid analysis.
+    }
+    if (document.at("schema").text() != "keel.analysis.v1") return {};
+    const auto directory = fs::is_directory(entry) ? entry : entry.parent_path();
+    std::vector<fs::path> roots{
+        fs::weakly_canonical(executable()).parent_path().parent_path(),
+        executable_directory("keel-ui").parent_path(),
+    };
+#ifdef KEEL_UI_SOURCE_ROOT
+    roots.emplace_back(KEEL_UI_SOURCE_ROOT);
+#endif
+    std::vector<fs::path> libraries;
+    for (const auto& root : roots) {
+        std::error_code error;
+        const auto library = fs::canonical(root / "x/ui", error);
+        if (!error) libraries.push_back(library);
+    }
+
+    // Separately installed x.ui sources may lack keelc's bundled marker.
+    // Confirm the source path and content before recognizing built-in builders.
+    std::vector<int64_t> bundled;
+    for (const auto& source : document.at("sources").items()) {
+        const auto id = source.at("id").number<int64_t>();
+        if (!id || source.at("package").text() != "x.ui" || source.at("from_dependency").flag()) continue;
+        std::error_code error;
+        const auto path = fs::canonical(directory / source.at("path").text(), error);
+        if (error) continue;
+        for (const auto& library : libraries) {
+            const auto relative = path.lexically_relative(library);
+            if (relative.empty() || *relative.begin() == "..") continue;
+            if (common::sha256_hex(read_file(path)) == source.at("content_sha256").text()) {
+                bundled.push_back(*id);
+                break;
+            }
+        }
+    }
+    return bundled;
+}
+
 KeelcAnalysisWorker::KeelcAnalysisWorker(const KeelcClient& client, std::chrono::milliseconds timeout)
     : client_(client), timeout_(timeout) {}
 KeelcAnalysisWorker::~KeelcAnalysisWorker() = default;
@@ -372,8 +416,11 @@ ProcessOutput KeelcAnalysisWorker::check(const fs::path& entry, const fs::path& 
             const auto bytes = read_file(output);
             const auto document = sema::JsonReader(bytes).read();
             if (document.at("schema").text() != "keel.analysis.v1" ||
-                !std::holds_alternative<sema::Json::Array>(document.at("functions").value) ||
-                !document.at("functions").items().empty()) return result;
+                !std::holds_alternative<sema::Json::Array>(document.at("functions").value)) return result;
+            if (!document.at("functions").items().empty()) {
+                result.trusted_ui_sources = client_.trusted_ui_sources(entry, output);
+                return result;
+            }
 
             // Keep the qualified export (including state roots) unless the
             // retry actually recovers legacy built-in function annotations.
@@ -391,31 +438,7 @@ ProcessOutput KeelcAnalysisWorker::check(const fs::path& entry, const fs::path& 
             if (legacy.at("schema").text() != "keel.analysis.v1" ||
                 !std::ranges::any_of(legacy.at("functions").items(), bare_view)) return result;
 
-            // Older exports have no bundled marker. Verify against the
-            // compiler's installed library or this checkout's bundled files.
-            std::vector<fs::path> roots{fs::weakly_canonical(client_.executable()).parent_path().parent_path()};
-#ifdef KEEL_UI_SOURCE_ROOT
-            roots.emplace_back(KEEL_UI_SOURCE_ROOT);
-#endif
-            const auto directory = fs::is_directory(entry) ? entry : entry.parent_path();
-            auto& bundled = retry.legacy_bundled_sources.emplace();
-            for (const auto& source : legacy.at("sources").items()) {
-                const auto id = source.at("id").number<int64_t>();
-                if (!id || source.at("package").text() != "x.ui" || source.at("from_dependency").flag()) continue;
-                std::error_code error;
-                const auto path = fs::canonical(directory / source.at("path").text(), error);
-                if (error) continue;
-                for (const auto& root : roots) {
-                    const auto library = fs::canonical(root / "x/ui", error);
-                    if (error) continue;
-                    const auto relative = path.lexically_relative(library);
-                    if (relative.empty() || *relative.begin() == "..") continue;
-                    if (common::sha256_hex(read_file(path)) == source.at("content_sha256").text()) {
-                        bundled.push_back(*id);
-                        break;
-                    }
-                }
-            }
+            retry.legacy_bundled_sources = client_.trusted_ui_sources(entry, alternate);
             write_file(output, legacy_bytes);
             return retry;
         } catch (const std::runtime_error&) {
@@ -457,7 +480,11 @@ ProcessOutput KeelcAnalysisWorker::check(const fs::path& entry, const fs::path& 
             if (response.at("id").number<uint64_t>() == id && std::holds_alternative<bool>(ok.value)) {
                 if (!ok.flag())
                     return {1, {}, line + '\n'};
-                if (response.at("output").text() == output_path && fs::is_regular_file(output)) return {0, {}, {}};
+                if (response.at("output").text() == output_path && fs::is_regular_file(output)) {
+                    ProcessOutput result{0, {}, {}};
+                    result.trusted_ui_sources = client_.trusted_ui_sources(entry, output);
+                    return result;
+                }
             }
         } catch (const std::runtime_error&) {
             // Older compilers may print usage instead of an NDJSON response.
