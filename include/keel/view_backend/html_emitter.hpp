@@ -87,6 +87,8 @@ struct SsrCompileOptions {
     // Reuse the native host's type contracts for ReadSignal and DispatchThunk.
     const ViewHostRegistry* host_registry = nullptr;
     bool inline_critical_css = false;
+    // Advertise on-demand agent support on entry roots using inert HTML metadata.
+    bool enable_agent = false;
 };
 
 struct SsrValue {
