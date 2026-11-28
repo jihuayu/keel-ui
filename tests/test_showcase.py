@@ -50,7 +50,7 @@ def main():
         assert any(node["primitive"] == 6 for node in nodes), "Canvas/GPU primitives missing"
         assert any(node["primitive"] == 5 for node in nodes), "interactive input missing"
         assert any(
-            prop["property_id"] == 33 for node in nodes for prop in node["props"]
+            prop["property_id"] == 50 for node in nodes for prop in node["props"]
         ), "shader source missing"
         assert any(node["event_bindings"] for node in nodes), "interactive callbacks missing"
         assert any(node["rx_bindings"] for node in nodes), "reactive bindings missing"
