@@ -141,13 +141,6 @@ const Json* entry_with_label(const Reply& reply, std::string_view label) {
     return nullptr;
 }
 
-const Json* entry_with(const Reply& reply, std::string_view label, std::string_view component) {
-    for (const auto& entry : reply.items()) {
-        if (entry.at("label").text() == label && entry.at("component").text() == component) return &entry;
-    }
-    return nullptr;
-}
-
 const Json::Array& query_entries(const Reply& reply) { return reply.at("entries").items(); }
 
 std::string agent_ref(AgentHandle handle) { return "c" + std::to_string(handle.generation); }
