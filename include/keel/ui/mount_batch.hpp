@@ -84,6 +84,9 @@ typedef struct KeelMountText {
     KeelMountString text;
     uint32_t font_token;
     float font_size;
+    uint32_t prepared_index; /* One-based index in the in-process text sidecar, 0 if absent. */
+    float origin_x, origin_y;
+    uint32_t tabular_nums;
 } KeelMountText;
 
 typedef struct KeelMountOp {
@@ -103,6 +106,8 @@ typedef struct KeelMountOp {
 } KeelMountOp;
 
 #ifdef __cplusplus
+#include "keel/ui/prepared_text.hpp"
+
 #include <bit>
 #include <cstddef>
 #include <cstring>
@@ -136,7 +141,9 @@ static_assert(sizeof(KeelMountOp) == 44 && offsetof(KeelMountOp, payload) == 8);
 class MountBatch {
 public:
     MountBatch() = default;
-    explicit MountBatch(std::span<const std::byte> bytes) : bytes_(bytes) {
+    explicit MountBatch(std::span<const std::byte> bytes,
+                        std::span<const PreparedTextHandle> prepared = {})
+        : bytes_(bytes), prepared_(prepared) {
         const auto h = header();
         if (h.magic != KEEL_MOUNT_MAGIC || h.version != KEEL_MOUNT_VERSION ||
             h.reserved != 0 || h.byte_size != bytes_.size() ||
@@ -154,6 +161,11 @@ public:
 
     [[nodiscard]] std::span<const std::byte> bytes() const noexcept { return bytes_; }
     [[nodiscard]] uint32_t size() const noexcept { return op_count_; }
+    [[nodiscard]] std::span<const PreparedTextHandle> prepared_texts() const noexcept { return prepared_; }
+    [[nodiscard]] PreparedTextHandle prepared_text(const KeelMountText& text) const noexcept {
+        return text.prepared_index > 0 && text.prepared_index <= prepared_.size()
+            ? prepared_[text.prepared_index - 1] : PreparedTextHandle{};
+    }
 
     [[nodiscard]] KeelMountOp op(uint32_t index) const {
         if (index >= size()) throw std::out_of_range("MountBatch operation index");
@@ -175,7 +187,24 @@ public:
 
 private:
     std::span<const std::byte> bytes_;
+    std::span<const PreparedTextHandle> prepared_;
     uint32_t op_count_ = 0;
+};
+
+// Copy a sealed frame across threads while retaining its immutable render data.
+class OwnedMountBatch {
+public:
+    explicit OwnedMountBatch(const MountBatch& batch)
+        : bytes_(batch.bytes().begin(), batch.bytes().end()),
+          prepared_(batch.prepared_texts().begin(), batch.prepared_texts().end()) {}
+
+    [[nodiscard]] MountBatch view() const {
+        return bytes_.empty() ? MountBatch{} : MountBatch{bytes_, prepared_};
+    }
+
+private:
+    std::vector<std::byte> bytes_;
+    std::vector<PreparedTextHandle> prepared_;
 };
 
 // Ops bump from the front and strings from the back. Sealing makes the two
@@ -184,7 +213,7 @@ class FrameArena {
 public:
     explicit FrameArena(size_t byte_capacity = 4096,
                         std::pmr::memory_resource* memory = std::pmr::get_default_resource())
-        : storage_(memory) {
+        : storage_(memory), prepared_(memory) {
         reserve(byte_capacity < front_ ? front_ : byte_capacity);
         reset();
     }
@@ -205,6 +234,7 @@ public:
     [[nodiscard]] size_t capacity() const noexcept { return storage_.size(); }
 
     void reset() noexcept {
+        if (!sealed_size_) prepared_.clear();
         front_ = sizeof(KeelMountBatchHeader);
         back_ = storage_.size();
     }
@@ -212,21 +242,29 @@ public:
     [[nodiscard]] KeelMountString copy_string(std::string_view text) {
         if (text.empty()) return {};
         require_space(text.size());
-        sealed_size_ = 0;
+        begin_write();
         back_ -= text.size();
         std::memcpy(storage_.data() + back_, text.data(), text.size());
         return {static_cast<uint32_t>(storage_.size() - back_), static_cast<uint32_t>(text.size())};
     }
 
+    [[nodiscard]] uint32_t add_prepared_text(const PreparedTextHandle& prepared) {
+        if (!prepared) return 0;
+        begin_write();
+        prepared_.push_back(prepared);
+        return static_cast<uint32_t>(prepared_.size());
+    }
+
     void push(const KeelMountOp& op) {
         require_space(sizeof(op));
-        sealed_size_ = 0;
+        begin_write();
         std::memcpy(storage_.data() + front_, &op, sizeof(op));
         front_ += sizeof(op);
     }
 
     // The view remains valid after reset, until the next write or growth.
     [[nodiscard]] MountBatch seal() {
+        begin_write();
         const size_t strings = storage_.size() - back_;
         std::memmove(storage_.data() + front_, storage_.data() + back_, strings);
         const KeelMountBatchHeader header{
@@ -242,15 +280,23 @@ public:
     // The view is rebased if reserve() has relocated the sealed bytes.
     [[nodiscard]] MountBatch last_batch() const {
         if (sealed_size_ == 0 || front_ != sizeof(KeelMountBatchHeader) || back_ != storage_.size()) return {};
-        return MountBatch{{storage_.data(), sealed_size_}};
+        return MountBatch{{storage_.data(), sealed_size_}, prepared_};
     }
 
 private:
+    void begin_write() {
+        if (sealed_size_) {
+            prepared_.clear();
+            sealed_size_ = 0;
+        }
+    }
+
     void require_space(size_t size) const {
         if (size > back_ - front_) throw std::length_error("FrameArena exhausted");
     }
 
     std::pmr::vector<std::byte> storage_;
+    std::pmr::vector<PreparedTextHandle> prepared_;
     size_t front_ = sizeof(KeelMountBatchHeader);
     size_t back_ = 0;
     uint32_t sealed_size_ = 0;

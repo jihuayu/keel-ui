@@ -124,6 +124,11 @@ struct Win32ContractNode {
     std::u16string name_utf16;
     std::string text;
     std::u16string text_utf16;
+    ui::PreparedTextHandle prepared_text;
+    float text_origin_x = 0, text_origin_y = 0;
+    float legacy_text_width = -1;
+    ui::FontVariantNumeric font_variant_numeric = ui::FontVariantNumeric::Normal;
+    bool legacy_text = true;
     uint32_t font_token = 0;
     float font_size = 14;
     float border_width = 0;

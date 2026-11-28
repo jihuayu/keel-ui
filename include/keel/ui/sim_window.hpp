@@ -89,7 +89,8 @@ private:
 
 class SimWindow {
 public:
-    explicit SimWindow(Viewport viewport, TextMeasure measure = nullptr);
+    explicit SimWindow(Viewport viewport, TextMeasure measure = nullptr,
+                       TextBackend backend = TextBackend::Deterministic);
     ~SimWindow();
     SimWindow(const SimWindow&) = delete;
     SimWindow& operator=(const SimWindow&) = delete;

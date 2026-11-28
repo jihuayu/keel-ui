@@ -209,7 +209,7 @@ NodeId add(SimWindow& sim, NodeId parent, PrimitiveKind kind, Role role,
 }
 
 struct Workspace {
-    SimWindow sim{{420, 360}, MacOsNativeHost::measure_text};
+    SimWindow sim{{420, 360}, nullptr, keel::ui::TextBackend::Native};
     MacOsNativeHost host;
     NodeId root = add(sim, kNoNode, View, Role::Group, "Workspace", -1, -1);
     NodeId header = add(sim, root, View, Role::Group, "Header", 370, 35);

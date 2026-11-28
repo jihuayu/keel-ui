@@ -110,74 +110,7 @@ Rect transformed(Viewport v, const Composite& m) {
 
 constexpr Composite identity{1, 0, 0, 1, 0, 0, 1, 0, 0};
 
-uint32_t width_bucket(float width) {
-    // Quarter-pixel buckets, rounded down to fit the narrowest width in the bucket.
-    constexpr uint32_t unbounded = std::numeric_limits<uint32_t>::max();
-    if (!std::isfinite(width)) return unbounded;
-    return static_cast<uint32_t>(std::clamp(double{width} * 4, 0.0, double{unbounded - 1}));
-}
-
-float bucket_width(uint32_t bucket) {
-    return bucket == UINT32_MAX ? infinity : bucket / 4.0f;
-}
-
-float glyph_advance(uint32_t font_token, float font_size) {
-    return font_size * (font_token == 4 ? 0.6f : 0.5f);
-}
-
-struct Utf8Scalar {
-    uint32_t value;
-    uint8_t bytes;
-};
-
-Utf8Scalar decode_scalar(std::string_view input) {
-    const auto lead = static_cast<uint8_t>(input.front());
-    if (lead < 0x80) return {lead, 1};
-    constexpr Utf8Scalar replacement{0xfffd, 1};
-    if (lead < 0xc2 || lead > 0xf4) return replacement;
-    const uint8_t length = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
-    if (input.size() < length) return replacement;
-    uint32_t scalar = lead & (0x7fu >> length);
-    for (uint8_t i = 1; i < length; ++i) {
-        const auto byte = static_cast<uint8_t>(input[i]);
-        if ((byte & 0xc0) != 0x80) return replacement;
-        scalar = (scalar << 6) | (byte & 0x3f);
-    }
-    constexpr uint32_t minimum[] = {0, 0x80, 0x800, 0x10000};
-    if (scalar < minimum[length - 1] || scalar > 0x10ffff ||
-        (scalar >= 0xd800 && scalar <= 0xdfff)) return replacement;
-    return {scalar, length};
-}
-
 } // namespace
-
-bool ShapedTextRun::next(ShapedGlyph& glyph) noexcept {
-    while (!done()) {
-        const size_t origin = offset_;
-        const auto scalar = decode_scalar(text_.substr(offset_));
-        offset_ += scalar.bytes;
-        if (scalar.value == '\n') {
-            ++line_;
-            x_ = 0;
-            continue;
-        }
-        const float advance = scalar.value == '\t' ? 4 * advance_ : advance_;
-        if (x_ > 0 && x_ + advance > width_) {
-            ++line_;
-            x_ = 0;
-        }
-        glyph = {scalar.value, origin, scalar.bytes, x_, static_cast<float>(line_) * line_height_, advance};
-        x_ += advance;
-        return true;
-    }
-    return false;
-}
-
-size_t ShapedTextRun::read(std::span<ShapedGlyph> output) noexcept {
-    size_t count = 0;
-    while (count < output.size() && next(output[count])) ++count;
-    return count;
-}
 
 void LayoutPipeline::validate_style(const Style& s) {
     const float numbers[] = {
@@ -189,103 +122,10 @@ void LayoutPipeline::validate_style(const Style& s) {
         s.composite.scroll_x, s.composite.scroll_y, s.paint.radius,
     };
     if (!std::all_of(std::begin(numbers), std::end(numbers), [](float n) { return std::isfinite(n); }) ||
-        s.font_size <= 0 || s.flex < 0 || s.border_width < 0 ||
+        s.font_size <= 0 || s.font_variant_numeric > FontVariantNumeric::TabularNums || s.flex < 0 || s.border_width < 0 ||
         s.padding.top < 0 || s.padding.right < 0 || s.padding.bottom < 0 || s.padding.left < 0) {
         throw std::invalid_argument("invalid UI style");
     }
-}
-
-TextFingerprint TextFingerprint::of(std::string_view text) noexcept {
-    uint64_t hash = 14695981039346656037ull;
-    for (const unsigned char byte : text) {
-        hash = (hash ^ byte) * 1099511628211ull;
-    }
-    return {hash, text.size()};
-}
-
-ShapedTextCache::ShapedTextCache(size_t capacity, TextMeasure measure)
-    : entries_(capacity), buckets_(std::max(size_t{1}, capacity) * 2, none), measure_(measure) {}
-
-size_t ShapedTextCache::bucket(const Key& k) const noexcept {
-    uint64_t hash = k.content.hash;
-    for (uint64_t part : {uint64_t{k.content.length}, uint64_t{k.font_token},
-                          uint64_t{std::bit_cast<uint32_t>(k.font_size)}, uint64_t{k.width_bucket}}) {
-        hash = (hash ^ part) * 1099511628211ull;
-    }
-    return (hash ^ k.native) % buckets_.size();
-}
-
-void ShapedTextCache::promote(size_t index) noexcept {
-    if (index == newest_) return;
-    Entry& e = entries_[index];
-    if (e.newer != none) entries_[e.newer].older = e.older;
-    if (e.older != none) entries_[e.older].newer = e.newer;
-    if (index == oldest_) oldest_ = e.newer;
-    e.newer = none;
-    e.older = newest_;
-    if (newest_ != none) entries_[newest_].newer = index;
-    newest_ = index;
-    if (oldest_ == none) oldest_ = index;
-}
-
-ShapedText ShapedTextCache::measure(std::string_view text, uint32_t font, float size, float width) {
-    return measure(text, TextFingerprint::of(text), font, size, width);
-}
-
-ShapedText ShapedTextCache::measure(std::string_view text, TextFingerprint content,
-                                   uint32_t font, float size, float width) {
-    return measure_impl(text, content, font, size, width, measure_);
-}
-
-ShapedText ShapedTextCache::measure_impl(std::string_view text, TextFingerprint content,
-                                        uint32_t font, float size, float width,
-                                        TextMeasure measure) {
-    const Key key{content, font, size, width_bucket(width), measure != nullptr};
-    const auto bucket_id = bucket(key);
-    for (size_t i = buckets_[bucket_id]; i != none; i = entries_[i].bucket_next) {
-        if (entries_[i].key == key) {
-            ++hits_;
-            promote(i);
-            return entries_[i].shape;
-        }
-    }
-    ++misses_;
-    const float constraint = bucket_width(key.width_bucket);
-    ShapedText shape{};
-    if (measure) {
-        shape = measure(text, font, size, constraint);
-    } else if (!text.empty()) {
-        ShapedTextRun run(text, glyph_advance(font, size), size * 1.2f, constraint);
-        ShapedGlyph glyph{};
-        while (run.next(glyph)) shape.w = std::max(shape.w, glyph.x + glyph.advance);
-        shape.lines = run.line_ + 1;
-        shape.h = static_cast<float>(shape.lines) * run.line_height_;
-    }
-    if (entries_.empty()) return shape;
-
-    size_t index = size_;
-    if (size_ < entries_.size()) {
-        ++size_;
-    } else {
-        index = oldest_;
-        size_t* link = &buckets_[bucket(entries_[index].key)];
-        while (*link != index) link = &entries_[*link].bucket_next;
-        *link = entries_[index].bucket_next;
-    }
-    Entry& entry = entries_[index];
-    entry.key = key;
-    entry.shape = shape;
-    entry.bucket_next = buckets_[bucket_id];
-    buckets_[bucket_id] = index;
-    promote(index);
-    return shape;
-}
-
-ShapedTextRun ShapedTextCache::shape(std::string_view text, TextFingerprint content,
-                                    uint32_t font, float size, float width) {
-    ShapedTextRun run(text, glyph_advance(font, size), size * 1.2f, bucket_width(width_bucket(width)));
-    run.bounds_ = measure_impl(text, content, font, size, width, nullptr);
-    return run;
 }
 
 void* LayoutPipeline::FrameMemory::do_allocate(size_t bytes, size_t alignment) {
@@ -298,11 +138,12 @@ void LayoutPipeline::FrameMemory::do_deallocate(void* p, size_t bytes, size_t al
     std::pmr::new_delete_resource()->deallocate(p, bytes, alignment);
 }
 
-LayoutPipeline::LayoutPipeline(Viewport viewport, size_t cache_capacity, TextMeasure measure)
+LayoutPipeline::LayoutPipeline(Viewport viewport, size_t cache_capacity, TextMeasure measure,
+                               TextBackend backend)
     : viewport_(viewport),
       dirty_{std::pmr::vector<NodeId>{&frame_memory_}, std::pmr::vector<NodeId>{&frame_memory_},
              std::pmr::vector<NodeId>{&frame_memory_}, std::pmr::vector<NodeId>{&frame_memory_}},
-      text_cache_(cache_capacity, measure) {
+      text_cache_(cache_capacity, measure, backend), text_backend_(backend) {
     validate_viewport(viewport);
 }
 
@@ -489,7 +330,8 @@ void LayoutPipeline::set_style(NodeId id, Style style) {
             std::tie(b.a, b.b, b.c, b.d, b.tx, b.ty, b.scroll_x, b.scroll_y)) schedule_prepaint(id);
         queue(id, DIRTY_COMPOSITE);
     }
-    if (old.font_token != style.font_token || old.font_size != style.font_size) n.text_dirty = true;
+    if (old.font_token != style.font_token || old.font_size != style.font_size ||
+        old.font_variant_numeric != style.font_variant_numeric) n.text_dirty = true;
     const bool external = !same_external_size(old, style);
     old.paint = style.paint;
     old.composite = style.composite;
@@ -506,11 +348,23 @@ void LayoutPipeline::set_text(NodeId id, std::string_view text) {
     if (n.text == text) return;
     const size_t strings = string_bytes_ - n.text.size() + text.size();
     reserve_frame(nodes_.size(), strings, tree_changes_.size());
+    const auto digits = [](std::string_view value) {
+        return value.find_first_not_of("0123456789") == value.npos;
+    };
+    bool same_metrics = n.mounted && has_text(n.primitive) &&
+        n.style.font_variant_numeric == FontVariantNumeric::TabularNums &&
+        n.text.size() == text.size() && digits(n.text) && digits(text);
+    if (same_metrics && n.prepared && text_backend_ == TextBackend::Native) {
+        const auto next = text_cache_.prepare(text, n.style.font_token, n.style.font_size,
+                                              n.text_box.w, n.style.font_variant_numeric);
+        same_metrics = n.prepared->bounds == next->bounds;
+    }
     n.text.assign(text);
     string_bytes_ = strings;
     n.fingerprint = TextFingerprint::of(n.text);
     n.text_dirty = true;
-    mark_dirty(id, DIRTY_LAYOUT);
+    if (same_metrics) queue(id, DIRTY_PAINT);
+    else mark_dirty(id, DIRTY_LAYOUT);
 }
 
 void LayoutPipeline::resize(Viewport viewport) {
@@ -612,7 +466,11 @@ void LayoutPipeline::emit(NodeId id, MountOpcode opcode) {
     case SetComposite: op.payload.composite = n.style.composite; ++trace_.composite_ops; break;
     case SetPaint: op.payload.paint = n.style.paint; break;
     case SetBounds: op.payload.bounds = {n.bounds, n.style.border_width}; break;
-    case SetText: op.payload.text = {arena_.copy_string(n.text), n.style.font_token, n.style.font_size}; break;
+    case SetText:
+        op.payload.text = {arena_.copy_string(n.text), n.style.font_token, n.style.font_size,
+                           arena_.add_prepared_text(n.prepared), n.text_box.x, n.text_box.y,
+                           n.style.font_variant_numeric == FontVariantNumeric::TabularNums};
+        break;
     case SetRepaintLayer: op.payload.repaint_layer = (n.boundary_flags & BOUNDARY_REPAINT_LAYER) != 0; break;
     default: throw std::logic_error("invalid UI property operation");
     }
@@ -663,7 +521,7 @@ Viewport LayoutPipeline::measure(NodeId id, Viewport available) {
         const Viewport inner{std::max(0.0f, limit_box.w - pad_x), std::max(0.0f, limit_box.h - pad_y)};
         Viewport content{};
         if (has_text(n.primitive)) {
-            const auto shape = text_cache_.measure(n.text, n.fingerprint, s.font_token, s.font_size, inner.w);
+            const auto shape = measure_text(n, inner.w);
             content = {shape.w, shape.h};
         } else {
             const Axis axis{s.direction == Direction::Row};
@@ -691,6 +549,32 @@ Viewport LayoutPipeline::measure(NodeId id, Viewport available) {
     return n.measured;
 }
 
+ShapedText LayoutPipeline::measure_text(const Node& n, float width) {
+    const auto& s = n.style;
+    if (text_backend_ == TextBackend::Native || s.font_variant_numeric == FontVariantNumeric::TabularNums)
+        return text_cache_.prepare(n.text, n.fingerprint, s.font_token, s.font_size, width,
+                                   s.font_variant_numeric)->bounds;
+    return text_cache_.measure(n.text, n.fingerprint, s.font_token, s.font_size, width);
+}
+
+void LayoutPipeline::update_prepared_text(Node& n, Rect inner) {
+    const auto& s = n.style;
+    if (text_backend_ == TextBackend::Native || s.font_variant_numeric == FontVariantNumeric::TabularNums) {
+        const auto prepared = text_cache_.prepare(n.text, n.fingerprint, s.font_token, s.font_size,
+                                                  inner.w, s.font_variant_numeric);
+        if (n.prepared != prepared || n.text_box.x != inner.x || n.text_box.y != inner.y)
+            n.text_dirty = true;
+        n.prepared = prepared;
+        n.text_overflow = outside({inner.x, inner.y, prepared->bounds.w, prepared->bounds.h}, inner);
+    } else {
+        n.prepared.reset();
+        const auto shaped = measure_text(n, inner.w);
+        if (n.text_box.x != inner.x || n.text_box.y != inner.y) n.text_dirty = true;
+        n.text_overflow = outside({inner.x, inner.y, shaped.w, shaped.h}, inner);
+    }
+    n.text_box = inner;
+}
+
 void LayoutPipeline::layout(NodeId id, Rect rect) {
     auto& n = get(id);
     const auto& s = n.style;
@@ -700,10 +584,7 @@ void LayoutPipeline::layout(NodeId id, Rect rect) {
     if (n.bounds != rect || n.sent_border_width != s.border_width) n.bounds_dirty = true;
     n.bounds = rect;
     const Rect inner = inset({0, 0, rect.w, rect.h}, s);
-    if (has_text(n.primitive)) {
-        const auto shaped = text_cache_.measure(n.text, n.fingerprint, s.font_token, s.font_size, inner.w);
-        n.text_overflow = outside({inner.x, inner.y, shaped.w, shaped.h}, inner);
-    }
+    if (has_text(n.primitive)) update_prepared_text(n, inner);
     if (n.bounds_dirty) {
         emit(id, SetBounds);
         n.bounds_dirty = false;
@@ -932,6 +813,11 @@ MountBatch LayoutPipeline::commit() {
     for (NodeId id : dirty_[static_cast<size_t>(DIRTY_PAINT)]) {
         auto& n = get(id);
         if (n.removed) continue;
+        if (n.text_dirty && n.layout_frame != frame_ && has_text(n.primitive)) {
+            update_prepared_text(n, n.text_box);
+            emit(id, SetText);
+            n.text_dirty = false;
+        }
         if (n.layer_dirty) {
             if (n.mounted || (n.boundary_flags & BOUNDARY_REPAINT_LAYER)) emit(id, SetRepaintLayer);
             n.layer_dirty = false;

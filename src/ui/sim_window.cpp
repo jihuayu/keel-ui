@@ -402,7 +402,8 @@ struct SimWindow::State {
         std::variant<std::string, Style, GroupSyncPlan> value;
     };
 
-    State(Viewport viewport, TextMeasure measure) : layout(viewport, 256, measure), clock(0) {}
+    State(Viewport viewport, TextMeasure measure, TextBackend backend)
+        : layout(viewport, 256, measure, backend), clock(0) {}
 
     LayoutPipeline layout;
     SimClock clock;
@@ -804,8 +805,8 @@ void SimWindow::State::dispatch(SimWindow& sim, SimEvent event) {
     if (handler && layout.contains(event.node_id)) (*handler)(sim, event);
 }
 
-SimWindow::SimWindow(Viewport viewport, TextMeasure measure)
-    : state_(std::make_unique<State>(viewport, measure)) {}
+SimWindow::SimWindow(Viewport viewport, TextMeasure measure, TextBackend backend)
+    : state_(std::make_unique<State>(viewport, measure, backend)) {}
 SimWindow::~SimWindow() = default;
 
 void SimWindow::mount_view_hir(const ViewHirUnit& unit, HirHostBindings host) {

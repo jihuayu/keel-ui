@@ -330,7 +330,7 @@ void test_all_primitives_and_parity() {
               "native window must contain a GtkBox");
         check(GTK_IS_FIXED(host.native_root()), "native root must be a GtkFixed");
         check(GTK_IS_FIXED(host.native_widget(view)), "View must map to GtkFixed");
-        check(GTK_IS_LABEL(host.native_widget(text)), "Text must map to GtkLabel");
+        check(GTK_IS_WIDGET(host.native_widget(text)), "prepared Text widget missing");
         check(GTK_IS_PICTURE(host.native_widget(image)), "Image must map to GtkPicture");
         check(GTK_IS_SCROLLED_WINDOW(host.native_widget(scroll)),
               "Scroll must map to GtkScrolledWindow");

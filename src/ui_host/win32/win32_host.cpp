@@ -27,7 +27,7 @@
 #include <d2d1.h>
 #include <dcomp.h>
 #include <dwmapi.h>
-#include <dwrite.h>
+#include "../../ui/prepared_text_dwrite.hpp"
 #include <imm.h>
 #include <msctf.h>
 
@@ -344,7 +344,6 @@ struct Win32NativeHost::Impl {
     bool backdrop_applied = false;
     ID2D1Factory* d2d_factory = nullptr;
     ID2D1HwndRenderTarget* render_target = nullptr;
-    IDWriteFactory* dwrite_factory = nullptr;
     IDCompositionDevice* composition_device = nullptr;
     IDCompositionTarget* composition_target = nullptr;
     IDCompositionVisual* composition_root = nullptr;
@@ -402,6 +401,9 @@ struct Win32NativeHost::Impl {
         node.text_utf16 = utf8_to_utf16(node.text);
         node.font_token = font_token;
         node.font_size = font_size;
+        node.legacy_text_width = -1;
+        node.legacy_text = true;
+        node.prepared_text.reset();
     }
 
     void reconcile_pending_text(NodeId id) {
@@ -898,8 +900,7 @@ struct Win32NativeHost::Impl {
         add(kDenyButton, 1, Role::Button, {220, 164, 72, 30}, 0x455064ff, "Deny", 16);
         add(kApproveButton, 1, Role::Button, {308, 164, 92, 30}, 0x155dbeff, "Approve", 16);
         banner.apply(frame.seal());
-        if (!banner.create_window() || banner.impl_->d2d_factory == nullptr ||
-            banner.impl_->dwrite_factory == nullptr) return Deny;
+        if (!banner.create_window() || banner.impl_->d2d_factory == nullptr) return Deny;
 
         RECT owner_rect{};
         MONITORINFO monitor{.cbSize = sizeof(MONITORINFO)};
@@ -961,11 +962,6 @@ struct Win32NativeHost::Impl {
         if (d2d_factory == nullptr) {
             (void)D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2d_factory);
         }
-        if (dwrite_factory == nullptr) {
-            (void)DWriteCreateFactory(
-                DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                reinterpret_cast<IUnknown**>(&dwrite_factory));
-        }
         if (composition_device == nullptr) {
             (void)DCompositionCreateDevice3(
                 nullptr, __uuidof(IDCompositionDevice),
@@ -1000,7 +996,6 @@ struct Win32NativeHost::Impl {
         release_com(composition_root);
         release_com(composition_target);
         release_com(composition_device);
-        release_com(dwrite_factory);
         release_com(d2d_factory);
         backdrop_applied = false;
     }
@@ -1117,30 +1112,35 @@ struct Win32NativeHost::Impl {
         return true;
     }
 
+    static void sync_legacy_text(Win32ContractNode& node) {
+        if (!node.legacy_text || node.text.empty() ||
+            (node.surface != Win32Surface::Text && node.surface != Win32Surface::Input)) return;
+        const float width = std::max(0.0f, node.bounds.w - node.text_origin_x - node.border_width);
+        if (width == node.legacy_text_width) return;
+        node.prepared_text = ui::prepare_native_text(node.text, node.font_token, node.font_size,
+                                                     width, node.font_variant_numeric);
+        node.legacy_text_width = width;
+    }
+
     void draw_text(ID2D1RenderTarget& target, ID2D1SolidColorBrush& brush,
                    const Win32ContractNode& node) noexcept {
-        if (dwrite_factory == nullptr || node.text_utf16.empty()) return;
-        IDWriteTextFormat* format = nullptr;
-        HRESULT result = dwrite_factory->CreateTextFormat(
-            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-            node.font_size, L"", &format);
-        if (FAILED(result)) return;
-        (void)format->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-        (void)format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        (void)format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-        IDWriteTextLayout* layout = nullptr;
-        result = dwrite_factory->CreateTextLayout(
-            reinterpret_cast<const WCHAR*>(node.text_utf16.data()),
-            static_cast<UINT32>(node.text_utf16.size()), format,
-            node.bounds.w, node.bounds.h, &layout);
-        if (SUCCEEDED(result)) {
-            const uint32_t color = node.paint.color == 0 ? 0xf5f5f5ff : node.paint.color;
-            brush.SetColor(d2d_color(color));
-            target.DrawTextLayout({0, 0}, layout, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        const auto& prepared = node.prepared_text;
+        if (!prepared || prepared->format != ui::PreparedTextFormat::DirectWrite ||
+            !prepared->platform_runs) return;
+        const auto& runs = *static_cast<const ui::DirectWriteRuns*>(prepared->platform_runs.get());
+        const uint32_t color = node.paint.color == 0 ? 0xf5f5f5ff : node.paint.color;
+        brush.SetColor(d2d_color(color));
+        target.PushAxisAlignedClip({0, 0, node.bounds.w, node.bounds.h}, D2D1_ANTIALIAS_MODE_ALIASED);
+        for (const auto& run : runs) {
+            const DWRITE_GLYPH_RUN glyphs{
+                run.face.get(), run.size, static_cast<UINT32>(run.indices.size()),
+                run.indices.data(), run.advances.empty() ? nullptr : run.advances.data(),
+                run.offsets.empty() ? nullptr : run.offsets.data(), run.sideways, run.bidi_level,
+            };
+            target.DrawGlyphRun({node.text_origin_x + run.x, node.text_origin_y + run.y},
+                                &glyphs, &brush, run.measuring_mode);
         }
-        release_com(layout);
-        format->Release();
+        target.PopAxisAlignedClip();
     }
 
     void draw_node(ID2D1RenderTarget& target, ID2D1SolidColorBrush& brush,
@@ -1365,6 +1365,13 @@ struct Win32NativeHost::Impl {
             }
             pending_text.erase(node.id);
             set_text(node, text, op.payload.text.font_token, op.payload.text.font_size);
+            node.prepared_text = batch.prepared_text(op.payload.text);
+            node.legacy_text = !node.prepared_text ||
+                node.prepared_text->format != ui::PreparedTextFormat::DirectWrite;
+            node.text_origin_x = op.payload.text.origin_x;
+            node.text_origin_y = op.payload.text.origin_y;
+            node.font_variant_numeric = op.payload.text.tabular_nums ? ui::FontVariantNumeric::TabularNums
+                                                                    : ui::FontVariantNumeric::Normal;
             ++frame.text_updates;
             break;
         }
@@ -1391,6 +1398,13 @@ struct Win32NativeHost::Impl {
                 text_updates.push_back(op.node_id);
 #endif
         }
+#ifdef _WIN32
+        for (uint32_t index = 0; index < batch.size(); ++index) {
+            const auto op = batch.op(index);
+            if (op.opcode != KEEL_MOUNT_SET_BOUNDS && op.opcode != KEEL_MOUNT_SET_TEXT) continue;
+            if (const auto found = nodes.find(op.node_id); found != nodes.end()) sync_legacy_text(found->second);
+        }
+#endif
         finish_frame();
 #ifdef _WIN32
         // Native text notifications can call the renderer synchronously. Wait

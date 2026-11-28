@@ -1,6 +1,7 @@
 #pragma once
 
 #include "keel/ui/mount_batch.hpp"
+#include "keel/ui/prepared_text.hpp"
 #include "keel/view_backend/view_hir.hpp"
 
 #include <array>
@@ -50,6 +51,7 @@ struct Style {
     bool window_drag = false;
     uint32_t font_token = 0;
     float font_size = 14;
+    FontVariantNumeric font_variant_numeric = FontVariantNumeric::Normal;
     Composite composite{1, 0, 0, 1, 0, 0, 1, 0, 0};
     Paint paint{};
     bool operator==(const Style&) const = default;
@@ -71,98 +73,6 @@ struct Hitbox {
     uint32_t z_index = 0; // Paint order within the parent. Overlays follow in-flow siblings.
 };
 
-struct ShapedText {
-    float w = 0, h = 0;
-    size_t lines = 0;
-    bool operator==(const ShapedText&) const = default;
-};
-
-using TextMeasure = ShapedText (*)(std::string_view text, uint32_t font_token,
-                                   float font_size, float width);
-
-struct ShapedGlyph {
-    uint32_t scalar; // Unicode scalar ID used by the deterministic fallback.
-    size_t byte_offset;
-    uint8_t byte_length;
-    float x, y, advance;
-    bool operator==(const ShapedGlyph&) const = default;
-};
-
-// A cursor over a shaped run. It borrows the supplied UTF-8 bytes and stays
-// valid across cache evictions. Reads use scratch storage supplied by the caller.
-class ShapedTextRun {
-public:
-    [[nodiscard]] ShapedText bounds() const noexcept { return bounds_; }
-    [[nodiscard]] bool done() const noexcept { return offset_ == text_.size(); }
-    size_t read(std::span<ShapedGlyph> output) noexcept;
-
-private:
-    friend class ShapedTextCache;
-    ShapedTextRun(std::string_view text, float advance, float line_height, float width) noexcept
-        : text_(text), advance_(advance), line_height_(line_height), width_(width) {}
-    bool next(ShapedGlyph& glyph) noexcept;
-
-    std::string_view text_;
-    ShapedText bounds_{};
-    float advance_, line_height_, width_;
-    size_t offset_ = 0, line_ = 0;
-    float x_ = 0;
-};
-
-// Hash the UTF-8 content of a GermanString24 after decoding it, independent of
-// inline vs. heap representation. Retained nodes compute this once per write.
-struct TextFingerprint {
-    uint64_t hash;
-    size_t length;
-    static TextFingerprint of(std::string_view text) noexcept;
-    bool operator==(const TextFingerprint&) const = default;
-};
-
-class ShapedTextCache {
-public:
-    // The callback supplies layout metrics on cache misses. shape() continues
-    // to use the deterministic glyph cursor and its own cached metrics.
-    explicit ShapedTextCache(size_t capacity = 256, TextMeasure measure = nullptr);
-    [[nodiscard]] ShapedText measure(std::string_view text, uint32_t font_token,
-                                     float font_size, float width);
-    [[nodiscard]] ShapedText measure(std::string_view text, TextFingerprint content,
-                                     uint32_t font_token, float font_size, float width);
-    [[nodiscard]] ShapedTextRun shape(std::string_view text, TextFingerprint content,
-                                     uint32_t font_token, float font_size, float width);
-    [[nodiscard]] size_t size() const noexcept { return size_; }
-    [[nodiscard]] size_t capacity() const noexcept { return entries_.size(); }
-    [[nodiscard]] uint64_t cache_hits() const noexcept { return hits_; }
-    [[nodiscard]] uint64_t cache_misses() const noexcept { return misses_; }
-
-private:
-    static constexpr size_t none = std::numeric_limits<size_t>::max();
-    struct Key {
-        TextFingerprint content;
-        uint32_t font_token;
-        float font_size;
-        uint32_t width_bucket;
-        bool native;
-        bool operator==(const Key&) const = default;
-    };
-    struct Entry {
-        Key key{};
-        ShapedText shape;
-        size_t newer = none, older = none, bucket_next = none;
-    };
-
-    [[nodiscard]] size_t bucket(const Key& key) const noexcept;
-    [[nodiscard]] ShapedText measure_impl(std::string_view text, TextFingerprint content,
-                                          uint32_t font_token, float font_size, float width,
-                                          TextMeasure measure);
-    void promote(size_t index) noexcept;
-
-    std::vector<Entry> entries_;
-    std::vector<size_t> buckets_;
-    TextMeasure measure_;
-    size_t size_ = 0, newest_ = none, oldest_ = none;
-    uint64_t hits_ = 0, misses_ = 0;
-};
-
 struct RetainedNode : NodeSpec {
     NodeId parent = kNoNode, first_child = kNoNode, next_sibling = kNoNode;
     Rect bounds{}; // Parent-local layout bounds.
@@ -180,7 +90,7 @@ struct FrameTrace {
 class LayoutPipeline {
 public:
     explicit LayoutPipeline(Viewport viewport, size_t text_cache_capacity = 256,
-                            TextMeasure measure = nullptr);
+                            TextMeasure measure = nullptr, TextBackend backend = TextBackend::Deterministic);
     LayoutPipeline(const LayoutPipeline&) = delete;
     LayoutPipeline& operator=(const LayoutPipeline&) = delete;
 
@@ -220,6 +130,8 @@ private:
         uint64_t layout_frame = 0, paint_frame = 0, prepaint_frame = 0, overlap_frame = 0;
         uint64_t measure_frame = 0;
         Viewport measured{}, measure_offer{};
+        PreparedTextHandle prepared;
+        Rect text_box{};
         float flex_extent = 0;
         float sent_border_width = 0;
         Rect clip{};
@@ -251,6 +163,8 @@ private:
     void emit(NodeId id, MountOpcode opcode);
     void emit_tree(const TreeChange& change);
     void layout(NodeId id, Rect rect);
+    ShapedText measure_text(const Node& node, float width);
+    void update_prepared_text(Node& node, Rect inner);
     Viewport measure(NodeId id, Viewport available);
     void prepaint(NodeId id);
     void prepaint(NodeId id, const Composite& parent, Rect clip);
@@ -278,7 +192,8 @@ private:
     std::pmr::vector<NodeId> retired_{&frame_memory_}, prepaint_{&frame_memory_};
     std::pmr::vector<NodeId> overlap_{&frame_memory_}, overlap_scratch_{&frame_memory_};
     FrameArena arena_{4096, &frame_memory_};
-    ShapedTextCache text_cache_;
+    PreparedTextCache text_cache_;
+    TextBackend text_backend_;
     FrameTrace trace_;
     uint64_t frame_ = 0, trace_frame_ = 0;
     size_t string_bytes_ = 0, overflow_count_ = 0, overlap_count_ = 0;
