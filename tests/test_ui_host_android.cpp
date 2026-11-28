@@ -1,0 +1,250 @@
+#include "keel/ui_host/android_host.hpp"
+#include "keel/common/json.hpp"
+
+#include <array>
+#include <iostream>
+#include <source_location>
+
+using namespace keel::ui;
+using namespace keel::ui_host;
+using namespace keel::view_backend;
+using keel::common::JsonReader;
+
+namespace {
+
+void check(bool condition, std::source_location at = std::source_location::current()) {
+    if (!condition) throw std::runtime_error("Android host check failed at line " + std::to_string(at.line()));
+}
+
+class Reader {
+public:
+    explicit Reader(std::span<const std::byte> bytes) : bytes_(bytes) {}
+
+    template<class T>
+    T take() {
+        check(bytes_.size() >= sizeof(T));
+        T value;
+        std::memcpy(&value, bytes_.data(), sizeof(T));
+        bytes_ = bytes_.subspan(sizeof(T));
+        return value;
+    }
+
+    void command(AndroidMountOpcode code, NodeId id) {
+        check(take<AndroidMountOpcode>() == code);
+        check(take<NodeId>() == id);
+    }
+
+    std::string_view string() {
+        const auto size = take<uint32_t>();
+        check(size <= bytes_.size());
+        const std::string_view result(reinterpret_cast<const char*>(bytes_.data()), size);
+        bytes_ = bytes_.subspan(size);
+        return result;
+    }
+
+    bool empty() const { return bytes_.empty(); }
+
+private:
+    std::span<const std::byte> bytes_;
+};
+
+void mount_frames() {
+    std::vector<std::vector<std::byte>> frames;
+    bool marked = false;
+    AndroidNativeHost host({
+        .submit = [&](auto bytes) { frames.emplace_back(bytes.begin(), bytes.end()); },
+        .measure = [](auto text, uint32_t font, float size, float width) {
+            check(text == "10.5" && font == (kAndroidTabularNums | 2) && size == 14 && width == 80);
+            return ShapedText{37, 14, 1};
+        },
+        .has_marked_text = [&] { return marked; },
+    });
+    check(host.measure_text("10.5", kAndroidTabularNums | 2, 14, 80) == ShapedText{37, 14, 1});
+    LayoutPipeline layout({180, 150});
+    const auto root = layout.create_node(kNoNode, {.primitive = PrimitiveKind::Scroll});
+    NodeSpec input{.primitive = PrimitiveKind::Input, .role = Role::TextBox, .name = "Édit",
+                   .text = std::string("a\0😀", 6)};
+    input.style.font_token = kAndroidTabularNums;
+    input.style.paint.bg = 0x102030ff;
+    input.style.composite.tx = 10;
+    input.style.repaint_boundary = true;
+    const auto id = layout.create_node(root, input);
+    const auto sibling = layout.create_node(root, {.primitive = PrimitiveKind::Overlay});
+    const auto batch = layout.commit();
+    const std::array<AndroidMountUpdate, 3> extensions{
+        AndroidScroll{root, 1.4f, 29.7f, true},
+        AndroidDialogUpdate{sibling, AndroidDialog::BottomSheet, "Sheet"},
+        AndroidGpuSurface{root, true},
+    };
+    host.set_human_editing(true);
+    host.apply(batch, extensions);
+    check(frames.size() == 1);
+    Reader reader(frames.back());
+    check(reader.take<uint32_t>() == kAndroidMountMagic);
+    check(reader.take<uint32_t>() == frames.back().size());
+    check(reader.take<uint32_t>() == batch.size() + extensions.size());
+    check(reader.take<uint32_t>() == 1 && host.is_human_editing());
+    for (uint32_t i = 0; i < batch.size(); ++i) {
+        const auto op = batch.op(i);
+        reader.command(static_cast<AndroidMountOpcode>(op.opcode), op.node_id);
+        switch (static_cast<MountOpcode>(op.opcode)) {
+        case MountOpcode::CreateNode:
+            check(reader.take<NodeId>() == op.payload.create.placement.parent);
+            check(reader.take<NodeId>() == op.payload.create.placement.before);
+            check(reader.take<uint8_t>() == op.payload.create.primitive);
+            check(reader.take<uint8_t>() == op.payload.create.role);
+            check(reader.take<uint8_t>() == op.payload.create.boundary_flags);
+            check(reader.string() == batch.string(op.payload.create.name));
+            break;
+        case MountOpcode::SetBounds:
+            check(reader.take<KeelMountBounds>().rect == op.payload.bounds.rect);
+            break;
+        case MountOpcode::SetText:
+            check(reader.take<uint32_t>() == kAndroidTabularNums);
+            check(reader.take<float>() == 14 && reader.string() == input.text);
+            break;
+        case MountOpcode::SetPaint:
+            check(reader.take<Paint>() == op.payload.paint);
+            break;
+        case MountOpcode::SetComposite:
+            check(reader.take<Composite>() == op.payload.composite);
+            break;
+        case MountOpcode::SetRepaintLayer:
+            check(reader.take<uint8_t>() == op.payload.repaint_layer);
+            break;
+        default:
+            throw std::runtime_error("unexpected initial mount operation");
+        }
+    }
+    reader.command(AndroidMountOpcode::Scroll, root);
+    check(reader.take<float>() == 1.4f && reader.take<float>() == 29.7f && reader.take<uint8_t>() == 1);
+    reader.command(AndroidMountOpcode::Dialog, sibling);
+    check(reader.take<AndroidDialog>() == AndroidDialog::BottomSheet && reader.string() == "Sheet");
+    reader.command(AndroidMountOpcode::GpuSurface, root);
+    check(reader.take<uint8_t>() == 1 && reader.empty());
+
+    FrameArena changes;
+    KeelMountOp move{.opcode = KEEL_MOUNT_MOVE_NODE, .node_id = id};
+    move.payload.move = {root, sibling};
+    changes.push(move);
+    changes.push({.opcode = KEEL_MOUNT_REMOVE_NODE, .node_id = sibling});
+    host.apply(changes.seal());
+    reader = Reader(std::span(frames.back()).subspan(16));
+    reader.command(AndroidMountOpcode::Move, id);
+    check(reader.take<NodeId>() == root && reader.take<NodeId>() == sibling);
+    reader.command(AndroidMountOpcode::Remove, sibling);
+    check(reader.empty());
+
+    host.set_human_editing(false);
+    marked = true;
+    check(host.has_marked_text() && host.is_human_editing());
+    marked = false;
+    host.flush_deferred_text();
+    reader = Reader(std::span(frames.back()).subspan(8));
+    check(reader.take<uint32_t>() == 0 && reader.take<uint32_t>() == 0 && reader.empty());
+
+    changes.push({.opcode = 255, .node_id = id});
+    try {
+        host.apply(changes.seal());
+        check(false);
+    } catch (const std::invalid_argument&) {
+        check(frames.size() == 3);
+    }
+}
+
+void agent_bridge() {
+    std::vector<std::string> prompts;
+    bool approved = true;
+    bool expect_authorized = false;
+    AndroidNativeHost host({
+        .submit = [](auto) {},
+        .measure = [](auto, auto, auto, auto) { return ShapedText{}; },
+        .confirm = [&](auto prompt, auto deadline, auto cancel) {
+            check(deadline > std::chrono::steady_clock::now() && !cancel.stop_requested());
+            prompts.emplace_back(prompt);
+            return approved ? AgentDecision::Allow : AgentDecision::Deny;
+        },
+    });
+    ViewHirUnit hir;
+    auto& nodes = hir.templates.emplace_back(ViewTemplate{1, {}}).nodes;
+    nodes.resize(4);
+    for (uint32_t i = 0; i < nodes.size(); ++i) {
+        nodes[i].structural_slot_id = i + 1;
+        if (i) nodes[0].children.push_back({ChildKind::Node, i});
+    }
+    hir.callback_imports.push_back({1, 101, CallbackRole::AgentActionEntry, true, "set_value"});
+    hir.agent_descriptors = {
+        {.template_id = 1, .structural_slot_id = 1, .component_kind = "Tabs", .label = "Settings",
+         .origin = AgentValueOrigin::Public, .agent_flags = FLAG_REVEALS_CHILDREN},
+        {.template_id = 1, .structural_slot_id = 2, .component_kind = "Input", .label = "Project name",
+         .section_chain = {"Settings"}, .value_domain = {.kind = AgentDomainKind::Text},
+         .origin = AgentValueOrigin::Public, .actions = {{"set_value", 0, {CodecId::GermanString24}}}},
+        {.template_id = 1, .structural_slot_id = 3, .component_kind = "Input", .label = "API token",
+         .section_chain = {"Settings"}, .origin = AgentValueOrigin::Sensitive},
+        {.template_id = 1, .structural_slot_id = 4, .component_kind = "Input", .label = "Recovery codes",
+         .section_chain = {"Settings"}, .policy_kind = AgentPolicy::Hidden,
+         .origin = AgentValueOrigin::Public},
+    };
+    const auto view = serialize_view_hir_json(hir);
+    AndroidAgentBridge bridge(view, generate_view_hir_agent_sidecar(view), &host,
+        {.require_approval = true, .authorize_expect = [&](auto&) { return expect_authorized; }});
+    bool open = false;
+    const auto root = bridge.mount({.template_id = 1, .structural_slot_id = 1,
+        .read = [&] { return AgentState{.is_open = open}; },
+        .disclose = [&](const AgentInvocation& call) {
+            check(call.reveal);
+            open = true;
+            return [&] { open = false; };
+        }});
+    const auto literal = [](std::string value) { return Literal{CodecId::GermanString24, 0, std::move(value)}; };
+    AgentState project{.value = literal("Original")};
+    size_t writes = 0;
+    bridge.mount({.template_id = 1, .structural_slot_id = 2, .parent = root,
+        .read = [&] { return project; },
+        .dispatch = [&](const AgentInvocation& call, auto) {
+            ++writes;
+            check(call.change.source == ChangeSource::Agent && call.expected_version == project.version);
+            project.value = call.args.front();
+            ++project.version;
+            return AgentDispatch{.committed = true};
+        }});
+    bridge.mount({.template_id = 1, .structural_slot_id = 3, .parent = root,
+        .read = [&] { return AgentState{.value = literal("private-token"), .is_set = true}; }});
+    bridge.mount({.template_id = 1, .structural_slot_id = 4, .parent = root});
+    check(bridge.snapshot().find("private-token") == std::string::npos);
+    check(bridge.query(R"({"text":"Recovery"})").find("Recovery codes") == std::string::npos);
+
+    const auto set = [&] {
+        auto reply = bridge.act(R"({"steps":[{"ref":"Settings > Project name","action":"set_value","args":["New"]}]})");
+        return JsonReader(reply).read().at("ok").flag();
+    };
+    approved = false;
+    check(!set() && !open && writes == 0 && prompts.size() == 1);
+    approved = true;
+    host.set_human_editing(true);
+    check(!set() && !open && writes == 0 && prompts.size() == 1);
+    host.set_human_editing(false);
+    check(set() && open && writes == 1 && prompts.size() == 3);
+    check(bridge.query(R"({"text":"project"})").find("Project name") != std::string::npos);
+    check(bridge.snapshot().find("[redacted]") != std::string::npos);
+    const auto expect = [&] {
+        auto reply = bridge.act(R"({"steps":[{"ref":"Settings > Project name","action":"expect","args":["New"]}]})");
+        return JsonReader(reply).read().at("ok").flag();
+    };
+    check(!expect());
+    expect_authorized = true;
+    check(expect() && prompts.size() == 3 && writes == 1);
+    check(bridge.unmount(root));
+    check(!set());
+}
+
+} // namespace
+
+int main() try {
+    mount_frames();
+    agent_bridge();
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}
