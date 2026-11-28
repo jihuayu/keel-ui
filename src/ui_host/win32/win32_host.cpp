@@ -20,6 +20,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <windowsx.h>
 
 #include <objbase.h>
 
@@ -290,7 +291,8 @@ struct Win32NativeHost::Impl {
     explicit Impl(Win32HostOptions value)
         : options(std::move(value)),
           dpi(options.dpi),
-          backdrop(options.backdrop) {
+          backdrop(options.backdrop),
+          configured_backdrop(options.backdrop) {
         require(dpi >= 48 && dpi <= 960, "invalid Win32 DPI");
     }
 
@@ -306,6 +308,8 @@ struct Win32NativeHost::Impl {
     WinBackdrop configured_backdrop;
     std::unordered_map<NodeId, Win32ContractNode> nodes;
     std::unordered_map<NodeId, Win32TextEditState> edit_states;
+    std::unique_ptr<Win32AgentBridge> agent;
+    std::unordered_map<NodeId, ui::AgentHandle> agent_nodes;
     std::vector<NodeId> roots;
     std::unordered_map<NodeId, uint32_t> visual_ids;
     std::vector<Win32CompositionVisual> visuals;
@@ -323,6 +327,12 @@ struct Win32NativeHost::Impl {
     std::unordered_map<NodeId, NativeEditor> editors;
 
     HWND hwnd = nullptr;
+    HWND accessory_owner = nullptr;
+    struct Confirmation {
+        std::optional<ui::AgentDecision> pressed;
+        std::optional<ui::AgentDecision> decision;
+    };
+    std::optional<Confirmation> confirmation;
     bool native_window_created = false;
     bool com_initialized = false;
     bool backdrop_applied = false;
@@ -371,6 +381,28 @@ struct Win32NativeHost::Impl {
         return state.focused || state.composing;
     }
 
+    bool unmount_agent_node(NodeId id) {
+        const auto found = agent_nodes.find(id);
+        if (found == agent_nodes.end()) return false;
+        const bool retired = agent->unmount(found->second);
+        agent_nodes.erase(found);
+        return retired;
+    }
+
+    ui::AgentHost agent_callbacks(ui::AgentHost callbacks) {
+#ifdef _WIN32
+        if (!callbacks.allow) {
+            if (!callbacks.monotonic_now) callbacks.monotonic_now = std::chrono::steady_clock::now;
+            auto now = callbacks.monotonic_now;
+            callbacks.allow = [this, now = std::move(now)](const ui::AgentInvocation& call,
+                std::string_view prompt, ui::AgentHost::Time deadline, std::stop_token cancel) {
+                return confirm_native(call, prompt, deadline, now, cancel);
+            };
+        }
+#endif
+        return callbacks;
+    }
+
     void insert_child(NodeId parent, NodeId child, NodeId before) {
         std::vector<NodeId>* order = nullptr;
         if (parent == kNoNode) {
@@ -408,6 +440,7 @@ struct Win32NativeHost::Impl {
         const auto position = std::find(order.begin(), order.end(), id);
         if (position != order.end()) order.erase(position);
         for (const auto removed_id : removed) {
+            unmount_agent_node(removed_id);
             edit_states.erase(removed_id);
 #ifdef _WIN32
             editors.erase(removed_id);
@@ -586,6 +619,8 @@ struct Win32NativeHost::Impl {
     }
 
     static constexpr wchar_t kWindowClassName[] = L"Keel.Win32NativeHost";
+    static constexpr NodeId kApproveButton = 4;
+    static constexpr NodeId kDenyButton = 5;
     static_assert(win32_window_policy(Win32WindowMode::Accessory).extended_style ==
                   (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW));
     static_assert(win32_window_policy(Win32WindowMode::Accessory).mouse_activate_result == MA_NOACTIVATE);
@@ -634,6 +669,16 @@ struct Win32NativeHost::Impl {
         switch (message) {
         case WM_MOUSEACTIVATE:
             if (const int result = win32_window_policy(options.window_mode).mouse_activate_result) return result;
+            return DefWindowProcW(window, message, wparam, lparam);
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP:
+            if (confirmation) {
+                confirmation_click(message, lparam);
+                return 0;
+            }
+            return DefWindowProcW(window, message, wparam, lparam);
+        case WM_CANCELMODE:
+            if (confirmation) confirmation->pressed.reset();
             return DefWindowProcW(window, message, wparam, lparam);
         case WM_PAINT: {
             PAINTSTRUCT paint{};
@@ -714,7 +759,7 @@ struct Win32NativeHost::Impl {
             CW_USEDEFAULT, CW_USEDEFAULT,
             window_rect.right - window_rect.left,
             window_rect.bottom - window_rect.top,
-            nullptr, nullptr, GetModuleHandleW(nullptr), this);
+            accessory_owner, nullptr, GetModuleHandleW(nullptr), this);
         if (created == nullptr) {
             if (com_initialized) {
                 CoUninitialize();
@@ -731,6 +776,122 @@ struct Win32NativeHost::Impl {
         apply_backdrop();
         sync_composition();
         return true;
+    }
+
+    void confirmation_click(UINT message, LPARAM position) noexcept {
+        INPUT_MESSAGE_SOURCE source{};
+        if (!GetCurrentInputMessageSource(&source) || source.originId != IMO_HARDWARE ||
+            source.deviceType == IMDT_UNAVAILABLE) {
+            confirmation->pressed.reset();
+            return;
+        }
+        const float x = static_cast<float>(GET_X_LPARAM(position));
+        const float y = static_cast<float>(GET_Y_LPARAM(position));
+        const auto hits = [&](NodeId id) {
+            const auto& rect = nodes.at(id).physical_bounds;
+            return x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h;
+        };
+        std::optional<ui::AgentDecision> choice;
+        if (hits(kApproveButton)) choice = ui::AgentDecision::Allow;
+        if (hits(kDenyButton)) choice = ui::AgentDecision::Deny;
+        if (message == WM_LBUTTONDOWN) {
+            confirmation->pressed = choice;
+        } else if (choice && std::exchange(confirmation->pressed, std::nullopt) == choice) {
+            confirmation->decision = choice;
+        } else {
+            confirmation->pressed.reset();
+        }
+    }
+
+    ui::AgentDecision confirm_native(const ui::AgentInvocation& call, std::string_view prompt,
+                                    ui::AgentHost::Time deadline,
+                                    const std::function<ui::AgentHost::Time()>& now,
+                                    std::stop_token cancel) {
+        using enum ui::AgentDecision;
+        const HWND owner = hwnd;
+        if (cancel.stop_requested()) return Cancel;
+        if (owner == nullptr || GetWindowThreadProcessId(owner, nullptr) != GetCurrentThreadId() ||
+            now() >= deadline) return Deny;
+
+        const std::string description = prompt.empty()
+            ? (call.reveal ? "Allow the agent to reveal a section?"
+                           : "Allow the agent to run " + std::string(call.action) + "?")
+            : std::string(prompt);
+        constexpr uint32_t width = 420;
+        constexpr uint32_t height = 208;
+        Win32NativeHost banner({.title = "Keel agent confirmation",
+                                .width = width, .height = height, .dpi = dpi,
+                                .window_mode = Win32WindowMode::Accessory});
+        banner.impl_->accessory_owner = owner;
+        banner.impl_->confirmation.emplace();
+        ui::FrameArena frame(2048 + description.size());
+        const auto add = [&](NodeId id, NodeId parent, Role role, Rect bounds, uint32_t background,
+                             std::string_view label, float font_size) {
+            const auto text = frame.copy_string(label);
+            KeelMountOp op{.opcode = KEEL_MOUNT_CREATE_NODE, .node_id = id};
+            op.payload.create = {{parent, kNoNode}, id, static_cast<uint8_t>(label.empty()
+                ? PrimitiveKind::View : PrimitiveKind::Text), static_cast<uint8_t>(role),
+                label.empty() ? BOUNDARY_REPAINT_LAYER : uint8_t{0}, 0, text};
+            frame.push(op);
+            op.opcode = KEEL_MOUNT_SET_BOUNDS;
+            op.payload.bounds = {bounds, 0};
+            frame.push(op);
+            op.opcode = KEEL_MOUNT_SET_PAINT;
+            op.payload.paint = {background, 0xffffffff, 0, 0, 0, 4};
+            frame.push(op);
+            if (!label.empty()) {
+                op.opcode = KEEL_MOUNT_SET_TEXT;
+                op.payload.text = {text, 0, font_size};
+                frame.push(op);
+            }
+        };
+        add(1, kNoNode, Role::Dialog, {0, 0, width, height}, 0x1c222aff, "", 16);
+        add(2, 1, Role::Heading, {20, 16, 380, 34}, 0, "Keel agent confirmation", 20);
+        add(3, 1, Role::Text, {20, 55, 380, 85}, 0, description, 16);
+        add(kDenyButton, 1, Role::Button, {220, 164, 72, 30}, 0x455064ff, "Deny", 16);
+        add(kApproveButton, 1, Role::Button, {308, 164, 92, 30}, 0x155dbeff, "Approve", 16);
+        banner.apply(frame.seal());
+        if (!banner.create_window() || banner.impl_->d2d_factory == nullptr ||
+            banner.impl_->dwrite_factory == nullptr) return Deny;
+
+        RECT owner_rect{};
+        MONITORINFO monitor{.cbSize = sizeof(MONITORINFO)};
+        if (!GetWindowRect(owner, &owner_rect) ||
+            !GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &monitor)) return Deny;
+        const auto window = banner.impl_->hwnd;
+        const int pixels_w = static_cast<int>(banner.logical_to_physical(width)) + 2;
+        const int pixels_h = static_cast<int>(banner.logical_to_physical(height)) + 2;
+        const auto& area = monitor.rcWork;
+        const LONG x = std::max(area.left, std::min(owner_rect.right - pixels_w, area.right - pixels_w));
+        const LONG y = std::max(area.top, std::min(owner_rect.top + 32, area.bottom - pixels_h));
+        if (!SetWindowPos(window, HWND_TOPMOST, x, y, pixels_w, pixels_h,
+                          SWP_NOACTIVATE | SWP_NOOWNERZORDER)) return Deny;
+        if (!banner.impl_->ensure_render_target()) return Deny;
+
+        const std::unique_ptr<void, decltype(&CloseHandle)> wake(
+            CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+        if (!wake || !banner.show_window(SW_SHOWNOACTIVATE)) return Deny;
+        const std::stop_callback signal(cancel, [&] { SetEvent(wake.get()); });
+        while (!cancel.stop_requested() && banner.window_created()) {
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now());
+            if (remaining.count() <= 0) break;
+            if (banner.impl_->confirmation->decision) return *banner.impl_->confirmation->decision;
+
+            const HANDLE event = wake.get();
+            const auto wait = MsgWaitForMultipleObjectsEx(1, &event,
+                static_cast<DWORD>(std::min<int64_t>(remaining.count(), 300000)),
+                QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if (wait != WAIT_OBJECT_0 + 1) break;
+            MSG message{};
+            if (!PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) continue;
+            if (message.message == WM_QUIT) {
+                PostQuitMessage(static_cast<int>(message.wParam));
+                return Cancel;
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        return cancel.stop_requested() ? Cancel : Deny;
     }
 
     void close_native_window() noexcept {
@@ -1214,6 +1375,7 @@ void Win32NativeHost::apply(std::span<const std::byte> bytes) {
 }
 
 void Win32NativeHost::reset() {
+    while (!impl_->agent_nodes.empty()) impl_->unmount_agent_node(impl_->agent_nodes.begin()->first);
     impl_->edit_states.clear();
 #ifdef _WIN32
     impl_->editors.clear();
@@ -1366,6 +1528,43 @@ bool Win32NativeHost::bind_native_editor(NodeId id, void* editor, void* tsf_cont
 #endif
 }
 
+Win32AgentBridge& Win32NativeHost::install_agent_bridge(std::string_view trusted_view_hir,
+                                                       std::string_view sidecar,
+                                                       ui::AgentHost callbacks) {
+    require(!impl_->agent, "Win32 agent bridge is already installed");
+    impl_->agent = std::make_unique<Win32AgentBridge>(trusted_view_hir, sidecar,
+                                                     impl_->agent_callbacks(std::move(callbacks)));
+    return *impl_->agent;
+}
+
+Win32AgentBridge& Win32NativeHost::install_agent_bridge(
+    std::span<const uint8_t> trusted_kview, const view_backend::ViewHostRegistry& registry,
+    bool sandbox_mode, std::string_view sidecar, ui::AgentHost callbacks) {
+    require(!impl_->agent, "Win32 agent bridge is already installed");
+    impl_->agent = std::make_unique<Win32AgentBridge>(trusted_kview, registry, sandbox_mode, sidecar,
+                                                     impl_->agent_callbacks(std::move(callbacks)));
+    return *impl_->agent;
+}
+
+Win32AgentBridge* Win32NativeHost::agent_bridge() noexcept { return impl_->agent.get(); }
+
+ui::AgentHandle Win32NativeHost::mount_agent_node(NodeId id, ui::AgentMount mount) {
+    require(impl_->agent != nullptr, "Win32 agent bridge is not installed");
+    require(impl_->require_node(id).structural_slot_id == mount.structural_slot_id,
+            "agent descriptor does not match Win32 node slot");
+    const auto [entry, inserted] = impl_->agent_nodes.try_emplace(id);
+    require(inserted, "Win32 node already has an agent binding");
+    try {
+        entry->second = impl_->agent->mount(std::move(mount));
+    } catch (...) {
+        impl_->agent_nodes.erase(entry);
+        throw;
+    }
+    return entry->second;
+}
+
+bool Win32NativeHost::unmount_agent_node(NodeId id) { return impl_->unmount_agent_node(id); }
+
 void Win32NativeHost::animate(NodeId node_id, PropertyId property, float target) {
     require(std::isfinite(target), "invalid Win32 spring target");
     auto& node = impl_->require_node(node_id);
@@ -1447,7 +1646,16 @@ void* Win32NativeHost::native_window_handle() const noexcept {
 bool Win32NativeHost::show_window(int command) noexcept {
 #ifdef _WIN32
     if (impl_->hwnd == nullptr) return false;
-    ShowWindow(impl_->hwnd, win32_window_policy(impl_->options.window_mode).show_command(command));
+    const auto policy = win32_window_policy(impl_->options.window_mode);
+    if (policy.extended_style != 0) {
+        // ShowWindow may use STARTUPINFO for the first call in a process.
+        // SetWindowPos enforces the SW_SHOWNOACTIVATE policy even in that case.
+        const UINT visibility = policy.show_command(command) == SW_HIDE ? SWP_HIDEWINDOW : SWP_SHOWWINDOW;
+        if (!SetWindowPos(impl_->hwnd, nullptr, 0, 0, 0, 0,
+                          SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | visibility)) return false;
+    } else {
+        ShowWindow(impl_->hwnd, command);
+    }
     UpdateWindow(impl_->hwnd);
     return true;
 #else

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "keel/ui/agent_bridge.hpp"
 #include "keel/ui/layout_pipeline.hpp"
 #include "keel/ui/mount_batch.hpp"
 
@@ -196,6 +197,10 @@ struct Win32TextEditState {
     bool operator==(const Win32TextEditState&) const = default;
 };
 
+// Windows shares the verified manifest, semantic tools and controller
+// invocation contract with the other hosts.
+using Win32AgentBridge = ui::AgentBridge;
+
 class Win32NativeHost {
 public:
     explicit Win32NativeHost(Win32HostOptions options = {});
@@ -242,6 +247,24 @@ public:
     // Pass nullptr to detach before destroying the editor. An optional
     // ITfContext* is retained for the duration of the binding.
     [[nodiscard]] bool bind_native_editor(NodeId node, void* editor, void* tsf_context = nullptr);
+
+    // Install one bridge for this host lifetime. Use the host UI thread for
+    // the tools and marshal transport requests to it. With no trusted
+    // AgentHost::allow callback, Windows presents its own accessory and
+    // headless replay denies requests that require approval.
+    Win32AgentBridge& install_agent_bridge(std::string_view trusted_view_hir,
+                                          std::string_view sidecar, ui::AgentHost callbacks = {});
+    Win32AgentBridge& install_agent_bridge(std::span<const uint8_t> trusted_kview,
+                                          const view_backend::ViewHostRegistry& registry,
+                                          bool sandbox_mode, std::string_view sidecar,
+                                          ui::AgentHost callbacks = {});
+    [[nodiscard]] Win32AgentBridge* agent_bridge() noexcept;
+
+    // These bindings retire alongside their MountBatch nodes. Rekeying a
+    // retained native node requires unmounting its previous binding first.
+    // Register semantic-only instances on the bridge with their own lifetime.
+    ui::AgentHandle mount_agent_node(NodeId node, ui::AgentMount mount);
+    bool unmount_agent_node(NodeId node);
 
     // Supported transition properties are Opacity, ScrollX, and ScrollY.
     // Starting a transition takes the current retained value as its origin.

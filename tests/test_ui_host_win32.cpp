@@ -1,3 +1,4 @@
+#include "keel/common/json.hpp"
 #include "keel/ui/paint_color.hpp"
 #include "keel/ui/sim_window.hpp"
 #include "keel/ui_host/win32_host.hpp"
@@ -23,6 +24,8 @@ using namespace keel::ui;
 using namespace keel::ui_host;
 using namespace keel::view_backend;
 using enum CodecId;
+using keel::common::Json;
+using keel::common::JsonReader;
 
 void check(bool condition, std::string_view message = "check failed",
            std::source_location at = std::source_location::current()) {
@@ -783,6 +786,84 @@ void test_human_editing_guard() {
 #endif
 }
 
+struct AgentReply {
+    explicit AgentReply(std::string json) : wire(std::move(json)), root(JsonReader(wire).read()) {}
+    AgentReply(const AgentReply&) = delete;
+    AgentReply& operator=(const AgentReply&) = delete;
+
+    std::string error_code() const { return root.at("failed_step").at("code").text(); }
+    std::string wire;
+    Json root;
+};
+
+void test_agent_binding_lifetime() {
+    ViewHirUnit unit;
+    unit.templates.push_back({1, {{.structural_slot_id = 7}}});
+    unit.callback_imports.push_back({1, 1, CallbackRole::AgentActionEntry, true, "press"});
+    unit.agent_descriptors.push_back({.template_id = 1, .structural_slot_id = 7,
+        .component_kind = "button", .label = "Save", .policy_kind = AgentPolicy::Confirm,
+        .confirmation_prompt = "Save changes?", .origin = AgentValueOrigin::Public,
+        .actions = {{"press", 0, {}}}});
+    const auto hir = serialize_view_hir_json(unit);
+    const auto sidecar = generate_view_hir_agent_sidecar(hir);
+
+    Win32NativeHost host;
+    int approvals = 0;
+    int dispatches = 0;
+    bool remove_during_approval = false;
+    auto& bridge = host.install_agent_bridge(hir, sidecar, {
+        .allow = [&](const AgentInvocation& invocation, std::string_view prompt,
+                     AgentHost::Time deadline, std::stop_token) {
+            check(prompt == "Save changes?" && invocation.action == "press");
+            check(deadline > std::chrono::steady_clock::now());
+            ++approvals;
+            if (remove_during_approval) host.reset();
+            return AgentDecision::Allow;
+        },
+    });
+    check(host.agent_bridge() == &bridge);
+    const auto mount = [&] {
+        FrameArena frame;
+        frame.push(make_create(frame, 1, kNoNode, kNoNode, 7, PrimitiveKind::View, Role::Button, 0, "Save"));
+        host.apply(frame.seal());
+        return host.mount_agent_node(1, {.template_id = 1, .structural_slot_id = 7, .key = "same",
+            .dispatch = [&](const AgentInvocation& call, std::stop_token) {
+                check(call.callback_import == 0 && call.change.source == ChangeSource::Agent);
+                ++dispatches;
+                return AgentDispatch{.committed = true};
+            }});
+    };
+    const auto request = [](std::string_view ref) {
+        return R"({"steps":[{"ref":")" + std::string(ref) + R"(","action":"press","args":[]}]})";
+    };
+
+    const auto first = mount();
+    const AgentReply snapshot(bridge.snapshot());
+    check(snapshot.root.items().size() == 1);
+    const auto ref = snapshot.root.items().front().at("ref").text();
+    const AgentReply query(bridge.query(R"({"text":"save","kind":"button"})"));
+    check(query.root.at("entries").items().front().at("ref").text() == ref);
+    check(AgentReply(bridge.act(request(ref))).root.at("ok").flag());
+    check(approvals == 1 && dispatches == 1);
+
+    remove_during_approval = true;
+    check(AgentReply(bridge.act(request(ref))).error_code() == "stale_ref");
+    check(host.root() == kNoNode && approvals == 2 && dispatches == 1);
+    const auto second = mount();
+    check(second.idx == first.idx && second.generation != first.generation);
+    check(AgentReply(bridge.act(request(ref))).error_code() == "stale_ref");
+    check(approvals == 2 && dispatches == 1);
+    FrameArena frame;
+    frame.push({.opcode = KEEL_MOUNT_REMOVE_NODE, .node_id = 1});
+    host.apply(frame.seal());
+    check(AgentReply(bridge.snapshot()).root.items().empty());
+
+    Win32NativeHost unattended;
+    auto& other_bridge = unattended.install_agent_bridge(hir, sidecar);
+    other_bridge.mount({.template_id = 1, .structural_slot_id = 7});
+    check(AgentReply(other_bridge.act(request("Save"))).error_code() == "approval_denied");
+}
+
 } // namespace
 
 int main() {
@@ -799,6 +880,7 @@ int main() {
     test_empty_frames();
     test_accessory_window_policy();
     test_human_editing_guard();
+    test_agent_binding_lifetime();
 #ifdef _WIN32
     test_subtree_pixels();
 #endif
