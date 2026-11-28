@@ -740,18 +740,20 @@ LabelValue control_label(const Tokens& tokens, const PropsLiteral& literal,
 }
 
 struct CallableIndex {
-    std::set<std::string, std::less<>> functions;
     std::map<std::string, std::set<std::string, std::less<>>, std::less<>> impl_methods;
+    struct ImplRange {
+        std::string_view type;
+        size_t open, close;
+    };
+    std::vector<ImplRange> impls;
 };
 
 CallableIndex collect_callables(const Tokens& tokens) {
     CallableIndex result;
     for (size_t i = 0; i < tokens.size(); ++i) {
         if (tokens[i].text == "fn" && i + 1 < tokens.size() &&
-            tokens[i + 1].kind == SourceTokenKind::Word) {
-            result.functions.emplace(tokens[i + 1].text);
+            tokens[i + 1].kind == SourceTokenKind::Word)
             continue;
-        }
         if (tokens[i].text != "impl") continue;
         auto type = i + 1;
         if (type < tokens.size() && tokens[type].text == "[" && tokens[type].match != npos)
@@ -766,6 +768,7 @@ CallableIndex collect_callables(const Tokens& tokens) {
         while (open < tokens.size() && tokens[open].text != "{") ++open;
         if (open >= tokens.size() || tokens[open].match == npos) continue;
         auto& methods = result.impl_methods[std::string(type_name)];
+        result.impls.push_back({type_name, open, tokens[open].match});
         for (auto j = open + 1; j < tokens[open].match; ++j) {
             if (tokens[j].text == "fn" && j + 1 < tokens.size() &&
                 tokens[j + 1].kind == SourceTokenKind::Word)
@@ -820,6 +823,46 @@ std::vector<ActionRef> action_refs(const Tokens& tokens, const Field& field) {
     return actions;
 }
 
+std::optional<std::string> associated_controller(const Tokens& tokens,
+                                                 const CallableIndex& callables,
+                                                 const std::vector<Field>& fields,
+                                                 size_t spec_token) {
+    for (const auto name : {"controller", "controller_type", "owner_controller"}) {
+        const auto* field = named_field(tokens, fields, name);
+        if (!field) continue;
+        for (auto i = field->first; i < field->end; ++i) {
+            if (tokens[i].kind == SourceTokenKind::Word &&
+                callables.impl_methods.contains(std::string(tokens[i].text)))
+                return std::string(tokens[i].text);
+        }
+        for (auto i = field->end; i > field->first; --i) {
+            const auto& word = tokens[i - 1];
+            if (word.kind == SourceTokenKind::Word && word.text.ends_with("Controller"))
+                return std::string(word.text);
+        }
+    }
+
+    if (spec_token != npos) {
+        const auto spec = tokens[spec_token].text;
+        constexpr std::string_view suffix = "AgentSpec";
+        if (spec.ends_with(suffix) && spec.size() > suffix.size()) {
+            const auto base = spec.substr(0, spec.size() - suffix.size());
+            if (base.ends_with("Controller") &&
+                callables.impl_methods.contains(std::string(base)))
+                return std::string(base);
+            auto controller = std::string(base);
+            controller += "Controller";
+            if (callables.impl_methods.contains(controller)) return controller;
+            if (callables.impl_methods.contains(std::string(base))) return std::string(base);
+        }
+    }
+
+    for (const auto& impl : callables.impls) {
+        if (spec_token > impl.open && spec_token < impl.close) return std::string(impl.type);
+    }
+    return {};
+}
+
 bool field_has_reader(const Tokens& tokens, const Field& field) {
     for (auto i = field.first; i < field.end; ++i) {
         const auto& text = tokens[i].text;
@@ -857,23 +900,26 @@ void lint_agent_specs(const Tokens& tokens, std::vector<Warning>& warnings) {
         const Field* actions = named_field(tokens, fields, "actions");
         if (!actions) actions = named_field(tokens, fields, "action_names");
         if (!actions) actions = named_field(tokens, fields, "agent_actions");
+        const auto controller =
+            associated_controller(tokens, callables, fields, named ? i : npos);
         if (actions) {
             for (const auto& action : action_refs(tokens, *actions)) {
                 bool valid = false;
-                if (!action.qualifier.empty() && callables.impl_methods.contains(action.qualifier)) {
-                    valid = callables.impl_methods.at(action.qualifier).contains(action.name);
-                } else {
-                    valid = callables.functions.contains(action.name);
-                    if (!valid) {
-                        valid = std::ranges::any_of(callables.impl_methods, [&](const auto& impl) {
-                            return impl.second.contains(action.name);
-                        });
-                    }
+                if (!action.qualifier.empty()) {
+                    const auto impl = callables.impl_methods.find(action.qualifier);
+                    valid = impl != callables.impl_methods.end() &&
+                        impl->second.contains(action.name) &&
+                        (!controller || action.qualifier == *controller);
+                } else if (controller) {
+                    const auto impl = callables.impl_methods.find(*controller);
+                    valid = impl != callables.impl_methods.end() &&
+                        impl->second.contains(action.name);
                 }
                 if (valid || action.token == npos) continue;
                 add_warning(warnings, "ui-agent-invalid-spec", "W1227",
                     "`AgentSpec` action `" + action.name +
-                    "` is not declared by the associated `Controller`.",
+                    "` is not declared by the associated `Controller`" +
+                    (controller ? " `" + *controller + "`" : std::string{}) + ".",
                     tokens[action.token]);
             }
         }

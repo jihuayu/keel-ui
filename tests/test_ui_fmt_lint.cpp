@@ -127,20 +127,32 @@ fn Button(props: ButtonProps) -> UiNode {
     return Container(ContainerProps { children: [] })
 }
 
-@view struct AgentSpec {
+struct PanelController {}
+
+impl PanelController {
+    pub fn save(self) {}
+}
+
+struct OtherController {}
+
+impl OtherController {
+    pub fn missing(self) {}
+}
+
+@view struct PanelAgentSpec {
     actions: []String,
     closed: bool = false,
     domain: Option[i64] = None,
     items: Option[fn() -> i64] = None,
 }
 
-fn save() {}
+fn missing() {}
 
 @x.ui.view fn panel() -> UiNode {
     let _unnamed = Button(ButtonProps { on_click: None })
     let _first = Button(ButtonProps { label: "Delete", on_click: None })
     let _second = Button(ButtonProps { label: "delete", on_click: None })
-    let _spec = AgentSpec { actions: ["save", "missing"], closed: true }
+    let _spec = PanelAgentSpec { actions: ["save", "missing"], closed: true }
     return Column(ColumnProps { children: [] })
 }
 
@@ -425,13 +437,21 @@ impl SettingsController {
     pub fn save(self) {}
 }
 
+struct OtherController {}
+
+impl OtherController {
+    pub fn missing(self) {}
+}
+
 struct SettingsAgentSpec {
-    actions: [1]String,
+    actions: [2]String,
     closed: bool = false,
 }
 
+fn missing() {}
+
 fn spec() -> SettingsAgentSpec {
-    return SettingsAgentSpec { actions: ["missing"], closed: false }
+    return SettingsAgentSpec { actions: ["save", "missing"], closed: false }
 }
 )";
     check(std::string_view(source).find("view") == std::string_view::npos);
@@ -449,6 +469,11 @@ fn spec() -> SettingsAgentSpec {
           std::source_location::current());
     check(invalid->at("length").number<std::size_t>() ==
           std::string_view("\"missing\"").size(), std::source_location::current());
+    check(std::ranges::none_of(report.at("warnings").items(), [&](const auto& item) {
+        return item.at("code").text() == "W1227" &&
+            item.at("offset").template number<std::size_t>() ==
+                position_of(std::string(source), "\"save\"");
+    }), std::source_location::current());
 }
 
 std::size_t token_count(std::string_view text) {
