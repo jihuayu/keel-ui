@@ -462,6 +462,8 @@ std::shared_ptr<const DevCachedView> compile_view(const DevViewInput& input, std
         : options.ssr_context ? options.ssr_context(unit) : DevSsrContext{};
     context.options.inline_critical_css = false;
     context.data.render_child = mark_child;
+    const auto events = ssr_builtin_events(unit, context.options.events);
+    context.options.events = events;
     const auto ssr = compile_view_hir_to_ssr(unit, context.options);
     auto view = std::make_shared<DevCachedView>();
     view->unit_digest = std::move(digest);

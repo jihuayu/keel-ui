@@ -132,6 +132,8 @@ struct ReactiveBinding {
     bool operator==(const ReactiveBinding&) const = default;
 };
 
+enum class BuiltinEventId : uint32_t { Click = 0, Input = 1 };
+
 struct EventBinding {
     uint32_t event_id = 0;
     uint32_t callback_idx = 0;

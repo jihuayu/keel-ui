@@ -15,6 +15,7 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -1475,6 +1476,28 @@ size_t SsrCompiledView::static_html_chunk_count() const noexcept {
 
 std::string_view SsrCompiledView::css() const noexcept { return program_->css; }
 std::string_view SsrCompiledView::css_filename() const noexcept { return program_->css_filename; }
+
+std::vector<SsrEventBinding> ssr_builtin_events(const ViewHirUnit& unit,
+                                               std::span<const SsrEventBinding> overrides) {
+    std::vector<SsrEventBinding> descriptors(overrides.begin(), overrides.end());
+    std::set<std::tuple<uint32_t, uint32_t, uint32_t>> overridden;
+    for (const auto& event : overrides)
+        overridden.emplace(event.node.template_id, event.node.structural_slot_id, event.event_id);
+
+    for (const auto& view : unit.templates) {
+        for (const auto& node : view.nodes) {
+            const SsrSlot slot{view.template_id, node.structural_slot_id};
+            for (const auto& event : node.event_bindings) {
+                if (overridden.contains({slot.template_id, slot.structural_slot_id, event.event_id})) continue;
+                switch (static_cast<BuiltinEventId>(event.event_id)) {
+                case BuiltinEventId::Click: descriptors.push_back({slot, event.event_id, 0, "click", {}}); break;
+                case BuiltinEventId::Input: descriptors.push_back({slot, event.event_id, 0, "input", {}}); break;
+                }
+            }
+        }
+    }
+    return descriptors;
+}
 
 SsrCompiledView compile_view_hir_to_ssr(const ViewHirUnit& unit) {
     return compile_view_hir_to_ssr(unit, {});

@@ -73,6 +73,10 @@ struct SsrEventBinding {
     std::vector<ExprInstruction> capture;
 };
 
+// Fill in compiler-lowered events using the default chunk and empty capture.
+[[nodiscard]] std::vector<SsrEventBinding> ssr_builtin_events(
+    const ViewHirUnit& unit, std::span<const SsrEventBinding> overrides = {});
+
 // Web-only metadata keyed by the slots in ViewHIR v1. Each event needs a DOM
 // name and is emitted as data-keel-on-<event_name>.
 struct SsrCompileOptions {

@@ -4,6 +4,7 @@
 #include "keel/view_backend/view_hir.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
@@ -73,6 +74,15 @@ int mock_keelc(std::string_view command, const Arguments& args) {
         std::cout << "{\"targets\":[{\"path\":" << json_quote(file.generic_string())
                   << "}],\"errors\":[],\"clean\":true,\"warnings\":[" << warnings << "]}\n";
         return 0;
+    }
+    if (const auto* analysis = std::getenv("KEEL_UI_TEST_ANALYSIS")) {
+        for (const auto& arg : args) {
+            if (arg.starts_with("--emit-analysis=")) {
+                write_file(arg.substr(16), read_file(analysis));
+                return 0;
+            }
+        }
+        return 2;
     }
     if (args == Arguments{"--analysis-worker"}) {
         if (std::getenv("KEEL_UI_TEST_STALL")) {
@@ -619,6 +629,52 @@ void test_sim_and_dev(const fs::path& tool, const fs::path& simulator, const fs:
             ready.at("port").number<unsigned>().value_or(0) != 0, dev.out);
 }
 
+void test_ssr_events(const fs::path& tool, const fs::path& fixture) {
+    const auto directory = fixture / "event-preview";
+    fs::create_directory(directory);
+    const auto source = directory / "main.keel";
+    write_file(source, "// See the compiler analysis fixture.\n");
+    const auto analysis = fixture / "events.analysis.json";
+    write_file(analysis, R"json({
+      "schema":"keel.analysis.v1","pointer_bytes":8,
+      "sources":[{"id":1,"package":"x.ui","from_bundled":true}],
+      "functions":[{
+        "name":"page","package":"events","link_name":"page",
+        "annotations":[{"qualified_name":"x.ui.view"}],
+        "kir_body":[["FN","page","struct:UiNode"],["RET",["call","Input",["struct","InputProps",
+          "value=",["call","$impl.Rx.const$str",["str","\"Initial\""]],
+          "on_click=",["wrap","some","opt:",["closure:",[],":",["void"]],
+            ["CLOSURE",["closure:",[],":",["void"]],"clicked"]],
+          "on_input=",["wrap","some","opt:",["closure:",[["str"]],":",["void"]],
+            ["CLOSURE",["closure:",[["str"]],":",["void"]],"changed"]]]]]]
+      }],
+      "symbols":[
+        {"name":"Input","link_name":"Input","package":"x.ui","span":{"source_id":1}},
+        {"name":"clicked","link_name":"clicked","package":"events","pub":true,"return_type":"void"},
+        {"name":"changed","link_name":"changed","package":"events","pub":true,"return_type":"void",
+         "params":[{"type":"String","type_ref":"str"}]}
+      ]
+    })json");
+    const Environment analysis_override("KEEL_UI_TEST_ANALYSIS");
+    analysis_override.set(analysis.string());
+    const auto web = fixture / "event-web";
+    const auto hir = fixture / "events.view_hir.json";
+    status(run_process(tool, {"build", source.string(), "--target=web", "-o", web.string(),
+                              "--emit-view-hir=" + hir.string()}), 0);
+    const auto unit = keel::view_backend::parse_view_hir_json(read_file(hir));
+    const auto html = read_file(web / "index.html");
+    const auto& bindings = unit.templates.at(0).nodes.at(0).event_bindings;
+    require(bindings.size() == 2, "expected both lowered events");
+    for (const auto& [id, callback] : bindings) {
+        const auto name = std::array{"click", "input"}.at(id);
+        const auto symbol = std::to_string(unit.callback_imports.at(callback).callback_id);
+        require(html.find(std::string("data-keel-on-") + name + "=\"0:" + symbol + ":\"") != html.npos, html);
+    }
+    const auto dev = run_process(tool, {"dev", directory.string(), "--once", "--agent-stream"});
+    status(dev, 0);
+    require(JsonReader(dev.out).read().at("event").text() == "dev_ready", dev.out);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -627,6 +683,13 @@ int main(int argc, char** argv) {
             const std::string_view mode = argv[1];
             if (mode == "fmt" || mode == "lint" || mode == "check")
                 return mock_keelc(mode, Arguments(argv + 2, argv + argc));
+            if (mode == "--mock" && argc == 3) {
+                const ScratchDirectory fixture;
+                const Environment compiler_override("KEELC_BIN");
+                compiler_override.set(fs::absolute(argv[0]).string());
+                test_ssr_events(fs::absolute(argv[2]), fixture.path());
+                return 0;
+            }
         }
         require(argc == 4, "expected paths to keel-ui, keelc, and the optional simulator");
         const fs::path tool = fs::absolute(argv[1]);

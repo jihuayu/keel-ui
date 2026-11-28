@@ -616,7 +616,7 @@ private:
         else fail(node.source_span, "property `" + std::string(name) + "`");
     }
 
-    void event(ViewNode& node, Term props, std::string_view name, uint32_t id) {
+    void event(ViewNode& node, Term props, std::string_view name, BuiltinEventId id) {
         const auto option = resolve(field(props, name));
         if (!option || none(option)) return;
         const auto callback = resolve(payload(option));
@@ -638,7 +638,7 @@ private:
             unit_.callback_imports.push_back({fingerprint(identity), fingerprint(signature), CallbackRole::EventVoid,
                                              false, identity});
         }
-        node.event_bindings.push_back({id, entry->second});
+        node.event_bindings.push_back({static_cast<uint32_t>(id), entry->second});
     }
 
     uint32_t make_template(Term root, unsigned depth) {
@@ -786,8 +786,8 @@ private:
         default:
             break;
         }
-        event(node, props, "on_click", 0);
-        event(node, props, "on_input", 1);
+        event(node, props, "on_click", BuiltinEventId::Click);
+        event(node, props, "on_input", BuiltinEventId::Input);
         const auto list = resolve(field(props, "children"));
         if (list.op() == "SLICE_LITERAL") {
             for (size_t i = 2; i < list.size(); ++i)

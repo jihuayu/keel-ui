@@ -26,6 +26,7 @@ endif()
 add_executable(test_keel_ui_cli test_keel_ui_cli.cpp)
 target_link_libraries(test_keel_ui_cli PRIVATE keel_ui_compiler_client keel_view_backend keel_obs Threads::Threads)
 add_dependencies(test_keel_ui_cli keel-ui keel_ui_sim)
+add_test(NAME test_keel_ui_cli_mock COMMAND test_keel_ui_cli --mock "$<TARGET_FILE:keel-ui>")
 
 add_executable(keelc_ui_fmt_lint_tests test_ui_fmt_lint.cpp)
 target_include_directories(keelc_ui_fmt_lint_tests PRIVATE "${PROJECT_SOURCE_DIR}/include")

@@ -159,8 +159,10 @@ void emit_web(const LowerResult& lowered, const fs::path& output, const fs::path
         std::unique_ptr<SsrInitialState> initial;
         if (const auto it = lowered.initial_values.find(unit.view_id); it != lowered.initial_values.end())
             initial = std::make_unique<SsrInitialState>(unit, it->second);
-        auto ssr = compile_view_hir_to_ssr(unit, initial ? initial->context().options
-                                                        : view_backend::SsrCompileOptions{});
+        auto options = initial ? initial->context().options : view_backend::SsrCompileOptions{};
+        const auto events = view_backend::ssr_builtin_events(unit, options.events);
+        options.events = events;
+        auto ssr = compile_view_hir_to_ssr(unit, options);
         views.emplace(unit.view_id, WebView{unit, std::move(ssr), std::move(initial), {}});
         for (const auto& child : unit.child_imports) children.insert(child.child_view_id);
     }
