@@ -48,18 +48,27 @@ std::optional<Gtk4PortalValue> decode_setting(GVariant* value) {
     return std::nullopt;
 }
 
-#if GTK_CHECK_VERSION(4, 10, 0)
-struct FileOperation {
-    Gtk4FileDialogMode mode;
-    Gtk4FileDialogCompletion complete;
-};
-
 void append_uri(Gtk4FileDialogResult& result, GFile* file) {
     if (!file) return;
     const auto owned_file = take_object(file);
     std::unique_ptr<char, decltype(&g_free)> uri(g_file_get_uri(file), g_free);
     if (uri) result.uris.emplace_back(uri.get());
 }
+
+void append_uris(Gtk4FileDialogResult& result, GListModel* files) {
+    if (!files) return;
+    const auto owned_files = take_object(files);
+    const auto count = g_list_model_get_n_items(files);
+    for (guint i = 0; i < count; ++i) {
+        append_uri(result, G_FILE(g_list_model_get_item(files, i)));
+    }
+}
+
+#if GTK_CHECK_VERSION(4, 10, 0)
+struct FileOperation {
+    Gtk4FileDialogMode mode;
+    Gtk4FileDialogCompletion complete;
+};
 
 void file_dialog_finished(GObject* dialog, GAsyncResult* response, gpointer data) {
     const std::unique_ptr<FileOperation> operation(static_cast<FileOperation*>(data));
@@ -72,12 +81,7 @@ void file_dialog_finished(GObject* dialog, GAsyncResult* response, gpointer data
         append_uri(result, gtk_file_dialog_open_finish(chooser, response, &error));
         break;
     case OpenMultiple:
-        if (auto files = take_object(gtk_file_dialog_open_multiple_finish(chooser, response, &error))) {
-            const auto count = g_list_model_get_n_items(files.get());
-            for (guint i = 0; i < count; ++i) {
-                append_uri(result, G_FILE(g_list_model_get_item(files.get(), i)));
-            }
-        }
+        append_uris(result, gtk_file_dialog_open_multiple_finish(chooser, response, &error));
         break;
     case Save:
         append_uri(result, gtk_file_dialog_save_finish(chooser, response, &error));
@@ -96,6 +100,21 @@ void file_dialog_finished(GObject* dialog, GAsyncResult* response, gpointer data
         result.error = error ? error->message : "GTK file chooser returned no files";
     }
     operation->complete(std::move(result));
+}
+#else
+void native_file_chooser_finished(GtkNativeDialog* dialog, int response, gpointer data) {
+    const auto owned_dialog = take_object(dialog);
+    const std::unique_ptr<Gtk4FileDialogCompletion> complete(static_cast<Gtk4FileDialogCompletion*>(data));
+    Gtk4FileDialogResult result{.status = Gtk4PortalStatus::Cancelled};
+    if (response == GTK_RESPONSE_ACCEPT) {
+        append_uris(result, gtk_file_chooser_get_files(GTK_FILE_CHOOSER(dialog)));
+        result.status = Gtk4PortalStatus::Success;
+        if (result.uris.empty()) {
+            result.status = Gtk4PortalStatus::Error;
+            result.error = "GTK file chooser returned no files";
+        }
+    }
+    (*complete)(std::move(result));
 }
 #endif
 
@@ -143,8 +162,43 @@ public:
             return;
         }
 #else
-        (void)request;
-        (void)parent;
+        if (parent) {
+            using enum Gtk4FileDialogMode;
+            GtkFileChooserAction action;
+            switch (request.mode) {
+            case Open:
+            case OpenMultiple:
+                action = GTK_FILE_CHOOSER_ACTION_OPEN;
+                break;
+            case Save:
+                action = GTK_FILE_CHOOSER_ACTION_SAVE;
+                break;
+            case SelectFolder:
+                action = GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER;
+                break;
+            default:
+                completion({.status = Gtk4PortalStatus::Error, .error = "invalid GTK file chooser mode"});
+                return;
+            }
+
+            auto pending = std::make_unique<Gtk4FileDialogCompletion>(std::move(completion));
+            const char* title = request.title.empty() ? nullptr : request.title.c_str();
+            auto* chooser = gtk_file_chooser_native_new(title, GTK_WINDOW(parent), action, nullptr, nullptr);
+            auto* dialog = GTK_NATIVE_DIALOG(chooser);
+            gtk_native_dialog_set_modal(dialog, TRUE);
+            gtk_file_chooser_set_select_multiple(GTK_FILE_CHOOSER(chooser), request.mode == OpenMultiple);
+            if (!request.initial_folder_uri.empty()) {
+                const auto folder = take_object(g_file_new_for_uri(request.initial_folder_uri.c_str()));
+                gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(chooser), folder.get(), nullptr);
+            }
+            if (request.mode == Save && !request.suggested_name.empty()) {
+                gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(chooser), request.suggested_name.c_str());
+            }
+            // The response handler releases the chooser's initial reference.
+            g_signal_connect(dialog, "response", G_CALLBACK(native_file_chooser_finished), pending.release());
+            gtk_native_dialog_show(dialog);
+            return;
+        }
 #endif
         completion({});
     }

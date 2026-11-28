@@ -1202,6 +1202,102 @@ void test_portal_backend() {
     check(host.read_portal_settings("org.freedesktop.appearance").status == Gtk4PortalStatus::Unavailable);
 }
 
+#if defined(KEEL_HAVE_GTK4) && defined(__linux__)
+#if !GTK_CHECK_VERSION(4, 10, 0)
+void test_native_file_chooser() {
+    Gtk4NativeHost host;
+    if (!host.initialize_native()) return;
+    host.present_native();
+    gtk_test_widget_wait_for_draw(host.native_window());
+
+    auto* path = g_dir_make_tmp("keel-gtk-chooser-XXXXXX", nullptr);
+    check(path != nullptr);
+    auto* folder = g_file_new_for_path(path);
+    auto* folder_uri = g_file_get_uri(folder);
+    constexpr auto suggested_name = "Quarterly report.csv";
+    auto* saved_file = g_file_get_child(folder, suggested_name);
+    auto* saved_uri = g_file_get_uri(saved_file);
+    g_object_unref(saved_file);
+
+    const auto wait_until = [](auto ready) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!ready()) {
+            check(std::chrono::steady_clock::now() < deadline, "timed out waiting for the native chooser");
+            if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(1000);
+        }
+    };
+    using enum Gtk4FileDialogMode;
+    const std::array cases{
+        std::pair{Open, GTK_FILE_CHOOSER_ACTION_OPEN},
+        std::pair{OpenMultiple, GTK_FILE_CHOOSER_ACTION_OPEN},
+        std::pair{Save, GTK_FILE_CHOOSER_ACTION_SAVE},
+        std::pair{SelectFolder, GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER},
+    };
+    for (const auto [mode, action] : cases) {
+        constexpr std::string_view title = "Keel native chooser test";
+        std::optional<Gtk4FileDialogResult> result;
+        host.choose_file({.mode = mode, .title = std::string(title), .initial_folder_uri = folder_uri,
+                          .suggested_name = suggested_name}, [&](Gtk4FileDialogResult response) {
+            check(!result, "native chooser completed twice");
+            result = std::move(response);
+        });
+        check(!result, "native chooser did not open asynchronously");
+
+        GtkWindow* dialog = nullptr;
+        wait_until([&] {
+            auto* windows = gtk_window_get_toplevels();
+            for (guint i = 0; i < g_list_model_get_n_items(windows); ++i) {
+                auto* window = GTK_WINDOW(g_list_model_get_item(windows, i));
+                const auto* label = gtk_window_get_title(window);
+                if (GTK_IS_FILE_CHOOSER_DIALOG(window) && gtk_widget_get_mapped(GTK_WIDGET(window)) &&
+                    label && label == title) {
+                    dialog = window;
+                    return true;
+                }
+                g_object_unref(window);
+            }
+            return false;
+        });
+        auto* chooser = GTK_FILE_CHOOSER(dialog);
+        check(gtk_window_get_modal(dialog) && GTK_WIDGET(gtk_window_get_transient_for(dialog)) ==
+              host.native_window());
+        check(gtk_file_chooser_get_action(chooser) == action &&
+              bool(gtk_file_chooser_get_select_multiple(chooser)) == (mode == OpenMultiple));
+        if (mode == Save) {
+            auto* name = gtk_file_chooser_get_current_name(chooser);
+            check(name && std::string_view(name) == suggested_name);
+            g_free(name);
+            wait_until([&] {
+                auto* current = gtk_file_chooser_get_current_folder(chooser);
+                if (!current) return false;
+                const bool ready = g_file_equal(current, folder);
+                g_object_unref(current);
+                return ready;
+            });
+            gtk_dialog_response(GTK_DIALOG(dialog), GTK_RESPONSE_ACCEPT);
+        } else if (mode == SelectFolder) {
+            gtk_window_close(dialog);
+        } else {
+            gtk_dialog_response(GTK_DIALOG(dialog), GTK_RESPONSE_CANCEL);
+        }
+        wait_until([&] { return result.has_value(); });
+        g_object_unref(dialog);
+        if (mode == Save) {
+            check(result->status == Gtk4PortalStatus::Success &&
+                  result->uris == std::vector<std::string>{saved_uri}, "native Save returned the wrong URI");
+        } else {
+            check(result->status == Gtk4PortalStatus::Cancelled && result->uris.empty());
+        }
+    }
+    g_free(saved_uri);
+    g_free(folder_uri);
+    check(g_file_delete(folder, nullptr, nullptr));
+    g_object_unref(folder);
+    g_free(path);
+}
+#endif
+#endif
+
 #if defined(KEEL_HAVE_GTK4) && !defined(_WIN32)
 void test_native_portal_settings() {
     constexpr auto interface_xml = R"(
@@ -1499,6 +1595,12 @@ void test_agent_bridge() {
 } // namespace
 
 int main() {
+#if defined(KEEL_HAVE_GTK4) && defined(__linux__)
+#if !GTK_CHECK_VERSION(4, 10, 0)
+    // Exercise the GTK dialog behind GtkFileChooserNative without an external portal.
+    g_setenv("GTK_USE_PORTAL", "0", TRUE);
+#endif
+#endif
     constexpr auto color = keel::ui::rgba8_from_rrggbbaa(0x1258b980);
     static_assert(color.r == 0x12 && color.g == 0x58 &&
                   color.b == 0xb9 && color.a == 0x80);
@@ -1517,6 +1619,11 @@ int main() {
         test_ime_deferral,
         test_scroll_offsets,
         test_portal_backend,
+#if defined(KEEL_HAVE_GTK4) && defined(__linux__)
+#if !GTK_CHECK_VERSION(4, 10, 0)
+        test_native_file_chooser,
+#endif
+#endif
 #if defined(DMA_HEAP_IOCTL_ALLOC) && defined(KEEL_HAVE_GTK4)
         test_linux_dmabuf_import,
 #endif
