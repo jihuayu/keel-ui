@@ -117,7 +117,7 @@ impl TimerQueue {
                 return
             }
             let _ = self.timers.pop()
-            if seek {
+            if seek && timer.deadline > self.now_ms() {
                 self.set_time(timer.deadline)
             }
             let callback = timer.callback
@@ -199,9 +199,13 @@ impl SeekableClock {
         let limit = time_after(start, max_budget_ms)
         self.queue.drain(limit, true)
         if !self.is_quiescent() {
-            self.queue.set_time(limit)
+            let now = self.queue.now_ms()
+            if limit > now {
+                self.queue.set_time(limit)
+            }
         }
-        return self.queue.now_ms() - start
+        let end = self.queue.now_ms()
+        return if end > start { end - start } else { 0 as u64 }
     }
 
     pub fn is_quiescent(self) -> bool { return self.queue.timers.is_empty() }

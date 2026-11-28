@@ -78,6 +78,24 @@ fn test_zero_delay_settle_is_bounded() {
     assert(!clock.is_quiescent())
 }
 
+fn test_settle_after_capped_advance() {
+    let clock = SeekableClock.create(100)
+    defer clock.destroy()
+    let mut scheduled: u64 = 0
+    while scheduled < 513 {
+        let _ = clock.schedule(5, || {})
+        scheduled += 1
+    }
+
+    clock.advance(10)
+    assert_eq(clock.now_ms(), 110 as u64)
+    assert(!clock.is_quiescent())
+
+    assert_eq(clock.settle(0), 0 as u64)
+    assert_eq(clock.now_ms(), 110 as u64)
+    assert(clock.is_quiescent())
+}
+
 fn test_film_and_lease() {
     let clock = SeekableClock.create(40)
     defer clock.destroy()
@@ -231,6 +249,7 @@ fn test_controller() {
 fn main() {
     test_seekable_clock()
     test_zero_delay_settle_is_bounded()
+    test_settle_after_capped_advance()
     test_film_and_lease()
     test_system_clock()
     test_controller()
@@ -295,6 +314,7 @@ bool validate_source_contracts(const std::filesystem::path& root) {
         "import x.ui.controller",
         "test_seekable_clock()",
         "test_zero_delay_settle_is_bounded()",
+        "test_settle_after_capped_advance()",
         "test_controller()",
     }) && valid;
     return valid;
