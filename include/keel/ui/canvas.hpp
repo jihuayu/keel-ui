@@ -2,8 +2,8 @@
 
 #include "keel/ui/mount_batch.hpp"
 
-#include <array>
 #include <initializer_list>
+#include <mutex>
 
 namespace keel::ui {
 
@@ -56,7 +56,25 @@ struct CanvasFont {
     bool tabular_nums = false;
 };
 
+struct CanvasTextMetrics {
+    float width, ascent, descent;
+};
+
 using CanvasFrame = std::span<const std::byte>;
+using AnimSnapshot = std::span<const float>;
+
+// The engine allocates slots while recording. A frame driver supplies sampled
+// values with set() and takes one coherent snapshot for each replay.
+class AnimSlots {
+public:
+    AnimSlot create(float value);
+    void set(AnimSlot slot, float value);
+    [[nodiscard]] std::vector<float> snapshot() const;
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<float> values_;
+};
 
 class Path2D {
 public:
@@ -124,5 +142,18 @@ private:
     void add_stops(std::span<const ColorStop> stops);
     std::pmr::vector<std::byte> bytes_;
 };
+
+// These synchronous queries run on the caller's thread. The point is in canvas
+// coordinates. As in Canvas 2D, the current path survives fill, stroke and clip.
+[[nodiscard]] CanvasTextMetrics measure_text(std::string_view text, CanvasFont font = {},
+                                             AnimSnapshot slots = {});
+[[nodiscard]] bool is_point_in_path(CanvasFrame frame, float x, float y,
+                                    FillRule rule = FillRule::NonZero, AnimSnapshot slots = {});
+[[nodiscard]] bool is_point_in_stroke(CanvasFrame frame, float x, float y, AnimSnapshot slots = {});
+
+// DamageScan returns pixel-aligned damage for a retained stream, including the
+// old footprints of moving draws, clip changes, antialiasing and shadows.
+[[nodiscard]] std::vector<Rect> compute_damage_rects(CanvasFrame frame, AnimSnapshot before,
+                                                     AnimSnapshot after, Rect viewport);
 
 } // namespace keel::ui

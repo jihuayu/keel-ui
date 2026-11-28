@@ -1,5 +1,8 @@
 #include "keel/ui/canvas.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <iostream>
 
 using namespace keel::ui;
@@ -64,12 +67,118 @@ void test_svg() {
     }
 }
 
+void test_hit_testing() {
+    CanvasRecorder canvas;
+    canvas.append_path(Path2D::from_svg("M0 0 H20 V20 H0z M5 5 H15 V15 H5z"));
+    canvas.fill(FillRule::EvenOdd);
+    check(is_point_in_path(canvas.frame(), 10, 10), "nonzero winding should fill nested paths");
+    check(!is_point_in_path(canvas.frame(), 10, 10, FillRule::EvenOdd), "even-odd hole");
+    check(is_point_in_path(canvas.frame(), 2, 10, FillRule::EvenOdd), "even-odd exterior ring");
+    check(!is_point_in_path(canvas.frame(), 21, 10), "outside fill");
+
+    canvas.begin_path();
+    canvas.append_path(Path2D::from_svg("M0 0 H20 V20 H0z M5 5 V15 H15 V5z"));
+    check(!is_point_in_path(canvas.frame(), 10, 10), "opposite windings cancel");
+    canvas.begin_path();
+    canvas.move_to(0, 0);
+    canvas.line_to(10, 0);
+    canvas.line_to(0, 10);
+    check(is_point_in_path(canvas.frame(), 4, 4), "fill implicitly closes open triangle");
+    check(!is_point_in_path(canvas.frame(), 6, 6), "hit test must reject the triangle bounding box");
+    canvas.set_stroke_width(2);
+    canvas.stroke();
+    check(is_point_in_stroke(canvas.frame(), 5, .9f), "inside stroke");
+    check(!is_point_in_stroke(canvas.frame(), 5, 1.1f), "outside stroke");
+    check(!is_point_in_stroke(canvas.frame(), 0, 5), "stroke leaves the subpath open");
+
+    canvas.reset();
+    canvas.save();
+    canvas.translate(30, 10);
+    canvas.scale(2, 1);
+    canvas.append_path(Path2D::from_svg("M0 0 a10 10 0 0 1 20 0 a10 10 0 0 1 -20 0z"));
+    canvas.restore();
+    check(is_point_in_path(canvas.frame(), 50, 19), "scaled SVG arcs");
+    check(!is_point_in_path(canvas.frame(), 32, 19), "outside ellipse inside its bounds");
+    check(!is_point_in_path(canvas.frame(), 9, 9), "restore leaves transformed geometry in place");
+
+    canvas.reset();
+    canvas.move_to(0, 0);
+    canvas.arc_to(10, 0, 10, 10, 5);
+    canvas.line_to(10, 10);
+    canvas.set_stroke_width(1);
+    check(is_point_in_stroke(canvas.frame(), 8.5355f, 1.4645f), "tangent arc midpoint");
+    check(!is_point_in_stroke(canvas.frame(), 10, 0), "arc removes the sharp corner");
+    canvas.reset();
+    canvas.rounded_rect(0, 0, 10, 10, 4);
+    check(is_point_in_path(canvas.frame(), 5, 1), "rounded rectangle top");
+    check(!is_point_in_path(canvas.frame(), .1f, .1f), "rounded rectangle corner");
+}
+
+void test_animation_and_damage() {
+    AnimSlots slots;
+    const auto x = slots.create(2);
+    const auto red = slots.create(1);
+    CanvasRecorder canvas;
+    canvas.save();
+    canvas.translate(x, 0);
+    canvas.rect(0, 2, 4, 4);
+    canvas.fill();
+    canvas.restore();
+    canvas.begin_path();
+    canvas.rect(0, 20, 4, 4);
+    canvas.fill();
+    canvas.begin_path();
+    canvas.rect(0, 30, 4, 4);
+    canvas.set_fill_color({red, 0, 0});
+    canvas.fill();
+
+    const auto before = slots.snapshot();
+    const std::vector bytes(canvas.frame().begin(), canvas.frame().end());
+    slots.set(x, 30);
+    slots.set(red, 0);
+    const auto after = slots.snapshot();
+    check(std::ranges::equal(bytes, canvas.frame()), "slot changes must leave the op stream unchanged");
+    const auto damage = compute_damage_rects(canvas.frame(), before, after, {0, 0, 32, 40});
+    check(damage.size() == 3, "only the moved and recolored draws should be invalidated");
+    for (auto rect : {Rect{1, 1, 6, 6}, Rect{29, 1, 3, 6}, Rect{0, 29, 5, 6}})
+        check(std::ranges::find(damage, rect) != damage.end(), "missing old/new damage or viewport clip");
+    check(compute_damage_rects(canvas.frame(), after, after, {0, 0, 32, 40}).empty(), "unchanged slots");
+
+    const auto width = slots.create(2);
+    canvas.reset();
+    canvas.move_to(0, 10);
+    canvas.line_to(20, 10);
+    canvas.set_stroke_width(width);
+    canvas.stroke();
+    const auto thin = slots.snapshot();
+    slots.set(width, 6);
+    const auto thick = slots.snapshot();
+    check(!is_point_in_stroke(canvas.frame(), 10, 12, thin), "thin stroke miss");
+    check(is_point_in_stroke(canvas.frame(), 10, 12, thick), "animated stroke hit");
+}
+
+void test_measure_text() {
+    const CanvasFont font{"sans-serif", 24, true};
+    const auto narrow = measure_text("1111", font);
+    const auto wide = measure_text("8888", font);
+    const auto empty = measure_text("", font);
+    check(narrow.width > 0 && narrow.ascent > 0 && narrow.descent >= 0, "text metrics");
+    check(std::abs(narrow.width - wide.width) < .02f, "tabular digits have equal widths");
+    check(empty.width == 0, "empty text width");
+    check(measure_text("office", {"sans-serif", 36}).width >
+          measure_text("office", {"sans-serif", 12}).width, "font size affects measured width");
+    check(measure_text("中文", font).width > 0, "UTF-8 glyphs measure");
+}
+
 } // namespace
 
 int main() {
     try {
         test_recorder();
         test_svg();
+        test_hit_testing();
+        test_animation_and_damage();
+        test_measure_text();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;
