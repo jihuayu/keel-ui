@@ -21,6 +21,15 @@ ui::AgentHost agent_options(std::weak_ptr<HostState> host, ui::AgentHost options
         if (!state || state->is_human_editing()) return false;
         return !allow_dispatch || allow_dispatch(call);
     };
+    auto dispatch_to_ui = std::move(options.dispatch_to_ui);
+    options.dispatch_to_ui = [host, dispatch_to_ui = std::move(dispatch_to_ui)](
+                                 const std::function<void()>& dispatch) {
+        const auto state = host.lock();
+        if (!state) throw std::runtime_error("Android host expired before controller entry");
+        if (dispatch_to_ui) dispatch_to_ui(dispatch);
+        else if (state->platform.run_on_ui) state->platform.run_on_ui(dispatch);
+        else dispatch();
+    };
     return options;
 }
 

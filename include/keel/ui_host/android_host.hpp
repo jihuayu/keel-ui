@@ -46,6 +46,7 @@ struct AndroidHostPlatform {
     std::function<bool()> human_editing;
     std::function<bool()> has_marked_text;
     std::function<ui::AgentDecision(std::string_view, ui::AgentHost::Time, std::stop_token)> confirm;
+    std::function<void(const std::function<void()>&)> run_on_ui;
 };
 
 class AndroidNativeHost {

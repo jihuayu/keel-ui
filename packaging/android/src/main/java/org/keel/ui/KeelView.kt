@@ -125,7 +125,25 @@ class KeelView @JvmOverloads constructor(context: Context, attributes: Attribute
         "Access the Keel native View tree on the UI thread"
     }
 
+    @Suppress("unused") // Called by JNI.
+    private fun runOnUiThreadAndWait(block: Long) {
+        if (Looper.myLooper() === Looper.getMainLooper()) {
+            nativeRunDispatch(block)
+            return
+        }
+        val finished = CountDownLatch(1)
+        check(main.post {
+            try {
+                nativeRunDispatch(block)
+            } finally {
+                finished.countDown()
+            }
+        }) { "Android UI looper has stopped" }
+        finished.await()
+    }
+
     private external fun nativeMountBatch(batch: ByteBuffer)
+    private external fun nativeRunDispatch(block: Long)
 
     companion object {
         init { System.loadLibrary("keel_android") }

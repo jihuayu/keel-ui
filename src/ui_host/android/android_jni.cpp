@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <exception>
 
 namespace keel::ui_host {
 namespace {
@@ -75,7 +76,7 @@ struct Binding {
     jobject view = nullptr;
     jclass measurer = nullptr;
     jmethodID submit = nullptr, measure = nullptr, editing = nullptr, marked = nullptr, confirm = nullptr;
-    jmethodID await = nullptr, cancel = nullptr;
+    jmethodID await = nullptr, cancel = nullptr, run_on_ui = nullptr;
 
     ~Binding() {
         if (!vm) return;
@@ -100,6 +101,11 @@ void submit(JNIEnv* env, jobject view, jmethodID method, std::span<const std::by
     checked(env);
 }
 
+struct UiCallback {
+    const std::function<void()>* dispatch = nullptr;
+    std::exception_ptr failure;
+};
+
 } // namespace
 
 std::unique_ptr<AndroidNativeHost> attach_android_view(JNIEnv* env, jobject view) {
@@ -118,6 +124,7 @@ std::unique_ptr<AndroidNativeHost> attach_android_view(JNIEnv* env, jobject view
     binding->confirm = method(env, view_type, "beginConfirmation", "([B)Lorg/keel/ui/KeelConfirmation;");
     binding->await = method(env, confirmation_type, "await", "(J)I");
     binding->cancel = method(env, confirmation_type, "cancel", "()V");
+    binding->run_on_ui = method(env, view_type, "runOnUiThreadAndWait", "(J)V");
 
     return std::make_unique<AndroidNativeHost>(AndroidHostPlatform{
         .submit = [binding](auto bytes) {
@@ -167,6 +174,14 @@ std::unique_ptr<AndroidNativeHost> attach_android_view(JNIEnv* env, jobject view
             checked(env);
             return cancel.stop_requested() ? ui::AgentDecision::Cancel : ui::AgentDecision::Deny;
         },
+        .run_on_ui = [binding](const std::function<void()>& dispatch) {
+            UiCallback callback{&dispatch};
+            Env env(binding->vm);
+            env->CallVoidMethod(binding->view, binding->run_on_ui,
+                                static_cast<jlong>(reinterpret_cast<intptr_t>(&callback)));
+            checked(env);
+            if (callback.failure) std::rethrow_exception(callback.failure);
+        },
     });
 }
 
@@ -180,6 +195,17 @@ jobject android_hatch(JNIEnv* env, jobject view, ui::NodeId id) {
 }
 
 } // namespace keel::ui_host
+
+extern "C" JNIEXPORT void JNICALL Java_org_keel_ui_KeelView_nativeRunDispatch(
+    JNIEnv*, jobject, jlong callback) {
+    auto* ui = reinterpret_cast<keel::ui_host::UiCallback*>(callback);
+    if (!ui || !ui->dispatch) return;
+    try {
+        (*ui->dispatch)();
+    } catch (...) {
+        ui->failure = std::current_exception();
+    }
+}
 
 extern "C" JNIEXPORT void JNICALL Java_org_keel_ui_KeelView_nativeMountBatch(
     JNIEnv* env, jobject view, jobject batch) {

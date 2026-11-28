@@ -1043,22 +1043,43 @@ struct AgentBridge::Impl {
         }
         AgentDispatch result;
         bool dispatched = false;
+        std::optional<Failure> boundary_failure;
+        const auto dispatch_with_guard = [&] {
+            {
+                const std::lock_guard lock(mutex);
+                if (!live(node.handle)) {
+                    boundary_failure = failed("stale_ref", node);
+                    return;
+                }
+                if (guard && !guard()) {
+                    boundary_failure = failed("validation_failed", node);
+                    return;
+                }
+                if (host.allow_dispatch && !host.allow_dispatch(call)) {
+                    boundary_failure = failed("human_editing", node);
+                    return;
+                }
+            }
+            if (cancel.stop_requested()) return;
+            dispatched = true;
+            result = node.binding.dispatch(call, cancel);
+        };
         try {
             if (node.binding.validate) result.error = node.binding.validate(call);
-            if (!result.error && !cancel.stop_requested()) {
-                dispatched = true;
-                turn.lock.unlock();
-                try {
-                    result = node.binding.dispatch(call, cancel);
-                } catch (...) {
-                    turn.lock.lock();
-                    throw;
-                }
-                turn.lock.lock();
-            }
         } catch (...) {
             result.error = "controller rejected the action";
         }
+        if (!result.error && !cancel.stop_requested()) {
+            turn.lock.unlock();
+            try {
+                if (host.dispatch_to_ui) host.dispatch_to_ui(dispatch_with_guard);
+                else dispatch_with_guard();
+            } catch (...) {
+                result.error = "controller rejected the action";
+            }
+            turn.lock.lock();
+        }
+        if (boundary_failure) return {false, std::move(*boundary_failure)};
 
         const auto current = live(node.handle);
         if (!current) return {result.committed, failed("stale_ref", node)};

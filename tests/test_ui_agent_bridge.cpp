@@ -554,6 +554,44 @@ void cross_thread_commit_callback() {
     check(field.writes == 1 && field.state.value == word("after"));
 }
 
+void editing_guard_is_rechecked_at_controller_entry() {
+    ViewFixture view;
+    view.input("Input", "Guarded write", CodecId::GermanString24);
+    Controller controller{.state = {.value = word("before")}};
+    bool editing = false;
+    bool on_ui = false;
+    size_t validations = 0;
+    auto bridge = view.load({
+        .allow_dispatch = [&](const AgentInvocation&) { return !editing; },
+        .dispatch_to_ui = [&](const std::function<void()>& dispatch) {
+            on_ui = true;
+            try {
+                dispatch();
+            } catch (...) {
+                on_ui = false;
+                throw;
+            }
+            on_ui = false;
+        },
+    });
+    auto binding = controller.bind(1);
+    binding.validate = [&](const AgentInvocation&) -> std::optional<std::string> {
+        ++validations;
+        editing = true;
+        return {};
+    };
+    binding.dispatch = [&](const AgentInvocation& call, std::stop_token) {
+        check(on_ui);
+        return controller.write(call);
+    };
+    bridge->mount(std::move(binding));
+
+    const Reply blocked(bridge->act(
+        R"({"steps":[{"ref":"Guarded write","action":"set_value","args":["after"]}]})"));
+    check(blocked.code() == "human_editing" && blocked.at("steps").items().empty());
+    check(validations == 1 && controller.writes == 0 && controller.state.value == word("before"));
+}
+
 void committed_postcondition_and_simulator() {
     ViewFixture view;
     view.input("Input", "Display name", CodecId::GermanString24);
@@ -863,6 +901,7 @@ int main(int argc, char** argv) {
         a_pending_approval_is_single_flight();
         closed_query_drops_retired_refs();
         cross_thread_commit_callback();
+        editing_guard_is_rechecked_at_controller_entry();
         committed_postcondition_and_simulator();
         host_read_failures_are_contained();
         undo_preserves_human_edits();
