@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <limits>
 #include <locale>
 #include <map>
@@ -405,6 +406,14 @@ struct SimWindow::State {
     State(Viewport viewport, TextMeasure measure) : layout(viewport, 256, measure), clock(0) {}
 
     LayoutPipeline layout;
+    double frame_ms = 0;
+    bool updating_frame = false;
+    MountBatch finish_frame(std::chrono::steady_clock::time_point start) {
+        auto batch = layout.commit();
+        frame_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+        return batch;
+    }
     SimClock clock;
     HirHostBindings host;
     std::shared_ptr<AgentBridge> agent;
@@ -809,8 +818,10 @@ SimWindow::SimWindow(Viewport viewport, TextMeasure measure)
 SimWindow::~SimWindow() = default;
 
 void SimWindow::mount_view_hir(const ViewHirUnit& unit, HirHostBindings host) {
+    const auto start = std::chrono::steady_clock::now();
     auto& s = *state_;
-    require(!s.dispatching && s.layout.root() == kNoNode, "mount_view_hir requires an empty SimWindow");
+    require(!s.dispatching && !s.updating_frame && s.layout.root() == kNoNode,
+            "mount_view_hir requires an empty SimWindow");
     require(unit.schema == kViewHirSchema && !unit.templates.empty(), "invalid HIR entry view");
     auto previous_host = std::exchange(s.host, std::move(host));
     std::vector<State::PlannedNode> plans;
@@ -829,7 +840,7 @@ void SimWindow::mount_view_hir(const ViewHirUnit& unit, HirHostBindings host) {
         s.runtime[parent].hir = true;
     }
     (void)s.mount_nodes(parent, kNoNode, std::move(plans));
-    (void)commit();
+    (void)s.finish_frame(start);
 }
 
 NodeId SimWindow::create_node(NodeId parent, NodeSpec spec, NodeId before) {
@@ -954,7 +965,8 @@ void SimWindow::on(NodeId id, EventKind event, EventHandler handler) {
 }
 
 bool SimWindow::click_by_role(Role role, std::string_view name) {
-    require(!state_->dispatching, "nested SimWindow event");
+    const auto start = std::chrono::steady_clock::now();
+    require(!state_->dispatching && !state_->updating_frame, "nested SimWindow event");
     NodeId match = kNoNode;
     const auto search = [&](const auto& self, NodeId id) -> bool {
         const auto& n = layout().node(id);
@@ -970,21 +982,23 @@ bool SimWindow::click_by_role(Role role, std::string_view name) {
     const auto root = layout().root();
     if (root == kNoNode || !search(search, root) || match == kNoNode) return false;
     state_->dispatch(*this, {EventKind::Click, match, {}});
-    (void)commit();
+    (void)state_->finish_frame(start);
     return true;
 }
 
 void SimWindow::input_text(NodeId id, std::string_view text) {
-    require(!state_->dispatching, "nested SimWindow event");
+    const auto start = std::chrono::steady_clock::now();
+    require(!state_->dispatching && !state_->updating_frame, "nested SimWindow event");
     require(layout().node(id).primitive == PrimitiveKind::Input, "SimWindow input requires an Input node");
     const std::string value(text);
     set_text(id, value);
     state_->dispatch(*this, {EventKind::Input, id, value});
-    (void)commit();
+    (void)state_->finish_frame(start);
 }
 
 void SimWindow::scroll_node(NodeId id, float dx, float dy) {
-    require(!state_->dispatching, "nested SimWindow event");
+    const auto start = std::chrono::steady_clock::now();
+    require(!state_->dispatching && !state_->updating_frame, "nested SimWindow event");
     const auto& node = layout().node(id);
     require(node.primitive == PrimitiveKind::Scroll || node.primitive == PrimitiveKind::VirtualList,
             "SimWindow scroll requires a scrolling node");
@@ -993,7 +1007,7 @@ void SimWindow::scroll_node(NodeId id, float dx, float dy) {
     style.composite.scroll_y += dy;
     set_style(id, style);
     state_->dispatch(*this, {EventKind::Scroll, id, {}, dx, dy});
-    (void)commit();
+    (void)state_->finish_frame(start);
 }
 
 SimClock& SimWindow::clock() noexcept { return state_->clock; }
@@ -1098,14 +1112,32 @@ std::string SimWindow::undo_source(UndoSource source, std::stop_token cancel) {
 }
 
 MountBatch SimWindow::commit() {
-    require(!state_->dispatching, "SimWindow commits after the event returns");
-    return state_->layout.commit();
+    require(!state_->dispatching && !state_->updating_frame, "SimWindow commits after the update returns");
+    return state_->finish_frame(std::chrono::steady_clock::now());
 }
+
+MountBatch SimWindow::frame(const std::function<void()>& update) {
+    require(!state_->dispatching && !state_->updating_frame, "nested SimWindow frame");
+    const auto start = std::chrono::steady_clock::now();
+    state_->updating_frame = true;
+    try {
+        update();
+    } catch (...) {
+        state_->updating_frame = false;
+        throw;
+    }
+    state_->updating_frame = false;
+    return state_->finish_frame(start);
+}
+
+double SimWindow::frame_ms() const noexcept { return state_->frame_ms; }
+bool SimWindow::frame_within_budget() const noexcept { return frame_ms() <= frame_budget_ms; }
 
 MountBatch SimWindow::last_batch() const { return layout().last_batch(); }
 
 void SimWindow::clear_trace() noexcept {
     state_->layout.clear_trace();
+    state_->frame_ms = 0;
 }
 
 const FrameTrace& SimWindow::trace() const noexcept { return layout().trace(); }
@@ -1143,6 +1175,9 @@ void write_trace(std::ostream& out, const SimWindow& sim) {
     };
     const auto batch = sim.last_batch();
     out << "{\"mount_ops\":" << sim.last_commit_mount_ops()
+        << ",\"frame_ms\":" << sim.frame_ms()
+        << ",\"frame_budget_ms\":" << SimWindow::frame_budget_ms
+        << ",\"frame_within_budget\":" << (sim.frame_within_budget() ? "true" : "false")
         << ",\"relayout_nodes\":" << sim.last_commit_relayout_nodes()
         << ",\"repaint_layers\":" << sim.last_commit_repaint_layers()
         << ",\"composite_ops\":" << sim.last_commit_composite_ops()

@@ -89,6 +89,7 @@ private:
 
 class SimWindow {
 public:
+    static constexpr double frame_budget_ms = 8.33;
     explicit SimWindow(Viewport viewport, TextMeasure measure = nullptr);
     ~SimWindow();
     SimWindow(const SimWindow&) = delete;
@@ -146,6 +147,10 @@ public:
     [[nodiscard]] std::string undo_source(UndoSource source, std::stop_token cancel = {});
 
     [[nodiscard]] MountBatch commit();
+    // Measure component updates and the resulting layout/mount commit together.
+    [[nodiscard]] MountBatch frame(const std::function<void()>& update);
+    [[nodiscard]] double frame_ms() const noexcept;
+    [[nodiscard]] bool frame_within_budget() const noexcept;
     [[nodiscard]] MountBatch last_batch() const;
     void clear_trace() noexcept;
     [[nodiscard]] const FrameTrace& trace() const noexcept;
@@ -165,7 +170,7 @@ private:
     std::unique_ptr<State> state_;
 };
 
-// Writes one deterministic JSON trace record for the last commit.
+// Writes one JSON trace record for the last commit, including elapsed wall time.
 void write_trace(std::ostream& out, const SimWindow& sim);
 
 } // namespace keel::ui
