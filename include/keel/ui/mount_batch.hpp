@@ -23,6 +23,15 @@ enum {
     KEEL_MOUNT_SET_REPAINT_LAYER = 7
 };
 
+/* Optional SetComposite metadata in reserved[0]. For hosts handling native
+ * scroll input, the CHANGED bits mark explicit scroll writes when
+ * HAS_SCROLL_FLAGS is set. The payload always contains both offsets. */
+enum {
+    KEEL_MOUNT_SCROLL_X_CHANGED = 1 << 0,
+    KEEL_MOUNT_SCROLL_Y_CHANGED = 1 << 1,
+    KEEL_MOUNT_HAS_SCROLL_FLAGS = 1 << 2
+};
+
 typedef struct KeelMountBatchHeader {
     uint32_t magic;
     uint16_t version;

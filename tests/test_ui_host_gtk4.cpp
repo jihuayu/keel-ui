@@ -1125,13 +1125,16 @@ void test_scroll_offsets() {
 
 #if defined(KEEL_HAVE_GTK4)
 void test_native_scroll_composite_updates() {
-    SimWindow sim({220, 170});
+    LayoutPipeline layout({220, 170});
     auto spec = primitive_box(Scroll, 220, 170);
     spec.style.composite.scroll_y = 20;
-    const auto scroll = sim.create_node(kNoNode, std::move(spec));
-    sim.create_node(scroll, box(640, 720));
+    const auto scroll = layout.create_node(kNoNode, std::move(spec));
+    layout.create_node(scroll, box(640, 720));
     Gtk4NativeHost host({220, 170});
-    host.apply(sim.commit());
+    host.set_native_scroll_handler([&](NodeId id, ScrollAxis axis, float offset) {
+        layout.sync_scroll_offset(id, axis, offset);
+    });
+    host.apply(layout.commit());
     if (!host.initialize_native()) return;
     host.present_native();
     gtk_test_widget_wait_for_draw(host.native_window());
@@ -1142,22 +1145,41 @@ void test_native_scroll_composite_updates() {
     gtk_adjustment_set_value(x, 40);
     gtk_adjustment_set_value(y, 60);
 
-    auto style = sim.layout().node(scroll).style;
+    auto style = layout.node(scroll).style;
+    check(style.composite.scroll_x == 40 && style.composite.scroll_y == 60,
+          "native scrolling did not update the retained layout");
     style.composite.opacity = 0.5f;
-    sim.set_style(scroll, style);
-    auto batch = sim.commit();
-    check(batch.size() == 1 && batch.op(0).opcode == KEEL_MOUNT_SET_COMPOSITE);
-    host.apply(batch);
+    layout.set_style(scroll, style);
+    const auto opacity_batch = layout.commit();
+    check(opacity_batch.size() == 1 && opacity_batch.op(0).opcode == KEEL_MOUNT_SET_COMPOSITE);
+    check(opacity_batch.op(0).payload.composite == style.composite,
+          "the opacity batch carried stale scroll offsets");
+    host.apply(opacity_batch);
     check(gtk_adjustment_get_value(x) == 40 && gtk_adjustment_get_value(y) == 60 &&
-          host.node(scroll).composite.scroll_x == 40 && host.node(scroll).composite.scroll_y == 60,
+          host.node(scroll).composite == style.composite,
           "an opacity update reset native scrolling");
 
-    style.composite.tx = 8;
-    style.composite.scroll_y = 0;
-    sim.set_style(scroll, style);
-    host.apply(sim.commit());
-    check(gtk_adjustment_get_value(x) == 40 && gtk_adjustment_get_value(y) == 0 &&
-          host.presented_composite(scroll).scroll_x == 40 && host.presented_composite(scroll).scroll_y == 0,
+    gtk_adjustment_set_value(x, 45);
+    gtk_adjustment_set_value(y, 65);
+    style = layout.node(scroll).style;
+    style.composite.opacity = 0.75f;
+    layout.set_style(scroll, style);
+    const auto queued_batch = layout.commit();
+    gtk_adjustment_set_value(x, 50);
+    gtk_adjustment_set_value(y, 70);
+    host.apply(queued_batch);
+    const auto composite = host.node(scroll).composite;
+    check(gtk_adjustment_get_value(x) == 50 && gtk_adjustment_get_value(y) == 70 &&
+          composite.scroll_x == 50 && composite.scroll_y == 70 && composite.opacity == 0.75f,
+          "a queued opacity update overwrote newer native scrolling");
+    check(layout.commit().size() == 0, "native scrolling was echoed back to the host");
+
+    style = layout.node(scroll).style;
+    style.composite.scroll_y = 65;
+    layout.set_style(scroll, style);
+    host.apply(layout.commit());
+    check(gtk_adjustment_get_value(x) == 50 && gtk_adjustment_get_value(y) == 65 &&
+          host.presented_composite(scroll).scroll_x == 50 && host.presented_composite(scroll).scroll_y == 65,
           "a model scroll update did not preserve native input on the other axis");
 }
 #endif

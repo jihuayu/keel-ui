@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -356,6 +357,9 @@ public:
     void reset() noexcept;
 
 #if defined(KEEL_HAVE_GTK4)
+    // Reports user-driven adjustment changes on the GTK thread. Forward these
+    // offsets to LayoutPipeline::sync_scroll_offset on the layout thread.
+    void set_native_scroll_handler(std::function<void(NodeId, ui::ScrollAxis, float)> handler);
     bool initialize_native(std::string* error = nullptr);
     void shutdown_native() noexcept;
     void present_native();

@@ -934,14 +934,18 @@ struct Gtk4NativeHost::Impl {
         invalidate_layer(state.node.repaint_layer);
     }
 
-    void set_composite(NodeState& state, const Composite& composite) {
+    void set_composite(NodeState& state, const Composite& composite, uint8_t scroll_flags) {
         auto values = composite_fields(composite);
         const auto previous_scroll = std::exchange(state.mount_scroll,
                                                    {composite.scroll_x, composite.scroll_y});
-        // SetComposite carries both offsets even when only opacity or transform
-        // changed. Keep native input on each axis until the model changes it.
+        constexpr std::array axis_flags{KEEL_MOUNT_SCROLL_X_CHANGED, KEEL_MOUNT_SCROLL_Y_CHANGED};
+        // Honor explicit scroll writes. For older batches, infer writes from
+        // changes to the last mount offsets.
         for (size_t axis = 0; axis < state.mount_scroll.size(); ++axis) {
-            if (state.mount_scroll[axis] == previous_scroll[axis]) {
+            const bool changed = (scroll_flags & KEEL_MOUNT_HAS_SCROLL_FLAGS)
+                ? (scroll_flags & axis_flags[axis]) != 0
+                : state.mount_scroll[axis] != previous_scroll[axis];
+            if (state.has_composite && !changed) {
                 values[7 + axis] = state.springs[7 + axis].value;
             }
         }
@@ -1237,7 +1241,7 @@ struct Gtk4NativeHost::Impl {
         const auto& composite = op.payload.composite;
         if (!valid_composite(composite)) throw std::invalid_argument("invalid GTK4 host composite");
         auto& state = require(op.node_id);
-        set_composite(state, composite);
+        set_composite(state, composite, op.reserved[0]);
         if (state.node.repaint_layer != ui::kNoNode) ++stats.gsk_reuses;
 #if defined(KEEL_HAVE_GTK4)
         if (native_initialized) composite_dirty.insert(op.node_id);
@@ -1319,6 +1323,8 @@ struct Gtk4NativeHost::Impl {
     }
 
 #if defined(KEEL_HAVE_GTK4)
+    std::function<void(NodeId, ui::ScrollAxis, float)> native_scroll_handler;
+
     struct NativeNode {
         struct ScrollAxis {
             NativeNode* node = nullptr;
@@ -1453,6 +1459,10 @@ struct Gtk4NativeHost::Impl {
             spring.value = spring.target = offset;
             if (binding.index == 0) state.node.composite.scroll_x = offset;
             else state.node.composite.scroll_y = offset;
+            if (native.host->native_scroll_handler) {
+                const auto axis = binding.index == 0 ? ui::ScrollAxis::X : ui::ScrollAxis::Y;
+                native.host->native_scroll_handler(native.id, axis, offset);
+            }
         }), &binding);
         native_apply_scroll(native, binding.index);
     }
@@ -2277,6 +2287,11 @@ void Gtk4NativeHost::reset() noexcept {
 }
 
 #if defined(KEEL_HAVE_GTK4)
+void Gtk4NativeHost::set_native_scroll_handler(
+    std::function<void(NodeId, ui::ScrollAxis, float)> handler) {
+    impl_->native_scroll_handler = std::move(handler);
+}
+
 bool Gtk4NativeHost::initialize_native(std::string* error) {
     return impl_->native_initialize(error);
 }
