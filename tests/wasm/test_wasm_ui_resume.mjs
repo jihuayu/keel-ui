@@ -503,8 +503,10 @@ function emittedResumeFixture() {
     const fixture = join(work, "view-ssr")
     const cwd = fileURLToPath(new URL("../..", import.meta.url))
     execFileSync(process.env.CXX ?? "c++", [
-      "-std=c++23", "-Iinclude", "src/view_backend/html_emitter.cpp",
-      "src/view_backend/view_hir.cpp", "tests/test_view_ssr_html.cpp", "-o", fixture,
+      "-std=c++23", "-Iinclude",
+      "src/view_backend/grid_style.cpp", "src/view_backend/html_emitter.cpp",
+      "src/view_backend/view_hir.cpp", "src/view_backend/wgsl.cpp",
+      "tests/test_view_ssr_html.cpp", "-o", fixture,
     ], {cwd})
     return execFileSync(fixture, ["--emit-resume-fixture"], {encoding: "utf8"})
   } finally {
