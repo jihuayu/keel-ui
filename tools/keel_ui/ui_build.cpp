@@ -1,5 +1,6 @@
 #include "ui_build.hpp"
 #include "ssr_initial_state.hpp"
+#include "web_publish.hpp"
 
 #include "keel/obs/agent_stream.hpp"
 #include "keel/view_backend/agent_schema.hpp"
@@ -225,18 +226,17 @@ void emit_web(const LowerResult& lowered, const fs::path& output, const fs::path
     fs::create_directories(output);
     const ScratchDirectory staged(output);
     for (const auto& [id, artifact] : modules) {
-        write_file(staged.path() / (id + ".kview"),
-                   {reinterpret_cast<const char*>(artifact.view.data()), artifact.view.size()});
-        if (!artifact.sidecar.empty())
-            write_file(staged.path() / (id + ".agent.v1.json"), artifact.sidecar);
-    }
-    for (const auto& [id, artifact] : modules) {
         const auto module = id + ".kview";
         const auto sidecar = id + ".agent.v1.json";
-        if (!artifact.sidecar.empty()) fs::rename(staged.path() / sidecar, output / sidecar);
-        fs::rename(staged.path() / module, output / module);
-        if (artifact.sidecar.empty()) fs::remove(output / sidecar);
+        write_file(staged.path() / module,
+                   {reinterpret_cast<const char*>(artifact.view.data()), artifact.view.size()});
+        if (!artifact.sidecar.empty()) write_file(staged.path() / sidecar, artifact.sidecar);
     }
+    std::vector<WebPublishArtifact> artifacts;
+    artifacts.reserve(modules.size());
+    for (const auto& [id, artifact] : modules)
+        artifacts.push_back({id + ".kview", id + ".agent.v1.json", !artifact.sidecar.empty()});
+    publish_web_artifacts(staged.path(), output, artifacts);
     write_file(output / "app.css", css);
     write_file(output / "index.html",
         "<!doctype html><html><head><meta charset=\"utf-8\">"
