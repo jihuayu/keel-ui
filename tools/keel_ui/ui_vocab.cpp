@@ -36,6 +36,8 @@ Menu(MenuProps {items: []MenuItem{id, label, shortcut, disabled, on_select}, sel
 style, platform bags, on_select}); MenuKey is Up, Down, Home, End, Activate.
 Tabs(TabsProps {items: []TabItem{id, label, disabled, on_select, children}, active_index,
 style, platform bags, on_change}).
+Select(SelectProps {...}), RadioList(MenuProps {...}), Switch(SwitchProps {...}),
+Field(FieldProps {label, input}).
 Tree(TreeProps {nodes: []TreeNode{id, label, expanded, disabled, on_toggle, children},
 selected_id, indent, row_height, style, platform bags, on_select}).
 DataTable(DataTableProps {columns: []TableColumn{key, title, width, sortable, style}, rows,
@@ -92,8 +94,9 @@ WinProps{backdrop, mica_alt}; LinuxProps{gtk_css_class}; WebProps{href, rel, ari
 ## Lints
 W1220 max nesting depth; W1221 inline complex compute; W1222 non-void handler;
 W1223 missing list key; W1224 suspending view; W1225 unnamed agent control;
-W1226 ambiguous agent label; W1227 invalid AgentSpec. E_UI_SENSITIVE_EXPOSED is a
-non-waivable safety error.
+W1226 ambiguous agent label; W1227 invalid AgentSpec; W1228 touch target below 44×44pt.
+Enable W1229 with `lint --no-tells` to check hardcoded chrome and missing control semantics.
+E_UI_SENSITIVE_EXPOSED is a non-waivable safety error.
 )VOCAB";
 
 } // namespace

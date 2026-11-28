@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <map>
@@ -1044,6 +1046,172 @@ void lint_agent_surface(const Tokens& tokens, std::string_view source,
     lint_agent_specs(tokens, warnings);
 }
 
+struct StaticNumber {
+    double value;
+    size_t offset, length;
+};
+
+std::optional<StaticNumber> static_number(const Tokens& tokens, const Field* field) {
+    if (!field || field->first >= field->end) return {};
+    auto first = field->first;
+    const bool negative = tokens[first].text == "-";
+    if (negative) ++first;
+    if (first + 1 != field->end || tokens[first].kind != SourceTokenKind::Literal) return {};
+    const auto& token = tokens[first];
+    auto text = std::string(token.text);
+    std::erase(text, '_');
+    const char* end = text.data() + text.size();
+    double number = 0;
+    if (text.size() > 2 && text[0] == '0' && std::string_view("xXoObB").find(text[1]) != npos) {
+        const int base = text[1] == 'x' || text[1] == 'X' ? 16
+                       : text[1] == 'o' || text[1] == 'O' ? 8 : 2;
+        uint64_t integer;
+        const auto result = std::from_chars(text.data() + 2, end, integer, base);
+        if (result.ec != std::errc{} || result.ptr != end) return {};
+        number = static_cast<double>(integer);
+    } else {
+        const auto result = std::from_chars(text.data(), end, number);
+        if (result.ec != std::errc{} || result.ptr != end || !std::isfinite(number)) return {};
+    }
+    const auto start = tokens[field->first].offset;
+    return StaticNumber{negative ? -number : number, start, token.offset + token.text.size() - start};
+}
+
+std::vector<Field> inline_fields(const Tokens& tokens, const Field* field) {
+    if (!field || field->first >= field->end) return {};
+    const auto open = field->first + 1;
+    if (open >= field->end || tokens[open].text != "{" || tokens[open].match + 1 != field->end) return {};
+    return collect_fields(tokens, open, tokens[open].match);
+}
+
+bool touch_control(std::string_view name) {
+    constexpr std::string_view controls[] = {
+        "Button", "Input", "Select", "Switch", "Checkbox", "CheckBox", "Radio", "RadioButton",
+        "Slider", "Stepper", "Combobox", "ComboBox", "PasswordInput", "OtpInput", "Link",
+        "IconButton", "MenuItem", "Tab",
+    };
+    return std::ranges::find(controls, name) != std::end(controls);
+}
+
+bool interactive_role(const Tokens& tokens, const Field* role) {
+    if (!role || !constant_path(tokens, role->first, role->end)) return false;
+    constexpr std::string_view roles[] = {
+        "Button", "Link", "TextBox", "MenuItem", "Option", "Tab", "TreeItem", "Switch",
+        "Checkbox", "Radio", "Slider",
+    };
+    const auto name = path_name(tokens, role->first, role->end);
+    return std::ranges::find(roles, name) != std::end(roles);
+}
+
+bool has_interaction(const Tokens& tokens, const PropsLiteral& props) {
+    constexpr std::string_view handlers[] = {
+        "on_click", "on_press", "on_tap", "on_change", "on_input", "on_select", "on_toggle",
+        "on_activate", "on_key_down", "on_key",
+    };
+    for (const auto& field : props.fields) {
+        if (std::ranges::find(handlers, tokens[field.name].text) == std::end(handlers)) continue;
+        if (field.first == field.name || constant_path(tokens, field.first, field.end)) {
+            if (path_name(tokens, field.first, field.end) == "None") continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+std::optional<StaticNumber> small_touch_bound(const Tokens& tokens, const std::vector<Field>& fields,
+                                              std::string_view dimension, std::string_view min_name,
+                                              std::string_view max_name) {
+    const auto* minimum_field = named_field(tokens, fields, min_name);
+    const auto minimum = static_number(tokens, minimum_field);
+    if (minimum_field && (!minimum || minimum->value >= 44)) return {};
+    const auto size = static_number(tokens, named_field(tokens, fields, dimension));
+    const auto maximum = static_number(tokens, named_field(tokens, fields, max_name));
+    if (size && size->value >= 0 && size->value < 44) return size;
+    if (maximum && maximum->value >= 0 && maximum->value < 44) return maximum;
+    return {};
+}
+
+void lint_touch_bounds(const Tokens& tokens, const PropsLiteral& props, const std::vector<Field>& fields,
+                       std::vector<Warning>& warnings) {
+    const auto width = small_touch_bound(tokens, fields, "width", "min_width", "max_width");
+    const auto height = small_touch_bound(tokens, fields, "height", "min_height", "max_height");
+    if (!width && !height) return;
+    const auto& first = width && height ? (width->offset < height->offset ? *width : *height)
+                                        : (width ? *width : *height);
+    const auto dimension = width && height ? "width and height" : width ? "width" : "height";
+    add_span(warnings, "ui-mobile-touch-target", "W1228",
+        "`" + std::string(props.owner_name) + "` has an explicit " + dimension +
+        " below 44pt. Give the interactive target at least 44×44pt.",
+        first.offset, first.length);
+}
+
+bool raw_color(const Tokens& tokens, const Field& field) {
+    if (static_number(tokens, &field)) return true;
+    if (field.first + 1 != field.end) return false;
+    const auto color = decode_string(tokens[field.first].text);
+    const auto value = trim_label(color.text);
+    return !color.formatted && (value.starts_with('#') || value.starts_with("rgb(") ||
+           value.starts_with("rgba(") || value.starts_with("hsl(") || value.starts_with("hsla("));
+}
+
+void lint_hardcoded_chrome(const Tokens& tokens, const std::vector<Field>& fields, bool control,
+                          std::vector<Warning>& warnings) {
+    constexpr std::string_view colors[] = {"bg", "color", "border_color", "fill", "stroke", "tint"};
+    constexpr std::string_view dimensions[] = {"width", "height", "radius", "border_width", "font_size"};
+    for (const auto& field : fields) {
+        const auto name = tokens[field.name].text;
+        const bool color = std::ranges::find(colors, name) != std::end(colors);
+        const bool dimension = control && std::ranges::find(dimensions, name) != std::end(dimensions);
+        if (!color && !dimension) continue;
+        const auto number = static_number(tokens, &field);
+        if ((!color || !raw_color(tokens, field)) && (!dimension || !number || number->value < 0)) continue;
+        const auto& first = tokens[field.first];
+        const auto& last = tokens[field.end - 1];
+        add_span(warnings, "ui-hardcoded-tell", "W1229",
+            "Hardcoded `" + std::string(name) + "` can override native appearance. Use a style token or the platform default.",
+            first.offset, last.offset + last.text.size() - first.offset);
+    }
+}
+
+void lint_native_affordances(const Tokens& tokens, std::string_view source,
+                             const UiDeclarations& declarations, bool no_tells,
+                             std::vector<Warning>& warnings) {
+    const auto constants = no_tells ? collect_literal_constants(tokens, source) : ConstantLabels{};
+    for (const auto& view : declarations.views) {
+        for (const auto& props : find_props_literals(tokens, view.open + 1, view.close)) {
+            const auto name = props.owner_name;
+            if (name.empty()) continue;
+            const auto style = inline_fields(tokens, named_field(tokens, props.fields, "style"));
+            const bool native_control = touch_control(name);
+            const bool semantic_role = interactive_role(tokens, named_field(tokens, props.fields, "role"));
+            const bool handler = has_interaction(tokens, props);
+            if (native_control || semantic_role || handler) {
+                lint_touch_bounds(tokens, props, style, warnings);
+                lint_touch_bounds(tokens, props, props.fields, warnings);
+                for (auto platform : {"mobile", "ios", "android"}) {
+                    const auto bag = inline_fields(tokens, named_field(tokens, props.fields, platform));
+                    lint_touch_bounds(tokens, props, bag, warnings);
+                    lint_touch_bounds(tokens, props, inline_fields(tokens, named_field(tokens, bag, "style")), warnings);
+                }
+            }
+            if (!no_tells) continue;
+            lint_hardcoded_chrome(tokens, style, native_control, warnings);
+            lint_hardcoded_chrome(tokens, props.fields, native_control, warnings);
+            if (handler && layout_primitive(name)) {
+                const bool named = control_label(tokens, props, constants).present ||
+                    named_label(tokens, props.fields, {"text"}, &constants).present ||
+                    accessibility_name(tokens, props, constants);
+                if (!semantic_role || !named) {
+                    add_warning(warnings, "ui-hardcoded-tell", "W1229",
+                        "Interactive `" + std::string(name) +
+                        "` needs a semantic role and accessible name. Use a native control or supply both affordances.",
+                        tokens[props.type_index]);
+                }
+            }
+        }
+    }
+}
+
 void load_effects(const KeelcClient& client, const fs::path& file, const fs::path& analysis, UiDeclarations& ui) {
     if (client.check(file, analysis).status != 0 || !fs::is_regular_file(analysis)) return;
     try {
@@ -1065,7 +1233,7 @@ void load_effects(const KeelcClient& client, const fs::path& file, const fs::pat
 }
 
 std::vector<Warning> lint_source(const KeelcClient& client, const fs::path& file,
-                                 const fs::path& analysis, std::string_view source) {
+                                 const fs::path& analysis, std::string_view source, bool no_tells) {
     const auto scanned = scan_source(source);
     const auto& tokens = scanned.tokens;
     auto declarations = find_declarations(tokens);
@@ -1101,6 +1269,7 @@ std::vector<Warning> lint_source(const KeelcClient& client, const fs::path& file
         }
     }
     lint_agent_surface(tokens, source, declarations, warnings);
+    lint_native_affordances(tokens, source, declarations, no_tells, warnings);
     std::ranges::stable_sort(warnings, {}, &Warning::offset);
     return warnings;
 }
@@ -1144,16 +1313,17 @@ void print_lint(const Json& diagnostic) {
 } // namespace
 
 int run_lint(const KeelcClient& client, const Arguments& args) {
-    constexpr auto usage = "usage: keel-ui lint [file|dir|./...] [--format=json] [--deny-warnings]\n";
+    constexpr auto usage = "usage: keel-ui lint [file|dir|./...] [--format=json] [--deny-warnings] [--no-tells]\n";
     Arguments command{"lint", "--format=json"};
-    bool json = false, deny_warnings = false;
+    bool json = false, deny_warnings = false, no_tells = false;
     for (size_t i = 0; i < args.size(); ++i) {
         const auto& arg = args[i];
         if (arg == "--help" || arg == "-h") {
             std::cout << usage;
             return 0;
         }
-        if (arg == "--format=json" || arg == "--json") json = true;
+        if (arg == "--no-tells") no_tells = true;
+        else if (arg == "--format=json" || arg == "--json") json = true;
         else if (arg == "--format" && i + 1 < args.size() && args[i + 1] == "json") {
             json = true;
             ++i;
@@ -1203,7 +1373,7 @@ int run_lint(const KeelcClient& client, const Arguments& args) {
     for (const auto& target : report.at("targets").items()) {
         const auto file = target.at("path").text();
         const auto source = read_file(file);
-        const auto local = lint_source(client, file, analysis, source);
+        const auto local = lint_source(client, file, analysis, source, no_tells);
         if (local.empty()) continue;
         std::vector<size_t> lines{0};
         for (size_t i = 0; i < source.size(); ++i) {
