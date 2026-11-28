@@ -828,8 +828,9 @@ void test_ime_and_selection_survive_agent_updates() {
 
 void test_agent_settings_fixture_parity() {
     @autoreleasepool {
-        auto manifest_json = JsonReader(read_text(
-            "conformance/fixtures/settings_page.agent.v1.json")).read();
+        const std::string manifest_text = read_text(
+            "conformance/fixtures/settings_page.agent.v1.json");
+        auto manifest_json = JsonReader(manifest_text).read();
         std::map<std::string, std::pair<AgentNodeDescriptor,
                                         std::optional<AgentPolicy>>> descriptors;
         for (const auto& node : manifest_json.at("nodes").items()) {
@@ -839,8 +840,9 @@ void test_agent_settings_fixture_parity() {
                                 std::make_pair(std::move(descriptor), output_mask));
         }
 
-        auto expected = JsonReader(read_text(
-            "conformance/fixtures/settings_snapshot.expected.json")).read();
+        const std::string expected_text = read_text(
+            "conformance/fixtures/settings_snapshot.expected.json");
+        auto expected = JsonReader(expected_text).read();
         MacOsAgentBridge bridge;
         size_t visible = 0;
         std::vector<std::shared_ptr<MacOsAgentState>> states;
@@ -919,8 +921,9 @@ void test_agent_settings_fixture_parity() {
 
 void test_agent_actions_policies_and_generations() {
     @autoreleasepool {
-        auto manifest_json = JsonReader(read_text(
-            "conformance/fixtures/settings_page.agent.v1.json")).read();
+        const std::string manifest_text = read_text(
+            "conformance/fixtures/settings_page.agent.v1.json");
+        auto manifest_json = JsonReader(manifest_text).read();
         std::map<std::string, AgentNodeDescriptor> descriptors;
         for (const auto& node : manifest_json.at("nodes").items()) {
             std::optional<AgentPolicy> ignored;
