@@ -642,6 +642,10 @@ struct Win32NativeHost::Impl {
 
 #ifdef _WIN32
     static bool native_composing(const NativeEditor& editor) noexcept {
+        // IMM associates every window on a thread with one default input
+        // context. Its composition string belongs to the focused editor, so do
+        // not attribute that shared state to an unfocused editor.
+        if (GetFocus() != editor.window) return false;
         if (editor.context) {
             ITfContextComposition* context = nullptr;
             if (SUCCEEDED(editor.context->QueryInterface(IID_PPV_ARGS(&context)))) {
