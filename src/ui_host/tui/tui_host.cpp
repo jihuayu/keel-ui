@@ -824,7 +824,8 @@ struct TuiNativeHost::Impl {
         const auto now = monotonic_now();
         if (now >= approval->deadline) {
             approval_changed.notify_all();
-        } else if (approval->drawn && !approval->decision && (event.text == "n" || approval->complete)) {
+        } else if (!approval->decision &&
+                   (event.text == "n" || (approval->drawn && approval->complete))) {
             approval->decision = event.text == "y" ? AgentDecision::Allow : AgentDecision::Deny;
             approval_changed.notify_all();
         }
@@ -962,8 +963,7 @@ CellGrid TuiNativeHost::frame() const {
         if (room)
             grid.text({0, grid.rows() - 1, banner.w, 1}, banner, "Ctrl-Y allow  Ctrl-N deny", style);
         s.approval->drawn = true;
-        s.approval->complete = room && prompt_rows > 0 &&
-                               metrics.lines <= static_cast<size_t>(prompt_rows) &&
+        s.approval->complete = prompt_rows > 0 && metrics.lines <= static_cast<size_t>(prompt_rows) &&
                                metrics.w <= static_cast<float>(banner.w);
     }
     return grid;
