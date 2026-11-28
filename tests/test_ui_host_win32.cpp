@@ -1,3 +1,5 @@
+#include "keel/common/json.hpp"
+#include "keel/common/sha256.hpp"
 #include "keel/ui/paint_color.hpp"
 #include "keel/ui/sim_window.hpp"
 #include "keel/ui_host/win32_host.hpp"
@@ -6,15 +8,23 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
 #include <iostream>
+#include <iterator>
+#include <list>
+#include <map>
 #include <set>
 #include <source_location>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
+#include <objbase.h>
 #endif
 
 namespace {
@@ -23,6 +33,8 @@ using namespace keel::ui;
 using namespace keel::ui_host;
 using namespace keel::view_backend;
 using enum CodecId;
+using keel::common::Json;
+using keel::common::JsonReader;
 
 void check(bool condition, std::string_view message = "check failed",
            std::source_location at = std::source_location::current()) {
@@ -574,6 +586,33 @@ void test_spring_and_host_animation() {
 }
 
 #ifdef _WIN32
+void test_accessory_recreation_com_lifetime() {
+    std::thread([] {
+        const HRESULT initial = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        check(initial == S_OK, "test thread unexpectedly owns COM initialization");
+        CoUninitialize();
+
+        {
+            Win32NativeHost host({.window_mode = Win32WindowMode::Accessory});
+            check(host.create_window());
+            HWND window = static_cast<HWND>(host.native_window_handle());
+            check(window != nullptr);
+            SendMessageW(window, WM_CLOSE, 0, 0);
+            check(!host.window_created());
+
+            check(host.create_window());
+            window = static_cast<HWND>(host.native_window_handle());
+            check(window != nullptr);
+            SendMessageW(window, WM_CLOSE, 0, 0);
+            check(!host.window_created());
+        }
+
+        const HRESULT after = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        check(after == S_OK, "window recreation leaked COM initialization");
+        CoUninitialize();
+    }).join();
+}
+
 void test_subtree_pixels() {
     Win32NativeHost host({.width = 100, .height = 80});
     check(host.create_window(), "could not create Win32 render test window");
@@ -683,6 +722,664 @@ void test_empty_frames() {
     check(host.accessibility_tree_json() == "null");
 }
 
+void test_accessory_window_policy() {
+    const auto interactive = win32_window_policy(Win32WindowMode::Interactive);
+    check(interactive.extended_style == 0 && interactive.mouse_activate_result == 0);
+    check(interactive.show_command(5) == 5);
+    const auto accessory = win32_window_policy(Win32WindowMode::Accessory);
+    check((accessory.extended_style & 0x08000000) != 0);
+    check(accessory.mouse_activate_result == 3);
+    check(accessory.show_command(5) == 4 && accessory.show_command(0) == 0);
+
+#ifdef _WIN32
+    const HWND foreground = GetForegroundWindow();
+    const HWND focus = GetFocus();
+    Win32NativeHost host({.window_mode = Win32WindowMode::Accessory});
+    check(host.create_window());
+    const auto hwnd = static_cast<HWND>(host.native_window_handle());
+    check((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE) != 0);
+    check(host.show_window(SW_SHOW));
+    check(SendMessageW(hwnd, WM_MOUSEACTIVATE, 0, 0) == MA_NOACTIVATE);
+    check(GetForegroundWindow() == foreground && GetFocus() == focus);
+    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+    MSG message{};
+    check(!PeekMessageW(&message, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE));
+#endif
+}
+
+void test_human_editing_guard() {
+    SimWindow sim({300, 200});
+    const auto root = sim.create_node(kNoNode, box(300, 200));
+    auto input = box(140, 30);
+    input.primitive = PrimitiveKind::Input;
+    input.role = Role::TextBox;
+    input.text = "Keel UI";
+    const auto name = sim.create_node(root, input);
+    input.text = "before";
+    const auto other = sim.create_node(root, input);
+    Win32NativeHost host;
+    host.apply(sim.commit());
+
+    const Win32TextEditState draft{.focused = true, .composing = true,
+                                  .selection_start = 1, .selection_end = 4};
+    host.set_text_edit_state(name, draft);
+    sim.set_text(other, "agent update");
+    sim.set_text(name, "competing update");
+    host.apply(sim.commit());
+    check(host.node(other)->text == "agent update" && host.node(name)->text == "Keel UI");
+    check(host.text_edit_state(name) == draft && host.human_editing(name));
+    check(host.last_frame().text_updates == 1);
+
+    auto selection = draft;
+    selection.composing = false;
+    host.set_text_edit_state(name, selection);
+    sim.set_text(name, "latest controller update");
+    host.apply(sim.commit());
+    check(host.node(name)->text == "Keel UI" && host.text_edit_state(name) == selection);
+
+    host.set_text_edit_state(name, {});
+    check(!host.human_editing(name));
+    check(host.node(name)->text == "latest controller update",
+          "guarded SetText was not reconciled when editing ended");
+
+    sim.set_text(name, "human commit");
+    host.apply(sim.commit());
+    check(host.node(name)->text == "human commit");
+
+    host.set_text_edit_state(name, {.focused = true});
+    sim.set_text(name, "stale controller update");
+    host.apply(sim.commit());
+    check(host.node(name)->text == "human commit");
+    sim.set_text(name, "newer human commit");
+    host.apply(sim.commit());
+    check(host.node(name)->text == "human commit");
+    host.set_text_edit_state(name, {});
+    check(host.node(name)->text == "newer human commit",
+          "latest human commit did not take precedence");
+    check(!host.human_editing(name));
+
+    host.set_text_edit_state(name, {.composing = true});
+    sim.set_text(name, "composition without focus");
+    host.apply(sim.commit());
+    check(host.node(name)->text == "newer human commit");
+    sim.remove_node(name);
+    host.apply(sim.commit());
+    check(!host.human_editing(name));
+
+#ifdef _WIN32
+    const auto native_input = sim.create_node(root, input);
+    host.apply(sim.commit());
+    check(host.create_window() && host.show_window());
+    const auto parent = static_cast<HWND>(host.native_window_handle());
+    const HWND edit = CreateWindowExW(0, L"EDIT", L"human draft", WS_CHILD | WS_VISIBLE,
+                                     10, 10, 140, 30, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
+    check(edit != nullptr && host.bind_native_editor(native_input, edit));
+    SetFocus(edit);
+    SendMessageW(edit, EM_SETSEL, 2, 6);
+    const auto native_selection = host.text_edit_state(native_input);
+    check(native_selection.focused && native_selection.selection_start == 2 &&
+          native_selection.selection_end == 6);
+    sim.set_text(native_input, "should be guarded");
+    sim.set_text(other, "test another control");
+    host.apply(sim.commit());
+    wchar_t buffer[32]{};
+    GetWindowTextW(edit, buffer, 32);
+    check(std::wstring_view(buffer) == L"human draft");
+    check(GetFocus() == edit && host.text_edit_state(native_input) == native_selection);
+
+    sim.set_text(native_input, "pending native update");
+    host.apply(sim.commit());
+    GetWindowTextW(edit, buffer, 32);
+    check(std::wstring_view(buffer) == L"human draft");
+    SetFocus(parent);
+    host.set_text_edit_state(native_input, {});
+    GetWindowTextW(edit, buffer, 32);
+    check(std::wstring_view(buffer) == L"pending native update",
+          "pending text was not sent to the native editor");
+    check(host.node(native_input)->text == "pending native update");
+
+    sim.set_text(native_input, "new committed value");
+    host.apply(sim.commit());
+    GetWindowTextW(edit, buffer, 32);
+    check(std::wstring_view(buffer) == L"new committed value");
+    check(host.bind_native_editor(native_input, nullptr));
+    DestroyWindow(edit);
+#else
+    check(!host.bind_native_editor(other, nullptr));
+#endif
+}
+
+struct AgentReply {
+    explicit AgentReply(std::string json) : wire(std::move(json)), root(JsonReader(wire).read()) {}
+    AgentReply(const AgentReply&) = delete;
+    AgentReply& operator=(const AgentReply&) = delete;
+
+    std::string error_code() const { return root.at("failed_step").at("code").text(); }
+    std::string wire;
+    Json root;
+};
+
+void test_agent_binding_lifetime() {
+    ViewHirUnit unit;
+    unit.templates.push_back({1, {{.structural_slot_id = 7}}});
+    unit.callback_imports.push_back({1, 1, CallbackRole::AgentActionEntry, true, "press"});
+    unit.agent_descriptors.push_back({.template_id = 1, .structural_slot_id = 7,
+        .component_kind = "button", .label = "Save", .policy_kind = AgentPolicy::Confirm,
+        .confirmation_prompt = "Save changes?", .origin = AgentValueOrigin::Public,
+        .actions = {{"press", 0, {}}}});
+    const auto hir = serialize_view_hir_json(unit);
+    const auto sidecar = generate_view_hir_agent_sidecar(hir);
+
+    Win32NativeHost host;
+    int approvals = 0;
+    int dispatches = 0;
+    bool remove_during_approval = false;
+    auto& bridge = host.install_agent_bridge(hir, sidecar, {
+        .allow = [&](const AgentInvocation& invocation, std::string_view prompt,
+                     AgentHost::Time deadline, std::stop_token) {
+            check(prompt == "Save changes?" && invocation.action == "press");
+            check(deadline > std::chrono::steady_clock::now());
+            ++approvals;
+            if (remove_during_approval) host.reset();
+            return AgentDecision::Allow;
+        },
+    });
+    check(host.agent_bridge() == &bridge);
+    const auto mount = [&] {
+        FrameArena frame;
+        frame.push(make_create(frame, 1, kNoNode, kNoNode, 7, PrimitiveKind::View, Role::Button, 0, "Save"));
+        host.apply(frame.seal());
+        return host.mount_agent_node(1, {.template_id = 1, .structural_slot_id = 7, .key = "same",
+            .dispatch = [&](const AgentInvocation& call, std::stop_token) {
+                check(call.callback_import == 0 && call.change.source == ChangeSource::Agent);
+                ++dispatches;
+                return AgentDispatch{.committed = true};
+            }});
+    };
+    const auto request = [](std::string_view ref) {
+        return R"({"steps":[{"ref":")" + std::string(ref) + R"(","action":"press","args":[]}]})";
+    };
+
+    const auto first = mount();
+    const AgentReply snapshot(bridge.snapshot());
+    check(snapshot.root.items().size() == 1);
+    const auto ref = snapshot.root.items().front().at("ref").text();
+    const AgentReply query(bridge.query(R"({"text":"save","kind":"button"})"));
+    check(query.root.at("entries").items().front().at("ref").text() == ref);
+    check(AgentReply(bridge.act(request(ref))).root.at("ok").flag());
+    check(approvals == 1 && dispatches == 1);
+
+    remove_during_approval = true;
+    check(AgentReply(bridge.act(request(ref))).error_code() == "stale_ref");
+    check(host.root() == kNoNode && approvals == 2 && dispatches == 1);
+    const auto second = mount();
+    check(second.idx == first.idx && second.generation != first.generation);
+    check(AgentReply(bridge.act(request(ref))).error_code() == "stale_ref");
+    check(approvals == 2 && dispatches == 1);
+    FrameArena frame;
+    frame.push({.opcode = KEEL_MOUNT_REMOVE_NODE, .node_id = 1});
+    host.apply(frame.seal());
+    check(AgentReply(bridge.snapshot()).root.items().empty());
+
+    Win32NativeHost unattended;
+    auto& other_bridge = unattended.install_agent_bridge(hir, sidecar);
+    other_bridge.mount({.template_id = 1, .structural_slot_id = 7});
+    check(AgentReply(other_bridge.act(request("Save"))).error_code() == "approval_denied");
+}
+
+std::string read_settings_fixture(std::string_view name) {
+    std::ifstream file(std::filesystem::path(KEEL_UI_FIXTURES_DIR) / name, std::ios::binary);
+    check(file.is_open(), "open Settings fixture");
+    return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+
+const Json& settings_node(const Json& view, uint32_t tid, uint32_t slot) {
+    for (const auto& entry : view.at("templates").items()) {
+        if (entry.at("template_id").number<uint32_t>() != tid) continue;
+        for (const auto& node : entry.at("nodes").items()) {
+            if (node.at("slot").number<uint32_t>() == slot) return node;
+        }
+    }
+    throw std::logic_error("unknown Settings fixture slot");
+}
+
+AgentPolicy fixture_policy(std::string_view name) {
+    const std::array names{"Allow", "Confirm", "Secret", "Hidden", "Redact", "Deny"};
+    const auto found = std::ranges::find(names, name);
+    check(found != names.end());
+    return static_cast<AgentPolicy>(found - names.begin());
+}
+
+ViewHirUnit settings_hir(const Json& view, const Json& manifest) {
+    ViewHirUnit unit;
+    for (const auto& entry : view.at("templates").items()) {
+        auto& target = unit.templates.emplace_back();
+        target.template_id = *entry.at("template_id").number<uint32_t>();
+        for (const auto& source : entry.at("nodes").items()) {
+            auto& node = target.nodes.emplace_back();
+            node.structural_slot_id = *source.at("slot").number<uint32_t>();
+            if (source.at("kind").text() == "text") node.primitive = PrimitiveKind::Text;
+            if (const auto parent = source.at("parent_slot").number<uint32_t>()) {
+                target.nodes.at(*parent - 1).children.push_back(
+                    {ChildKind::Node, static_cast<uint32_t>(target.nodes.size() - 1)});
+            }
+        }
+    }
+    const auto link = [&](uint32_t tid, uint32_t slot, ChildKind kind, uint32_t child) {
+        unit.templates.at(tid - 1).nodes.at(slot - 1).children.push_back(
+            {.kind = kind, .index = child, .structural_slot_id = slot,
+             .expression = {{.value = {kind == ChildKind::Each ? U32 : Bool, 1, {}}}}});
+    };
+    for (const auto& wire : manifest.at("nodes").items()) {
+        auto& descriptor = unit.agent_descriptors.emplace_back();
+        descriptor.template_id = *wire.at("template_id").number<uint32_t>();
+        descriptor.structural_slot_id = *wire.at("structural_slot_id").number<uint32_t>();
+        const auto& node = settings_node(view, descriptor.template_id, descriptor.structural_slot_id);
+        descriptor.component_kind = node.at("kind").text();
+        descriptor.label = node.at("label").text();
+        check(descriptor.component_kind == wire.at("component_kind").text() &&
+              descriptor.label == wire.at("label").text());
+        descriptor.origin = node.at("sensitive").flag() ? AgentValueOrigin::Sensitive
+                                                        : AgentValueOrigin::Public;
+        descriptor.policy_kind = fixture_policy(node.at("policy").text("Allow"));
+        check(descriptor.policy_kind == fixture_policy(wire.at("policy_kind").text()));
+        descriptor.confirmation_prompt = node.at("confirmation_prompt").text();
+        descriptor.agent_flags = *wire.at("agent_flags").number<uint8_t>();
+        descriptor.row_text_slot = wire.at("row_text_slot").number<uint32_t>();
+        for (const auto& part : wire.at("section_chain").items())
+            descriptor.section_chain.push_back(part.text());
+        const auto& domain = wire.at("value_domain");
+        const std::array domains{"None", "Bool", "Text", "Number", "ClosedItems"};
+        const auto kind = std::ranges::find(domains, domain.at("kind").text());
+        check(kind != domains.end());
+        descriptor.value_domain.kind = static_cast<AgentDomainKind>(kind - domains.begin());
+        for (const auto& item : domain.at("items").items())
+            descriptor.value_domain.items.push_back({item.at("value").text(), item.at("label").text()});
+        for (const auto& action : wire.at("actions").items()) {
+            const auto name = action.at("name").text();
+            const auto import = *action.at("callback_import").number<uint32_t>();
+            check(node.at("bindings").at(name).number<uint32_t>() == import);
+            unit.callback_imports.resize(std::max(unit.callback_imports.size(), size_t{import} + 1));
+            unit.callback_imports[import] = {import + 1, import + 1, CallbackRole::AgentActionEntry, true, name};
+            auto& binding = descriptor.actions.emplace_back(AgentAction{name, import, {}});
+            for (const auto& arg : action.at("args").items())
+                binding.args.push_back(static_cast<CodecId>(*arg.number<uint16_t>()));
+        }
+    }
+    // ViewHIR needs the row-text source and disclosure parents as logical
+    // instances. The compact Settings fixture expresses them implicitly.
+    unit.agent_descriptors.push_back({.template_id = 4, .structural_slot_id = 1,
+        .component_kind = "text", .label = "Member name",
+        .value_domain = {.kind = AgentDomainKind::Text}, .origin = AgentValueOrigin::Public});
+    unit.agent_descriptors.push_back({.template_id = 2, .structural_slot_id = 6,
+        .component_kind = "text", .label = settings_node(view, 2, 6).at("label").text(),
+        .value_domain = {.kind = AgentDomainKind::Text}, .origin = AgentValueOrigin::Public});
+    for (const auto& panel : settings_node(view, 1, 1).at("panels").items()) {
+        const auto target = *panel.at("template_id").number<uint32_t>();
+        if (panel.at("key").text() == "general") {
+            link(1, 1, ChildKind::When, target);
+            continue;
+        }
+        auto& nodes = unit.templates.front().nodes;
+        const auto slot = static_cast<uint32_t>(nodes.size() + 1);
+        nodes.push_back({.structural_slot_id = slot});
+        nodes.front().children.push_back({ChildKind::Node, slot - 1});
+        link(1, slot, ChildKind::When, target);
+        unit.agent_descriptors.push_back({.template_id = 1, .structural_slot_id = slot,
+            .component_kind = "tooltip", .label = panel.at("label").text(),
+            .origin = AgentValueOrigin::Public, .agent_flags = FLAG_REVEALS_CHILDREN});
+    }
+    link(3, 1, ChildKind::Each, 4);
+    auto& delivery = unit.templates.at(4).nodes;
+    delivery.push_back({.structural_slot_id = 3});
+    delivery.front().children.push_back({ChildKind::Node, 2});
+    unit.agent_descriptors.push_back({.template_id = 5, .structural_slot_id = 3,
+        .component_kind = "tooltip", .label = "Email", .section_chain = {"Notifications", "Delivery"},
+        .origin = AgentValueOrigin::Public, .agent_flags = FLAG_REVEALS_CHILDREN});
+    link(5, 3, ChildKind::When, 6);
+    link(5, 1, ChildKind::When, 7);
+    link(6, 2, ChildKind::When, 8);
+    // The denied reset callback exists in the view even though the sidecar
+    // projects no action for it.
+    unit.callback_imports[5] = {6, 6, CallbackRole::AgentActionEntry, true, "press"};
+    return unit;
+}
+
+using FixtureRefs = std::map<std::string, std::string, std::less<>>;
+
+void check_fixture_json(const Json& actual, const Json& expected, const FixtureRefs& refs = {}) {
+    const auto resolve = [&](std::string_view key) -> std::string_view {
+        const auto found = refs.find(key);
+        return found == refs.end() ? key : std::string_view(found->second);
+    };
+    if (const auto* array = std::get_if<Json::Array>(&expected.value)) {
+        check(std::holds_alternative<Json::Array>(actual.value) && actual.items().size() == array->size());
+        for (size_t i = 0; i < array->size(); ++i) check_fixture_json(actual.items()[i], (*array)[i], refs);
+    } else if (const auto* object = std::get_if<Json::Object>(&expected.value)) {
+        check(std::holds_alternative<Json::Object>(actual.value));
+        for (const auto& [key, member] : *object) check_fixture_json(actual.at(resolve(key)), member, refs);
+    } else if (const auto* value = std::get_if<std::string>(&expected.value)) {
+        check(actual.text() == resolve(*value), expected.source);
+    } else {
+        check(actual.source == expected.source, expected.source);
+    }
+}
+
+struct SettingsHost {
+    SimWindow sim{{480, 300}};
+    Win32NativeHost host;
+    std::list<AgentState> states;
+    Win32AgentBridge& bridge;
+    NodeId project = kNoNode;
+    int prompts = 0;
+    int deletes = 0;
+    AgentState* tab = nullptr;
+    AgentState* project_state = nullptr;
+    AgentState* weekly = nullptr;
+    AgentHandle project_handle{};
+    AgentHandle list{};
+    std::vector<AgentHandle> mateo;
+    const Json* mateo_row = nullptr;
+    std::function<AgentDecision()> confirm;
+
+    SettingsHost(const Json& view, std::string_view hir, std::string_view sidecar)
+        : bridge(host.install_agent_bridge(hir, sidecar, {.allow = [this](
+              const AgentInvocation& call, std::string_view prompt, AgentHost::Time, std::stop_token) {
+            if (call.reveal) return AgentDecision::Allow;
+            check(prompt == "Delete this project member?" && call.callback_import == 8);
+            check(host.human_editing(project) && host.text_edit_state(project).selection_end == 7);
+            check(host.accessibility_tree_json().find("Approve") == std::string::npos);
+            ++prompts;
+            return confirm ? confirm() : AgentDecision::Deny;
+        }})) {
+        auto tabs = box(480, 300);
+        tabs.name = "Settings";
+        tabs.structural_slot_id = 1;
+        const auto root = sim.create_node(kNoNode, tabs);
+        std::array<NodeId, 4> nodes{};
+        for (uint32_t slot = 1; slot <= nodes.size(); ++slot) {
+            const auto& fixture = settings_node(view, 2, slot);
+            auto node = box(200, 28);
+            node.structural_slot_id = slot;
+            node.name = fixture.at("label").text();
+            node.text = fixture.at("value").text();
+            if (slot < 4) {
+                node.primitive = PrimitiveKind::Input;
+                node.role = Role::TextBox;
+            } else {
+                node.role = Role::Button;
+            }
+            nodes[slot - 1] = sim.create_node(root, node);
+        }
+        host.apply(sim.commit());
+        project = nodes.front();
+        auto tabs_mount = binding(1, 1, {}, {.value = text(settings_node(view, 1, 1).at("active_key").text())});
+        tab = &states.back();
+        const auto settings = host.mount_agent_node(root, std::move(tabs_mount));
+        for (uint32_t slot = 1; slot <= nodes.size(); ++slot) {
+            AgentState state;
+            if (slot < 4) state.value = text(settings_node(view, 2, slot).at("value").text());
+            if (slot == 2 || slot == 3) state.is_set = true;
+            auto mount = binding(2, slot, settings, std::move(state), {}, nodes[slot - 1]);
+            const auto handle = host.mount_agent_node(nodes[slot - 1], std::move(mount));
+            if (slot == 1) {
+                project_handle = handle;
+                project_state = &states.back();
+            }
+        }
+        const auto hidden = bridge.mount(binding(2, 5, settings, {}));
+        bridge.mount(binding(2, 6, hidden, {.value = text(settings_node(view, 2, 6).at("value").text())}));
+        const auto members = section(1, 2, settings, "members");
+        const auto notifications = section(1, 3, settings, "notifications");
+        auto collection = binding(3, 1, members, {});
+        collection.dispatch = [this](const AgentInvocation& call, std::stop_token) {
+            if (call.action != "restore" || !mateo.empty() || call.args.front().text != "m24")
+                return AgentDispatch{};
+            return AgentDispatch{.committed = true, .restored = mount_member(*mateo_row)};
+        };
+        list = bridge.mount(std::move(collection));
+        for (const auto& row : settings_node(view, 3, 1).at("rows").items()) {
+            const auto key = row.at("id").text();
+            if (key != "m11" && key != "m24") continue;
+            if (key == "m24") mateo_row = &row;
+            mount_member(row);
+        }
+        const auto email = section(5, 3, notifications, {});
+        const auto digest = section(6, 2, email, {});
+        const auto initial = settings_node(view, 8, 1).at("value").flag();
+        auto toggle = binding(8, 1, digest, {.value = Literal{Bool, initial, {}}},
+                              {}, kNoNode, ChangeReason::Press);
+        weekly = &states.back();
+        toggle.default_boolean = initial;
+        toggle.history_key = "checked";
+        bridge.mount(std::move(toggle));
+        bridge.mount(binding(5, 2, notifications, {}));
+    }
+
+    static Literal text(std::string value) { return {GermanString24, 0, std::move(value)}; }
+
+    AgentMount binding(uint32_t tid, uint32_t slot, std::optional<AgentHandle> parent,
+                       AgentState value, std::string key = {}, NodeId native = kNoNode,
+                       std::optional<ChangeReason> reason = {}) {
+        auto& state = states.emplace_back(std::move(value));
+        return {.template_id = tid, .structural_slot_id = slot, .parent = parent, .key = std::move(key),
+                .read = [&state] { return state; },
+                .dispatch = [this, &state, native, reason](const AgentInvocation& call, std::stop_token cancel) {
+                    if (cancel.stop_requested() || call.expected_version != state.version) return AgentDispatch{};
+                    const auto previous = state.value;
+                    if (call.action == "set_value") state.value = call.args.front();
+                    if (call.action == "clear") state.value = text("");
+                    if (state.is_set) state.is_set = !state.value->text.empty();
+                    if (native != kNoNode && state.value) {
+                        sim.set_text(native, state.value->text);
+                        host.apply(sim.commit());
+                    }
+                    ++state.version;
+                    if (reason && call.change.reason != ChangeReason::Restore && previous != state.value) {
+                        auto change = call.change;
+                        change.reason = *reason;
+                        bridge.record_change(call.target, previous, state.value, change);
+                    }
+                    return AgentDispatch{.committed = true};
+                }};
+    }
+
+    AgentHandle mount_member(const Json& row) {
+        const auto key = row.at("id").text();
+        const AgentState name{.value = text(row.at("name").text()), .shown = false};
+        const auto label = bridge.mount(binding(4, 1, list, name, key));
+        const auto role = bridge.mount(binding(4, 2, list, {.value = text(row.at("role").text())},
+                                               key, kNoNode, ChangeReason::ItemPress));
+        if (key != "m24") return role;
+        const auto menu = section(4, 3, list, {}, key);
+        auto& menu_state = states.back();
+        bridge.mount(binding(4, 1, menu, name, key));
+        auto del = binding(4, 4, menu, {}, key);
+        del.dispatch = [this, &menu_state](const AgentInvocation& call, std::stop_token) {
+            ++deletes;
+            bridge.record_removal(call.target, list, call.change);
+            menu_state.is_open = false;
+            return AgentDispatch{.committed = true};
+        };
+        const auto button = bridge.mount(std::move(del));
+        mateo = {label, role, menu, button};
+        return button;
+    }
+
+    AgentHandle section(uint32_t tid, uint32_t slot, AgentHandle parent, std::string panel,
+                        std::string key = {}) {
+        auto mount = binding(tid, slot, parent, {.is_open = false, .repeats_trigger = !panel.empty()},
+                             std::move(key));
+        auto& state = states.back();
+        mount.disclose = [this, &state, panel = std::move(panel)](const AgentInvocation&) {
+            auto previous = tab->value;
+            state.is_open = true;
+            if (!panel.empty()) tab->value = text(panel);
+            return [this, &state, previous = std::move(previous)] {
+                state.is_open = false;
+                tab->value = previous;
+            };
+        };
+        return bridge.mount(std::move(mount));
+    }
+};
+
+void test_settings_approval(const Json& view, std::string_view hir, std::string_view sidecar,
+                            const Json& scenario) {
+    SettingsHost settings(view, hir, sidecar);
+    const auto& events = scenario.at("events").items();
+    settings.host.set_text_edit_state(settings.project, {.focused = true, .composing = true, .selection_end = 7});
+    settings.confirm = [&] {
+        const auto& edit = events.at(4);
+        const auto before = settings.project_state->value;
+        settings.project_state->value = SettingsHost::text(edit.at("value").text());
+        ++settings.project_state->version;
+        settings.bridge.record_change(settings.project_handle, before, settings.project_state->value,
+                                      {ChangeSource::Keyboard, ChangeReason::InputChange});
+        const auto selection = *edit.at("selection_utf16").items().back().number<uint32_t>();
+        settings.host.set_text_edit_state(settings.project, {.focused = true, .selection_start = selection,
+                                                            .selection_end = selection});
+        return AgentDecision::Allow;
+    };
+    const AgentReply receipt(settings.bridge.act(events.at(1).at("request").source));
+    check(receipt.root.at("ok").flag(), receipt.wire);
+    check(settings.prompts == 1 && settings.deletes == 1 && settings.tab->value->text == "notifications");
+    check(settings.host.node(settings.project)->text == "Keel UI" && settings.weekly->value->bits == 1);
+    check(settings.host.text_edit_state(settings.project) ==
+          Win32TextEditState{.focused = true, .selection_start = 17, .selection_end = 17});
+
+    const auto& expected = events.at(6).at("receipt");
+    FixtureRefs refs{{"c6", "c" + std::to_string(settings.list.generation)}};
+    const auto& actual_steps = receipt.root.at("steps").items();
+    const auto& expected_steps = expected.at("steps").items();
+    check(actual_steps.size() == expected_steps.size());
+    for (size_t i = 0; i < expected_steps.size(); ++i)
+        refs.try_emplace(expected_steps[i].at("ref").text(), actual_steps[i].at("ref").text());
+    check_fixture_json(receipt.root, expected, refs);
+
+    // The renderer can retire the unmounted row as soon as the dispatch
+    // completes. Keep its old ref to test the restored row's new lifetime.
+    const auto old_button = settings.mateo.back();
+    for (const auto handle : std::span(settings.mateo).first(3)) check(settings.bridge.unmount(handle));
+    settings.mateo.clear();
+    const AgentReply undo(settings.bridge.undo_source(UndoSource::Agent));
+    const auto& expected_undo = events.at(7).at("expect");
+    for (const auto field : {"reverted_entry_ids", "skipped"})
+        check_fixture_json(undo.root.at(field), expected_undo.at(field));
+    const auto& restored = undo.root.at("restored_keyed_items").items();
+    check(restored.size() == 1, undo.wire);
+    const auto& expected_item = expected_undo.at("restored_keyed_items").items().front();
+    for (const auto field : {"entry_id", "ref_id", "key", "action"})
+        check_fixture_json(restored.front().at(field), expected_item.at(field), refs);
+    check(settings.mateo.back().generation != old_button.generation);
+    check(restored.front().at("generation").number<uint64_t>() == settings.mateo.back().generation);
+    check(settings.project_state->value->text == "Keel UI workspace" && settings.weekly->value->bits == 0);
+    check(settings.host.human_editing(settings.project));
+
+    const AgentReply history(settings.bridge.history());
+    const auto& actual_history = history.root.items();
+    const auto& expected_history = scenario.at("history_after_undo").items();
+    check(actual_history.size() == expected_history.size(), history.wire);
+    for (size_t i = 0; i < 5; ++i) check_fixture_json(actual_history[i], expected_history[i], refs);
+    // The shared bridge restores fields in reverse commit order. Validate
+    // each Restore record by live field identity and its ordered values.
+    const auto restores = std::span(actual_history).subspan(5);
+    for (const auto& entry : std::span(expected_history).subspan(5)) {
+        const auto actual = std::ranges::find_if(restores, [&](const Json& candidate) {
+            return candidate.at("ref_id").text() == refs.at(entry.at("ref_id").text());
+        });
+        check(actual != restores.end());
+        for (const auto& [field, member] : std::get<Json::Object>(entry.value))
+            if (field != "id") check_fixture_json(actual->at(field), member, refs);
+    }
+    const auto stale_request = R"({"steps":[{"ref":")" + refs.at("c8") + R"(","action":"press","args":[]}]})";
+    check_fixture_json(AgentReply(settings.bridge.act(stale_request)).root, events.back().at("expect"), refs);
+}
+
+void test_settings_fixture() {
+    const auto view = read_settings_fixture("settings_page.view.json");
+    const AgentReply fixture(view);
+    const AgentReply manifest(read_settings_fixture("settings_page.agent.v1.json"));
+    check(keel::common::sha256_hex(view) == manifest.root.at("view_digest").text());
+    auto unit = settings_hir(fixture.root, manifest.root);
+    const auto hir = serialize_view_hir_json(unit);
+    const auto sidecar = generate_view_hir_agent_sidecar(hir);
+
+    {
+        SettingsHost settings(fixture.root, hir, sidecar);
+        const AgentReply expected(read_settings_fixture("settings_snapshot.expected.json"));
+        const AgentReply snapshot(settings.bridge.snapshot());
+        check_fixture_json(snapshot.root, expected.root.at("entries"));
+        check(snapshot.wire.find("fixture-token-initial") == std::string::npos);
+        check(snapshot.wire.find("billing@example.invalid") == std::string::npos);
+        check(snapshot.wire.find("Recovery codes") == std::string::npos);
+    }
+
+    const AgentReply trajectory(read_settings_fixture("settings_trajectory.expected.json"));
+    for (const auto& scenario : trajectory.root.at("cases").items()) {
+        if (scenario.at("case_id").text() == "settings_page.approve_and_undo") {
+            test_settings_approval(fixture.root, hir, sidecar, scenario);
+            continue;
+        }
+        SettingsHost settings(fixture.root, hir, sidecar);
+        const Win32TextEditState draft{.focused = true, .composing = true, .selection_start = 4, .selection_end = 7};
+        settings.host.set_text_edit_state(settings.project, draft);
+        std::string pending_receipt;
+        for (const auto& event : scenario.at("events").items()) {
+            const auto& request = event.at("request");
+            const auto& expected = event.at("expect");
+            const auto op = event.at("op").text();
+            if (op == "act") {
+                const AgentReply receipt(settings.bridge.act(request.source));
+                if (!expected.source.empty()) {
+                    check_fixture_json(receipt.root, expected);
+                } else {
+                    pending_receipt = receipt.wire;
+                }
+            } else if (op == "query") {
+                const AgentReply query(settings.bridge.query(request.source));
+                check_fixture_json(query.root.at("entries"), expected);
+            } else if (op == "undo_source") {
+                check_fixture_json(AgentReply(settings.bridge.undo_source(UndoSource::Agent)).root, expected);
+            } else if (expected.text() == "approval_requested") {
+                check(settings.prompts == 1 && settings.deletes == 0);
+            } else if (expected.text() == "act_result") {
+                check_fixture_json(AgentReply(pending_receipt).root, event.at("receipt"));
+                check(settings.tab->value->text == "general");
+            } else {
+                check(op == "reject", "unknown Settings replay event");
+            }
+        }
+        const AgentReply history(settings.bridge.history());
+        for (const auto key : {"history_after_undo", "expected_history_entries"}) {
+            if (!scenario.at(key).source.empty()) check_fixture_json(history.root, scenario.at(key));
+        }
+        check(settings.host.node(settings.project)->text == "Keel UI");
+        check(settings.host.text_edit_state(settings.project) == draft);
+    }
+
+    // A hash-consistent sidecar for a different view still cannot authorize
+    // Allow on the trusted fixture's sensitive input.
+    const auto token = std::ranges::find_if(unit.agent_descriptors, [](const auto& descriptor) {
+        return descriptor.template_id == 2 && descriptor.structural_slot_id == 2;
+    });
+    check(token != unit.agent_descriptors.end());
+    token->policy_kind = AgentPolicy::Allow;
+    token->origin = AgentValueOrigin::Public;
+    const auto public_schema = project_agent_schema(unit);
+    token->origin = AgentValueOrigin::Sensitive;
+    const auto sensitive_view = serialize_view_hir_json(unit);
+    const auto rebound = serialize_agent_sidecar(public_schema, sensitive_view);
+    Win32NativeHost host;
+    try {
+        host.install_agent_bridge(sensitive_view, rebound);
+        check(false, "allowed a sensitive field");
+    } catch (const std::runtime_error& error) {
+        check(std::string_view(error.what()).find("E_UI_SENSITIVE_EXPOSED") != std::string_view::npos);
+    }
+    check(host.agent_bridge() == nullptr);
+}
+
 } // namespace
 
 int main() {
@@ -697,7 +1394,12 @@ int main() {
     test_keyed_reorder_and_removal();
     test_spring_and_host_animation();
     test_empty_frames();
+    test_accessory_window_policy();
+    test_human_editing_guard();
+    test_agent_binding_lifetime();
+    test_settings_fixture();
 #ifdef _WIN32
+    test_accessory_recreation_com_lifetime();
     test_subtree_pixels();
 #endif
     std::cout << "test_ui_host_win32: PASS\n";

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "keel/ui/agent_bridge.hpp"
 #include "keel/ui/layout_pipeline.hpp"
 #include "keel/ui/mount_batch.hpp"
 
@@ -8,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -160,6 +162,22 @@ struct Win32FrameStats {
     }
 };
 
+enum class Win32WindowMode { Interactive, Accessory };
+
+// Win32 message/style values shared by the native binding and contract replay.
+struct Win32WindowPolicy {
+    uint32_t extended_style;
+    int mouse_activate_result; // Zero delegates to the normal window procedure.
+    [[nodiscard]] constexpr int show_command(int requested) const noexcept {
+        return extended_style != 0 && requested != 0 ? 4 : requested; // SW_SHOWNOACTIVATE
+    }
+};
+
+[[nodiscard]] constexpr Win32WindowPolicy win32_window_policy(Win32WindowMode mode) noexcept {
+    if (mode == Win32WindowMode::Accessory) return {0x08000080, 3}; // NOACTIVATE | TOOLWINDOW, MA_NOACTIVATE
+    return {0, 0};
+}
+
 struct Win32HostOptions {
     std::string title = "Keel";
     uint32_t width = 1280;
@@ -167,7 +185,21 @@ struct Win32HostOptions {
     uint32_t dpi = kWin32BaseDpi;
     WinBackdrop backdrop = WinBackdrop::None;
     bool dark_mode = true;
+    Win32WindowMode window_mode = Win32WindowMode::Interactive;
 };
+
+struct Win32TextEditState {
+    bool focused = false;
+    bool composing = false;
+    // UTF-16 offsets, including a collapsed selection for the caret.
+    uint32_t selection_start = 0;
+    uint32_t selection_end = 0;
+    bool operator==(const Win32TextEditState&) const = default;
+};
+
+// Windows shares the verified manifest, semantic tools and controller
+// invocation contract with the other hosts.
+using Win32AgentBridge = ui::AgentBridge;
 
 class Win32NativeHost {
 public:
@@ -202,6 +234,38 @@ public:
     [[nodiscard]] std::vector<Win32ContractNode> nodes() const;
     [[nodiscard]] std::span<const Win32CompositionVisual> visuals() const noexcept;
     [[nodiscard]] std::string accessibility_tree_json() const;
+
+    // Renderer input events and headless replay use the same edit guard. A
+    // guarded SetText leaves the human draft intact and retains the latest
+    // controller value. That value is reconciled when editing ends, unless a
+    // newer committed SetText arrived in the meantime.
+    void set_text_edit_state(NodeId node, Win32TextEditState state);
+    [[nodiscard]] Win32TextEditState text_edit_state(NodeId node) const;
+    [[nodiscard]] bool human_editing(NodeId node) const;
+
+    // Bind a renderer-owned Unicode Edit or Rich Edit child HWND on the host
+    // UI thread. The renderer owns placement, input events and HWND lifetime.
+    // Pass nullptr to detach before destroying the editor. An optional
+    // ITfContext* is retained for the duration of the binding.
+    [[nodiscard]] bool bind_native_editor(NodeId node, void* editor, void* tsf_context = nullptr);
+
+    // Install one bridge for this host lifetime. Use the host UI thread for
+    // the tools and marshal transport requests to it. With no trusted
+    // AgentHost::allow callback, Windows presents its own accessory and
+    // headless replay denies requests that require approval.
+    Win32AgentBridge& install_agent_bridge(std::string_view trusted_view_hir,
+                                          std::string_view sidecar, ui::AgentHost callbacks = {});
+    Win32AgentBridge& install_agent_bridge(std::span<const uint8_t> trusted_kview,
+                                          const view_backend::ViewHostRegistry& registry,
+                                          bool sandbox_mode, std::string_view sidecar,
+                                          ui::AgentHost callbacks = {});
+    [[nodiscard]] Win32AgentBridge* agent_bridge() noexcept;
+
+    // These bindings retire alongside their MountBatch nodes. Rekeying a
+    // retained native node requires unmounting its previous binding first.
+    // Register semantic-only instances on the bridge with their own lifetime.
+    ui::AgentHandle mount_agent_node(NodeId node, ui::AgentMount mount);
+    bool unmount_agent_node(NodeId node);
 
     // Supported transition properties are Opacity, ScrollX, and ScrollY.
     // Starting a transition takes the current retained value as its origin.

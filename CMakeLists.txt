@@ -162,7 +162,7 @@ endif()
 add_library(keel_ui_host_win32 STATIC src/ui_host/win32/win32_host.cpp)
 target_link_libraries(keel_ui_host_win32 PUBLIC keel_ui)
 if(WIN32)
-    target_link_libraries(keel_ui_host_win32 PRIVATE d2d1 dwrite dcomp dwmapi ole32)
+    target_link_libraries(keel_ui_host_win32 PRIVATE d2d1 dwrite dcomp dwmapi ole32 imm32)
 endif()
 
 if(APPLE)
