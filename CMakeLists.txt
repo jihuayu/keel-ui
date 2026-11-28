@@ -181,10 +181,18 @@ if(APPLE)
     target_sources(keel_ui PRIVATE src/ui/prepared_text_coretext.mm)
     set_source_files_properties(src/ui/prepared_text_coretext.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(keel_ui PRIVATE "-framework Foundation" "-framework CoreText")
+
+    add_library(keel_apple_common STATIC src/ui_host/apple_common/apple_common.mm)
+    target_include_directories(keel_apple_common PUBLIC include)
+    target_compile_features(keel_apple_common PUBLIC cxx_std_20)
+    target_compile_options(keel_apple_common PRIVATE -fobjc-arc)
+    target_link_libraries(keel_apple_common PRIVATE
+        "-framework Foundation" "-framework CoreText" "-framework CoreGraphics" "-framework ImageIO")
+
     add_library(keel_ui_host_macos STATIC src/ui_host/macos/macos_host.mm)
     target_compile_options(keel_ui_host_macos PRIVATE -fobjc-arc)
     target_link_libraries(keel_ui_host_macos PUBLIC keel_ui
-        PRIVATE "-framework Cocoa" "-framework QuartzCore" "-framework CoreText" "-framework IOSurface")
+        PRIVATE keel_apple_common "-framework Cocoa" "-framework QuartzCore" "-framework CoreText" "-framework IOSurface")
 endif()
 
 add_library(keel_ui_host_tui STATIC src/ui_host/tui/tui_host.cpp)

@@ -1,3 +1,4 @@
+#include "keel/ui_host/apple_common.hpp"
 #include "keel/ui/sim_window.hpp"
 #include "keel/ui_host/macos_host.hpp"
 #include "keel/common/json.hpp"
@@ -468,6 +469,12 @@ void test_core_text_cache() {
     check(MacOsNativeHost::measure_text("", 0, font_size, 40) == ShapedText{});
     check(MacOsNativeHost::measure_text("one\r\n二\n", 0, font_size, unbounded).lines == 3);
     check(MacOsNativeHost::measure_text("🦀", 0, font_size, 0).lines == 1);
+
+    // A measurement and render token can request CoreText's tabular figures.
+    constexpr auto tabular = keel::ui_host::apple_common::tabular_nums;
+    const auto ones = MacOsNativeHost::measure_text("1111", tabular, font_size, unbounded);
+    const auto eights = MacOsNativeHost::measure_text("8888", tabular, font_size, unbounded);
+    check(ones.w == eights.w && ones.w > 0);
 
     ShapedTextCache cache(4, MacOsNativeHost::measure_text);
     check(cache.measure(text, 0, font_size, unbounded) == expected);

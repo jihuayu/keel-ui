@@ -1,11 +1,12 @@
 #include "keel/ui_host/macos_host.hpp"
 
+#include "keel/ui_host/apple_common.hpp"
+
 #include "keel/common/json.hpp"
 #include "keel/ui/paint_color.hpp"
 #include "../../ui/prepared_text_coretext.hpp"
 
 #import <Cocoa/Cocoa.h>
-#import <CoreText/CoreText.h>
 #import <QuartzCore/QuartzCore.h>
 
 #include <algorithm>
@@ -136,40 +137,13 @@ using ui::PrimitiveKind;
 using ui::Role;
 using ui::kNoNode;
 
-constexpr Composite identity{1, 0, 0, 1, 0, 0, 1, 0, 0};
-constexpr float Composite::* spring_fields[] = {
-    &Composite::a, &Composite::b, &Composite::c, &Composite::d,
-    &Composite::tx, &Composite::ty, &Composite::opacity,
-};
+using apple_common::copy_string;
+using apple_common::create_font;
+using apple_common::json_quote;
+using apple_common::utf8;
 
 void require_main_thread() {
     if (![NSThread isMainThread]) throw std::logic_error("AppKit host requires the main thread");
-}
-
-std::string json_quote(std::string_view value) {
-    constexpr char hex[] = "0123456789abcdef";
-    std::string out = "\"";
-    for (const unsigned char ch : value) {
-        switch (ch) {
-        case '"': out += "\\\""; break;
-        case '\\': out += "\\\\"; break;
-        case '\b': out += "\\b"; break;
-        case '\t': out += "\\t"; break;
-        case '\n': out += "\\n"; break;
-        case '\f': out += "\\f"; break;
-        case '\r': out += "\\r"; break;
-        default:
-            if (ch < 32) {
-                out += "\\u00";
-                out += hex[ch >> 4];
-                out += hex[ch & 15];
-            } else {
-                out += static_cast<char>(ch);
-            }
-        }
-    }
-    out += '"';
-    return out;
 }
 
 class LayerTransaction {
@@ -181,20 +155,6 @@ public:
     ~LayerTransaction() { [CATransaction commit]; }
 };
 
-NSString* copy_string(std::string_view text) {
-    if (text.empty()) return @"";
-    NSString* string = [[NSString alloc] initWithBytes:text.data() length:text.size()
-                                              encoding:NSUTF8StringEncoding];
-    if (!string) throw std::invalid_argument("invalid UTF-8 in UI text");
-    return string;
-}
-
-std::string utf8(NSString* string) {
-    const auto length = [string lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-    if (length == 0) return {};
-    return {string.UTF8String, length};
-}
-
 NSColor* rgba(uint32_t color) {
     constexpr CGFloat byte = 1.0 / 255;
     const auto rgba = ui::rgba8_from_rrggbbaa(color);
@@ -202,25 +162,6 @@ NSColor* rgba(uint32_t color) {
                                green:rgba.g * byte
                                 blue:rgba.b * byte
                                alpha:rgba.a * byte];
-}
-
-NSAccessibilityRole accessibility_role(Role role) {
-    switch (role) {
-    case Role::None: return nil;
-    case Role::Group:
-    case Role::Dialog: return NSAccessibilityGroupRole;
-    case Role::Heading: return @"AXHeading";
-    case Role::Text:
-    case Role::Status: return NSAccessibilityStaticTextRole;
-    case Role::Button: return NSAccessibilityButtonRole;
-    case Role::Link: return NSAccessibilityLinkRole;
-    case Role::Image: return NSAccessibilityImageRole;
-    case Role::List: return NSAccessibilityListRole;
-    case Role::ListItem:
-    case Role::Option: return NSAccessibilityRowRole;
-    case Role::TextBox: return NSAccessibilityTextFieldRole;
-    }
-    throw std::invalid_argument("unknown UI accessibility role");
 }
 
 NSView* make_view(PrimitiveKind kind) {
@@ -329,10 +270,7 @@ struct Node {
     KeelMountText text_spec{};
     float legacy_width = -1;
     bool legacy_text = false;
-    float spring_frequency = 0;
-    Composite target = identity;
-    std::array<double, std::size(spring_fields)> displacement{};
-    std::array<double, std::size(spring_fields)> velocity{};
+    apple_common::CompositeSpring spring;
 
     NSView* child_container() const { return scroll ? scroll.documentView : view; }
 
@@ -433,15 +371,7 @@ struct Node {
     }
 
     bool set_target(Composite value) {
-        bool animating = false;
-        if (spring_frequency != 0) {
-            for (size_t i = 0; i < std::size(spring_fields); ++i) {
-                const auto field = spring_fields[i];
-                displacement[i] += double{target.*field} - value.*field;
-                animating |= displacement[i] != 0 || velocity[i] != 0;
-            }
-        }
-        target = value;
+        const bool animating = spring.set_target(value);
         apply_scroll();
         if (!animating) apply_transform();
         return animating;
@@ -449,16 +379,15 @@ struct Node {
 
     void apply_transform() const {
         CALayer* layer = view.layer;
-        const auto value = [&](size_t index) { return target.*spring_fields[index] + displacement[index]; };
+        const auto [a, b, c, d, tx, ty, opacity] = spring.sample();
         // AppKit's backing layer uses a top-left anchor for flipped views.
-        layer.transform = CATransform3DMakeAffineTransform(
-            CGAffineTransformMake(value(0), value(1), value(2), value(3), value(4), value(5)));
-        layer.opacity = static_cast<float>(std::clamp(value(6), 0.0, 1.0));
+        layer.transform = CATransform3DMakeAffineTransform(CGAffineTransformMake(a, b, c, d, tx, ty));
+        layer.opacity = static_cast<float>(opacity);
     }
 
     void apply_scroll() const {
         NSClipView* clip = scroll.contentView;
-        const NSPoint origin = NSMakePoint(target.scroll_x, target.scroll_y);
+        const NSPoint origin = NSMakePoint(spring.target().scroll_x, spring.target().scroll_y);
         if (clip && !NSEqualPoints(clip.bounds.origin, origin)) {
             clip.boundsOrigin = origin;
         }
@@ -627,7 +556,8 @@ struct MacOsNativeHost::State {
         auto& parent = get(create.placement.parent);
         const auto role = static_cast<Role>(create.role);
         const auto kind = static_cast<PrimitiveKind>(create.primitive);
-        NSAccessibilityRole native_role = accessibility_role(role);
+        const auto role_name = apple_common::accessibility_role(role);
+        NSAccessibilityRole native_role = role_name.empty() ? nil : copy_string(role_name);
         NSString* label = copy_string(batch.string(create.name));
         Node node;
         node.view = make_view(kind);
@@ -1095,37 +1025,21 @@ void MacOsNativeHost::set_spring(NodeId id, std::optional<Spring> spring) {
     if (spring && (!std::isfinite(spring->angular_frequency) || spring->angular_frequency <= 0)) {
         throw std::invalid_argument("invalid UI spring frequency");
     }
-    node.spring_frequency = spring ? spring->angular_frequency : 0;
+    node.spring.set_frequency(spring ? spring->angular_frequency : 0);
     if (!spring && state_->animating.erase(id)) {
         const LayerTransaction transaction;
-        node.displacement = {};
-        node.velocity = {};
         node.apply_transform();
     }
 }
 
 bool MacOsNativeHost::step_animations(double dt_sec) {
     require_main_thread();
-    if (!std::isfinite(dt_sec) || dt_sec < 0) throw std::invalid_argument("invalid UI spring timestep");
+    apple_common::CompositeSpring::validate_timestep(dt_sec);
     if (dt_sec == 0 || state_->animating.empty()) return !state_->animating.empty();
     const LayerTransaction transaction;
     for (auto it = state_->animating.begin(); it != state_->animating.end();) {
         auto& node = state_->nodes.at(*it);
-        const double omega = node.spring_frequency;
-        const double decay = std::exp(-omega * dt_sec);
-        bool at_rest = true;
-        for (size_t i = 0; i < std::size(spring_fields); ++i) {
-            auto& distance = node.displacement[i];
-            auto& velocity = node.velocity[i];
-            const double slope = velocity + omega * distance;
-            // Closed-form solution for a critically damped spring.
-            distance = decay * distance + (decay * dt_sec) * slope;
-            velocity = decay * velocity - (decay * dt_sec) * omega * slope;
-            at_rest &= std::abs(distance) < 0.0001 && std::abs(velocity) < 0.001;
-        }
-        if (at_rest) {
-            node.displacement = {};
-            node.velocity = {};
+        if (!node.spring.step(dt_sec)) {
             it = state_->animating.erase(it);
         } else {
             ++it;
@@ -1238,34 +1152,16 @@ bool MacOsNativeHost::has_visual_effect_backdrop(NodeId id) const {
 
 std::string MacOsNativeHost::accessibility_tree_json() const {
     require_main_thread();
-    const auto encode_node = [&](NodeId id, auto&& self) -> std::string {
+    return apple_common::accessibility_tree_json(state_->root.children, [&](NodeId id) {
         const auto& node = state_->nodes.at(id);
         const auto frame = node.view.frame;
-        std::string children;
-        for (const NodeId child : node.children) {
-            if (!children.empty()) children += ',';
-            children += self(child, self);
-        }
-        std::string out = "{\"node_id\":" + std::to_string(id);
-        out += ",\"role\":" + json_quote(node.view.isAccessibilityElement
-                                             ? utf8(node.view.accessibilityRole)
-                                             : std::string{});
-        out += ",\"label\":" + json_quote(utf8(node.view.accessibilityLabel ?: @""));
-        out += ",\"bounds\":{";
-        out += "\"x\":" + std::to_string(frame.origin.x);
-        out += ",\"y\":" + std::to_string(frame.origin.y);
-        out += ",\"w\":" + std::to_string(frame.size.width);
-        out += ",\"h\":" + std::to_string(frame.size.height);
-        out += "},\"children\":[" + children + "]}";
-        return out;
-    };
-
-    std::string children;
-    for (const NodeId child : state_->root.children) {
-        if (!children.empty()) children += ',';
-        children += encode_node(child, encode_node);
-    }
-    return "{\"role\":\"AXGroup\",\"label\":\"\",\"children\":[" + children + "]}";
+        return apple_common::AccessibilityNode{
+            node.view.isAccessibilityElement ? utf8(node.view.accessibilityRole) : std::string{},
+            utf8(node.view.accessibilityLabel),
+            {frame.origin.x, frame.origin.y, frame.size.width, frame.size.height},
+            node.children,
+        };
+    });
 }
 
 ui::ShapedText MacOsNativeHost::measure_text(std::string_view text, uint32_t font_token,
