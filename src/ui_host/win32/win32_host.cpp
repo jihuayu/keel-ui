@@ -525,6 +525,10 @@ struct Win32NativeHost::Impl {
 
 #ifdef _WIN32
     static constexpr wchar_t kWindowClassName[] = L"Keel.Win32NativeHost";
+    static_assert(win32_window_policy(Win32WindowMode::Accessory).extended_style ==
+                  (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW));
+    static_assert(win32_window_policy(Win32WindowMode::Accessory).mouse_activate_result == MA_NOACTIVATE);
+    static_assert(win32_window_policy(Win32WindowMode::Accessory).show_command(SW_SHOW) == SW_SHOWNOACTIVATE);
 
     static LRESULT CALLBACK window_proc(HWND window, UINT message,
                                         WPARAM wparam, LPARAM lparam) {
@@ -567,6 +571,9 @@ struct Win32NativeHost::Impl {
     LRESULT handle_window_message(HWND window, UINT message,
                                   WPARAM wparam, LPARAM lparam) {
         switch (message) {
+        case WM_MOUSEACTIVATE:
+            if (const int result = win32_window_policy(options.window_mode).mouse_activate_result) return result;
+            return DefWindowProcW(window, message, wparam, lparam);
         case WM_PAINT: {
             PAINTSTRUCT paint{};
             BeginPaint(window, &paint);
@@ -606,7 +613,7 @@ struct Win32NativeHost::Impl {
             DestroyWindow(window);
             return 0;
         case WM_DESTROY:
-            PostQuitMessage(0);
+            if (options.window_mode == Win32WindowMode::Interactive) PostQuitMessage(0);
             return 0;
         case WM_NCDESTROY: {
             const LRESULT result = DefWindowProcW(window, message, wparam, lparam);
@@ -634,12 +641,14 @@ struct Win32NativeHost::Impl {
         }
 
         const std::u16string title = utf8_to_utf16(options.title);
-        const DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+        const DWORD style = options.window_mode == Win32WindowMode::Accessory
+            ? WS_POPUP | WS_BORDER : WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+        const DWORD ex_style = win32_window_policy(options.window_mode).extended_style;
         RECT window_rect{0, 0, static_cast<LONG>(std::max(1u, options.width)),
                          static_cast<LONG>(std::max(1u, options.height))};
-        (void)AdjustWindowRectEx(&window_rect, style, FALSE, 0);
+        (void)AdjustWindowRectEx(&window_rect, style, FALSE, ex_style);
         const HWND created = CreateWindowExW(
-            0, kWindowClassName, reinterpret_cast<LPCWSTR>(title.c_str()), style,
+            ex_style, kWindowClassName, reinterpret_cast<LPCWSTR>(title.c_str()), style,
             CW_USEDEFAULT, CW_USEDEFAULT,
             window_rect.right - window_rect.left,
             window_rect.bottom - window_rect.top,
@@ -1304,7 +1313,7 @@ void* Win32NativeHost::native_window_handle() const noexcept {
 bool Win32NativeHost::show_window(int command) noexcept {
 #ifdef _WIN32
     if (impl_->hwnd == nullptr) return false;
-    ShowWindow(impl_->hwnd, command);
+    ShowWindow(impl_->hwnd, win32_window_policy(impl_->options.window_mode).show_command(command));
     UpdateWindow(impl_->hwnd);
     return true;
 #else

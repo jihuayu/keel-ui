@@ -160,6 +160,22 @@ struct Win32FrameStats {
     }
 };
 
+enum class Win32WindowMode { Interactive, Accessory };
+
+// Win32 message/style values shared by the native binding and contract replay.
+struct Win32WindowPolicy {
+    uint32_t extended_style;
+    int mouse_activate_result; // Zero delegates to the normal window procedure.
+    [[nodiscard]] constexpr int show_command(int requested) const noexcept {
+        return extended_style != 0 && requested != 0 ? 4 : requested; // SW_SHOWNOACTIVATE
+    }
+};
+
+[[nodiscard]] constexpr Win32WindowPolicy win32_window_policy(Win32WindowMode mode) noexcept {
+    if (mode == Win32WindowMode::Accessory) return {0x08000080, 3}; // NOACTIVATE | TOOLWINDOW, MA_NOACTIVATE
+    return {0, 0};
+}
+
 struct Win32HostOptions {
     std::string title = "Keel";
     uint32_t width = 1280;
@@ -167,6 +183,7 @@ struct Win32HostOptions {
     uint32_t dpi = kWin32BaseDpi;
     WinBackdrop backdrop = WinBackdrop::None;
     bool dark_mode = true;
+    Win32WindowMode window_mode = Win32WindowMode::Interactive;
 };
 
 class Win32NativeHost {

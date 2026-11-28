@@ -683,6 +683,31 @@ void test_empty_frames() {
     check(host.accessibility_tree_json() == "null");
 }
 
+void test_accessory_window_policy() {
+    const auto interactive = win32_window_policy(Win32WindowMode::Interactive);
+    check(interactive.extended_style == 0 && interactive.mouse_activate_result == 0);
+    check(interactive.show_command(5) == 5);
+    const auto accessory = win32_window_policy(Win32WindowMode::Accessory);
+    check((accessory.extended_style & 0x08000000) != 0);
+    check(accessory.mouse_activate_result == 3);
+    check(accessory.show_command(5) == 4 && accessory.show_command(0) == 0);
+
+#ifdef _WIN32
+    const HWND foreground = GetForegroundWindow();
+    const HWND focus = GetFocus();
+    Win32NativeHost host({.window_mode = Win32WindowMode::Accessory});
+    check(host.create_window());
+    const auto hwnd = static_cast<HWND>(host.native_window_handle());
+    check((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE) != 0);
+    check(host.show_window(SW_SHOW));
+    check(SendMessageW(hwnd, WM_MOUSEACTIVATE, 0, 0) == MA_NOACTIVATE);
+    check(GetForegroundWindow() == foreground && GetFocus() == focus);
+    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+    MSG message{};
+    check(!PeekMessageW(&message, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE));
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -697,6 +722,7 @@ int main() {
     test_keyed_reorder_and_removal();
     test_spring_and_host_animation();
     test_empty_frames();
+    test_accessory_window_policy();
 #ifdef _WIN32
     test_subtree_pixels();
 #endif
