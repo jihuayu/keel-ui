@@ -350,6 +350,29 @@ bool has_text(const LayoutPipeline& layout, NodeId node, std::string_view text, 
     return false;
 }
 
+void diff_mode_scroll_anchor() {
+    const DiffModel model("a\nb\nc\nd\ne\nf\nend\n", "u\nv\nw\nx\ny\nz\nextra\nend\n");
+    SimWindow window({360, 20});
+    DiffView view(window, kNoNode, {360, 20}, model);
+    const auto anchor = [&](size_t row) {
+        check(view.visible_rows().begin == row);
+        check(window.layout().node(view.node()).style.composite.scroll_y == 7);
+    };
+    view.scroll_to(7 * 20 + 7);
+    check(model.row(DiffMode::Unified, 7).after->number == 1);
+    view.set_mode(DiffMode::SideBySide);
+    anchor(1);
+    check(model.row(DiffMode::SideBySide, 1).after->number == 1);
+    view.set_mode(DiffMode::Unified);
+    anchor(1);
+    check(model.row(DiffMode::Unified, 1).before->number == 1);
+    view.scroll_to(13 * 20 + 7);
+    view.set_mode(DiffMode::SideBySide);
+    anchor(7);
+    view.set_mode(DiffMode::Unified);
+    anchor(13);
+}
+
 void diff_view() {
     const DiffModel sample("same\nlet café = warm + 1;\ndone\n",
                            "same\nlet thé = cold + 1;\ndone\n");
@@ -431,6 +454,7 @@ int main() {
         dock_move_focus();
         dock_area();
         code_editor();
+        diff_mode_scroll_anchor();
         diff_view();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

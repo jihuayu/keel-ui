@@ -233,6 +233,7 @@ struct IndexedRow {
     DiffRowKind kind;
     size_t hunk;
     size_t before = no_line, after = no_line;
+    size_t other_projection = 0;
 };
 
 std::string format_range(WorkbenchRange range) {
@@ -280,22 +281,26 @@ void DiffModel::Impl::add_hunk(std::span<const EditBlock> edits, size_t context)
     const auto id = hunks.size();
     headings.push_back("@@ -" + format_range(hunk.before) + " +" + format_range(hunk.after) + " @@");
     const auto both = [&](DiffRowKind kind, size_t a = no_line, size_t b = no_line) {
-        unified.push_back({kind, id, a, b});
-        split.push_back({kind, id, a, b});
+        split.push_back({kind, id, a, b, unified.size()});
+        unified.push_back({kind, id, a, b, split.size() - 1});
     };
     both(DiffRowKind::HunkHeader);
     size_t a = hunk.before.begin, b = hunk.after.begin;
     for (const auto& edit : edits) {
         while (a < edit.before.begin) both(DiffRowKind::Context, a++, b++);
         const auto old_count = edit.before.size(), new_count = edit.after.size();
+        const auto unified_start = unified.size(), split_start = split.size();
         for (size_t i = 0; i < old_count; ++i)
-            unified.push_back({DiffRowKind::Removed, id, a + i, i < new_count ? b + i : no_line});
+            unified.push_back({DiffRowKind::Removed, id, a + i, i < new_count ? b + i : no_line, split_start + i});
         for (size_t i = 0; i < new_count; ++i)
-            unified.push_back({DiffRowKind::Added, id, i < old_count ? a + i : no_line, b + i});
+            unified.push_back({DiffRowKind::Added, id, i < old_count ? a + i : no_line, b + i, split_start + i});
         for (size_t i = 0; i < std::max(old_count, new_count); ++i) {
             const auto kind = i >= old_count ? DiffRowKind::Added
                 : i >= new_count ? DiffRowKind::Removed : DiffRowKind::Modified;
-            split.push_back({kind, id, i < old_count ? a + i : no_line, i < new_count ? b + i : no_line});
+            // Use the before line when both sides exist, otherwise use the after line.
+            const auto unified_index = unified_start + i + (i < old_count ? 0 : old_count);
+            split.push_back({kind, id, i < old_count ? a + i : no_line,
+                             i < new_count ? b + i : no_line, unified_index});
         }
         a = edit.before.end;
         b = edit.after.end;
@@ -312,6 +317,10 @@ DiffModel::DiffModel(std::string_view before, std::string_view after, size_t con
 std::span<const DiffHunk> DiffModel::hunks() const noexcept { return impl_->hunks; }
 
 size_t DiffModel::row_count(DiffMode mode) const noexcept { return impl_->projection(mode).size(); }
+
+size_t DiffModel::row_in_other_mode(DiffMode mode, size_t index) const {
+    return impl_->projection(mode).at(index).other_projection;
+}
 
 DiffRow DiffModel::row(DiffMode mode, size_t index) const {
     const auto& entry = impl_->projection(mode).at(index);
@@ -346,9 +355,6 @@ struct MountedDiffRow {
     DiffPane left, right;
 };
 
-WorkbenchRange hunk_rows(const DiffHunk& hunk, DiffMode mode) {
-    return mode == DiffMode::Unified ? hunk.unified : hunk.side_by_side;
-}
 }
 
 struct DiffView::Impl {
@@ -508,10 +514,9 @@ void DiffView::set_mode(DiffMode mode) {
     auto& v = *impl_;
     if (v.mode == mode) return;
     if (v.visible.begin < v.model.row_count(v.mode)) {
-        const auto& hunk = v.model.hunks()[v.model.row(v.mode, v.visible.begin).hunk];
-        const auto old_rows = hunk_rows(hunk, v.mode), new_rows = hunk_rows(hunk, mode);
-        const auto offset = std::min(v.visible.begin - old_rows.begin, new_rows.size() - 1);
-        v.y += (double(new_rows.begin + offset) - double(v.visible.begin)) * v.height;
+        const auto row = v.model.row_in_other_mode(v.mode, v.visible.begin);
+        const auto offset = v.y - double(v.visible.begin) * v.height;
+        v.y = double(row) * v.height + offset;
     }
     v.mode = mode;
     v.render();

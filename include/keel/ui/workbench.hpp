@@ -230,6 +230,8 @@ public:
     [[nodiscard]] DiffRow row(DiffMode mode, size_t index) const;
 
 private:
+    friend class DiffView;
+    [[nodiscard]] size_t row_in_other_mode(DiffMode mode, size_t index) const;
     struct Impl;
     std::shared_ptr<const Impl> impl_;
 };
