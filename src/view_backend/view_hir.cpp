@@ -185,6 +185,31 @@ void read_json(const Json& json, T& value) {
     throw std::runtime_error("invalid ViewHIR JSON value");
 }
 
+void validate_json_bytes(std::string_view json) {
+    if (!detail::valid_utf8(json)) throw std::runtime_error("invalid ViewHIR UTF-8");
+    for (const unsigned char ch : json) {
+        if (ch < 32 && ch != '\r' && ch != '\n' && ch != '\t')
+            throw std::runtime_error("invalid ViewHIR JSON control character");
+    }
+}
+
+ViewHirUnit read_view_hir(Json root) {
+    if (auto* object = std::get_if<Json::Object>(&root.value)) {
+        // The compiler includes a state catalog for the migration host.
+        // View compilation only needs its state_layout_fingerprint.
+        const auto catalog = object->find("ui_state_schemas");
+        if (catalog != object->end()) {
+            if (!std::holds_alternative<Json::Array>(catalog->second.value))
+                throw std::runtime_error("invalid ViewHIR state catalog");
+            object->erase(catalog);
+        }
+    }
+    ViewHirUnit unit;
+    read_json(root, unit);
+    if (unit.schema != kViewHirSchema) throw std::runtime_error("unsupported ViewHIR schema");
+    return unit;
+}
+
 } // namespace
 
 std::span<const PropertySchema> property_schemas() noexcept { return kProperties; }
@@ -205,26 +230,34 @@ uint32_t codec_width(CodecId codec) noexcept {
 }
 
 ViewHirUnit parse_view_hir_json(std::string_view json) {
-    if (!detail::valid_utf8(json)) throw std::runtime_error("invalid ViewHIR UTF-8");
-    for (const unsigned char ch : json) {
-        if (ch < 32 && ch != '\r' && ch != '\n' && ch != '\t')
-            throw std::runtime_error("invalid ViewHIR JSON control character");
-    }
-    auto root = sema::JsonReader(json).read();
-    if (auto* object = std::get_if<Json::Object>(&root.value)) {
-        // The compiler includes a state catalog for the migration host.
-        // View compilation only needs its state_layout_fingerprint.
-        const auto catalog = object->find("ui_state_schemas");
-        if (catalog != object->end()) {
-            if (!std::holds_alternative<Json::Array>(catalog->second.value))
-                throw std::runtime_error("invalid ViewHIR state catalog");
-            object->erase(catalog);
+    validate_json_bytes(json);
+    return read_view_hir(sema::JsonReader(json).read());
+}
+
+std::vector<ViewHirUnit> parse_view_hir_records(std::string_view json) {
+    validate_json_bytes(json);
+    std::vector<ViewHirUnit> units;
+    bool first_record = true;
+    auto remaining = json;
+    while (!remaining.empty()) {
+        const auto newline = remaining.find('\n');
+        const auto record = remaining.substr(0, newline);
+        remaining.remove_prefix(newline == remaining.npos ? remaining.size() : newline + 1);
+        if (record.find_first_not_of(" \t\r") == record.npos) continue;
+        Json document;
+        try {
+            document = sema::JsonReader(record).read();
+        } catch (const std::runtime_error&) {
+            if (!first_record || remaining.empty()) throw;
+            // A standalone ViewHIR document can be formatted across lines.
+            document = sema::JsonReader(json).read();
+            remaining = {};
         }
+        if (document.at("schema").text() != "keel.ui_state_schemas.v1")
+            units.push_back(read_view_hir(std::move(document)));
+        first_record = false;
     }
-    ViewHirUnit unit;
-    read_json(root, unit);
-    if (unit.schema != kViewHirSchema) throw std::runtime_error("unsupported ViewHIR schema");
-    return unit;
+    return units;
 }
 
 std::string serialize_view_hir_json(const ViewHirUnit& unit) {

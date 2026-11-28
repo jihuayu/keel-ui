@@ -720,6 +720,54 @@ void test_format_closure_parameters(const fs::path& tool, const fs::path& fixtur
     status(run_process(tool, {"fmt", "--check", file.string()}), 0);
 }
 
+void test_sim_child_views(const fs::path& tool, const fs::path& fixture) {
+    const auto analysis = fixture / "children.analysis.json";
+    write_file(analysis, R"json({
+      "schema":"keel.analysis.v1","pointer_bytes":8,
+      "sources":[{"id":1,"package":"x.ui","from_bundled":true}],
+      "functions":[{
+        "name":"child","package":"sample","link_name":"child",
+        "annotations":[{"qualified_name":"x.ui.view"}],
+        "kir_body":[["FN","child","struct:UiNode"],["RET",["call","Input",["struct","InputProps",
+          "value=",["call","$impl.Rx.const$str",["str","\"Mounted child\""]]]]]]
+      },{
+        "name":"root","package":"sample","link_name":"root",
+        "annotations":[{"qualified_name":"x.ui.view"}],
+        "kir_body":[["FN","root","struct:UiNode"],["RET",["call","child"]]]
+      }],
+      "symbols":[{"name":"Input","link_name":"Input","package":"x.ui","span":{"source_id":1}}]
+    })json");
+    const Environment analysis_override("KEEL_UI_TEST_ANALYSIS");
+    analysis_override.set(analysis.string());
+    const auto source = fixture / "children.keel";
+    write_file(source, "// See the compiler analysis fixture.\n");
+    const auto hir = fixture / "children.jsonl";
+    status(run_process(tool, {"check", source.string(), "--emit-view-hir=" + hir.string()}), 0);
+    const auto trace = run_process(tool, {"sim", "--trace", hir.string()});
+    status(trace, 0);
+    const auto result = JsonReader(trace.out).read();
+    std::optional<unsigned> root, child;
+    bool child_text = false;
+    for (const auto& op : result.at("ops").items()) {
+        if (op.at("op").text() == "CreateNode") {
+            const auto parent = op.at("parent").number<unsigned>();
+            if (root && parent == root) child = op.at("node_id").number<unsigned>();
+            else root = op.at("node_id").number<unsigned>();
+        }
+        if (child && op.at("node_id").number<unsigned>() == child && op.at("text").text() == "Mounted child")
+            child_text = true;
+    }
+    require(child_text, trace.out);
+
+    auto record = read_file(hir);
+    record.resize(position(record, "\n"));
+    record.insert(1, "\n");
+    write_file(hir, record);
+    const auto single = run_process(tool, {"sim", "--trace", hir.string()});
+    status(single, 0);
+    require(single.out.find("Mounted child") != single.out.npos, single.out);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -736,6 +784,7 @@ int main(int argc, char** argv) {
                 test_preview_startup_save(fs::absolute(argv[2]), fixture.path());
                 test_format_closure_parameters(fs::absolute(argv[2]), fixture.path());
                 test_format(fs::absolute(argv[2]), fixture.path(), true);
+                test_sim_child_views(fs::absolute(argv[2]), fixture.path());
                 return 0;
             }
         }

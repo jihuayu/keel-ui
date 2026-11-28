@@ -206,6 +206,8 @@ struct ViewHirUnit {
 
 // Invalid JSON, schema identifiers, and UTF-8 are reported via std::runtime_error.
 [[nodiscard]] ViewHirUnit parse_view_hir_json(std::string_view json);
+// Read compiler JSONL or a standalone JSON document. Skip state catalog records.
+[[nodiscard]] std::vector<ViewHirUnit> parse_view_hir_records(std::string_view json);
 [[nodiscard]] std::string serialize_view_hir_json(const ViewHirUnit& unit);
 [[nodiscard]] std::string compute_view_hir_digest(const ViewHirUnit& unit);
 

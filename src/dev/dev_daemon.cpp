@@ -16,7 +16,6 @@
 
 #include "keel/dev/dev_daemon.hpp"
 #include "keel/common/sha256.hpp"
-#include "keel/sema/json.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -535,31 +534,10 @@ void read_artifact(Candidates& candidates, ArtifactIds& artifacts, const Workspa
     try {
         std::set<uint64_t> ids;
         if (edit.contents) {
-            const auto add_record = [&](std::string_view record, const sema::Json& document) {
-                if (document.at("schema").text() == "keel.ui_state_schemas.v1") return;
-                auto unit = parse_view_hir_json(record);
+            for (auto& unit : parse_view_hir_records(*edit.contents)) {
                 if (!ids.insert(unit.view_id).second)
                     throw std::runtime_error("duplicate ViewHIR unit " + std::to_string(unit.view_id));
                 add_candidate(candidates, {std::move(unit), edit.target}, edit.path.string());
-            };
-            std::string_view remaining = *edit.contents;
-            bool first_record = true;
-            while (!remaining.empty()) {
-                const auto newline = remaining.find('\n');
-                const auto record = remaining.substr(0, newline);
-                remaining.remove_prefix(newline == remaining.npos ? remaining.size() : newline + 1);
-                if (record.find_first_not_of(" \t\r") == record.npos) continue;
-                sema::Json document;
-                try {
-                    document = sema::JsonReader(record).read();
-                } catch (const std::runtime_error&) {
-                    if (!first_record || remaining.empty()) throw;
-                    // A standalone ViewHIR artifact may be formatted across multiple lines.
-                    add_record(*edit.contents, sema::JsonReader(*edit.contents).read());
-                    break;
-                }
-                add_record(record, document);
-                first_record = false;
             }
         }
         if (ids.empty()) artifacts.erase(edit.path);
