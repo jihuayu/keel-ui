@@ -269,6 +269,51 @@ class KeelMounterTest {
         bitmap.recycle()
     }
 
+    @Test
+    fun renderedAffineSelectsTransformedAndOrdinarySiblingsInZOrder() {
+        val context = instrumentation.targetContext
+        lateinit var layout: PixelLayout
+        lateinit var transformed: AffineFrameLayout
+        lateinit var ordinary: FrameLayout
+        var transformedTouches = 0
+        var ordinaryTouches = 0
+        instrumentation.runOnMainSync {
+            layout = PixelLayout(context)
+            transformed = AffineFrameLayout(context).apply {
+                setBackgroundColor(Color.RED)
+                setOnTouchListener { _, _ -> ++transformedTouches; true }
+            }
+            ordinary = FrameLayout(context).apply {
+                setBackgroundColor(Color.BLUE)
+                setOnTouchListener { _, _ -> ++ordinaryTouches; true }
+            }
+            layout.addView(transformed, PixelLayout.Box(0, 0, 100, 100))
+            layout.addView(ordinary, PixelLayout.Box(0, 0, 100, 100))
+            transformed.applyAffine(floatArrayOf(1f, 0f, 70f, 0f, 1f, 0f, 0f, 0f, 1f))
+            layout.measure(exact(200), exact(200))
+            layout.layout(0, 0, 200, 200)
+        }
+        if (Build.VERSION.SDK_INT >= 29) assertNotNull(transformed.animationMatrix)
+
+        fun tap(x: Float) {
+            val downTime = SystemClock.uptimeMillis()
+            val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, 50f, 0)
+            val up = MotionEvent.obtain(downTime, downTime + 1, MotionEvent.ACTION_UP, x, 50f, 0)
+            instrumentation.runOnMainSync {
+                assertTrue(layout.dispatchTouchEvent(down))
+                assertTrue(layout.dispatchTouchEvent(up))
+            }
+            down.recycle()
+            up.recycle()
+        }
+
+        tap(20f)
+        tap(80f)
+        tap(120f)
+        assertEquals(2, ordinaryTouches)
+        assertEquals(1, transformedTouches)
+    }
+
     private fun extension(view: KeelView, opcode: Int, payloadSize: Int, payload: ByteBuffer.() -> Unit) {
         val size = 21 + payloadSize
         val frame = ByteBuffer.allocateDirect(size).order(ByteOrder.LITTLE_ENDIAN)
