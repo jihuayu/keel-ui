@@ -9,7 +9,8 @@ if(KEEL_UI_KEELC)
 endif()
 target_link_libraries(keel_ui_compiler_client PRIVATE keel_obs keel_ui_runtime)
 
-add_executable(keel-ui main.cpp ui_build.cpp ui_dev.cpp ui_sim.cpp ui_fmt.cpp ui_lint.cpp)
+add_executable(keel-ui main.cpp ui_build.cpp ui_dev.cpp ui_sim.cpp ui_fmt.cpp ui_lint.cpp
+    ui_vocab.cpp)
 list(JOIN keel_runtime_targets "\",\"" keel_runtime_target_array)
 target_compile_definitions(keel-ui PRIVATE KEEL_UI_SOURCE_ROOT="${PROJECT_SOURCE_DIR}" KEEL_HAS_UI_SIM=1
     "KEEL_UI_RUNTIME_TARGETS=\"${keel_runtime_target_array}\"")

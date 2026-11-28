@@ -3,6 +3,7 @@
 #include "ui_fmt.hpp"
 #include "ui_lint.hpp"
 #include "ui_sim.hpp"
+#include "ui_vocab.hpp"
 
 #include <iostream>
 
@@ -16,7 +17,8 @@ int main(int argc, char** argv) {
         "  fmt     Format Keel sources and order Props fields\n"
         "  lint    Report compiler and UI lint warnings\n"
         "  sim     Trace a ViewHIR unit in the headless simulator\n"
-        "  build   Build a native UI executable or web assets\n";
+        "  build   Build a native UI executable or web assets\n"
+        "  vocab   Print the deterministic UI component and agent vocabulary\n";
     const std::string_view command = argc > 1 ? argv[1] : "";
     if (command == "--help" || command == "-h") {
         std::cout << usage;
@@ -33,6 +35,7 @@ int main(int argc, char** argv) {
         if (command == "lint") return run_lint(client, args);
         if (command == "sim") return run_sim(args);
         if (command == "build") return run_build(client, args, directory);
+        if (command == "vocab") return run_vocab(args);
         if (!command.empty()) std::cerr << "keel-ui: unknown command '" << command << "'\n";
         std::cerr << usage;
         return 2;
