@@ -48,13 +48,18 @@ std::vector<dev::DevViewInput> lower_views(const KeelcClient& client, KeelcAnaly
         if (checked.status != 0) {
             throw std::runtime_error("could not analyze " + entry.string() + "\n" + checked.err + checked.out);
         }
-        LowerOptions options{
-            .emit_view_hir_jsonl = false,
-            .verify_bundled_source = [&](const auto& source) { return client.verify_bundled_ui_source(entry, source); },
-            .legacy_bare_view_annotations = checked.legacy_bare_view_annotations,
+        const auto document = read_file(analysis);
+        const auto verified = client.verified_ui_sources(entry, document);
+        LowerOptions options;
+        options.emit_view_hir_jsonl = false;
+        options.verify_bundled_source = [&](const auto& source) {
+            return client.verify_bundled_ui_source(entry, source);
         };
+        options.legacy_bare_view_annotations = checked.legacy_bare_view_annotations;
+        options.verified_ui_sources = verified;
         if (checked.legacy_bundled_sources) options.legacy_bundled_sources = *checked.legacy_bundled_sources;
-        auto lowered = lower_analysis_file(analysis, options);
+        options.trusted_ui_sources = checked.trusted_ui_sources;
+        auto lowered = lower_analysis_json(document, options);
         if (!lowered.ok()) {
             std::string message = "could not lower ViewHIR for " + entry.string();
             for (const auto& diagnostic : lowered.diagnostics)
@@ -186,7 +191,10 @@ int run_preview(const KeelcClient& client, const fs::path& root, uint16_t port, 
     dev::DevPatchEngine engine(std::move(watcher), std::move(options));
     engine.initialize(initial_views);
     if (stop_requested) return 0;
-    dev::DevPreviewServer preview(engine, {.resume_module = resume_loader()});
+    dev::DevPreviewServer preview(engine, {
+        .resume_module = resume_loader(),
+        .shader_module = shader_loader(),
+    });
     const auto bound = preview.start(port);
     if (agent_stream) {
         (void)stream.emit("dev_ready", JsonValue::object({{"port", JsonValue::integer(bound)},

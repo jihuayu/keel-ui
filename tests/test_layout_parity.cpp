@@ -1,0 +1,312 @@
+#include "keel/ui/layout_pipeline.hpp"
+
+#include <cmath>
+#include <iostream>
+#include <initializer_list>
+#include <source_location>
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+using namespace keel::ui;
+
+void check(bool condition, std::source_location location = std::source_location::current()) {
+    if (!condition) throw std::runtime_error("layout parity assertion failed at line " +
+                                             std::to_string(location.line()));
+}
+
+void expect_rect(const LayoutPipeline& layout, NodeId node, Rect expected,
+                 std::source_location location = std::source_location::current()) {
+    const auto rect = layout.node(node).bounds;
+    constexpr float browser_rounding = 1.0f / 64; // Chromium subpixel layout units.
+    const auto close = [](float a, float b) { return std::abs(a - b) <= browser_rounding; };
+    if (!(close(rect.x, expected.x) && close(rect.y, expected.y) &&
+          close(rect.w, expected.w) && close(rect.h, expected.h))) {
+        std::cerr << "actual rect " << rect.x << ' ' << rect.y << ' ' << rect.w << ' ' << rect.h << '\n';
+        check(false, location);
+    }
+}
+
+void browser_rects(std::ostream* out, const LayoutPipeline& layout,
+                   std::initializer_list<NodeId> nodes) {
+    if (!out) return;
+    for (NodeId id : nodes) {
+        const auto r = layout.node(id).bounds;
+        *out << '[' << r.x << ',' << r.y << ',' << r.w << ',' << r.h << "]\n";
+    }
+}
+
+void test_flex_wrap(std::ostream* oracle) {
+    LayoutPipeline layout({240, 120});
+    NodeSpec container;
+    container.style.display = Display::Flex;
+    container.style.direction = Direction::Row;
+    container.style.flex_wrap = FlexWrap::Wrap;
+    container.style.row_gap = 12;
+    container.style.column_gap = 10;
+    container.style.align = Align::Start;
+    container.style.align_content = AlignContent::SpaceBetween;
+    const auto root = layout.create_node(kNoNode, container);
+    NodeSpec spec;
+    spec.style.width = 100;
+    spec.style.height = 20;
+    const auto a = layout.create_node(root, spec);
+    spec.style.align_self = Align::End;
+    const auto b = layout.create_node(root, spec);
+    spec.style.align_self = Align::Auto;
+    spec.style.order = -1;
+    spec.style.height = 30;
+    const auto c = layout.create_node(root, spec);
+    spec.style.order = 0;
+    const auto d = layout.create_node(root, spec);
+    (void)layout.commit();
+
+    expect_rect(layout, c, {0, 0, 100, 30});
+    expect_rect(layout, a, {110, 0, 100, 20});
+    expect_rect(layout, b, {0, 100, 100, 20});
+    expect_rect(layout, d, {110, 90, 100, 30});
+    browser_rects(oracle, layout, {a, b, c, d});
+    check(layout.node(c).hitbox.z_index == 0 && layout.node(d).hitbox.z_index == 3);
+
+    container.style.direction = Direction::RowReverse;
+    container.style.flex_wrap = FlexWrap::WrapReverse;
+    container.style.align_content = AlignContent::Start;
+    layout.set_style(root, container.style);
+    (void)layout.commit();
+    expect_rect(layout, c, {140, 90, 100, 30});
+    expect_rect(layout, a, {30, 100, 100, 20});
+    expect_rect(layout, b, {140, 48, 100, 20});
+    expect_rect(layout, d, {30, 48, 100, 30});
+    browser_rects(oracle, layout, {a, b, c, d});
+}
+
+void test_flex_growth_and_shrink(std::ostream* oracle) {
+    LayoutPipeline layout({300, 100});
+    NodeSpec container;
+    container.style.display = Display::Flex;
+    container.style.direction = Direction::Row;
+    container.style.column_gap = 10;
+    const auto root = layout.create_node(kNoNode, container);
+    NodeSpec spec;
+    spec.style.flex_grow = 1;
+    spec.style.flex_basis = 60;
+    spec.style.max_width = 80;
+    const auto a = layout.create_node(root, spec);
+    spec.style.flex_grow = 2;
+    spec.style.flex_basis = 40;
+    spec.style.max_width = -1;
+    const auto b = layout.create_node(root, spec);
+    spec.style.flex_grow = 1;
+    spec.style.flex_basis = 50;
+    const auto c = layout.create_node(root, spec);
+    (void)layout.commit();
+    expect_rect(layout, a, {0, 0, 80, 100});
+    expect_rect(layout, b, {90, 0, 113.328125f, 100});
+    expect_rect(layout, c, {213.328125f, 0, 86.671875f, 100});
+    browser_rects(oracle, layout, {a, b, c});
+
+    layout.resize({200, 100});
+    container.style.column_gap = 0;
+    layout.set_style(root, container.style);
+    spec.style.flex_grow = 0;
+    spec.style.flex_basis = 120;
+    spec.style.min_width = 100;
+    layout.set_style(a, spec.style);
+    spec.style.flex_basis = 100;
+    spec.style.min_width = 0;
+    layout.set_style(b, spec.style);
+    spec.style.flex_basis = 80;
+    layout.set_style(c, spec.style);
+    (void)layout.commit();
+    expect_rect(layout, a, {0, 0, 100, 100});
+    expect_rect(layout, b, {100, 0, 55.5625f, 100});
+    expect_rect(layout, c, {155.5625f, 0, 44.4375f, 100});
+    browser_rects(oracle, layout, {a, b, c});
+}
+
+void test_grid_tracks_and_spans(std::ostream* oracle) {
+    LayoutPipeline layout({400, 180});
+    NodeSpec grid;
+    grid.style.display = Display::Grid;
+    grid.style.grid_template_columns = {GridTrack::px(80), {}, GridTrack::fr(1), GridTrack::fr(2)};
+    grid.style.grid_template_rows = {GridTrack::px(30), {}, GridTrack::fr(1)};
+    grid.style.column_gap = 10;
+    grid.style.row_gap = 8;
+    const auto root = layout.create_node(kNoNode, grid);
+    const auto cell = [&](GridPlacement column, GridPlacement row, float width = -1, float height = -1) {
+        NodeSpec spec;
+        spec.style.grid_column = column;
+        spec.style.grid_row = row;
+        spec.style.width = width;
+        spec.style.height = height;
+        return layout.create_node(root, spec);
+    };
+    const auto a = cell({1, 1}, {1, 1});
+    const auto b = cell({2, 1}, {1, 1}, 60, 20);
+    const auto c = cell({3, 2}, {1, 2});
+    const auto d = cell({1, 2}, {2, 1}, -1, 24);
+    const auto e = cell({}, {});
+    const auto f = cell({2, 3}, {3, 1});
+    const auto g = cell({3, 1}, {3, 1});
+    (void)layout.commit();
+
+    expect_rect(layout, a, {0, 0, 80, 30});
+    expect_rect(layout, b, {90, 0, 60, 20});
+    expect_rect(layout, c, {160, 0, 240, 62});
+    expect_rect(layout, d, {0, 38, 150, 24});
+    expect_rect(layout, e, {0, 70, 80, 110});
+    expect_rect(layout, f, {90, 70, 310, 110});
+    expect_rect(layout, g, {160, 70, 76.65625f, 110});
+    browser_rects(oracle, layout, {a, b, c, d, e, f, g});
+
+    auto wide = layout.node(b).style;
+    wide.width = 100;
+    layout.set_style(b, wide);
+    (void)layout.commit();
+    expect_rect(layout, b, {90, 0, 100, 20});
+    expect_rect(layout, c, {200, 0, 200, 62});
+}
+
+void test_grid_intrinsic_and_implicit_rows() {
+    LayoutPipeline layout({220, 160});
+    const auto root = layout.create_node(kNoNode, {});
+    NodeSpec grid;
+    grid.style.display = Display::Grid;
+    grid.style.width = 160;
+    grid.style.grid_template_columns = {GridTrack::fr(1), GridTrack::fr(1)};
+    grid.style.row_gap = 6;
+    const auto container = layout.create_node(root, grid);
+    NodeSpec first;
+    first.style.height = 10;
+    first.style.grid_column = {0, 2};
+    const auto a = layout.create_node(container, first);
+    NodeSpec text;
+    text.primitive = PrimitiveKind::Text;
+    text.text = "012345678901234567890";
+    text.style.font_size = 10;
+    const auto b = layout.create_node(container, text);
+    const auto c = layout.create_node(container, {});
+    (void)layout.commit();
+
+    expect_rect(layout, container, {0, 0, 160, 40});
+    expect_rect(layout, a, {0, 0, 160, 10});
+    expect_rect(layout, b, {0, 16, 80, 24});
+    expect_rect(layout, c, {80, 16, 80, 24});
+
+    layout.set_text(b, "0");
+    (void)layout.commit();
+    expect_rect(layout, container, {0, 0, 160, 28});
+    expect_rect(layout, b, {0, 16, 80, 12});
+}
+
+void test_environment_insets(std::ostream* oracle) {
+    LayoutPipeline layout({320, 500});
+    NodeSpec viewport;
+    viewport.style.display = Display::Flex;
+    viewport.style.padding = Edges::all(4);
+    viewport.style.use_safe_area = true;
+    viewport.style.use_keyboard_inset = true;
+    const auto root = layout.create_node(kNoNode, viewport);
+    NodeSpec content;
+    content.style.flex_grow = 1;
+    const auto child = layout.create_node(root, content);
+    NodeSpec overlay;
+    overlay.primitive = PrimitiveKind::Overlay;
+    overlay.style.width = 24;
+    overlay.style.height = 14;
+    const auto decoration = layout.create_node(root, overlay);
+
+    LayoutEnvironment environment{{24, 5, 34, 7}, {190}};
+    layout.set_environment(environment);
+    (void)layout.commit();
+    expect_rect(layout, child, {11, 28, 300, 278});
+    expect_rect(layout, decoration, {11, 28, 24, 14});
+    browser_rects(oracle, layout, {child, decoration});
+    environment.keyboard.bottom = 0;
+    layout.set_environment(environment);
+    (void)layout.commit();
+    expect_rect(layout, child, {11, 28, 300, 434});
+    browser_rects(oracle, layout, {child, decoration});
+    layout.set_environment(environment);
+    check(layout.commit().size() == 0 && layout.trace().relayout_nodes == 0);
+}
+
+void test_prepared_cache() {
+    PreparedTextCache cache(2);
+    const auto first = cache.prepare("A蟹\nB", 0, 10, 30.01f);
+    check(first->bounds == ShapedText{10, 24, 2});
+    check(first->glyphs.size() == 3 && first->glyphs[1].scalar == U'蟹');
+    check(cache.prepare("A蟹\nB", 0, 10, 30.24f) == first);
+    (void)cache.prepare("A蟹\nB", 0, 10, 30.25f);
+    (void)cache.prepare("other", 0, 10, 30.01f);
+    check(cache.prepare("A蟹\nB", 0, 10, 30.01f) != first);
+    check(cache.cache_hits() == 1 && cache.cache_misses() == 4);
+    check(first->glyphs.back().y == 12);
+}
+
+void test_counter(TextBackend backend, bool formatted) {
+    LayoutPipeline layout({250, 100}, 32, nullptr, backend);
+    NodeSpec row;
+    row.style.direction = Direction::Row;
+    const auto root = layout.create_node(kNoNode, row);
+    NodeSpec counter;
+    counter.primitive = PrimitiveKind::Text;
+    counter.style.font_variant_numeric = FontVariantNumeric::TabularNums;
+    const auto format = [&](std::string_view digits) {
+        return formatted ? "Count: -" + std::string(digits) + ".00" : std::string(digits);
+    };
+    counter.text = format("00");
+    const auto label = layout.create_node(root, counter);
+    const OwnedMountBatch first(layout.commit());
+    const auto prepared_in = [](MountBatch batch) {
+        for (uint32_t i = 0; i < batch.size(); ++i) {
+            auto op = batch.op(i);
+            if (op.opcode == KEEL_MOUNT_SET_TEXT) return batch.prepared_text(op.payload.text);
+        }
+        return PreparedTextHandle{};
+    };
+    const auto first_text = prepared_in(first.view());
+    check(first_text && first_text->bounds.w > 0 && first_text->bounds.lines == 1);
+#if defined(__APPLE__)
+    if (backend == TextBackend::Native) check(first_text->format == PreparedTextFormat::CoreText);
+#elif defined(_WIN32)
+    if (backend == TextBackend::Native) check(first_text->format == PreparedTextFormat::DirectWrite);
+#endif
+    const auto rect = layout.node(label).bounds;
+    for (char digit = '1'; digit <= '9'; ++digit) {
+        layout.set_text(label, format(std::string(2, digit)));
+        const auto batch = layout.commit();
+        const auto prepared = prepared_in(batch);
+        check(batch.size() == 1 && prepared && prepared->bounds == first_text->bounds);
+        check(prepared->first_baseline == first_text->first_baseline);
+        check(layout.node(label).bounds == rect && layout.trace().relayout_nodes == 0);
+    }
+    check(prepared_in(first.view()) == first_text);
+    layout.set_text(label, format("100"));
+    (void)layout.commit();
+    check(layout.trace().relayout_nodes > 0 && layout.node(label).bounds.w > rect.w);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const bool dump_browser_rects = argc == 2 && std::string_view(argv[1]) == "--browser-rects";
+    if (argc != 1 && !dump_browser_rects) return 2;
+    std::ostream* oracle = dump_browser_rects ? &std::cout : nullptr;
+    try {
+        test_flex_wrap(oracle);
+        test_flex_growth_and_shrink(oracle);
+        test_grid_tracks_and_spans(oracle);
+        test_grid_intrinsic_and_implicit_rows();
+        test_environment_insets(oracle);
+        test_prepared_cache();
+        for (bool formatted : {false, true}) {
+            test_counter(TextBackend::Deterministic, formatted);
+            test_counter(TextBackend::Native, formatted);
+        }
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

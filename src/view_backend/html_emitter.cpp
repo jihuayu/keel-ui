@@ -1,8 +1,10 @@
 #include "keel/view_backend/html_emitter.hpp"
+#include "keel/view_backend/grid_style.hpp"
 
 #include "keel/common/sha256.hpp"
 #include "keel/runtime/rt_types.h"
 #include "keel/view_backend/kview_verifier.hpp"
+#include "keel/view_backend/wgsl.hpp"
 #include "utf8.hpp"
 
 #include <algorithm>
@@ -266,12 +268,21 @@ HoleContext attribute_context(SsrWebAttribute attribute) noexcept {
 
 struct CssProperty {
     std::string_view name;
-    enum Format { Unused, Pixels, Scalar, Rgba, Keyword, CssTransform } format = Unused;
+    enum Format {
+        Unused, Pixels, Scalar, Rgba, Keyword, CssTransform, PixelsOrAuto,
+        GapOrNormal, ShrinkOrDefault, Integer, GridTracks, GridPosition,
+    } format = Unused;
     std::span<const std::string_view> keywords = {};
 };
 
-constexpr std::array directions{"column"sv, "row"sv, "column-reverse"sv, "row-reverse"sv};
-constexpr std::array alignments{"stretch"sv, "flex-start"sv, "center"sv, "flex-end"sv, "baseline"sv};
+constexpr std::array directions{"row"sv, "column"sv, "row-reverse"sv, "column-reverse"sv};
+constexpr std::array alignments{"stretch"sv, "flex-start"sv, "center"sv,
+                                "flex-end"sv, "baseline"sv, "auto"sv};
+constexpr std::array displays{"flex"sv, "flex"sv, "grid"sv};
+constexpr std::array wrapping{"nowrap"sv, "wrap"sv, "wrap-reverse"sv};
+constexpr std::array content_alignment{"stretch"sv, "flex-start"sv, "center"sv, "flex-end"sv,
+                                       "space-between"sv, "space-around"sv, "space-evenly"sv};
+constexpr std::array font_numbers{"normal"sv, "tabular-nums"sv};
 constexpr std::array justifications{"flex-start"sv, "center"sv, "flex-end"sv,
                                     "space-between"sv, "space-around"sv, "space-evenly"sv};
 constexpr std::array shadows{"none"sv, "0 1px 2px #0003"sv, "0 2px 8px #0003"sv,
@@ -305,6 +316,21 @@ constexpr CssProperty css_property(PropertyId id) {
         case Font: return {"font-family", Keyword, fonts};
         case FontSize: return {"font-size", Pixels};
         case BorderWidth: return {"border-width", Pixels};
+        case Display: return {"display", Keyword, displays};
+        case FlexWrap: return {"flex-wrap", Keyword, wrapping};
+        case FlexGrow: return {"flex-grow", Scalar};
+        case FlexShrink: return {"flex-shrink", ShrinkOrDefault};
+        case FlexBasis: return {"flex-basis", PixelsOrAuto};
+        case AlignSelf: return {"align-self", Keyword, alignments};
+        case AlignContent: return {"align-content", Keyword, content_alignment};
+        case RowGap: return {"row-gap", GapOrNormal};
+        case ColumnGap: return {"column-gap", GapOrNormal};
+        case Order: return {"order", Integer};
+        case FontVariantNumeric: return {"font-variant-numeric", Keyword, font_numbers};
+        case GridTemplateColumns: return {"grid-template-columns", GridTracks};
+        case GridTemplateRows: return {"grid-template-rows", GridTracks};
+        case GridColumn: return {"grid-column", GridPosition};
+        case GridRow: return {"grid-row", GridPosition};
         default: return {};
     }
 }
@@ -342,14 +368,27 @@ bool safe_transform(std::string_view value) noexcept {
 template<class Write>
 bool write_css_value(CssProperty property, uint64_t bits, std::string_view text, Write write) {
     switch (property.format) {
-        case CssProperty::Pixels: case CssProperty::Scalar: {
+        case CssProperty::Pixels: case CssProperty::Scalar: case CssProperty::PixelsOrAuto:
+        case CssProperty::GapOrNormal: case CssProperty::ShrinkOrDefault: {
             float value = std::bit_cast<float>(static_cast<uint32_t>(bits));
             if (!std::isfinite(value)) return false;
+            if (value < 0 && property.format == CssProperty::PixelsOrAuto) return write("auto");
+            if (value < 0 && property.format == CssProperty::GapOrNormal) return write("normal");
+            if (value < 0 && property.format == CssProperty::ShrinkOrDefault) return write("1");
             if (value == 0) value = 0; // Canonicalize negative zero.
             char buffer[64];
-            return write(format_number(buffer, value)) &&
-                   (property.format != CssProperty::Pixels || value == 0 || write("px"));
+            const bool pixels = property.format == CssProperty::Pixels ||
+                property.format == CssProperty::PixelsOrAuto || property.format == CssProperty::GapOrNormal;
+            return write(format_number(buffer, value)) && (!pixels || value == 0 || write("px"));
         }
+        case CssProperty::Integer: {
+            char buffer[64];
+            return write(format_number(buffer, std::bit_cast<int32_t>(static_cast<uint32_t>(bits))));
+        }
+        case CssProperty::GridTracks:
+            return parse_grid_tracks(text) && write(text.find_first_not_of(" \t\r\n\f") == text.npos ? "none"sv : text);
+        case CssProperty::GridPosition:
+            return parse_grid_placement(text) && write(text.find_first_not_of(" \t\r\n\f") == text.npos ? "auto"sv : text);
         case CssProperty::Rgba: {
             constexpr char hex[] = "0123456789abcdef";
             char buffer[9] = {'#'};
@@ -683,8 +722,10 @@ private:
         return unit_.style_constants[idx];
     }
 
-    void add_style(std::string& classes, const PropertySet& props, unsigned variant = 0) {
+    void add_style(std::string& classes, const PropertySet& props, unsigned variant = 0,
+                   bool environment_padding = false) {
         for (const auto& [id, value] : props) {
+            if (environment_padding && id == PropertyId::Padding) continue;
             const auto css = css_property(id);
             if (css.name.empty()) continue;
             require(value->codec_id == property_schema(id)->codec_id, "invalid SSR CSS property type");
@@ -700,11 +741,19 @@ private:
                       const PropertySet& properties, bool has_direction, bool has_border_width) {
         std::string classes;
         const auto primitive = node.primitive;
-        if (primitive == PrimitiveKind::View || has_direction)
-            add_class(classes, "display:flex");
+        const auto display = properties.find(PropertyId::Display);
+        const bool flex = display != properties.end() ? display->second->bits != 2
+                                                       : primitive == PrimitiveKind::View || has_direction;
+        if (display == properties.end() && flex) add_class(classes, "display:flex");
+        if (flex && !has_direction) add_class(classes, "flex-direction:column");
+        if (display != properties.end()) add_class(classes, "box-sizing:border-box");
         if (primitive == PrimitiveKind::Scroll || primitive == PrimitiveKind::VirtualList)
             add_class(classes, "overflow:auto");
         if (primitive == PrimitiveKind::Overlay) add_class(classes, "position:absolute");
+        if (properties.contains(PropertyId::ShaderSource)) {
+            add_class(classes, "position:relative");
+            add_class(classes, "isolation:isolate");
+        }
         if (node.boundary_flags & BOUNDARY_RELAYOUT_RIGID) {
             add_class(classes, node.boundary_flags & BOUNDARY_REPAINT_LAYER
                                ? "contain:size layout paint" : "contain:size layout");
@@ -712,7 +761,34 @@ private:
             add_class(classes, "contain:paint");
         }
         if (has_border_width) add_class(classes, "border-style:solid");
-        add_style(classes, properties);
+        const auto uses_inset = [&](PropertyId id) {
+            const auto flag = properties.find(id);
+            return flag != properties.end() && flag->second->bits != 0;
+        };
+        const bool safe_area = uses_inset(PropertyId::UseSafeArea);
+        const bool keyboard = uses_inset(PropertyId::UseKeyboardInset);
+        if (safe_area || keyboard) {
+            const auto padding = properties.find(PropertyId::Padding);
+            const float size = padding == properties.end() ? 0 :
+                std::bit_cast<float>(static_cast<uint32_t>(padding->second->bits));
+            require(std::isfinite(size) && size >= 0, "invalid SSR environment padding");
+            const std::string authored = number(size) + "px";
+            std::string declaration = "padding:";
+            for (std::string_view edge : {"top", "right", "bottom", "left"}) {
+                if (edge != "top") declaration += ' ';
+                const std::string safe = "env(safe-area-inset-" + std::string(edge) + ",0px)";
+                const bool keyboard_edge = keyboard && edge == "bottom";
+                if (keyboard_edge && safe_area)
+                    declaration += "calc(" + authored + " + max(" + safe + ",env(keyboard-inset-height,0px)))";
+                else if (keyboard_edge)
+                    declaration += "calc(" + authored + " + env(keyboard-inset-height,0px))";
+                else if (safe_area)
+                    declaration += "calc(" + authored + " + " + safe + ')';
+                else declaration += authored;
+            }
+            add_class(classes, std::move(declaration));
+        }
+        add_style(classes, properties, 0, safe_area || keyboard);
         if (const auto binding = variants_.extract(slot); !binding.empty()) {
             std::array<const SsrStyleVariantBinding*, 4> ordered{};
             for (const auto* entry : binding.mapped()) {
@@ -730,6 +806,36 @@ private:
             }
         }
         if (!classes.empty()) html += " class=\"" + classes + '"';
+    }
+
+    void emit_shader(std::string& html, const PropertySet& properties, PrimitiveKind primitive) {
+        const auto source = properties.find(PropertyId::ShaderSource);
+        const auto uniforms = properties.find(PropertyId::ShaderUniforms);
+        if (source == properties.end()) {
+            require(uniforms == properties.end(), "SSR shader uniforms require a source");
+            return;
+        }
+        const auto& wgsl = *source->second;
+        require(primitive == PrimitiveKind::View && wgsl.codec_id == CodecId::GermanString24 &&
+                detail::valid_utf8(wgsl.text), "invalid SSR shader source");
+        const auto checked = validate_wgsl(wgsl.text);
+        require(static_cast<bool>(checked), "invalid SSR WGSL");
+        std::string packed;
+        if (uniforms != properties.end()) {
+            require(uniforms->second->codec_id == CodecId::GermanString24 &&
+                    decode_shader_uniforms(uniforms->second->text).size() == checked.uniform_size,
+                    "invalid SSR shader uniform buffer");
+            packed = uniforms->second->text;
+        } else {
+            packed.resize(checked.uniform_size * 2, '0');
+        }
+        std::string classes;
+        add_class(classes, "position:absolute;inset:0;width:100%;height:100%;z-index:-1;pointer-events:none");
+        html += "<canvas aria-hidden=\"true\" class=\"" + classes + "\" data-keel-wgsl=\"";
+        write_html_string(HoleContext::Attribute, wgsl.text, append_to(html));
+        html += "\" data-keel-uniforms=\"" + packed + '"';
+        if (checked.is_static) html += " data-keel-shader-static";
+        html += "></canvas>";
     }
 
     void compile_node(TemplateBuild& build, uint32_t index, uint32_t depth) {
@@ -808,6 +914,7 @@ private:
         html += tag;
         if (options_.enable_agent && depth == 1 && &build.view == &unit_.templates.front())
             html += " data-keel-agent";
+        if (properties.contains(PropertyId::ShaderSource)) html += " data-keel-shader";
         emit_classes(html, node, slot, properties,
                      properties.contains(PropertyId::Direction) || reactive_styles.contains(PropertyId::Direction),
                      properties.contains(PropertyId::BorderWidth) || reactive_styles.contains(PropertyId::BorderWidth));
@@ -853,6 +960,7 @@ private:
             html += '"';
         }
         if (!void_element) html += '>';
+        emit_shader(html, properties, node.primitive);
         const auto text = properties.find(PropertyId::Text);
         if (text_binding || text != properties.end()) {
             const bool anchor_text = dynamic_text && !void_element;

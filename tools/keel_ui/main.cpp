@@ -2,6 +2,7 @@
 #include "ui_dev.hpp"
 #include "ui_fmt.hpp"
 #include "ui_lint.hpp"
+#include "ui_run.hpp"
 #include "ui_sim.hpp"
 #include "ui_verify.hpp"
 #include "ui_vocab.hpp"
@@ -18,6 +19,7 @@ int main(int argc, char** argv) {
         "  dev     Start the UI preview and watch for changes\n"
         "  fmt     Format Keel sources and order Props fields\n"
         "  lint    Report compiler and UI lint warnings\n"
+        "  run     Run a ViewHIR unit with --target=tui\n"
         "  sim     Trace a ViewHIR unit in the headless simulator\n"
         "  verify  Verify RFC-0010/0011 Settings conformance and host evidence\n"
         "  build   Build a native UI executable or web assets\n"
@@ -36,6 +38,7 @@ int main(int argc, char** argv) {
         if (command == "dev") return run_dev(client, args);
         if (command == "fmt") return run_fmt(client, args);
         if (command == "lint") return run_lint(client, args);
+        if (command == "run" || (command == "sim" && selects_tui(args))) return run_tui(args);
         if (command == "sim") return run_sim(args);
         if (command == "verify")
             return run_verify(args, executable_directory(argv[0]) /

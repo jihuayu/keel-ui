@@ -633,9 +633,14 @@ void test_loopback_preview_and_agent_stream() {
     check(initial.body.find("<style id=\"keel-dev-css\">") != initial.body.npos);
     check(initial.body.find("padding:8px") != initial.body.npos);
     check(initial.body.find("from '/keel-ui-resume.mjs'") != initial.body.npos);
+    check(initial.body.find("import '/keel-ui-shader.mjs'") != initial.body.npos);
     const auto module = get(port, "/keel-ui-resume.mjs");
     check(module.header.find("Content-Type: text/javascript") != module.header.npos);
     check(module.body.find("export function resumeKeelRoot") != module.body.npos);
+    const auto shader = get(port, "/keel-ui-shader.mjs");
+    check(shader.header.find("Content-Type: text/javascript") != shader.header.npos);
+    check(shader.body.find("new MutationObserver") != shader.body.npos &&
+          shader.body.find("data-keel-wgsl") != shader.body.npos, "shader observer was not served");
     const auto root_wire = get(port, "/patch.kview");
     check(root_wire.body.starts_with("KVW1"));
     const auto root_output = engine.cached_view(root_id);

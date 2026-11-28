@@ -7,6 +7,8 @@ endfunction()
 set(KEEL_UI_SIM_CASE_RESULTS "${PROJECT_BINARY_DIR}/.keel-cache/sim-case-results.json")
 set(KEEL_UI_SIM_EVIDENCE "${PROJECT_BINARY_DIR}/.keel-cache/ui-evidence.jsonl")
 
+keel_ui_test(keel_ui_layout_parity_tests test_layout_parity.cpp keel_ui)
+
 keel_ui_test(keel_ui_conformance_tests test_ui_conformance.cpp keel_ui_conformance)
 keel_ui_test(keel_ui_canvas_tests test_ui_canvas.cpp keel_ui PkgConfig::KEEL_CANVAS PkgConfig::KEEL_WEBP)
 target_compile_definitions(keel_ui_conformance_tests PRIVATE
@@ -38,6 +40,7 @@ set_tests_properties(keelc_dev_daemon_tests PROPERTIES WORKING_DIRECTORY "${PROJ
 keel_ui_test(keelc_view_wire_tests test_view_wire.cpp keel_view_backend)
 keel_ui_test(keelc_agent_schema_tests test_agent_schema.cpp keel_view_backend)
 keel_ui_test(keelc_view_ssr_html_tests test_view_ssr_html.cpp keel_view_backend)
+keel_ui_test(keel_ui_shader_tests test_ui_shader.cpp keel_ui keel_ui_compiler_client)
 target_compile_definitions(keelc_view_ssr_html_tests PRIVATE $<$<CONFIG:Release>:KEEL_SSR_BENCHMARK>)
 keel_ui_test(keel_ui_web_publish_tests test_web_publish.cpp)
 target_include_directories(keel_ui_web_publish_tests PRIVATE "${PROJECT_SOURCE_DIR}/tools/keel_ui")
@@ -82,15 +85,36 @@ set_tests_properties(keel_ui_gpu_view_tests PROPERTIES TIMEOUT 20)
 if(KEEL_ENABLE_GTK4_NATIVE)
     target_link_libraries(keel_ui_gpu_view_tests PRIVATE keel_ui_host_gtk4)
 endif()
+add_executable(keel_ui_host_tui_tests test_ui_host_tui.cpp)
+target_link_libraries(keel_ui_host_tui_tests PRIVATE
+    keel_ui_host_tui keel_ui_compiler_client Threads::Threads)
+add_dependencies(keel_ui_host_tui_tests keel-ui)
+add_test(NAME keel_ui_host_tui_tests COMMAND keel_ui_host_tui_tests)
+add_test(NAME keel_ui_run_tui_tests COMMAND keel_ui_host_tui_tests "$<TARGET_FILE:keel-ui>")
+set_tests_properties(keel_ui_host_tui_tests keel_ui_run_tui_tests PROPERTIES TIMEOUT 20)
+if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(keel_ui_host_tui_tests PRIVATE KEEL_TUI_TEST_PTY=1)
+    if(NOT APPLE)
+        target_link_libraries(keel_ui_host_tui_tests PRIVATE util)
+    endif()
+endif()
+
+keel_ui_test(keel_ui_host_gpui_tests test_ui_host_gpui.cpp keel_ui_host_gpui)
+set_tests_properties(keel_ui_host_gpui_tests PROPERTIES TIMEOUT 20)
+
 keel_ui_test(keel_ui_host_gtk4_tests test_ui_host_gtk4.cpp keel_ui_host_gtk4)
 keel_ui_test(keel_ui_host_win32_tests test_ui_host_win32.cpp keel_ui_host_win32)
 target_compile_definitions(keel_ui_host_win32_tests PRIVATE
     KEEL_UI_FIXTURES_DIR="${PROJECT_SOURCE_DIR}/conformance/fixtures")
 if(APPLE)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
     set_source_files_properties(test_ui_gpu_view.cpp PROPERTIES LANGUAGE OBJCXX)
     target_compile_options(keel_ui_gpu_view_tests PRIVATE -fobjc-arc)
     target_link_libraries(keel_ui_gpu_view_tests PRIVATE keel_ui_host_macos)
     keel_ui_test(keel_ui_host_macos_tests test_ui_host_macos.mm keel_ui_host_macos)
+    add_test(NAME inspect-public-api COMMAND "${Python3_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/scripts/inspect-public-api"
+        "$<TARGET_FILE:keel_ui_host_macos>" "$<TARGET_FILE:keel_ui>" "$<TARGET_FILE:keel_ui_host_macos_tests>")
     target_compile_options(keel_ui_host_macos_tests PRIVATE -fobjc-arc)
     target_compile_definitions(keel_ui_host_macos_tests PRIVATE
         KEEL_UI_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
@@ -129,11 +153,16 @@ if(KEEL_UI_KEELC)
         set_property(TEST keelc_ui_canvas APPEND PROPERTY
             ENVIRONMENT "PATH=$<TARGET_FILE_DIR:keel_canvas>\\;${canvas_test_path}")
     endif()
+    add_test(NAME keel_ui_shader_cli COMMAND keel_ui_shader_tests "$<TARGET_FILE:keel-ui>")
+    set_tests_properties(keel_ui_shader_cli PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+        ENVIRONMENT "KEELC_BIN=${KEEL_UI_KEELC};KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
     add_test(NAME keel_ui_agent_keel_tests COMMAND keel_ui_agent_bridge_tests --keel
         "${PROJECT_SOURCE_DIR}" "${KEEL_UI_KEELC}")
     set_tests_properties(keel_ui_agent_keel_tests PROPERTIES
         TIMEOUT 60 ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    if(NOT APPLE)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    endif()
     add_test(NAME test_keel_ui_cli COMMAND test_keel_ui_cli
         "$<TARGET_FILE:keel-ui>" "${KEEL_UI_KEELC}" "$<TARGET_FILE:keel_ui_sim>")
     set_tests_properties(test_keel_ui_cli PROPERTIES TIMEOUT 120)
@@ -174,8 +203,23 @@ endif()
 
 find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)
 if(KEEL_NODE_EXECUTABLE)
+    add_test(NAME keelc_wasm_ui_shader COMMAND "${KEEL_NODE_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_wasm_ui_shader.mjs")
     add_test(NAME keelc_wasm_ui_resume COMMAND "${KEEL_NODE_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_wasm_ui_resume.mjs")
     set_tests_properties(keelc_wasm_ui_resume PROPERTIES
         ENVIRONMENT "KEEL_SSR_TEST_BINARY=$<TARGET_FILE:keelc_view_ssr_html_tests>")
+endif()
+
+find_program(KEEL_LAYOUT_BROWSER NAMES chromium chromium-browser google-chrome "Google Chrome" chrome.exe
+    PATHS "/Applications/Google Chrome.app/Contents/MacOS"
+    DOC "Chromium-compatible browser for the live layout parity test")
+if(KEEL_LAYOUT_BROWSER)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME keel_ui_layout_browser_parity COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/test_layout_browser.py"
+            "$<TARGET_FILE:keel_ui_layout_parity_tests>" "${KEEL_LAYOUT_BROWSER}")
+        set_tests_properties(keel_ui_layout_browser_parity PROPERTIES TIMEOUT 45)
+    endif()
 endif()

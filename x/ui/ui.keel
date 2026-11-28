@@ -8,6 +8,7 @@ import reactive
 import style
 import platform
 import props
+import shader
 
 @annotation(targets: [.fn])
 pub struct view {}
@@ -51,6 +52,7 @@ pub struct UiNode {
     pub value: Option[Rx[String]] = None,
     pub placeholder: String = "",
     pub control: UiControl = UiControl.Plain,
+    pub shader: Option[ShaderProgram] = None,
 }
 
 impl UiNode {

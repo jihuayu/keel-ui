@@ -24,6 +24,7 @@ struct ProcessOutput {
     std::optional<std::vector<int64_t>> legacy_bundled_sources = {};
     // Present only when the bare-filter retry recovered legacy view functions.
     bool legacy_bare_view_annotations = false;
+    std::vector<int64_t> trusted_ui_sources = {};
 };
 
 std::filesystem::path executable_directory(const char* argv0);
@@ -53,6 +54,10 @@ public:
                         std::string_view target = {}, std::string_view filter = {},
                         bool json = false) const;
     bool verify_bundled_ui_source(const std::filesystem::path& entry, const sema::Json& source) const;
+    std::vector<int64_t> trusted_ui_sources(const std::filesystem::path& entry,
+                                            const std::filesystem::path& analysis) const;
+    std::vector<int64_t> verified_ui_sources(const std::filesystem::path& entry,
+                                             std::string_view analysis) const;
     const std::filesystem::path& executable() const { return executable_; }
 
 private:

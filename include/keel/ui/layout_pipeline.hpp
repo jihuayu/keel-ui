@@ -1,9 +1,13 @@
 #pragma once
 
 #include "keel/ui/mount_batch.hpp"
+#include "keel/ui/prepared_text.hpp"
+#include "keel/ui/shader_view.hpp"
 #include "keel/view_backend/view_hir.hpp"
+#include "keel/view_backend/grid_style.hpp"
 
 #include <array>
+#include <memory>
 #include <unordered_map>
 
 namespace keel::ui {
@@ -20,9 +24,13 @@ enum class Role : uint8_t {
     None, Group, Heading, Text, Button, Link, Image, List, ListItem, Option,
     TextBox, Dialog, Status,
 };
-enum class Direction : uint8_t { Row, Column };
-enum class Align : uint8_t { Stretch, Start, Center, End, Baseline };
+enum class Display : uint8_t { Stack, Flex, Grid };
+enum class Direction : uint8_t { Row, Column, RowReverse, ColumnReverse };
+enum class FlexWrap : uint8_t { NoWrap, Wrap, WrapReverse };
+enum class Align : uint8_t { Stretch, Start, Center, End, Baseline, Auto };
 enum class Justify : uint8_t { Start, Center, End, SpaceBetween, SpaceAround, SpaceEvenly };
+
+enum class AlignContent : uint8_t { Stretch, Start, Center, End, SpaceBetween, SpaceAround, SpaceEvenly };
 
 struct Viewport {
     float w, h;
@@ -35,11 +43,39 @@ struct Edges {
     bool operator==(const Edges&) const = default;
 };
 
+using SafeAreaInsets = Edges;
+
+struct KeyboardInset {
+    float bottom = 0;
+    bool operator==(const KeyboardInset&) const = default;
+};
+
+struct LayoutEnvironment {
+    SafeAreaInsets safe_area;
+    KeyboardInset keyboard;
+    bool operator==(const LayoutEnvironment&) const = default;
+};
+
+using view_backend::GridUnit;
+using view_backend::GridTrack;
+using view_backend::GridPlacement;
+
 struct Style {
     // Negative extents are auto. Overlay offsets are relative to its parent.
     float width = -1, height = -1;
     float min_width = 0, min_height = 0, max_width = -1, max_height = -1;
     float flex = 0, gap = 0, border_width = 0;
+    // Stack preserves the original Keel defaults. Flex uses CSS defaults.
+    Display display = Display::Stack;
+    float flex_grow = 0, flex_shrink = -1, flex_basis = -1;
+    float row_gap = -1, column_gap = -1;
+    int32_t order = 0;
+    FlexWrap flex_wrap = FlexWrap::NoWrap;
+    Align align_self = Align::Auto;
+    AlignContent align_content = AlignContent::Stretch;
+    std::vector<GridTrack> grid_template_columns, grid_template_rows;
+    GridPlacement grid_column, grid_row;
+    bool use_safe_area = false, use_keyboard_inset = false;
     Edges padding, margin;
     float overlay_x = 0, overlay_y = 0;
     Direction direction = Direction::Column;
@@ -50,6 +86,7 @@ struct Style {
     bool window_drag = false;
     uint32_t font_token = 0;
     float font_size = 14;
+    FontVariantNumeric font_variant_numeric = FontVariantNumeric::Normal;
     Composite composite{1, 0, 0, 1, 0, 0, 1, 0, 0};
     Paint paint{};
     bool operator==(const Style&) const = default;
@@ -71,98 +108,6 @@ struct Hitbox {
     uint32_t z_index = 0; // Paint order within the parent. Overlays follow in-flow siblings.
 };
 
-struct ShapedText {
-    float w = 0, h = 0;
-    size_t lines = 0;
-    bool operator==(const ShapedText&) const = default;
-};
-
-using TextMeasure = ShapedText (*)(std::string_view text, uint32_t font_token,
-                                   float font_size, float width);
-
-struct ShapedGlyph {
-    uint32_t scalar; // Unicode scalar ID used by the deterministic fallback.
-    size_t byte_offset;
-    uint8_t byte_length;
-    float x, y, advance;
-    bool operator==(const ShapedGlyph&) const = default;
-};
-
-// A cursor over a shaped run. It borrows the supplied UTF-8 bytes and stays
-// valid across cache evictions. Reads use scratch storage supplied by the caller.
-class ShapedTextRun {
-public:
-    [[nodiscard]] ShapedText bounds() const noexcept { return bounds_; }
-    [[nodiscard]] bool done() const noexcept { return offset_ == text_.size(); }
-    size_t read(std::span<ShapedGlyph> output) noexcept;
-
-private:
-    friend class ShapedTextCache;
-    ShapedTextRun(std::string_view text, float advance, float line_height, float width) noexcept
-        : text_(text), advance_(advance), line_height_(line_height), width_(width) {}
-    bool next(ShapedGlyph& glyph) noexcept;
-
-    std::string_view text_;
-    ShapedText bounds_{};
-    float advance_, line_height_, width_;
-    size_t offset_ = 0, line_ = 0;
-    float x_ = 0;
-};
-
-// Hash the UTF-8 content of a GermanString24 after decoding it, independent of
-// inline vs. heap representation. Retained nodes compute this once per write.
-struct TextFingerprint {
-    uint64_t hash;
-    size_t length;
-    static TextFingerprint of(std::string_view text) noexcept;
-    bool operator==(const TextFingerprint&) const = default;
-};
-
-class ShapedTextCache {
-public:
-    // The callback supplies layout metrics on cache misses. shape() continues
-    // to use the deterministic glyph cursor and its own cached metrics.
-    explicit ShapedTextCache(size_t capacity = 256, TextMeasure measure = nullptr);
-    [[nodiscard]] ShapedText measure(std::string_view text, uint32_t font_token,
-                                     float font_size, float width);
-    [[nodiscard]] ShapedText measure(std::string_view text, TextFingerprint content,
-                                     uint32_t font_token, float font_size, float width);
-    [[nodiscard]] ShapedTextRun shape(std::string_view text, TextFingerprint content,
-                                     uint32_t font_token, float font_size, float width);
-    [[nodiscard]] size_t size() const noexcept { return size_; }
-    [[nodiscard]] size_t capacity() const noexcept { return entries_.size(); }
-    [[nodiscard]] uint64_t cache_hits() const noexcept { return hits_; }
-    [[nodiscard]] uint64_t cache_misses() const noexcept { return misses_; }
-
-private:
-    static constexpr size_t none = std::numeric_limits<size_t>::max();
-    struct Key {
-        TextFingerprint content;
-        uint32_t font_token;
-        float font_size;
-        uint32_t width_bucket;
-        bool native;
-        bool operator==(const Key&) const = default;
-    };
-    struct Entry {
-        Key key{};
-        ShapedText shape;
-        size_t newer = none, older = none, bucket_next = none;
-    };
-
-    [[nodiscard]] size_t bucket(const Key& key) const noexcept;
-    [[nodiscard]] ShapedText measure_impl(std::string_view text, TextFingerprint content,
-                                          uint32_t font_token, float font_size, float width,
-                                          TextMeasure measure);
-    void promote(size_t index) noexcept;
-
-    std::vector<Entry> entries_;
-    std::vector<size_t> buckets_;
-    TextMeasure measure_;
-    size_t size_ = 0, newest_ = none, oldest_ = none;
-    uint64_t hits_ = 0, misses_ = 0;
-};
-
 struct RetainedNode : NodeSpec {
     NodeId parent = kNoNode, first_child = kNoNode, next_sibling = kNoNode;
     Rect bounds{}; // Parent-local layout bounds.
@@ -179,8 +124,14 @@ struct FrameTrace {
 
 class LayoutPipeline {
 public:
+    // Non-zero quantum axes round padding and border insets up to whole
+    // terminal cells before intrinsic layout and painting metrics diverge.
     explicit LayoutPipeline(Viewport viewport, size_t text_cache_capacity = 256,
-                            TextMeasure measure = nullptr);
+                            TextMeasure measure = nullptr,
+                            TextBackend backend = TextBackend::Deterministic,
+                            Viewport quantum = {});
+    explicit LayoutPipeline(Viewport viewport, size_t text_cache_capacity, TextMeasure measure,
+                            Viewport quantum);
     LayoutPipeline(const LayoutPipeline&) = delete;
     LayoutPipeline& operator=(const LayoutPipeline&) = delete;
 
@@ -192,7 +143,11 @@ public:
     void reorder_children(NodeId parent, std::span<const NodeId> order);
     void set_style(NodeId id, Style style);
     void set_text(NodeId id, std::string_view text);
+    void set_shader(NodeId id, std::unique_ptr<ShaderView> shader);
+    [[nodiscard]] ShaderView* shader(NodeId id);
+    [[nodiscard]] const ShaderView* shader(NodeId id) const;
     void resize(Viewport viewport);
+    void set_environment(LayoutEnvironment environment);
     void mark_dirty(NodeId id, DirtyTier tier);
 
     [[nodiscard]] MountBatch commit();
@@ -216,15 +171,40 @@ private:
         uint8_t pending = 0;
         bool removed = false, mounted = false, text_dirty = true, bounds_dirty = true;
         bool layer_dirty = true, paint_dirty = true, overflow = false, overlap = false, text_overflow = false;
+        bool composite_visible = true;
         NodeId last_child = kNoNode, prev_sibling = kNoNode, repaint_layer = kNoNode;
         uint64_t layout_frame = 0, paint_frame = 0, prepaint_frame = 0, overlap_frame = 0;
         uint64_t measure_frame = 0;
-        Viewport measured{}, measure_offer{};
-        float flex_extent = 0;
+        Viewport measured{}, measure_offer{}, measure_forced{};
+        PreparedTextHandle prepared;
+        Rect text_box{};
         float sent_border_width = 0;
+        uint32_t paint_order = 0;
         Rect clip{};
         Composite world{};
         TextFingerprint fingerprint{};
+        std::unique_ptr<ShaderView> shader;
+
+        void update_shader_geometry() noexcept;
+    };
+
+    struct FlexItem {
+        NodeId id;
+        size_t index;
+        float base = 0, main = 0, cross = 0, baseline = 0;
+        float factor = 0, violation = 0;
+        bool frozen = false;
+    };
+    struct FlexLine {
+        size_t first, end;
+        float main = 0, cross = 0, baseline = 0;
+    };
+
+    struct GridItem {
+        NodeId id;
+        size_t index;
+        size_t column, row, columns, rows;
+        bool placed = false;
     };
 
     struct TreeChange {
@@ -251,9 +231,17 @@ private:
     void emit(NodeId id, MountOpcode opcode);
     void emit_tree(const TreeChange& change);
     void layout(NodeId id, Rect rect);
-    Viewport measure(NodeId id, Viewport available);
+    Viewport layout_flex(NodeId id, Rect inner, bool arrange, bool definite_main, bool definite_cross);
+    Viewport layout_grid(NodeId id, Rect inner, bool arrange, bool definite_width, bool definite_height);
+    Edges effective_padding(const Style& style) const;
+    float flex_baseline(NodeId id, float width, float height);
+    void layout_child(NodeId id, Rect rect, uint32_t z, bool ordered);
+    void layout_overlays(NodeId id, Rect inner, uint32_t z, bool ordered);
+    ShapedText measure_text(const Node& node, float width);
+    void update_prepared_text(Node& node, Rect inner);
+    Viewport measure(NodeId id, Viewport available, Viewport forced = {-1, -1});
     void prepaint(NodeId id);
-    void prepaint(NodeId id, const Composite& parent, Rect clip);
+    void prepaint(NodeId id, const Composite& parent, Rect clip, bool parent_visible);
     void check_overlap(NodeId id);
     bool covered(NodeId id, uint8_t flags) const;
 
@@ -270,6 +258,8 @@ private:
     };
 
     Viewport viewport_;
+    LayoutEnvironment environment_;
+    Viewport quantum_;
     NodeId root_ = kNoNode, next_id_ = 1;
     std::unordered_map<NodeId, Node> nodes_;
     FrameMemory frame_memory_;
@@ -277,8 +267,12 @@ private:
     std::pmr::vector<TreeChange> tree_changes_{&frame_memory_};
     std::pmr::vector<NodeId> retired_{&frame_memory_}, prepaint_{&frame_memory_};
     std::pmr::vector<NodeId> overlap_{&frame_memory_}, overlap_scratch_{&frame_memory_};
+    std::pmr::vector<FlexItem> flex_items_{&frame_memory_};
+    std::pmr::vector<GridItem> grid_items_{&frame_memory_};
+    std::pmr::vector<FlexLine> flex_lines_{&frame_memory_};
     FrameArena arena_{4096, &frame_memory_};
-    ShapedTextCache text_cache_;
+    PreparedTextCache text_cache_;
+    TextBackend text_backend_;
     FrameTrace trace_;
     uint64_t frame_ = 0, trace_frame_ = 0;
     size_t string_bytes_ = 0, overflow_count_ = 0, overlap_count_ = 0;

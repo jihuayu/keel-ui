@@ -1,7 +1,9 @@
 #include "view_hir_lowerer.hpp"
+#include "keel/view_backend/grid_style.hpp"
 
 #include "state_snap.hpp"
 #include "ui_check.hpp"
+#include "keel/view_backend/wgsl.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -59,10 +61,11 @@ std::string term_key(const Json& term) {
 
 class Analysis {
 public:
-    explicit Analysis(const Json& json, const LowerOptions& options) : abi(target_abi(json)) {
+    explicit Analysis(const Json& json, const LowerOptions& options)
+        : abi(target_abi(json)), bundled_sources_(options.verified_ui_sources.begin(), options.verified_ui_sources.end()) {
+        bundled_sources_.insert(options.trusted_ui_sources.begin(), options.trusted_ui_sources.end());
         if (options.legacy_bundled_sources)
-            bundled_sources_.insert(options.legacy_bundled_sources->begin(),
-                                    options.legacy_bundled_sources->end());
+            bundled_sources_.insert(options.legacy_bundled_sources->begin(), options.legacy_bundled_sources->end());
         for (auto table : {"symbols", "functions"}) {
             for (const auto& function : json.at(table).items())
                 functions_[function.at("link_name").text()] = &function;
@@ -155,13 +158,14 @@ struct Term {
 struct ChildLayout {
     bool row = false;
     bool flex_main = false;
+    bool definite_cross = false;
     bool stretch_cross = false;
 };
 
 std::optional<PrimitiveKind> primitive(std::string_view builder) {
     using enum PrimitiveKind;
     if (builder == "Column" || builder == "Row" || builder == "Container"
-        || builder == "View" || builder == "When" || builder == "Each") return View;
+        || builder == "View" || builder == "ShaderView" || builder == "When" || builder == "Each") return View;
     if (builder == "Text") return Text;
     if (builder == "Image") return Image;
     if (builder == "Scroll") return Scroll;
@@ -393,10 +397,9 @@ private:
 
     float number(Term term) {
         const auto value = resolve(term);
-        const auto op = value.op();
-        if (op == "scalar" || op == "int" || op == "bool")
-            return std::strtof(value.at(op == "scalar" ? 2 : 1).text().c_str(), nullptr);
-        return -1;
+        if (value.op() == "bool") return value.at(1).text() == "1" ? 1 : 0;
+        const auto literal = constant(value, CodecId::F32);
+        return literal ? std::bit_cast<float>(static_cast<uint32_t>(literal->bits)) : -1;
     }
 
     std::optional<Literal> edges(Term term) {
@@ -406,14 +409,14 @@ private:
             if (link == "$method.Edges.zero") return Literal{CodecId::F32, 0, {}};
             if (link == "$method.Edges.all"
                 || (link == "$method.Edges.symmetric" && number(value.at(2)) == number(value.at(3))))
-                return scalar(resolve(value.at(2)), CodecId::F32);
+                return constant(value.at(2), CodecId::F32);
         }
         if (!known_struct(value)) return {};
         const auto top = field(value, "top");
         const auto size = number(top);
         for (auto side : {"left", "right", "bottom"})
             if (size != number(field(value, side))) return {};
-        return scalar(resolve(top), CodecId::F32);
+        return constant(top, CodecId::F32);
     }
 
     uint32_t style(Term props, const std::string& builder, const SourceSpan& where) {
@@ -435,9 +438,22 @@ private:
             if (id == PropertyId::Direction && stack) {
                 result.props.push_back(write(id, {CodecId::EnumTag32, builder == "Column" ? 1u : 0u, {}}));
             } else if (member) {
+                if (id == PropertyId::Align && resolve(member).at(2).text() == "Auto") {
+                    diagnostics_.push_back(diagnostic("E_UI_VIEW_HIR",
+                        "`Align.Auto` is only valid for `Style.align_self`", span(member)));
+                    continue;
+                }
                 const auto literal = id == PropertyId::Padding || id == PropertyId::Margin
-                    ? edges(member) : scalar(resolve(member), schema.codec_id);
-                if (literal) result.props.push_back(write(id, *literal));
+                    ? edges(member) : constant(member, schema.codec_id);
+                const auto valid = [&] {
+                    if (!literal) return false;
+                    if (id == PropertyId::GridTemplateColumns || id == PropertyId::GridTemplateRows)
+                        return parse_grid_tracks(literal->text);
+                    if (id == PropertyId::GridColumn || id == PropertyId::GridRow)
+                        return parse_grid_placement(literal->text).has_value();
+                    return true;
+                };
+                if (valid()) result.props.push_back(write(id, *literal));
                 else fail(where, "style field `" + std::string(schema.name) + "`");
             }
         }
@@ -453,16 +469,23 @@ private:
     ChildLayout layout(ViewNode& node, Term style, const std::string& builder, ChildLayout parent) {
         const bool scroll = node.primitive == PrimitiveKind::Scroll || node.primitive == PrimitiveKind::VirtualList;
         const bool flex = parent.flex_main && number(field(style, "flex")) > 0;
-        const bool width = number(field(style, "width")) >= 0 || (parent.row ? flex : parent.stretch_cross);
-        const bool height = number(field(style, "height")) >= 0 || (parent.row ? parent.stretch_cross : flex);
+        const auto align_self = resolve(field(style, "align_self")).at(2).text();
+        const bool inherits_align = align_self.empty() || align_self == "Auto";
+        const bool stretch = parent.definite_cross && (inherits_align ? parent.stretch_cross : align_self == "Stretch");
+        const bool width = number(field(style, "width")) >= 0 || (parent.row ? flex : stretch);
+        const bool height = number(field(style, "height")) >= 0 || (parent.row ? stretch : flex);
         if (scroll || node.primitive == PrimitiveKind::Overlay || (width && height)
             || number(field(style, "sized_by_parent")) == 1) node.boundary_flags |= BOUNDARY_RELAYOUT_RIGID;
         if (scroll || number(field(style, "repaint_boundary")) == 1) node.boundary_flags |= BOUNDARY_REPAINT_LAYER;
         const auto direction = resolve(field(style, "direction"));
         const auto align = resolve(field(style, "align"));
-        const bool row = builder == "Row" || (builder != "Column" && direction.at(2).text() == "Row");
-        return {row, !scroll && (row ? width : height),
-                align.at(2).text() == "Stretch" && (row ? height : width)};
+        const auto axis = direction.at(2).text();
+        const bool row = builder == "Row" || (builder != "Column" && (axis == "Row" || axis == "RowReverse"));
+        const auto display = resolve(field(style, "display")).at(2).text();
+        const auto wrapping = resolve(field(style, "flex_wrap")).at(2).text();
+        const bool single_line = wrapping.empty() || wrapping == "NoWrap";
+        return {row, !scroll && display != "Grid" && single_line && (row ? width : height),
+                display != "Grid" && single_line && (row ? height : width), align.at(2).text() == "Stretch"};
     }
 
     void platform_bags(ViewNode& node, Term props) {
@@ -527,7 +550,7 @@ private:
                 if (inserted) {
                     unit_.field_imports.push_back({fingerprint(name), id, codec,
                         static_cast<uint16_t>(align), offset, width});
-                    initial_values_.fields.push_back(scalar({&member.at("default_value")}, codec)
+                    initial_values_.fields.push_back(constant({&member.at("default_value")}, codec)
                         .value_or(Literal{codec, 0, {}}));
                 }
                 return entry->second;
@@ -545,14 +568,22 @@ private:
         return returned(analysis_.function(target), closure, 3);
     }
 
-    bool expression(Term term, CodecId codec, std::vector<ExprInstruction>& out, unsigned depth = 0) {
+    std::optional<Literal> constant(Term term, CodecId codec) {
+        if (auto literal = scalar(resolve(term), codec)) return literal;
+        std::vector<ExprInstruction> code;
+        if (!expression(term, codec, code, 0, false)) return {};
+        return fold_literal_expression(code);
+    }
+
+    bool expression(Term term, CodecId codec, std::vector<ExprInstruction>& out,
+                    unsigned depth = 0, bool allow_imports = true) {
         if (depth >= 96) return false;
         const auto value = resolve(term);
         if (const auto literal = scalar(value, codec)) {
             out.push_back({ExprOp::Literal, *literal, 0});
             return true;
         }
-        if (value.op() == "field") {
+        if (allow_imports && value.op() == "field") {
             if (const auto index = field_import(value, codec)) {
                 out.push_back({ExprOp::ReadField, {}, *index});
                 return true;
@@ -561,7 +592,7 @@ private:
         if (value.op() == "call") {
             const auto link = value.at(1).text();
             const auto& callee = analysis_.function(link);
-            if ((codec == CodecId::Bool || codec == CodecId::GermanString24)
+            if (allow_imports && (codec == CodecId::Bool || codec == CodecId::GermanString24)
                 && is_rx_method(callee, link, "from_signal")) {
                 if (const auto index = field_import(resolve(value.at(2)), CodecId::SignalHandle8)) {
                     const auto initial = resolve(value.at(3));
@@ -578,12 +609,12 @@ private:
                 }
             }
             if (is_rx_method(callee, link, "bind"))
-                return expression(closure_result(resolve(value.at(4))), codec, out, depth + 1);
-            if (is_rx_method(callee, link, "bind_slot"))
-                return expression(value.at(3), codec, out, depth + 1);
+                return expression(closure_result(resolve(value.at(4))), codec, out, depth + 1, allow_imports);
+            if (allow_imports && is_rx_method(callee, link, "bind_slot"))
+                return expression(value.at(3), codec, out, depth + 1, allow_imports);
         }
         if (value.op() == "un" && value.at(1).text() == "!" && codec == CodecId::Bool) {
-            if (!expression(value.at(2), codec, out, depth + 1)) return false;
+            if (!expression(value.at(2), codec, out, depth + 1, allow_imports)) return false;
             out.push_back({ExprOp::Not, {}, 0});
             return true;
         }
@@ -601,8 +632,8 @@ private:
             if (symbol == "*") op = Multiply;
             if (symbol == "/") op = Divide;
         }
-        if (!op || !expression(value.at(2), codec, out, depth + 1)
-            || !expression(value.at(3), codec, out, depth + 1)) return false;
+        if (!op || !expression(value.at(2), codec, out, depth + 1, allow_imports)
+            || !expression(value.at(3), codec, out, depth + 1, allow_imports)) return false;
         out.push_back({*op, {}, 0});
         return true;
     }
@@ -617,9 +648,22 @@ private:
             return;
         }
         ReactiveBinding binding{id, schema->dirty_tier, {}};
-        if (expression(value, schema->codec_id, binding.expression))
-            node.rx_bindings.push_back(std::move(binding));
-        else fail(node.source_span, "property `" + std::string(name) + "`");
+        if (!expression(value, schema->codec_id, binding.expression)) {
+            fail(node.source_span, "property `" + std::string(name) + "`");
+            return;
+        }
+        // Reactive writes override platform bags. Keep that ordering when a
+        // platform bag also writes this property.
+        const bool platform_override = std::ranges::any_of(node.platform_bags, [&](const auto& bag) {
+            return std::ranges::any_of(bag.props, [&](const auto& prop) { return prop.property_id == id; });
+        });
+        if (!platform_override) {
+            if (auto literal = fold_literal_expression(binding.expression)) {
+                node.props.push_back(write(id, std::move(*literal)));
+                return;
+            }
+        }
+        node.rx_bindings.push_back(std::move(binding));
     }
 
     void event(ViewNode& node, Term props, std::string_view name, BuiltinEventId id) {
@@ -753,12 +797,104 @@ private:
             node.children.push_back(invocation(call, callee, where));
         } else {
             node.primitive = *kind;
-            lower_primitive(node, nodes, call.at(2), builder, depth, parent);
+            const auto props = call.at(builder == "ShaderView" ? 3 : 2);
+            if (builder == "ShaderView") lower_shader(node, call.at(2), props);
+            lower_primitive(node, nodes, props, builder, depth, parent);
         }
         if (std::ranges::any_of(node.children, [](const auto& edge) { return edge.kind != ChildKind::Node; }))
             node.dirty_tier = DirtyTier::DIRTY_TREE;
         nodes[index] = std::move(node);
         return index;
+    }
+
+    template<typename T>
+    std::optional<T> shader_scalar(Term argument, CodecId codec) {
+        auto value = resolve(argument);
+        const bool negative = value.op() == "un" && value.at(1).text() == "-";
+        if (negative) value = resolve(value.at(2));
+        const auto literal = scalar(value, codec);
+        if (!literal || (negative && codec == CodecId::U32)) return {};
+        auto bits = static_cast<uint32_t>(literal->bits);
+        if (negative) bits = codec == CodecId::F32 ? bits ^ 0x80000000u : 0u - bits;
+        return std::bit_cast<T>(bits);
+    }
+
+    template<size_t N>
+    std::optional<ShaderUniformValue> shader_array(Term argument) {
+        const auto array = resolve(argument);
+        if (array.op() != "ARRAY_LIT" || array.size() != N + 2) return {};
+        std::array<float, N> values;
+        for (size_t i = 0; i < N; ++i) {
+            const auto value = shader_scalar<float>(array.at(i + 2), CodecId::F32);
+            if (!value) return {};
+            values[i] = *value;
+        }
+        return values;
+    }
+
+    std::optional<ShaderUniformValue> shader_value(Term value) {
+        if (value.op() != "enum" || value.at(1).text() != "ShaderUniformValue") return {};
+        const auto variant = value.at(2).text();
+        const auto argument = value.at(4);
+        if (variant == "Vec2f") return shader_array<2>(argument);
+        if (variant == "Vec3f") return shader_array<3>(argument);
+        if (variant == "Vec4f") return shader_array<4>(argument);
+        if (variant == "Mat4x4f") return shader_array<16>(argument);
+        if (variant == "F32") {
+            if (const auto v = shader_scalar<float>(argument, CodecId::F32)) return *v;
+        } else if (variant == "U32") {
+            if (const auto v = shader_scalar<uint32_t>(argument, CodecId::U32)) return *v;
+        } else if (variant == "I32") {
+            if (const auto v = shader_scalar<int32_t>(argument, CodecId::I32)) return *v;
+        }
+        return {};
+    }
+
+    void lower_shader(ViewNode& node, Term source, Term props) {
+        const auto report = [&](std::string_view code, std::string message) {
+            diagnostics_.push_back(diagnostic(std::string(code), std::move(message), node.source_span));
+        };
+        const auto literal = scalar(source, CodecId::GermanString24);
+        if (!literal) {
+            report("E_UI_WGSL_INVALID", "ShaderView requires a WGSL string literal as its first argument");
+            return;
+        }
+        const auto validation = validate_wgsl(literal->text);
+        if (!validation) {
+            report(validation.error->code, validation.error->message);
+            return;
+        }
+        const auto list = resolve(field(props, "uniforms"));
+        if (list.op() != "SLICE_LITERAL") {
+            report("E_UI_WGSL_INVALID", "ShaderView requires a literal list of initial uniforms");
+            return;
+        }
+        std::vector<std::byte> bytes(validation.uniform_size);
+        std::set<std::pair<std::string, uint32_t>> written;
+        for (size_t i = 2; i < list.size(); ++i) {
+            const auto uniform = list.at(i);
+            const auto name = scalar(resolve(field(uniform, "name")), CodecId::GermanString24);
+            const auto index = shader_scalar<uint32_t>(field(uniform, "index"), CodecId::U32);
+            const auto value = shader_value(resolve(field(uniform, "value")));
+            if (!name || !index || !value) {
+                report("E_UI_WGSL_INVALID", "ShaderView initial uniform name, index, and value must be constant");
+                return;
+            }
+            if (!written.emplace(name->text, *index).second) {
+                report("E_UI_WGSL_INVALID", "duplicate shader uniform `" + name->text + "`");
+                return;
+            }
+            try {
+                write_shader_uniform(validation.uniforms, bytes, name->text, *index, *value);
+            } catch (const std::invalid_argument& error) {
+                report("E_UI_WGSL_INVALID", "shader uniform `" + name->text + "`: " + error.what());
+                return;
+            }
+        }
+        node.props.push_back(write(PropertyId::ShaderSource, *literal));
+        if (!bytes.empty())
+            node.props.push_back(write(PropertyId::ShaderUniforms, {CodecId::GermanString24, 0,
+                                                                  encode_shader_uniforms(bytes)}));
     }
 
     void lower_primitive(ViewNode& node, std::vector<ViewNode>& nodes, Term props,
@@ -929,6 +1065,33 @@ LowerResult lower_analysis_file(const std::filesystem::path& analysis_path, cons
     if (!input.read(bytes.data(), static_cast<std::streamsize>(bytes.size())))
         return invalid_analysis("could not read analysis file", analysis_path.string());
     return lower_analysis_json(bytes, opts);
+}
+
+std::vector<Diagnostic> check_ui_shader_uniforms(
+    std::string_view analysis_json, std::span<const int64_t> verified_ui_sources) {
+    const auto document = sema::JsonReader(analysis_json).read();
+    bool has_shader = false;
+    for (const auto& function : document.at("functions").items()) {
+        for (const auto& call : function.at("calls").items()) {
+            if (call.at("callee").text() == "x.ui.ShaderView") {
+                has_shader = true;
+                break;
+            }
+        }
+        if (has_shader) break;
+    }
+    if (!has_shader) return {};
+
+    auto lowered = lower_analysis_json(analysis_json, {
+        .emit_state_schemas = false,
+        .check_policy = false,
+        .emit_view_hir_jsonl = false,
+        .verified_ui_sources = verified_ui_sources,
+    });
+    std::erase_if(lowered.diagnostics, [](const auto& diagnostic) {
+        return diagnostic.code != "E_UI_WGSL_INVALID";
+    });
+    return std::move(lowered.diagnostics);
 }
 
 } // namespace keel::ui_tool

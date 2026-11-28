@@ -426,6 +426,63 @@ fn remove_label(text: String) -> String {
     }), std::source_location::current());
 }
 
+void test_native_layout_lints(const fs::path& tool, const TempDirectory& fixture) {
+    const std::string source = R"(
+package fixture.native_layout
+
+import x.ui
+
+struct ButtonProps { label: String, style: Style }
+fn Button(props: ButtonProps) -> UiNode { return Canvas(CanvasProps { style: props.style }) }
+fn activate() {}
+
+struct BadgeProps { bg: u32 }
+fn Badge(props: BadgeProps) -> UiNode { return Canvas(CanvasProps {}) }
+
+@x.ui.view fn panel(dynamic_width: i32) -> UiNode {
+    return Column(ColumnProps {
+        children: [
+            Button(ButtonProps { label: "Tiny", style: Style { width: 2_4, height: 38 } }),
+            Button(ButtonProps { label: "Large", style: Style { width: 44, height: 52 } }),
+            Button(ButtonProps { label: "Constrained", style: Style { max_width: 30 } }),
+            Button(ButtonProps { label: "Clamped", style: Style { width: 21, min_width: 44 } }),
+            Button(ButtonProps { label: "Dynamic", style: Style { width: dynamic_width } }),
+            Canvas(CanvasProps { style: Style { width: 13, height: 11 } }),
+            Canvas(CanvasProps { on_click: Some(activate) }),
+            Text(TextProps { text: Rx.const("Activate"), role: Role.Button, on_click: Some(activate) }),
+            Badge(BadgeProps { bg: 0x123456ff }),
+        ],
+    })
+}
+)";
+    const auto file = fixture.write("native_layout.keel", source);
+    const auto base = run_process(tool, {"lint", "--format=json", file.string()});
+    check(base.status == 0);
+    const auto normal = JsonReader(base.out).read();
+    check(diagnostic_count(normal, "warnings", "W1228") == 2);
+    check(diagnostic_count(normal, "warnings", "W1229") == 0);
+
+    const auto strict = run_process(tool, {"lint", "--format=json", "--deny-warnings", "--no-tells", file.string()});
+    check(strict.status == 1);
+    const auto report = JsonReader(strict.out).read();
+    check(diagnostic_count(report, "warnings", "W1228") == 2);
+    check(diagnostic_count(report, "warnings", "W1229") == 7);
+    const auto span = [&](std::string_view code, std::string_view rule, size_t offset, size_t length) {
+        check(std::ranges::any_of(report.at("warnings").items(), [&](const auto& item) {
+            return item.at("code").text() == code && item.at("rule").text() == rule &&
+                item.at("offset").template number<size_t>() == offset &&
+                item.at("length").template number<size_t>() == length &&
+                item.at("line").template number<size_t>().value_or(0) > 0 &&
+                item.at("end_col").template number<size_t>().value_or(0) ==
+                    item.at("col").template number<size_t>().value_or(0) + length;
+        }));
+    };
+    span("W1228", "ui-mobile-touch-target", position_of(source, "2_4"), 3);
+    span("W1228", "ui-mobile-touch-target", position_of(source, "max_width: 30") + 11, 2);
+    span("W1229", "ui-hardcoded-tell", position_of(source, "0x123456ff"), 10);
+    span("W1229", "ui-hardcoded-tell", position_of(source, "CanvasProps { on_click"), 11);
+}
+
 void test_standalone_agent_spec_is_linted(const fs::path& tool,
                                           const TempDirectory& fixture) {
     constexpr std::string_view source = R"(
@@ -584,7 +641,8 @@ void test_vocab(const fs::path& tool) {
 
     const fs::path root = KEEL_UI_SOURCE_ROOT;
     const auto ui_source = TempDirectory::read(root / "x/ui/ui.keel") +
-        TempDirectory::read(root / "x/ui/base.keel");
+        TempDirectory::read(root / "x/ui/base.keel") +
+        TempDirectory::read(root / "x/ui/shader.keel");
     const auto controls = public_node_controls(ui_source);
     check(!controls.empty());
     for (const auto& control : controls)
@@ -767,6 +825,7 @@ int main(int argc, char** argv) {
     test_hidden_controls_do_not_compete_for_w1226(tool, fixture);
     test_w1226_requires_literal_or_constant_label(tool, fixture);
     test_standalone_agent_spec_is_linted(tool, fixture);
+    test_native_layout_lints(tool, fixture);
     test_vocab(tool);
     test_formatter_canonical_order(tool, fixture);
     test_formatter_nested_order(tool, fixture);

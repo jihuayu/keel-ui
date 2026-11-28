@@ -144,6 +144,10 @@ int mock_keelc(std::string_view command, const Arguments& args) {
         ]})");
         return 0;
     }
+    if (fs::path(args[0]).filename() == "native.keel") {
+        write_file(emit->substr(16), R"({"schema":"keel.analysis.v1","pointer_bytes":8,"functions":[]})");
+        return 0;
+    }
     return 1;
 }
 

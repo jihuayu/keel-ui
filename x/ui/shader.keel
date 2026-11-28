@@ -1,0 +1,86 @@
+//! A WGSL layer between a view's native background and its children.
+
+package x.ui
+
+pub struct ShaderBuiltins {
+    pub size: [2]f32,
+    pub time: f32,
+    pub scale: f32,
+}
+
+pub enum ShaderUniformValue {
+    F32(f32),
+    U32(u32),
+    I32(i32),
+    Vec2f([2]f32),
+    Vec3f([3]f32),
+    Vec4f([4]f32),
+    // Four columns, each with four elements.
+    Mat4x4f([16]f32),
+}
+
+pub struct ShaderUniform {
+    pub name: String,
+    pub index: u32 = 0,
+    pub value: ShaderUniformValue,
+}
+
+pub struct Uniforms {
+    head: Option[fn() -> UniformEntry] = None,
+}
+
+struct UniformEntry {
+    field: ShaderUniform,
+    rest: Uniforms,
+}
+
+impl Uniforms {
+    pub fn uncons(self) -> Option[(ShaderUniform, Uniforms)] {
+        match self.head {
+            Some(read) => {
+                let entry = read()
+                return Some((entry.field, entry.rest))
+            },
+            None => { return None },
+        }
+    }
+}
+
+@pure @no_suspend
+fn prepend_uniform(field: ShaderUniform, rest: Uniforms) -> Uniforms {
+    return Uniforms { head: Some(|| UniformEntry { field: field, rest: rest }) }
+}
+
+@pure @no_suspend
+fn copy_uniforms(fields: []ShaderUniform) -> Uniforms {
+    let mut result = Uniforms {}
+    let mut i = fields.len
+    while i > 0 {
+        i -= 1
+        result = prepend_uniform(fields[i], result)
+    }
+    return result
+}
+
+pub struct ShaderProgram {
+    pub source: String,
+    pub uniforms: Uniforms,
+}
+
+@view pub struct ShaderProps {
+    pub style: Style = Style {},
+    pub children: []UiNode,
+    pub uniforms: []ShaderUniform,
+}
+
+// The first argument is a string literal declaring fn shade(uv: vec2f) -> vec4f.
+// WGSL may declare struct Uniforms and read its fields through uniforms.<name>.
+@pure @no_suspend
+pub fn ShaderView(source: String, props: ShaderProps) -> UiNode {
+    return UiNode {
+        kind: PrimitiveKind.View,
+        style: props.style,
+        children: copy_children(props.children),
+        shader: Some(ShaderProgram { source: source, uniforms: copy_uniforms(props.uniforms) }),
+    }
+}

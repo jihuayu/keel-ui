@@ -89,7 +89,10 @@ private:
 
 class SimWindow {
 public:
-    explicit SimWindow(Viewport viewport, TextMeasure measure = nullptr);
+    explicit SimWindow(Viewport viewport, TextMeasure measure = nullptr,
+                       TextBackend backend = TextBackend::Deterministic,
+                       Viewport quantum = {});
+    explicit SimWindow(Viewport viewport, TextMeasure measure, Viewport quantum);
     ~SimWindow();
     SimWindow(const SimWindow&) = delete;
     SimWindow& operator=(const SimWindow&) = delete;
@@ -104,7 +107,9 @@ public:
     void set_style(NodeId id, Style style);
     void set_text(NodeId id, std::string_view text);
     void set_property(NodeId id, PropertyId property, const Literal& value);
+    [[nodiscard]] ShaderView* shader(NodeId id);
     void resize(Viewport viewport);
+    void set_environment(LayoutEnvironment environment);
 
     SignalId create_signal(Literal value);
     void bind_signal(NodeId id, PropertyId property, SignalId signal);
