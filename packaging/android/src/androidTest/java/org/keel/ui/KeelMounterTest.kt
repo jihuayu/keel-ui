@@ -249,14 +249,22 @@ class KeelMounterTest {
         assertNotEquals(Color.RED, bitmap.getPixel(10, 150))
 
         val downTime = SystemClock.uptimeMillis()
-        val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, 125f, 50f, 0)
-        val up = MotionEvent.obtain(downTime, downTime + 1, MotionEvent.ACTION_UP, 125f, 50f, 0)
+        val hitDown = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, 125f, 50f, 0)
+        val hitUp = MotionEvent.obtain(downTime, downTime + 1, MotionEvent.ACTION_UP, 125f, 50f, 0)
+        val untransformedOnlyDown =
+            MotionEvent.obtain(downTime, downTime + 2, MotionEvent.ACTION_DOWN, 10f, 50f, 0)
+        val untransformedOnlyUp =
+            MotionEvent.obtain(downTime, downTime + 3, MotionEvent.ACTION_UP, 10f, 50f, 0)
         instrumentation.runOnMainSync {
-            assertTrue(layout.dispatchTouchEvent(down))
-            assertTrue(layout.dispatchTouchEvent(up))
+            assertTrue(layout.dispatchTouchEvent(hitDown))
+            assertTrue(layout.dispatchTouchEvent(hitUp))
+            assertFalse(layout.dispatchTouchEvent(untransformedOnlyDown))
+            assertFalse(layout.dispatchTouchEvent(untransformedOnlyUp))
         }
-        down.recycle()
-        up.recycle()
+        hitDown.recycle()
+        hitUp.recycle()
+        untransformedOnlyDown.recycle()
+        untransformedOnlyUp.recycle()
         assertEquals(2, touches)
         bitmap.recycle()
     }
