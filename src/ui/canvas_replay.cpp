@@ -389,7 +389,7 @@ bool replay(cairo_t* cr, CanvasFrame frame, AnimSnapshot slots,
         if (op.opcode != CanvasOpcode::ColorStop) gradient = nullptr;
         if (op.opcode >= CanvasOpcode::MoveTo && op.opcode <= CanvasOpcode::ClosePath) {
             path_changed |= changed || state.transform_changed;
-            if (!state.transform_valid) continue;
+            if (!state.transform_valid && op.opcode != CanvasOpcode::ClosePath) continue;
         }
         cairo_matrix_t adjustment;
         switch (op.opcode) {

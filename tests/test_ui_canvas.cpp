@@ -134,6 +134,20 @@ void test_hit_testing() {
     check(!is_point_in_path(canvas.frame(), .1f, .1f), "rounded rectangle corner");
 }
 
+void test_close_path_under_singular_transform() {
+    CanvasRecorder canvas;
+    canvas.move_to(0, 0);
+    canvas.line_to(10, 0);
+    canvas.line_to(10, 10);
+    canvas.save();
+    canvas.scale(0, 1);
+    canvas.close_path();
+    canvas.restore();
+    canvas.set_stroke_width(1);
+    check(is_point_in_stroke(canvas.frame(), 5, 5),
+          "close_path was skipped under a singular transform");
+}
+
 void test_animation_and_damage() {
     AnimSlots slots;
     const auto x = slots.create(2);
@@ -336,6 +350,7 @@ int main() {
         test_svg();
         test_svg_arc_preserves_unrounded_start();
         test_hit_testing();
+        test_close_path_under_singular_transform();
         test_animation_and_damage();
         test_measure_text();
         test_raster();
