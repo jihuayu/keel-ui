@@ -141,7 +141,8 @@ def check_annotation():
     assert "ui_state_schemas" not in document and "state_layout_fingerprint" not in document
 
 
-with TemporaryDirectory(prefix="keel-state-snap-") as work:
+# Keep generated sources within reach of this checkout's x.ui package.
+with TemporaryDirectory(prefix=".keel-state-snap-", dir=FIXTURES.parents[1]) as work:
     temp = Path(work)
     check_migration(temp)
     check_nested(temp)
