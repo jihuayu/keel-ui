@@ -17,6 +17,7 @@ const NODE_SIGNAL: u8 = 0
 const NODE_MEMO: u8 = 1
 const NODE_EFFECT: u8 = 2
 const NODE_BINDING: u8 = 3
+const NODE_SELECTOR: u8 = 4
 const CLEAN: u8 = 0
 const MAYBE_DIRTY: u8 = 1
 const DIRTY: u8 = 2
@@ -69,6 +70,17 @@ struct Edge {
     alive: bool = true,
     seen_version: u64,
     prev_tracking: i32,
+    selector_key: Option[u64] = None,
+    prev_bucket: i32 = NO_LINK,
+    next_bucket: i32 = NO_LINK,
+}
+
+// The sparse index points into the shared edge pool. Ordinary subscriber
+// links also let owner disposal visit every edge incident to the selector.
+struct SelectorBucket {
+    selector: i32 = NO_LINK,
+    key: u64 = 0,
+    head: i32 = NO_LINK,
 }
 
 struct Computation[T] {
@@ -81,6 +93,7 @@ struct Computation[T] {
 pub enum BindingSource {
     Signal(SignalHandle),
     Memo(MemoHandle),
+    Selected { selector: SelectorHandle, key: u64 },
 }
 
 pub struct BindingSlot {
@@ -145,6 +158,7 @@ struct GraphState {
     tracking: i32 = NO_LINK,
     batch_depth: i64 = 0,
     flushing: bool = false,
+    bucket_count: i64 = 0,
 }
 
 trait ReactiveEq {
@@ -198,8 +212,12 @@ struct GraphStorage {
     push_stack: Vec[i32],
     lost: NodeQueue,
     dirty: NodeQueue,
+    dirty_selectors: NodeQueue,
     ready: Vec[SlotKey],
     bindings: SlotMap[BindingSlot],
+    selector_keys: SlotMap[Option[u64]],
+    buckets: Vec[SelectorBucket],
+    bucket_scratch: Vec[SelectorBucket],
     async_ready: NodeQueue,
     completions: SlotMap[AsyncCompletion],
     i64_slab: SlotMap[i64],
@@ -224,8 +242,12 @@ impl GraphStorage {
             push_stack: Vec[i32].create(),
             lost: NodeQueue.create(),
             dirty: NodeQueue.create(),
+            dirty_selectors: NodeQueue.create(),
             ready: Vec[SlotKey].create(),
             bindings: SlotMap[BindingSlot].create(),
+            selector_keys: SlotMap[Option[u64]].create(),
+            buckets: Vec[SelectorBucket].create(),
+            bucket_scratch: Vec[SelectorBucket].create(),
             async_ready: NodeQueue.create(),
             completions: SlotMap[AsyncCompletion].create(),
             i64_slab: SlotMap[i64].create(),
@@ -246,7 +268,9 @@ impl GraphStorage {
         assert_msg(!self.is_in_compute_phase() && !phase.flushing, "cannot destroy an active graph")
         let GraphStorage {
             nodes: nodes, owners: owners, edges: edges, push_stack: push_stack, state: state,
-            lost: lost, dirty: dirty, ready: ready, bindings: bindings,
+            lost: lost, dirty: dirty, dirty_selectors: dirty_selectors,
+            ready: ready, bindings: bindings, selector_keys: selector_keys,
+            buckets: buckets, bucket_scratch: bucket_scratch,
             async_ready: async_ready, completions: completions,
             i64_slab: i64_slab, i64_computations: i64_computations,
             f64_slab: f64_slab, f64_computations: f64_computations,
@@ -259,8 +283,12 @@ impl GraphStorage {
         push_stack.destroy()
         lost.destroy()
         dirty.destroy()
+        dirty_selectors.destroy()
         ready.destroy()
         bindings.destroy()
+        selector_keys.destroy()
+        buckets.destroy()
+        bucket_scratch.destroy()
         async_ready.destroy()
         completions.destroy()
         i64_slab.destroy()
@@ -403,8 +431,9 @@ impl GraphStorage {
         let node = self.node_at(index)
         if node.lost_entry != NO_LINK { let _ = self.lost.remove(node.lost_entry) }
         if node.dirty_entry != NO_LINK {
-            if node.state != CLEAN { self.dirty.unlink(node.dirty_entry) }
-            let _ = self.dirty.entries.remove(linked_slot(self.dirty.entries, node.dirty_entry))
+            let queue = self.leaf_queue(node.kind)
+            if node.state != CLEAN { queue.unlink(node.dirty_entry) }
+            let _ = queue.entries.remove(linked_slot(queue.entries, node.dirty_entry))
         }
         if node.kind == NODE_BINDING { let _ = self.bindings.remove(node.binding) }
         self.cancel_completion(node)
@@ -420,7 +449,11 @@ impl GraphStorage {
         let mut disposed = self.node_at(index)
         disposed.state = DISPOSED
         self.save_node(index, disposed)
-        self.release_value(node)
+        if node.kind == NODE_SELECTOR {
+            let _ = self.selector_keys.remove(node.value_key())
+        } else {
+            self.release_value(node)
+        }
         let _ = self.nodes.remove(graph_slot(index as u32, node.generation))
         return node.next_owned
     }
@@ -522,6 +555,12 @@ impl GraphStorage {
     }
 
     @no_suspend fn link_edge(self, src_index: i32, dst_index: i32) -> i32 {
+        return self.link_subscription(src_index, dst_index, None)
+    }
+
+    @no_suspend fn link_subscription(
+        self, src_index: i32, dst_index: i32, selector_key: Option[u64],
+    ) -> i32 {
         let mut src = self.node_at(src_index)
         let mut dst = self.node_at(dst_index)
         let edge = Edge {
@@ -531,6 +570,7 @@ impl GraphStorage {
             next_dep: dst.first_dep_edge,
             seen_version: src.version,
             prev_tracking: src.tracking_edge,
+            selector_key: selector_key,
         }
         let index = link_index(self.edges.insert(edge))
         if edge.next_sub != NO_LINK {
@@ -547,11 +587,13 @@ impl GraphStorage {
         dst.first_dep_edge = index
         self.save_node(src_index, src)
         self.save_node(dst_index, dst)
+        if let Some(key) = selector_key { self.link_bucket(index, edge, key) }
         return index
     }
 
     @no_suspend fn unlink_edge(self, index: i32) -> void {
         let mut edge = self.edge_at(index)
+        if let Some(key) = edge.selector_key { self.unlink_bucket(edge, key) }
         if edge.prev_sub == NO_LINK {
             let mut src = self.node_at(edge.src_node)
             src.first_sub_edge = edge.next_sub
@@ -866,18 +908,179 @@ impl NodeQueue {
 }
 
 impl GraphStorage {
+    @no_suspend fn bucket_home(self, selector: i32, key: u64) -> i64 {
+        let mut hash = key ^ (selector as u64).wrapping_mul(0x9e3779b97f4a7c15)
+        // SplitMix64 finalizer, including high bits from sparse row keys.
+        hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+        hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d049bb133111eb)
+        return ((hash ^ (hash >> 31)) as i64) & (self.buckets.len() - 1)
+    }
+
+    @no_suspend fn find_bucket(self, selector: i32, key: u64) -> i64 {
+        let mask = self.buckets.len() - 1
+        let mut index = self.bucket_home(selector, key)
+        while true {
+            let bucket = self.buckets.index_get(index)
+            if bucket.selector == NO_LINK || (bucket.selector == selector && bucket.key == key) {
+                return index
+            }
+            index = (index + 1) & mask
+        }
+        return index
+    }
+
+    // Grow only when registering a subscription. The probe table stays
+    // below its load limit even when a frame visits a key with no bucket.
+    @no_suspend fn grow_buckets(self) -> void {
+        let capacity = self.buckets.len()
+        let next = if capacity == 0 { 8 } else { capacity * 2 }
+        self.bucket_scratch.reserve(self.state.index_get(0).bucket_count)
+        let mut index = 0
+        while index < capacity {
+            let bucket = self.buckets.index_get(index)
+            if bucket.selector != NO_LINK { self.bucket_scratch.push(bucket) }
+            let _ = self.buckets.set(index, SelectorBucket {})
+            index += 1
+        }
+        self.buckets.reserve(next)
+        while self.buckets.len() < next { self.buckets.push(SelectorBucket {}) }
+        index = 0
+        while index < self.bucket_scratch.len() {
+            let bucket = self.bucket_scratch.index_get(index)
+            let _ = self.buckets.set(self.find_bucket(bucket.selector, bucket.key), bucket)
+            index += 1
+        }
+        self.bucket_scratch.clear()
+    }
+
+    @no_suspend fn link_bucket(self, edge_index: i32, mut edge: Edge, key: u64) -> void {
+        if self.buckets.is_empty() { self.grow_buckets() }
+        let mut index = self.find_bucket(edge.src_node, key)
+        let head = self.buckets.index_get(index).head
+        if head == NO_LINK {
+            let mut state = self.state.index_get(0)
+            let capacity = self.buckets.len()
+            if state.bucket_count >= capacity - capacity / 4 {
+                self.grow_buckets()
+                index = self.find_bucket(edge.src_node, key)
+            }
+            state.bucket_count += 1
+            let _ = self.state.set(0, state)
+        } else {
+            let mut next = self.edge_at(head)
+            next.prev_bucket = edge_index
+            self.save_edge(head, next)
+        }
+        edge.next_bucket = head
+        self.save_edge(edge_index, edge)
+        let _ = self.buckets.set(index, SelectorBucket { selector: edge.src_node, key: key, head: edge_index })
+    }
+
+    @no_suspend fn unlink_bucket(self, edge: Edge, key: u64) -> void {
+        if edge.next_bucket != NO_LINK {
+            let mut next = self.edge_at(edge.next_bucket)
+            next.prev_bucket = edge.prev_bucket
+            self.save_edge(edge.next_bucket, next)
+        }
+        if edge.prev_bucket != NO_LINK {
+            let mut prev = self.edge_at(edge.prev_bucket)
+            prev.next_bucket = edge.next_bucket
+            self.save_edge(edge.prev_bucket, prev)
+        } else {
+            let index = self.find_bucket(edge.src_node, key)
+            if edge.next_bucket == NO_LINK {
+                self.remove_bucket(index)
+            } else {
+                let _ = self.buckets.set(index, SelectorBucket {
+                    selector: edge.src_node, key: key, head: edge.next_bucket,
+                })
+            }
+        }
+    }
+
+    @no_suspend fn remove_bucket(self, mut hole: i64) -> void {
+        let mask = self.buckets.len() - 1
+        let mut index = (hole + 1) & mask
+        let mut bucket = self.buckets.index_get(index)
+        while bucket.selector != NO_LINK {
+            let home = self.bucket_home(bucket.selector, bucket.key)
+            // Move an entry when its probe sequence crosses the hole.
+            if ((hole - home) & mask) < ((index - home) & mask) {
+                let _ = self.buckets.set(hole, bucket)
+                hole = index
+            }
+            index = (index + 1) & mask
+            bucket = self.buckets.index_get(index)
+        }
+        let _ = self.buckets.set(hole, SelectorBucket {})
+        let mut state = self.state.index_get(0)
+        state.bucket_count -= 1
+        let _ = self.state.set(0, state)
+    }
+
+    // Key signals use the i64 slab. Interpret their bits as u64 keys.
+    @no_suspend fn create_selector(self, source: SignalHandle) -> SelectorHandle {
+        assert_msg(!self.is_in_compute_phase(), "cannot create a selector during compute")
+        let initial = self.read_signal(source, self.i64_slab, ValueType.Int, false) orelse {
+            assert_msg(false, "a selector requires a live i64 signal")
+            return SelectorHandle { idx: 0, generation: 0 }
+        }
+        let slot = self.selector_keys.insert(Some(initial as u64))
+        let key = self.insert_node(NodeHeader {
+            kind: NODE_SELECTOR,
+            value_type: ValueType.Bool,
+            value_slot: slot.index as u32,
+            value_generation: slot.generation as u32,
+        })
+        let index = link_index(key)
+        let _ = self.link_edge(source.idx as i32, index)
+        self.register_leaf(index)
+        return SelectorHandle { idx: key.index as u32, generation: key.generation as u32 }
+    }
+
+    @no_suspend fn prepare_selector(self, index: i32, node: NodeHeader) -> void {
+        let committed_key = self.selector_keys.get(node.value_key()) orelse { return }
+        let mut next: Option[u64] = None
+        if node.first_dep_edge != NO_LINK {
+            let source = self.node_at(self.edge_at(node.first_dep_edge).src_node)
+            if let Some(value) = self.i64_slab.get(source.value_key()) { next = Some(value as u64) }
+        }
+        if next == committed_key { return }
+        self.wake_selector_bucket(index, committed_key)
+        self.wake_selector_bucket(index, next)
+        let _ = self.selector_keys.set(node.value_key(), next)
+        self.bump_version(index)
+    }
+
+    @no_suspend fn wake_selector_bucket(self, selector: i32, key: Option[u64]) -> void {
+        let selected = key orelse { return }
+        if self.buckets.is_empty() { return }
+        let mut edge_index = self.buckets.index_get(self.find_bucket(selector, selected)).head
+        while edge_index != NO_LINK {
+            let edge = self.edge_at(edge_index)
+            self.mark_dirty(edge.dst_node, DIRTY)
+            edge_index = edge.next_bucket
+        }
+    }
+
+    @no_suspend fn leaf_queue(self, kind: u8) -> NodeQueue {
+        return if kind == NODE_SELECTOR { self.dirty_selectors } else { self.dirty }
+    }
+
     // Each scheduled node owns a queue entry for its entire lifetime. The
     // ready list can hold all registered leaves in a single frame.
     @no_suspend fn register_leaf(self, index: i32) -> void {
         let mut node = self.node_at(index)
-        node.dirty_entry = link_index(self.dirty.entries.insert(QueueEntry { node: index }))
+        let queue = self.leaf_queue(node.kind)
+        node.dirty_entry = link_index(queue.entries.insert(QueueEntry { node: index }))
         self.save_node(index, node)
-        self.ready.reserve(self.dirty.entries.len())
+        if node.kind != NODE_SELECTOR { self.ready.reserve(self.dirty.entries.len()) }
         if node.state != CLEAN { self.enqueue_leaf(index) }
     }
 
     @no_suspend fn enqueue_leaf(self, index: i32) -> void {
-        self.dirty.append(self.node_at(index).dirty_entry)
+        let node = self.node_at(index)
+        self.leaf_queue(node.kind).append(node.dirty_entry)
     }
 
     @no_suspend fn register_effect[T](
@@ -900,15 +1103,15 @@ impl GraphStorage {
         computations: SlotMap[Computation[T]], op: Computation[T],
     ) -> Option[BindingHandle] {
         if self.is_in_compute_phase() || dirty_tier > DIRTY_TREE { return None }
-        let source_key = match source {
-            .Signal(handle) => graph_slot(handle.idx, handle.generation),
-            .Memo(handle) => graph_slot(handle.idx, handle.generation),
+        let sources: (SlotKey, u8, Option[u64]) = match source {
+            .Signal(handle) => (graph_slot(handle.idx, handle.generation), NODE_SIGNAL, None),
+            .Memo(handle) => (graph_slot(handle.idx, handle.generation), NODE_MEMO, None),
+            .Selected(handle, key) => {
+                (graph_slot(handle.idx, handle.generation), NODE_SELECTOR, Some(key))
+            },
         }
+        let (source_key, kind, selector_key) = sources
         let upstream = self.nodes.get(source_key) orelse { return None }
-        let kind = match source {
-            .Signal(_) => NODE_SIGNAL,
-            .Memo(_) => NODE_MEMO,
-        }
         if upstream.kind != kind || upstream.value_type != value_type { return None }
 
         let key = self.register_value(NODE_BINDING, slab, value_type, initial, computations, op)
@@ -919,7 +1122,7 @@ impl GraphStorage {
             node_id: index as u32, target_ui_node: target, prop_id: prop_id, dirty_tier: dirty_tier,
         })
         self.save_node(index, node)
-        let _ = self.link_edge(link_index(source_key), index)
+        let _ = self.link_subscription(link_index(source_key), index, selector_key)
         self.register_leaf(index)
         return Some(BindingHandle { idx: index as u32, generation: node.generation })
     }
@@ -939,6 +1142,10 @@ impl GraphStorage {
         if binding.last_seen_version == src.version { return false }
         binding.last_seen_version = src.version
         let _ = self.bindings.set(node.binding, binding)
+        if let Some(key) = edge.selector_key {
+            let committed_key = self.selector_keys.get(src.value_key()) orelse { return false }
+            return self.set_binding_value(node, committed_key == Some(key), self.bool_slab)
+        }
         return match node.value_type {
             .Int => self.copy_binding_value(node, src, self.i64_slab),
             .Float => self.copy_binding_value(node, src, self.f64_slab),
@@ -954,6 +1161,10 @@ impl GraphStorage {
         slab: SlotMap[T],
     ) -> bool {
         let value = slab.get(src.value_key()) orelse { return false }
+        return self.set_binding_value(dst, value, slab)
+    }
+
+    @no_suspend fn set_binding_value[T: ReactiveEq](self, dst: NodeHeader, value: T, slab: SlotMap[T]) -> bool {
         let old = slab.get(dst.value_key()) orelse { return false }
         if dst.version != 0 && old.reactive_equal(value) { return false }
         let _ = slab.set(dst.value_key(), value)
@@ -961,6 +1172,19 @@ impl GraphStorage {
     }
 
     @no_suspend fn prepare_leaves(self) -> void {
+        // Commit the keys before preparing bindings, including newly mounted
+        // slots that may already be dirty in the same frame.
+        let mut selector_entry = self.dirty_selectors.first()
+        while selector_entry != NO_LINK {
+            let index = self.dirty_selectors.entry_at(selector_entry).node
+            self.dirty_selectors.unlink(selector_entry)
+            let mut node = self.node_at(index)
+            self.prepare_selector(index, node)
+            node = self.node_at(index)
+            node.state = CLEAN
+            self.save_node(index, node)
+            selector_entry = self.dirty_selectors.first()
+        }
         let mut entry = self.dirty.first()
         while entry != NO_LINK {
             let index = self.dirty.entry_at(entry).node
@@ -1033,7 +1257,7 @@ impl GraphStorage {
 
         let completed = self.deliver_completions()
         self.propagate_lost_dependencies()
-        if self.dirty.first() == NO_LINK { return completed }
+        if self.dirty.first() == NO_LINK && self.dirty_selectors.first() == NO_LINK { return completed }
         state.flushing = true
         let _ = self.state.set(0, state)
         self.prepare_leaves()
@@ -1440,6 +1664,11 @@ impl WriteCtx {
             self.graph.bool_slab, ValueType.Bool, false, self.graph.bool_computations,
             Computation[bool] { compute: Some(compute), apply: Some(apply), ctx: ctx },
         )
+    }
+
+    // The source is a live i64 signal whose bits represent the u64 key.
+    @no_suspend pub fn create_selector(mut self, source: SignalHandle) -> SelectorHandle {
+        return self.graph.create_selector(source)
     }
 
     @no_suspend pub fn bind_bool(
