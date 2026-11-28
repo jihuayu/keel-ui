@@ -287,8 +287,11 @@ constexpr std::array justifications{"flex-start"sv, "center"sv, "flex-end"sv,
                                     "space-between"sv, "space-around"sv, "space-evenly"sv};
 constexpr std::array shadows{"none"sv, "0 1px 2px #0003"sv, "0 2px 8px #0003"sv,
                              "0 4px 16px #0003"sv};
-constexpr std::array fonts{"system-ui"sv, "system-ui"sv, "system-ui"sv, "system-ui"sv, "monospace"sv};
-constexpr std::array font_sizes{"14px"sv, "12px"sv, "20px"sv, "28px"sv, "14px"sv};
+constexpr std::array fonts{
+    "system-ui"sv, "system-ui"sv, "system-ui"sv, "system-ui"sv, "monospace"sv, "system-ui"sv,
+};
+constexpr std::array font_sizes{"14px"sv, "12px"sv, "20px"sv, "28px"sv, "14px"sv, "14px"sv};
+constexpr uint64_t tabular_nums_font_token = 5; // x.ui.FontToken.TabularNums
 
 constexpr CssProperty css_property(PropertyId id) {
     using enum PropertyId;
@@ -742,6 +745,8 @@ private:
                     add_class(classes, "font-size:" + std::string(font_sizes[value->bits]), variant);
                 add_class(classes, value->bits == 2 || value->bits == 3
                     ? "font-weight:600" : "font-weight:400", variant);
+                if (value->bits == tabular_nums_font_token)
+                    add_class(classes, "font-variant-numeric:tabular-nums", variant);
             }
         }
     }
@@ -1413,7 +1418,13 @@ private:
             return write(part);
         });
         // Unrepresentable CSS values leave the base atomic declaration active.
-        return !began || (valid_or_written && write(";"));
+        if (!began) return true;
+        if (!valid_or_written || !write(";")) return false;
+        if (instruction.property == PropertyId::Font) {
+            return write(value.bits == tabular_nums_font_token
+                ? "font-variant-numeric:tabular-nums;" : "font-variant-numeric:normal;");
+        }
+        return true;
     }
 
     static constexpr auto row_prefix = "<!--keel-row:"sv;

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
+#include <iomanip>
 #include <limits>
 #include <locale>
 #include <map>
@@ -154,21 +156,27 @@ void json_string(std::ostream& out, std::string_view value) {
 std::string_view role_name(Role role) {
     constexpr std::string_view names[] = {
         "None", "Group", "Heading", "Text", "Button", "Link", "Image", "List",
-        "ListItem", "Option", "TextBox", "Dialog", "Status",
+        "ListItem", "Option", "TextBox", "Dialog", "Status", "Menu", "MenuItem",
+        "TabList", "Tab", "TabPanel", "Tree", "TreeItem", "Table", "Row", "Cell",
+        "ColumnHeader", "Separator",
     };
     return static_cast<size_t>(role) < std::size(names) ? names[static_cast<size_t>(role)] : names[0];
 }
 
-void accessibility_json(std::ostream& out, const LayoutPipeline& layout, NodeId id) {
+void accessibility_json(std::ostream& out, const SimWindow& window, NodeId id) {
+    const auto& layout = window.layout();
     const auto& n = layout.node(id);
     out << "{\"node_id\":" << id << ",\"role\":";
     json_string(out, role_name(n.role));
     out << ",\"name\":";
     json_string(out, n.name);
     out << ",\"children\":[";
+    bool first = true;
     for (NodeId child = n.first_child; child != kNoNode; child = layout.node(child).next_sibling) {
-        if (child != n.first_child) out << ',';
-        accessibility_json(out, layout, child);
+        if (!window.is_interactive(child)) continue;
+        if (!first) out << ',';
+        first = false;
+        accessibility_json(out, window, child);
     }
     out << "]}";
 }
@@ -355,6 +363,14 @@ struct SimWindow::State {
         : layout(viewport, 256, measure, backend, quantum), clock(0) {}
 
     LayoutPipeline layout;
+    double frame_ms = 0;
+    bool updating_frame = false;
+    MountBatch finish_frame(std::chrono::steady_clock::time_point start) {
+        auto batch = layout.commit();
+        frame_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+        return batch;
+    }
     SimClock clock;
     HirHostBindings host;
     std::shared_ptr<AgentBridge> agent;
@@ -747,8 +763,10 @@ SimWindow::SimWindow(Viewport viewport, TextMeasure measure, Viewport quantum)
 SimWindow::~SimWindow() = default;
 
 void SimWindow::mount_view_hir(const ViewHirUnit& unit, HirHostBindings host) {
+    const auto start = std::chrono::steady_clock::now();
     auto& s = *state_;
-    require(!s.dispatching && s.layout.root() == kNoNode, "mount_view_hir requires an empty SimWindow");
+    require(!s.dispatching && !s.updating_frame && s.layout.root() == kNoNode,
+            "mount_view_hir requires an empty SimWindow");
     require(unit.schema == kViewHirSchema && !unit.templates.empty(), "invalid HIR entry view");
     auto previous_host = std::exchange(s.host, std::move(host));
     std::vector<State::PlannedNode> plans;
@@ -767,7 +785,7 @@ void SimWindow::mount_view_hir(const ViewHirUnit& unit, HirHostBindings host) {
         s.runtime[parent].hir = true;
     }
     (void)s.mount_nodes(parent, kNoNode, std::move(plans));
-    (void)commit();
+    (void)s.finish_frame(start);
 }
 
 NodeId SimWindow::create_node(NodeId parent, NodeSpec spec, NodeId before) {
@@ -806,6 +824,10 @@ void SimWindow::set_style(NodeId id, Style style) { state_->layout.set_style(id,
 
 void SimWindow::set_text(NodeId id, std::string_view text) {
     state_->layout.set_text(id, text);
+}
+
+void SimWindow::set_name(NodeId id, std::string_view name) {
+    state_->layout.set_name(id, name);
 }
 
 void SimWindow::set_property(NodeId id, PropertyId property, const Literal& value) {
@@ -897,11 +919,25 @@ void SimWindow::on(NodeId id, EventKind event, EventHandler handler) {
     slot = handler ? std::make_shared<EventHandler>(std::move(handler)) : nullptr;
 }
 
+void SimWindow::set_subtree_inactive(NodeId id, bool inactive) {
+    state_->layout.set_subtree_inactive(id, inactive);
+}
+
+bool SimWindow::is_interactive(NodeId id) const {
+    if (!layout().contains(id)) return false;
+    for (; id != kNoNode; id = layout().node(id).parent) {
+        if (layout().node(id).inactive) return false;
+    }
+    return true;
+}
+
 bool SimWindow::click_by_role(Role role, std::string_view name) {
-    require(!state_->dispatching, "nested SimWindow event");
+    const auto start = std::chrono::steady_clock::now();
+    require(!state_->dispatching && !state_->updating_frame, "nested SimWindow event");
     NodeId match = kNoNode;
     const auto search = [&](const auto& self, NodeId id) -> bool {
         const auto& n = layout().node(id);
+        if (n.inactive) return true;
         if (n.role == role && n.name == name) {
             if (match != kNoNode) return false;
             match = id;
@@ -914,21 +950,33 @@ bool SimWindow::click_by_role(Role role, std::string_view name) {
     const auto root = layout().root();
     if (root == kNoNode || !search(search, root) || match == kNoNode) return false;
     state_->dispatch(*this, {EventKind::Click, match, {}});
-    (void)commit();
+    (void)state_->finish_frame(start);
     return true;
 }
 
+void SimWindow::click_node(NodeId id) {
+    const auto start = std::chrono::steady_clock::now();
+    require(!state_->dispatching && !state_->updating_frame, "nested SimWindow event");
+    if (!is_interactive(id)) return;
+    state_->dispatch(*this, {EventKind::Click, id, {}});
+    (void)state_->finish_frame(start);
+}
+
 void SimWindow::input_text(NodeId id, std::string_view text) {
-    require(!state_->dispatching, "nested SimWindow event");
+    const auto start = std::chrono::steady_clock::now();
+    require(!state_->dispatching && !state_->updating_frame, "nested SimWindow event");
+    if (!is_interactive(id) && layout().contains(id)) return;
     require(layout().node(id).primitive == PrimitiveKind::Input, "SimWindow input requires an Input node");
     const std::string value(text);
     set_text(id, value);
     state_->dispatch(*this, {EventKind::Input, id, value});
-    (void)commit();
+    (void)state_->finish_frame(start);
 }
 
 void SimWindow::scroll_node(NodeId id, float dx, float dy) {
-    require(!state_->dispatching, "nested SimWindow event");
+    const auto start = std::chrono::steady_clock::now();
+    require(!state_->dispatching && !state_->updating_frame, "nested SimWindow event");
+    if (!is_interactive(id) && layout().contains(id)) return;
     const auto& node = layout().node(id);
     require(node.primitive == PrimitiveKind::Scroll || node.primitive == PrimitiveKind::VirtualList,
             "SimWindow scroll requires a scrolling node");
@@ -937,7 +985,7 @@ void SimWindow::scroll_node(NodeId id, float dx, float dy) {
     style.composite.scroll_y += dy;
     set_style(id, style);
     state_->dispatch(*this, {EventKind::Scroll, id, {}, dx, dy});
-    (void)commit();
+    (void)state_->finish_frame(start);
 }
 
 SimClock& SimWindow::clock() noexcept { return state_->clock; }
@@ -1057,14 +1105,32 @@ std::string SimWindow::undo_source(UndoSource source, std::stop_token cancel) {
 }
 
 MountBatch SimWindow::commit() {
-    require(!state_->dispatching, "SimWindow commits after the event returns");
-    return state_->layout.commit();
+    require(!state_->dispatching && !state_->updating_frame, "SimWindow commits after the update returns");
+    return state_->finish_frame(std::chrono::steady_clock::now());
 }
+
+MountBatch SimWindow::frame(const std::function<void()>& update) {
+    require(!state_->dispatching && !state_->updating_frame, "nested SimWindow frame");
+    const auto start = std::chrono::steady_clock::now();
+    state_->updating_frame = true;
+    try {
+        update();
+    } catch (...) {
+        state_->updating_frame = false;
+        throw;
+    }
+    state_->updating_frame = false;
+    return state_->finish_frame(start);
+}
+
+double SimWindow::frame_ms() const noexcept { return state_->frame_ms; }
+bool SimWindow::frame_within_budget() const noexcept { return frame_ms() <= frame_budget_ms; }
 
 MountBatch SimWindow::last_batch() const { return layout().last_batch(); }
 
 void SimWindow::clear_trace() noexcept {
     state_->layout.clear_trace();
+    state_->frame_ms = 0;
 }
 
 const FrameTrace& SimWindow::trace() const noexcept { return layout().trace(); }
@@ -1087,21 +1153,31 @@ bool SimWindow::has_layout_overflow() const noexcept { return layout().has_layou
 bool SimWindow::has_overlapping_hitboxes() const noexcept { return layout().has_overlapping_hitboxes(); }
 const LayoutPipeline& SimWindow::layout() const noexcept { return state_->layout; }
 
+ShapedText SimWindow::measure_text(std::string_view text, FontToken font, float size, float width) {
+    return state_->layout.measure_text(text, font, size, width);
+}
+
 std::string SimWindow::accessibility_tree_json() const {
     if (layout().root() == kNoNode) return "null";
     std::ostringstream out;
     out.imbue(std::locale::classic());
-    accessibility_json(out, layout(), layout().root());
+    if (is_interactive(layout().root())) accessibility_json(out, *this, layout().root());
+    else out << "null";
     return out.str();
 }
 
 void write_trace(std::ostream& out, const SimWindow& sim) {
     constexpr std::string_view op_names[] = {
         "CreateNode", "RemoveNode", "MoveNode", "SetComposite", "SetPaint", "SetBounds",
-        "SetText", "SetRepaintLayer",
+        "SetText", "SetRepaintLayer", "SetName",
     };
     const auto batch = sim.last_batch();
+    const auto precision = out.precision();
     out << "{\"mount_ops\":" << sim.last_commit_mount_ops()
+        << ",\"frame_ms\":" << std::setprecision(10) << sim.frame_ms()
+        << std::setprecision(static_cast<int>(precision))
+        << ",\"frame_budget_ms\":" << SimWindow::frame_budget_ms
+        << ",\"frame_within_budget\":" << (sim.frame_within_budget() ? "true" : "false")
         << ",\"relayout_nodes\":" << sim.last_commit_relayout_nodes()
         << ",\"repaint_layers\":" << sim.last_commit_repaint_layers()
         << ",\"composite_ops\":" << sim.last_commit_composite_ops()
@@ -1124,6 +1200,9 @@ void write_trace(std::ostream& out, const SimWindow& sim) {
         } else if (op.opcode == KEEL_MOUNT_SET_TEXT) {
             out << ",\"text\":";
             json_string(out, batch.string(op.payload.text.text));
+        } else if (op.opcode == KEEL_MOUNT_SET_NAME) {
+            out << ",\"name\":";
+            json_string(out, batch.string(op.payload.name));
         }
         out << '}';
     }

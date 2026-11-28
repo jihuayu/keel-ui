@@ -219,6 +219,18 @@ NSAccessibilityRole accessibility_role(Role role) {
     case Role::ListItem:
     case Role::Option: return NSAccessibilityRowRole;
     case Role::TextBox: return NSAccessibilityTextFieldRole;
+    case Role::Menu: return NSAccessibilityMenuRole;
+    case Role::MenuItem: return NSAccessibilityMenuItemRole;
+    case Role::TabList: return NSAccessibilityTabGroupRole;
+    case Role::Tab: return NSAccessibilityRadioButtonRole;
+    case Role::TabPanel: return NSAccessibilityGroupRole;
+    case Role::Tree: return NSAccessibilityOutlineRole;
+    case Role::TreeItem:
+    case Role::Row: return NSAccessibilityRowRole;
+    case Role::Table: return NSAccessibilityTableRole;
+    case Role::Cell: return NSAccessibilityCellRole;
+    case Role::ColumnHeader: return NSAccessibilityColumnRole;
+    case Role::Separator: return NSAccessibilitySplitterRole;
     }
     throw std::invalid_argument("unknown UI accessibility role");
 }
@@ -329,6 +341,7 @@ struct Node {
     KeelMountText text_spec{};
     float legacy_width = -1;
     bool legacy_text = false;
+    Role role = Role::None;
     float spring_frequency = 0;
     Composite target = identity;
     std::array<double, std::size(spring_fields)> displacement{};
@@ -454,6 +467,7 @@ struct Node {
         layer.transform = CATransform3DMakeAffineTransform(
             CGAffineTransformMake(value(0), value(1), value(2), value(3), value(4), value(5)));
         layer.opacity = static_cast<float>(std::clamp(value(6), 0.0, 1.0));
+        if (role == Role::TabPanel) view.hidden = layer.opacity == 0;
     }
 
     void apply_scroll() const {
@@ -632,6 +646,7 @@ struct MacOsNativeHost::State {
         Node node;
         node.view = make_view(kind);
         node.kind = kind;
+        node.role = role;
         node.parent = create.placement.parent;
         node.view.autoresizingMask = NSViewNotSizable;
         node.view.wantsLayer = YES;
@@ -1069,6 +1084,9 @@ void MacOsNativeHost::apply(ui::MountBatch batch) {
             }
             case SetRepaintLayer:
                 node.set_repaint_boundary(op.payload.repaint_layer != 0);
+                break;
+            case SetName:
+                node.view.accessibilityLabel = copy_string(batch.string(op.payload.name));
                 break;
             default:
                 throw std::invalid_argument("unknown MountBatch opcode");

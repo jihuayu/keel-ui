@@ -70,11 +70,12 @@ set_tests_properties(keel_ui_record_sim_evidence PROPERTIES
     FIXTURES_REQUIRED keel_ui_sim_case_results
     DEPENDS keel_ui_sim_pipeline_tests)
 add_executable(keel_ui_sim_agent_cli_tests
-    test_ui_sim_agent_cli.cpp "${PROJECT_SOURCE_DIR}/tools/keel_ui/ui_sim.cpp")
+    test_ui_sim_agent_cli.cpp "${PROJECT_SOURCE_DIR}/tools/keel_ui/ui_sim.cpp"
+    "${PROJECT_SOURCE_DIR}/tools/keel_ui/ui_workbench_trace.cpp")
 target_compile_definitions(keel_ui_sim_agent_cli_tests PRIVATE KEEL_HAS_UI_SIM=1)
 target_include_directories(keel_ui_sim_agent_cli_tests PRIVATE
     "${PROJECT_SOURCE_DIR}/tools/keel_ui")
-target_link_libraries(keel_ui_sim_agent_cli_tests PRIVATE keel_ui_compiler_client keel_ui)
+target_link_libraries(keel_ui_sim_agent_cli_tests PRIVATE keel_ui_compiler_client keel_ui_workbench)
 add_test(NAME keel_ui_sim_agent_cli_tests COMMAND keel_ui_sim_agent_cli_tests)
 keel_ui_test(keel_ui_agent_bridge_tests test_ui_agent_bridge.cpp keel_ui keel_ui_compiler_client Threads::Threads)
 keel_ui_test(keel_ui_agent_cohabitation_tests test_agent_cohabitation.cpp keel_ui)
@@ -86,6 +87,11 @@ add_test(NAME keel_ui_clock_controller_tests COMMAND keel_ui_clock_controller_te
 set_tests_properties(keel_ui_clock_controller_tests PROPERTIES
     TIMEOUT 60 ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
 keel_ui_test(keel_ui_gpu_view_tests test_ui_gpu_view.cpp keel_ui_host_win32 Threads::Threads)
+keel_ui_test(keel_ui_workbench_tests test_ui_workbench.cpp keel_ui_workbench)
+foreach(scenario IN ITEMS data-table diff-view)
+    add_test(NAME keel_ui_trace_${scenario}
+        COMMAND "$<TARGET_FILE:keel-ui>" sim --trace --workbench ${scenario})
+endforeach()
 set_tests_properties(keel_ui_gpu_view_tests PROPERTIES TIMEOUT 20)
 if(KEEL_ENABLE_GTK4_NATIVE)
     target_link_libraries(keel_ui_gpu_view_tests PRIVATE keel_ui_host_gtk4)
@@ -195,6 +201,10 @@ set_tests_properties(keelc_ui_fmt_lint_tests PROPERTIES WORKING_DIRECTORY "${PRO
     add_test(NAME keelc_ui_hatch_check COMMAND "${KEEL_UI_KEELC}" check
         "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_hatch.keel")
     set_tests_properties(keelc_ui_hatch_check PROPERTIES
+        ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
+    add_test(NAME keelc_ui_workbench COMMAND "${KEEL_UI_KEELC}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_workbench.keel")
+    set_tests_properties(keelc_ui_workbench PROPERTIES
         ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
     add_test(NAME keelc_stage1_ui_rx_selector COMMAND "${CMAKE_COMMAND}" -E env "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache" "${KEEL_UI_KEELC}" run "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_rx_selector.keel")
     add_test(NAME keelc_stage1_ui_behaviors_base COMMAND "${KEEL_UI_KEELC}" run

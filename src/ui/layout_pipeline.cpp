@@ -22,6 +22,12 @@ bool has_text(PrimitiveKind kind) {
     return kind == PrimitiveKind::Text || kind == PrimitiveKind::Input;
 }
 
+FontVariantNumeric text_numeric(const Style& style) noexcept {
+    return style.font_variant_numeric == FontVariantNumeric::TabularNums ||
+           style.font_token == static_cast<uint32_t>(FontToken::TabularNums)
+        ? FontVariantNumeric::TabularNums : FontVariantNumeric::Normal;
+}
+
 bool sized_by_parent(const NodeSpec& spec) {
     return spec.style.sized_by_parent || scrolls(spec.primitive) || spec.primitive == PrimitiveKind::Overlay;
 }
@@ -368,14 +374,15 @@ bool LayoutPipeline::contains(NodeId id) const {
 }
 
 void LayoutPipeline::reserve_frame(size_t nodes, size_t strings, size_t tree_changes) {
-    // A node can emit at most five property ops. Tree ops are budgeted separately.
+    // Tree ops are budgeted separately.
+    constexpr size_t property_ops = 6;
     constexpr size_t max_bytes = UINT32_MAX;
     constexpr size_t header = sizeof(KeelMountBatchHeader), op = sizeof(KeelMountOp);
-    if (strings > max_bytes - header || nodes > (max_bytes - header - strings) / (5 * op) ||
-        tree_changes > (max_bytes - header - strings - nodes * 5 * op) / op) {
+    if (strings > max_bytes - header || nodes > (max_bytes - header - strings) / (property_ops * op) ||
+        tree_changes > (max_bytes - header - strings - nodes * property_ops * op) / op) {
         throw std::length_error("UI frame exceeds MountBatch ABI");
     }
-    const auto bytes = header + (nodes * 5 + tree_changes) * op + strings;
+    const auto bytes = header + (nodes * property_ops + tree_changes) * op + strings;
     if (bytes > arena_.capacity()) arena_.reserve(std::max(bytes, std::min(max_bytes, arena_.capacity() * 2)));
     const auto reserve = [](auto& v, size_t count) {
         if (count > v.capacity()) v.reserve(std::max(count, v.capacity() * 2));
@@ -596,14 +603,14 @@ void LayoutPipeline::set_text(NodeId id, std::string_view text) {
     reserve_frame(nodes_.size(), strings, tree_changes_.size());
     const auto digit = [](char ch) { return ch >= '0' && ch <= '9'; };
     bool same_metrics = n.mounted && has_text(n.primitive) &&
-        n.style.font_variant_numeric == FontVariantNumeric::TabularNums &&
+        text_numeric(n.style) == FontVariantNumeric::TabularNums &&
         std::ranges::equal(n.text, text, [&](char a, char b) { return a == b || (digit(a) && digit(b)); });
     const auto content = TextFingerprint::of(text);
     if (same_metrics && n.prepared && text_backend_ == TextBackend::Native) {
         const auto& s = n.style;
         const auto prepare = [&](std::string_view value, TextFingerprint fingerprint, float width) {
             return text_cache_.prepare(value, fingerprint, s.font_token, s.font_size, width,
-                                       s.font_variant_numeric);
+                                       text_numeric(s));
         };
         const auto matches = [](const auto& a, const auto& b) {
             return a->bounds == b->bounds && a->first_baseline == b->first_baseline;
@@ -618,6 +625,19 @@ void LayoutPipeline::set_text(NodeId id, std::string_view text) {
     n.text_dirty = true;
     if (same_metrics) queue(id, DIRTY_PAINT);
     else mark_dirty(id, DIRTY_LAYOUT);
+}
+
+void LayoutPipeline::set_name(NodeId id, std::string_view name) {
+    auto& n = require_node(id);
+    if (n.name == name) return;
+    const size_t strings = string_bytes_ - n.name.size() + name.size();
+    reserve_frame(nodes_.size(), strings, tree_changes_.size());
+    n.name.assign(name);
+    string_bytes_ = strings;
+    if (n.mounted) {
+        n.name_dirty = true;
+        queue(id, DIRTY_PAINT);
+    }
 }
 
 void LayoutPipeline::resize(Viewport viewport) {
@@ -643,6 +663,13 @@ Edges LayoutPipeline::effective_padding(const Style& style) const {
     // Both bottom insets are measured from the viewport's bottom edge.
     return {style.padding.top + safe.top, style.padding.right + safe.right,
             style.padding.bottom + std::max(safe.bottom, keyboard), style.padding.left + safe.left};
+}
+
+void LayoutPipeline::set_subtree_inactive(NodeId id, bool inactive) {
+    auto& n = require_node(id);
+    if (n.inactive == inactive) return;
+    n.inactive = inactive;
+    schedule_prepaint(id);
 }
 
 void LayoutPipeline::queue(NodeId id, DirtyTier tier) {
@@ -752,8 +779,9 @@ void LayoutPipeline::emit(NodeId id, MountOpcode opcode) {
     case SetText:
         op.payload.text = {arena_.copy_string(n.text), n.style.font_token, n.style.font_size,
                            arena_.add_prepared_text(n.prepared), n.text_box.x, n.text_box.y,
-                           n.style.font_variant_numeric == FontVariantNumeric::TabularNums};
+                           text_numeric(n.style) == FontVariantNumeric::TabularNums};
         break;
+    case SetName: op.payload.name = arena_.copy_string(n.name); break;
     case SetRepaintLayer: op.payload.repaint_layer = (n.boundary_flags & BOUNDARY_REPAINT_LAYER) != 0; break;
     default: throw std::logic_error("invalid UI property operation");
     }
@@ -843,17 +871,17 @@ Viewport LayoutPipeline::measure(NodeId id, Viewport available, Viewport forced)
 
 ShapedText LayoutPipeline::measure_text(const Node& n, float width) {
     const auto& s = n.style;
-    if (text_backend_ == TextBackend::Native || s.font_variant_numeric == FontVariantNumeric::TabularNums)
+    if (text_backend_ == TextBackend::Native || text_numeric(s) == FontVariantNumeric::TabularNums)
         return text_cache_.prepare(n.text, n.fingerprint, s.font_token, s.font_size, width,
-                                   s.font_variant_numeric)->bounds;
+                                   text_numeric(s))->bounds;
     return text_cache_.measure(n.text, n.fingerprint, s.font_token, s.font_size, width);
 }
 
 void LayoutPipeline::update_prepared_text(Node& n, Rect inner) {
     const auto& s = n.style;
-    if (text_backend_ == TextBackend::Native || s.font_variant_numeric == FontVariantNumeric::TabularNums) {
+    if (text_backend_ == TextBackend::Native || text_numeric(s) == FontVariantNumeric::TabularNums) {
         const auto prepared = text_cache_.prepare(n.text, n.fingerprint, s.font_token, s.font_size,
-                                                  inner.w, s.font_variant_numeric);
+                                                  inner.w, text_numeric(s));
         if (n.prepared != prepared || n.text_box.x != inner.x || n.text_box.y != inner.y)
             n.text_dirty = true;
         n.prepared = prepared;
@@ -909,7 +937,7 @@ float LayoutPipeline::flex_baseline(NodeId id, float width, float height) {
                              border_inset(s.border_width, quantum_.h));
     if (text_backend_ == TextBackend::Native) {
         return inner.y + text_cache_.prepare(node.text, node.fingerprint, s.font_token, s.font_size,
-                                             inner.w, s.font_variant_numeric)->first_baseline;
+                                             inner.w, text_numeric(s))->first_baseline;
     }
     return inner.y + s.font_size * 0.9f;
 }
@@ -1302,16 +1330,17 @@ void LayoutPipeline::schedule_overlap(NodeId id) {
 void LayoutPipeline::prepaint(NodeId id) {
     const auto& n = get(id);
     if (n.parent == kNoNode) {
-        prepaint(id, identity, {0, 0, viewport_.w, viewport_.h}, true);
+        prepaint(id, identity, {0, 0, viewport_.w, viewport_.h}, true, false);
     } else {
         const auto& p = get(n.parent);
         const auto& s = p.style.composite;
         const auto origin = multiply(p.world, {1, 0, 0, 1, -s.scroll_x, -s.scroll_y, 1, 0, 0});
-        prepaint(id, origin, p.clip, p.composite_visible);
+        prepaint(id, origin, p.clip, p.composite_visible, p.inactive_in_tree);
     }
 }
 
-void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip, bool parent_visible) {
+void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip,
+                              bool parent_visible, bool parent_inactive) {
     auto& n = get(id);
     auto local = n.style.composite;
     local.tx += n.bounds.x;
@@ -1322,9 +1351,11 @@ void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip, boo
     const bool is_scroll = scrolls(n.primitive);
     n.clip = is_scroll ? visible : clip;
     const auto p = n.parent;
-    if (p != kNoNode && visible != n.hitbox.rect) schedule_overlap(p);
-    n.hitbox.rect = visible;
     n.composite_visible = parent_visible && local.opacity > 0;
+    n.inactive_in_tree = parent_inactive || n.inactive;
+    const auto hitbox = n.inactive_in_tree ? Rect{} : visible;
+    if (p != kNoNode && hitbox != n.hitbox.rect) schedule_overlap(p);
+    n.hitbox.rect = hitbox;
     n.update_shader_geometry();
     const Rect container = p == kNoNode ? Rect{0, 0, viewport_.w, viewport_.h}
                                         : Rect{0, 0, get(p).bounds.w, get(p).bounds.h};
@@ -1336,7 +1367,7 @@ void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip, boo
     if (n.layout_frame == frame_) schedule_overlap(id);
     const auto scrolled = multiply(n.world, {1, 0, 0, 1, -local.scroll_x, -local.scroll_y, 1, 0, 0});
     for (NodeId child = n.first_child; child != kNoNode; child = get(child).next_sibling) {
-        prepaint(child, scrolled, n.clip, n.composite_visible);
+        prepaint(child, scrolled, n.clip, n.composite_visible, n.inactive_in_tree);
     }
 }
 
@@ -1353,7 +1384,10 @@ void LayoutPipeline::check_overlap(NodeId id) {
         const auto rect = get(child).hitbox.rect;
         return row ? rect.x : rect.y;
     };
-    std::sort(visible.begin(), visible.end(), [&](NodeId a, NodeId b) { return start(a) < start(b); });
+    const auto before = [&](NodeId a, NodeId b) { return start(a) < start(b); };
+    if (!std::is_sorted(visible.begin(), visible.end(), before)) {
+        std::sort(visible.begin(), visible.end(), before);
+    }
     bool overlap = false;
     for (size_t i = 0; i < visible.size() && !overlap; ++i) {
         const auto a = get(visible[i]).hitbox.rect;
@@ -1409,11 +1443,18 @@ MountBatch LayoutPipeline::commit() {
     for (NodeId id : dirty_[static_cast<size_t>(DIRTY_PAINT)]) {
         auto& n = get(id);
         if (n.removed) continue;
+        bool emitted_text = false;
         if (n.text_dirty && n.layout_frame != frame_ && has_text(n.primitive)) {
             update_prepared_text(n, n.text_box);
             emit(id, SetText);
             n.text_dirty = false;
+            emitted_text = true;
         }
+        if (n.name_dirty) {
+            emit(id, SetName);
+            n.name_dirty = false;
+        }
+        if (!n.layer_dirty && !n.paint_dirty && !emitted_text) continue;
         if (n.layer_dirty) {
             if (n.mounted || (n.boundary_flags & BOUNDARY_REPAINT_LAYER)) emit(id, SetRepaintLayer);
             n.layer_dirty = false;
@@ -1451,6 +1492,10 @@ MountBatch LayoutPipeline::commit() {
 void LayoutPipeline::clear_trace() noexcept {
     trace_ = {};
     trace_frame_ = 0;
+}
+
+ShapedText LayoutPipeline::measure_text(std::string_view text, FontToken font, float size, float width) {
+    return text_cache_.measure(text, static_cast<uint32_t>(font), size, width);
 }
 
 bool LayoutPipeline::visited_in_last_layout(NodeId id) const {

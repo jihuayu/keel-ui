@@ -20,5 +20,6 @@ struct LoadedViews {
 
 LoadedViews parse_views(std::string_view contents);
 int run_sim(const Arguments& args);
+int run_workbench_trace(std::string_view scenario);
 
 } // namespace keel::ui_tool

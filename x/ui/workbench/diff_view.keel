@@ -1,0 +1,83 @@
+//! Unified and side-by-side projections of a diff hunk model.
+
+package x.ui.workbench.diff_view
+
+import std.fmt.{fmt_i64}
+import x.ui.{ColorToken, Each, EachProps, FontToken, ListItems, Role, Row, RowProps, Rx, Style, Text, TextProps, UiNode, VirtualList, VirtualListProps}
+
+pub enum DiffMode {
+    Unified,
+    SideBySide,
+}
+
+pub struct DiffSpan {
+    pub text: String,
+    pub changed: bool = false,
+}
+
+pub struct DiffPaneLine {
+    pub number: i64,
+    pub spans: ListItems[DiffSpan],
+}
+
+pub struct DiffRow {
+    pub index: i64,
+    pub before: Option[DiffPaneLine] = None,
+    pub after: Option[DiffPaneLine] = None,
+    pub heading: Option[String] = None,
+}
+
+pub struct DiffViewProps {
+    // Both projections come from the same hunk model. Side-by-side shares
+    // one row list so the panes use the same viewport and scroll position.
+    pub unified: ListItems[DiffRow],
+    pub side_by_side: ListItems[DiffRow],
+    pub mode: DiffMode = DiffMode.Unified,
+    // The window uses indices in the selected projection.
+    pub first_row: i64 = 0,
+    pub row_count: i64 = 64,
+    pub row_height: i32 = 20,
+    pub style: Style = Style {},
+}
+
+fn diff_pane(line: Option[DiffPaneLine]) -> UiNode {
+    let data = line orelse { return Row(RowProps { style: Style { flex: 1.0 }, children: [] }) }
+    let spans = ListItems[i64] { len: data.spans.len, at: |index| index }
+    return Row(RowProps {
+        style: Style { flex: 1.0 },
+        children: [
+            Text(TextProps {
+                text: Rx.const (fmt_i64(data.number)), font: FontToken.TabularNums,
+                style: Style { width: 56 },
+            }),
+            Each(EachProps[i64, i64] {
+                items: Rx.const (spans), key: |index| index,
+                render: |index| {
+                    let span = data.spans.at(index)
+                    Text(TextProps {
+                        text: Rx.const (span.text), font: FontToken.Mono,
+                        style: Style { bg: if span.changed { ColorToken.BorderSubtle } else { ColorToken.Transparent } },
+                    })
+                },
+            }),
+        ],
+    })
+}
+
+pub fn DiffView(props: DiffViewProps) -> UiNode {
+    let rows = match props.mode { .Unified => props.unified, .SideBySide => props.side_by_side }
+    return VirtualList(VirtualListProps[DiffRow, i64] {
+        items: Rx.const (rows.window(props.first_row, props.row_count)),
+        key: |row| row.index, row_height: props.row_height,
+        style: props.style, role: Role.List,
+        render_row: |row| {
+            if let Some(heading) = row.heading {
+                return Text(TextProps { text: Rx.const (heading), role: Role.Heading, font: FontToken.Mono })
+            }
+            match props.mode {
+                .SideBySide => Row(RowProps { role: Role.Row, children: [diff_pane(row.before), diff_pane(row.after)] }),
+                .Unified => diff_pane(if row.after.is_some() { row.after } else { row.before }),
+            }
+        },
+    })
+}

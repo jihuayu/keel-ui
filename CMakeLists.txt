@@ -182,6 +182,9 @@ target_link_libraries(keel_canvas PRIVATE keel_ui)
 set_target_properties(keel_canvas PROPERTIES CXX_VISIBILITY_PRESET hidden)
 install(TARGETS keel_canvas LIBRARY DESTINATION lib RUNTIME DESTINATION bin ARCHIVE DESTINATION lib)
 
+add_library(keel_ui_workbench STATIC src/ui/data_table.cpp src/ui/dock_area.cpp src/ui/code_editor.cpp src/ui/diff_view.cpp)
+target_link_libraries(keel_ui_workbench PUBLIC keel_ui PRIVATE ICU::uc)
+
 add_library(keel_ui_host_gtk4 STATIC
     src/ui_host/gtk4/gtk4_host.cpp
     src/ui_host/gtk4/gtk4_agent_bridge.cpp

@@ -22,7 +22,8 @@ using Paint = KeelMountPaint;
 
 enum class Role : uint8_t {
     None, Group, Heading, Text, Button, Link, Image, List, ListItem, Option,
-    TextBox, Dialog, Status,
+    TextBox, Dialog, Status, Menu, MenuItem, TabList, Tab, TabPanel, Tree, TreeItem,
+    Table, Row, Cell, ColumnHeader, Separator,
 };
 enum class Display : uint8_t { Stack, Flex, Grid };
 enum class Direction : uint8_t { Row, Column, RowReverse, ColumnReverse };
@@ -32,6 +33,8 @@ enum class Justify : uint8_t { Start, Center, End, SpaceBetween, SpaceAround, Sp
 enum class ScrollAxis : uint8_t { X, Y };
 
 enum class AlignContent : uint8_t { Stretch, Start, Center, End, SpaceBetween, SpaceAround, SpaceEvenly };
+// Values match x.ui.FontToken and the MountBatch text record.
+enum class FontToken : uint32_t { Body, Caption, TitleMd, TitleLg, Mono, TabularNums };
 
 struct Viewport {
     float w, h;
@@ -113,6 +116,7 @@ struct RetainedNode : NodeSpec {
     NodeId parent = kNoNode, first_child = kNoNode, next_sibling = kNoNode;
     Rect bounds{}; // Parent-local layout bounds.
     Hitbox hitbox;
+    bool inactive = false;
 };
 
 struct FrameTrace {
@@ -150,6 +154,8 @@ public:
     void set_shader(NodeId id, std::unique_ptr<ShaderView> shader);
     [[nodiscard]] ShaderView* shader(NodeId id);
     [[nodiscard]] const ShaderView* shader(NodeId id) const;
+    void set_name(NodeId id, std::string_view name);
+    void set_subtree_inactive(NodeId id, bool inactive);
     void resize(Viewport viewport);
     void set_environment(LayoutEnvironment environment);
     void mark_dirty(NodeId id, DirtyTier tier);
@@ -167,6 +173,8 @@ public:
     [[nodiscard]] const RetainedNode& node(NodeId id) const;
     [[nodiscard]] bool contains(NodeId id) const;
     [[nodiscard]] const ShapedTextCache& text_cache() const noexcept { return text_cache_; }
+    [[nodiscard]] ShapedText measure_text(std::string_view text, FontToken font,
+                                         float size, float width);
 
 private:
     struct Node : RetainedNode {
@@ -177,6 +185,8 @@ private:
         bool removed = false, mounted = false, text_dirty = true, bounds_dirty = true;
         bool layer_dirty = true, paint_dirty = true, overflow = false, overlap = false, text_overflow = false;
         bool composite_visible = true;
+        bool inactive_in_tree = false;
+        bool name_dirty = false;
         NodeId last_child = kNoNode, prev_sibling = kNoNode, repaint_layer = kNoNode;
         uint64_t layout_frame = 0, paint_frame = 0, prepaint_frame = 0, overlap_frame = 0;
         uint64_t measure_frame = 0;
@@ -246,7 +256,7 @@ private:
     void update_prepared_text(Node& node, Rect inner);
     Viewport measure(NodeId id, Viewport available, Viewport forced = {-1, -1});
     void prepaint(NodeId id);
-    void prepaint(NodeId id, const Composite& parent, Rect clip, bool parent_visible);
+    void prepaint(NodeId id, const Composite& parent, Rect clip, bool parent_visible, bool parent_inactive);
     void check_overlap(NodeId id);
     bool covered(NodeId id, uint8_t flags) const;
 

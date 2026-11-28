@@ -144,6 +144,18 @@ impl[T] ListItems[T] {
     pub fn from_array[const N: usize](items: [N]T) -> ListItems[T] {
         return ListItems[T] { len: N as i64, at: |index: i64| items[index] }
     }
+
+    @pure @no_suspend
+    pub fn window(self, offset: i64, limit: i64) -> ListItems[T] {
+        let start = if offset < 0 { 0 } else if offset > self.len { self.len } else { offset }
+        let remaining = self.len - start
+        let count = if limit <= 0 { 0 } else if limit < remaining { limit } else { remaining }
+        let at = self.at
+        return ListItems[T] { len: count, at: |index: i64| {
+            assert(index >= 0 && index < count)
+            at(start + index)
+        } }
+    }
 }
 
 pub enum UiKey {

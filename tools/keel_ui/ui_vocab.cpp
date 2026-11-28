@@ -91,7 +91,7 @@ FontVariantNumeric: Normal, TabularNums.
 Justify: Start, Center, End, SpaceBetween, SpaceAround, SpaceEvenly.
 Overflow: Visible, Hidden, Scroll. Edges.all(n), symmetric(vertical, horizontal), zero().
 ColorToken: Transparent, FgPrimary, FgSecondary, Surface, SurfaceCard, BorderSubtle, Accent.
-FontToken: Body, Caption, TitleMd, TitleLg, Mono.
+FontToken: Body, Caption, TitleMd, TitleLg, Mono, TabularNums.
 ShadowToken: None, Sm, Md, Lg.
 Role: None, Group, Heading, Text, Button, Link, Image, List, ListItem, Option, TextBox,
 Dialog, Status, Menu, MenuItem, TabList, Tab, TabPanel, Tree, TreeItem, Table, Row, Cell.

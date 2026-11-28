@@ -1,0 +1,44 @@
+//! Virtualized code lines backed by an editor controller's line index.
+
+package x.ui.workbench.code_editor
+
+import std.fmt.{fmt_i64}
+import x.ui.{FontToken, ListItems, Role, Row, RowProps, Rx, Style, Text, TextProps, UiNode, VirtualList, VirtualListProps}
+
+pub struct EditorLine {
+    pub index: i64,
+    pub text: String,
+}
+
+pub struct CodeEditorProps {
+    pub lines: ListItems[EditorLine],
+    // Set the line window from the scroll position and viewport height.
+    pub first_line: i64 = 0,
+    pub line_count: i64 = 64,
+    // Supply syntax, selection, and composition runs for each requested line.
+    pub render_line: Option[fn(EditorLine) -> UiNode] = None,
+    pub line_height: i32 = 20,
+    pub gutter_width: i32 = 56,
+    pub style: Style = Style {},
+}
+
+pub fn CodeEditor(props: CodeEditorProps) -> UiNode {
+    return VirtualList(VirtualListProps[EditorLine, i64] {
+        style: props.style, role: Role.TextBox,
+        items: Rx.const (props.lines.window(props.first_line, props.line_count)), key: |line| line.index,
+        row_height: props.line_height,
+        render_row: |line| {
+            let body = match props.render_line {
+                Some(render) => render(line),
+                None => Text(TextProps { text: Rx.const (line.text), font: FontToken.Mono }),
+            }
+            Row(RowProps { children: [
+                Text(TextProps {
+                    text: Rx.const (fmt_i64(line.index + 1)), font: FontToken.TabularNums,
+                    style: Style { width: props.gutter_width },
+                }),
+                body,
+            ] })
+        },
+    })
+}

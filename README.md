@@ -54,6 +54,25 @@ keelc run tests/fixtures/ui_canvas.keel \
 
 On Linux, use `libkeel_canvas.so` and `--link-lib="--rpath=$PWD/build"`.
 
+## Workbench frame budgets
+
+The workbench engines are available through the `keel_ui_workbench` CMake
+target and `keel/ui/workbench.hpp`. Keel view builders live in
+`x.ui.workbench` subpackages. Their table, editor and diff lists start with
+at most 64 rows. Controllers can set `first_row` and `row_count` (or
+`first_line` and `line_count` for the editor) from the viewport and logical
+scroll position to keep the mounted row source bounded.
+
+```sh
+./build/keel-ui sim --trace --workbench data-table
+./build/keel-ui sim --trace --workbench diff-view
+```
+
+These simulator scenarios report peak wall-clock frame time in `frame_ms`.
+They include viewport updates and layout/mount commits for a 120,000-row
+table and both modes of a diff over 120,000 source lines. Each command exits
+with status 1 if any measured frame exceeds 8.33 ms.
+
 ## Conformance verification
 
 `keel-ui verify` cross-checks the Settings view, agent sidecar, snapshot,
