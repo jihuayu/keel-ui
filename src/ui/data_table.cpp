@@ -9,6 +9,7 @@ using namespace workbench;
 struct MountedRow {
     NodeId node;
     std::vector<NodeId> cells;
+    TableRowKey key;
 };
 }
 
@@ -39,10 +40,10 @@ struct DataTable::Impl {
         for (const auto& column : columns) column_edges.push_back(column_edges.back() + column.width);
     }
 
-    WorkbenchRange column_window() const {
+    WorkbenchRange column_window(double x, float width) const {
         const auto first = std::upper_bound(column_edges.begin(), column_edges.end(), x) - 1;
-        if (viewport.w == 0) return {size_t(first - column_edges.begin()), size_t(first - column_edges.begin())};
-        const auto last = std::lower_bound(first, column_edges.end(), x + viewport.w);
+        if (width == 0) return {size_t(first - column_edges.begin()), size_t(first - column_edges.begin())};
+        const auto last = std::lower_bound(first, column_edges.end(), x + width);
         return {size_t(first - column_edges.begin()),
                 std::min(columns.size(), size_t(last - column_edges.begin()))};
     }
@@ -59,11 +60,12 @@ struct DataTable::Impl {
         const auto& row = body_rows[index];
         const auto logical = rows.begin + index;
         auto style = window.layout().node(row.node).style;
-        style.paint.bg = selected(logical, source.row_key(logical)) ? 0xdbeafeff : 0;
+        style.paint.bg = selected(logical, row.key) ? 0xdbeafeff : 0;
         patch(window, row.node, style);
     }
 
-    void render();
+    void render(Viewport next_viewport, double next_x, double next_y);
+    void render() { render(viewport, x, y); }
     bool sort_by(size_t column);
     void select(size_t row, TableSelection mode);
 };
@@ -89,14 +91,30 @@ DataTable::DataTable(SimWindow& window, NodeId parent, VirtualDataSource& source
 
 DataTable::~DataTable() = default;
 
-void DataTable::Impl::render() {
-    const float head = std::min(header_height, viewport.h);
-    const float body_height = viewport.h - head;
+void DataTable::Impl::render(Viewport next_viewport, double next_x, double next_y) {
+    const float head = std::min(header_height, next_viewport.h);
+    const float body_height = next_viewport.h - head;
     const size_t count = source.row_count();
-    x = scroll_offset(x, column_edges.back(), viewport.w);
-    y = scroll_offset(y, double(count) * row_height, body_height);
-    rows = fixed_window(count, row_height, y, body_height);
-    cols = column_window();
+    next_x = scroll_offset(next_x, column_edges.back(), next_viewport.w);
+    next_y = scroll_offset(next_y, double(count) * row_height, body_height);
+    const auto next_rows = fixed_window(count, row_height, next_y, body_height);
+    const auto next_cols = column_window(next_x, next_viewport.w);
+
+    // Source callbacks can throw. Keep the mounted window intact until every read succeeds.
+    std::vector<TableRowKey> row_keys;
+    row_keys.reserve(next_rows.size());
+    std::vector<std::string> cells;
+    for (size_t row = next_rows.begin; row < next_rows.end; ++row) {
+        row_keys.push_back(source.row_key(row));
+        for (size_t column = next_cols.begin; column < next_cols.end; ++column)
+            cells.push_back(source.cell(row, column));
+    }
+
+    viewport = next_viewport;
+    x = next_x;
+    y = next_y;
+    rows = next_rows;
+    cols = next_cols;
 
     patch(window, root, box(viewport.w, viewport.h));
     auto head_style = box(viewport.w, head, Direction::Row);
@@ -133,18 +151,20 @@ void DataTable::Impl::render() {
         body_rows.pop_back();
     }
     const float row_width = static_cast<float>(column_edges[cols.end] - column_edges[cols.begin]);
+    size_t cell_index = 0;
     for (size_t i = 0; i < rows.size(); ++i) {
         const auto row = rows.begin + i;
         auto style = box(row_width, row_height, Direction::Row);
-        style.paint.bg = selected(row, source.row_key(row)) ? 0xdbeafeff : 0;
+        style.paint.bg = selected(row, row_keys[i]) ? 0xdbeafeff : 0;
         if (i == body_rows.size()) {
             const auto node = mount(window, body, PrimitiveKind::View, Role::Row, style);
-            body_rows.push_back({node, {}});
+            body_rows.push_back({node, {}, row_keys[i]});
             window.on(node, EventKind::Click, [this, i](SimWindow&, const SimEvent&) {
                 select(rows.begin + i, TableSelection::Replace);
             });
         }
         auto& mounted = body_rows[i];
+        mounted.key = row_keys[i];
         patch(window, mounted.node, style);
         while (mounted.cells.size() > cols.size()) {
             window.remove_node(mounted.cells.back());
@@ -162,21 +182,18 @@ void DataTable::Impl::render() {
             }
             auto cell = mounted.cells[j];
             patch(window, cell, cell_style);
-            window.set_text(cell, source.cell(row, column));
+            window.set_text(cell, cells[cell_index++]);
         }
     }
 }
 
 void DataTable::resize(Viewport viewport) {
     validate_viewport(viewport);
-    impl_->viewport = viewport;
-    refresh();
+    impl_->render(viewport, impl_->x, impl_->y);
 }
 
 void DataTable::scroll_to(double x, double y) {
-    impl_->x = x;
-    impl_->y = y;
-    refresh();
+    impl_->render(impl_->viewport, x, y);
 }
 
 void DataTable::refresh() { impl_->render(); }

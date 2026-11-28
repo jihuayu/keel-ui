@@ -26,6 +26,7 @@ public:
     TableRowKey row_key(size_t row) const override { return ascending ? row : row_count() - 1 - row; }
     std::string cell(size_t row, size_t column) const override {
         ++reads;
+        if (row == fail_at) throw std::invalid_argument("cell read failed");
         return std::to_string(row_key(row)) + ":" + std::to_string(column) + suffix;
     }
     bool sort(TableSort order) override {
@@ -34,6 +35,7 @@ public:
         return true;
     }
     mutable size_t reads = 0;
+    std::optional<size_t> fail_at;
     bool ascending = true;
     std::string suffix;
     std::optional<TableSort> sorted;
@@ -103,6 +105,37 @@ void data_table() {
     }
     (void)window.commit();
     check(window.layout().root() == started);
+}
+
+void data_table_failed_resize() {
+    Orders source;
+    SimWindow window({160, 144});
+    DataTable table(window, kNoNode, source, {{"Order", 80}}, {160, 72});
+    table.select(0, TableSelection::Replace);
+    (void)window.commit();
+    check(table.visible_rows() == WorkbenchRange{0, 2});
+    const auto first = window.layout().node(table.body()).first_child;
+    const auto second = window.layout().node(first).next_sibling;
+    source.fail_at = 1;
+    source.suffix = " refreshed";
+    try {
+        table.resize({160, 144});
+        check(false);
+    } catch (const std::invalid_argument&) {
+        check(table.visible_rows() == WorkbenchRange{0, 2});
+        check(window.layout().node(second).next_sibling == kNoNode);
+        const auto cell = window.layout().node(first).first_child;
+        check(window.layout().node(cell).text == "0:0");
+        table.clear_selection();
+        check(window.layout().node(first).style.paint.bg == 0);
+        table.select(1, TableSelection::Replace);
+        check(window.layout().node(second).style.paint.bg != 0);
+    }
+    source.fail_at.reset();
+    table.refresh();
+    check(table.visible_rows() == WorkbenchRange{0, 2});
+    table.resize({160, 144});
+    check(table.visible_rows() == WorkbenchRange{0, 5});
 }
 
 size_t subtree_size(const LayoutPipeline& layout, NodeId node) {
@@ -362,6 +395,7 @@ void diff_view() {
 int main() {
     try {
         data_table();
+        data_table_failed_resize();
         dock_mount_reentrancy();
         dock_area();
         code_editor();
