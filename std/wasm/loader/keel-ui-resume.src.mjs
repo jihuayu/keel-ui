@@ -83,6 +83,41 @@ export function dispose(state) {
   for (const [type, listener] of state.listeners) state.root.removeEventListener(type, listener, true)
   state.listeners.clear()
   state.loading.clear()
+  state.stopTrackingComposition()
+}
+
+const isEditor = node => node?.tagName === "INPUT" || node?.tagName === "TEXTAREA"
+
+function trackComposition(state) {
+  const document = state.root.ownerDocument
+  const composing = new Set()
+  const target = event => event.composedPath?.()[0] ?? event.target
+  const start = event => composing.add(target(event))
+  const end = event => composing.delete(target(event))
+  document.addEventListener?.("compositionstart", start, true)
+  document.addEventListener?.("compositionend", end, true)
+  state.isHumanEditing = () => {
+    let active = document.activeElement
+    while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement
+    return composing.size > 0 || isEditor(active)
+  }
+  state.stopTrackingComposition = () => {
+    document.removeEventListener?.("compositionstart", start, true)
+    document.removeEventListener?.("compositionend", end, true)
+    composing.clear()
+  }
+}
+
+// An SSR marker advertises availability. The host explicitly loads the bridge
+// when it needs an agent and has a trusted semantic adapter and policy.
+export async function createAgent(state, options) {
+  const bridge = await import("./keel-ui-agent.mjs")
+  return bridge.createAgent(state, options)
+}
+
+export async function registerWebMcpTools(agent, options) {
+  const bridge = await import("./keel-ui-agent.mjs")
+  return bridge.registerWebMcpTools(agent, options)
 }
 
 // Scope paths are outermost first. Slot IDs are strings and [key] selects a row.
@@ -197,6 +232,7 @@ export function resumeKeelRoot(root, options = {}) {
     entries: new WeakMap(), rows: new WeakMap(), listeners: new Map(), loading: new Map(),
   }
   state.dispose = () => dispose(state)
+  trackComposition(state)
   indexSubtree(state, [root], [])
   return state
 }
