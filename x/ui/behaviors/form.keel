@@ -83,6 +83,7 @@ pub struct FieldControl[T] {
     scope: FormScope,
     local: Vec[FieldFlags],
     controller: Controller[T],
+    validate: Option[ValidateFn[T]],
     reset_key: SlotKey,
 }
 
@@ -91,13 +92,16 @@ impl[T] FieldControl[T] {
         scope: FormScope, info: FieldInfo, default_value: T, flags: FieldFlags,
         validate: Option[ValidateFn[T]], notify: Option[fn(T, ChangeMeta) -> void],
     ) -> FieldControl[T] {
-        let controller = Controller[T].create(default_value, validate, notify)
+        let controller = Controller[T].create(default_value, None, notify)
         let local = Vec[FieldFlags].with_capacity(1)
         local.push(flags)
         let key = scope.resets.insert(Some(|change: ChangeMeta| {
             controller.apply_change(default_value, change) catch |_| {}
         }))
-        return FieldControl[T] { info: info, scope: scope, local: local, controller: controller, reset_key: key }
+        return FieldControl[T] {
+            info: info, scope: scope, local: local, controller: controller,
+            validate: validate, reset_key: key,
+        }
     }
 
     pub fn value(self) -> T { return self.controller.value() }
@@ -110,6 +114,9 @@ impl[T] FieldControl[T] {
         let flags = self.flags()
         if flags.disabled { return Err("disabled") }
         if flags.read_only { return Err("read only") }
+        if let Some(validate) = self.validate {
+            validate(value, change) catch |message| { return Err(message) }
+        }
         return self.controller.apply_change(value, change)
     }
 
