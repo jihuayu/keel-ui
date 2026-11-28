@@ -700,6 +700,26 @@ void test_preview_startup_save(const fs::path& tool, const fs::path& fixture) {
             "preview became ready without analyzing the startup save");
 }
 
+void test_format_closure_parameters(const fs::path& tool, const fs::path& fixture) {
+    const auto file = fixture / "closure.keel";
+    constexpr auto closure = "on_calculate: |left: Pair[i64, i64], right: i64| right";
+    write_file(file, std::string("fn panel() -> UiNode {\n"
+                                 "    return Panel(PanelProps {\n"
+                                 "        children: [],\n"
+                                 "        ") + closure + ",\n"
+                                 "        style: Style { flex: 1.0 },\n"
+                                 "    })\n"
+                                 "}\n");
+    const auto formatted = run_process(tool, {"fmt", "--stdout", file.string()});
+    status(formatted, 0);
+    const auto style = position(formatted.out, "style:");
+    const auto handler = position(formatted.out, closure);
+    const auto children = position(formatted.out, "children:");
+    require(style < handler && handler < children, formatted.out);
+    write_file(file, formatted.out);
+    status(run_process(tool, {"fmt", "--check", file.string()}), 0);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -714,6 +734,8 @@ int main(int argc, char** argv) {
                 compiler_override.set(fs::absolute(argv[0]).string());
                 test_ssr_events(fs::absolute(argv[2]), fixture.path());
                 test_preview_startup_save(fs::absolute(argv[2]), fixture.path());
+                test_format_closure_parameters(fs::absolute(argv[2]), fixture.path());
+                test_format(fs::absolute(argv[2]), fixture.path(), true);
                 return 0;
             }
         }

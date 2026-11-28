@@ -279,6 +279,8 @@ std::vector<Field> fields_to_reorder(const std::vector<SourceToken>& tokens, siz
     std::vector<Field> fields;
     auto first = open + 1;
     size_t depth = 0;
+    enum class Closure { None, Parameters, Body };
+    auto closure = Closure::None;
     const auto add = [&](size_t end) {
         if (first == end || !identifier(tokens[first])) return false;
         const auto value = first + 1 < end && tokens[first + 1].text == ":" ? first + 2 : first;
@@ -290,15 +292,25 @@ std::vector<Field> fields_to_reorder(const std::vector<SourceToken>& tokens, siz
     for (auto i = first; i < close; ++i) {
         const auto& token = tokens[i];
         if (token.kind == SourceTokenKind::Comment) return {};
-        if (depth == 0 && token.text == ",") {
-            if (!add(i)) return {};
-            first = i + 1;
-        } else if (token.match != npos) {
+        if (depth == 0) {
+            const bool starts_value = i == first + 2 && tokens[first + 1].text == ":";
+            if (starts_value && token.text == "|") closure = Closure::Parameters;
+            else if (starts_value && token.text == "||") closure = Closure::Body;
+            else if (token.text == "|" && closure == Closure::Parameters) closure = Closure::Body;
+            // A second bare parameter list inside the body needs a full expression parser.
+            else if (token.text == "|" && closure == Closure::Body) return {};
+            if (token.text == "," && closure != Closure::Parameters) {
+                if (!add(i)) return {};
+                first = i + 1;
+                closure = Closure::None;
+            }
+        }
+        if (token.match != npos) {
             if (token.match > i) ++depth;
             else --depth;
         }
     }
-    if (first != close && !add(close)) return {};
+    if (closure == Closure::Parameters || (first != close && !add(close))) return {};
     if (std::ranges::is_sorted(fields, {}, &Field::group)) return {};
     std::ranges::stable_sort(fields, {}, &Field::group);
     return fields;
