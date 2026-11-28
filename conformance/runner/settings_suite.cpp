@@ -523,6 +523,18 @@ std::vector<ActionBinding> ordered_actions(const ViewNode& node) {
     return result;
 }
 
+std::vector<CodecId> action_args(const ViewNode& node, std::string_view action,
+                                 AgentDomainKind domain) {
+    if (action == "set_value")
+        return {domain == AgentDomainKind::Bool ? CodecId::Bool
+                                                : CodecId::GermanString24};
+    if (action == "restore")
+        return {CodecId::GermanString24};
+    if (action == "open" && node.kind == "accordion")
+        return {CodecId::GermanString24};
+    return {};
+}
+
 void attenuate(Policy& policy, const ViewNode& node) {
     const auto local = node.policy.empty() ? std::optional<AgentPolicy>{}
                                            : parse_policy(node.policy);
@@ -743,12 +755,7 @@ private:
                     AgentAction action;
                     action.name = binding.name;
                     action.callback_import = binding.import;
-                    if (binding.name == "set_value") {
-                        action.args.push_back(domain.kind == AgentDomainKind::Bool
-                            ? CodecId::Bool : CodecId::GermanString24);
-                    } else if (binding.name == "restore") {
-                        action.args.push_back(CodecId::GermanString24);
-                    }
+                    action.args = action_args(node, binding.name, domain.kind);
                     descriptor.actions.push_back(std::move(action));
                 }
             }
@@ -864,9 +871,9 @@ void verify_manifest_against_view(const SuiteModel& model,
                     "action order differs for " + ref_id(descriptor));
             require(got.actions[i].callback_import == descriptor.actions[i].callback_import,
                     "action callback import differs for " + ref_id(descriptor));
-            if (descriptor.actions[i].name == "set_value")
-                require(got.actions[i].args == descriptor.actions[i].args,
-                        "set_value codec differs for " + ref_id(descriptor));
+            require(got.actions[i].args == descriptor.actions[i].args,
+                    "action codec differs for " + ref_id(descriptor) + " " +
+                        descriptor.actions[i].name);
         }
     }
     require(actual.size() == matched_keys.size(),
