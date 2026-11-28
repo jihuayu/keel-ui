@@ -523,6 +523,111 @@ void closed_query_drops_retired_refs() {
     }));
 }
 
+void closed_virtual_probe_keeps_live_refs() {
+    ViewFixture view;
+    auto& list = view.add("VirtualList", "Virtual directory");
+    list.agent_flags = FLAG_VIRTUAL_SOURCE | FLAG_REVEALS_CHILDREN;
+    auto& row = view.add("Button", "Row action");
+    view.action(row, "press");
+    bool open = false;
+    uint64_t version = 0;
+    AgentHandle row_handle{};
+    size_t approvals = 0;
+    auto bridge = view.load({.allow = [&](const AgentInvocation& call, auto, auto, auto) {
+        check(call.reveal);
+        ++approvals;
+        return AgentDecision::Allow;
+    }});
+    AgentMount list_mount{
+        .template_id = ViewFixture::root, .structural_slot_id = 1,
+        .read = [&] { return AgentState{.is_open = open, .version = version}; },
+        .virtual_page = [&](size_t from, size_t limit) {
+            check(from == 0 && limit == 3);
+            AgentVirtualPage page;
+            page.rows.push_back({ViewFixture::root, 2, "Row action", row_handle});
+            return page;
+        },
+        .disclose = [&](const AgentInvocation&) {
+            open = true;
+            const auto opened_at = ++version;
+            return [&, opened_at] {
+                if (version != opened_at) return;
+                open = false;
+                ++version;
+            };
+        },
+    };
+    const auto root = bridge->mount(std::move(list_mount));
+    Controller action;
+    row_handle = bridge->mount(action.bind(2, root, "row"));
+    const Reply query(bridge->query(
+        R"({"within":"Virtual directory","probe_closed":true,"text":"Row action"})"));
+    const auto& entries = query.at("entries").items();
+    check(approvals == 1 && !open);
+    check(entries.size() == 1 && entries.front().at("label").text() == "Row action");
+    check(entries.front().at("off_page").source.empty());
+    check(entries.front().at("ref").text() == "c" + std::to_string(row_handle.generation));
+    check(entries.front().at("actions").items().size() == 1 &&
+          entries.front().at("actions").items().front().text() == "press");
+}
+
+void open_virtual_list_probes_closed_descendants() {
+    ViewFixture view;
+    view.add("VirtualList", "Directory").agent_flags = FLAG_VIRTUAL_SOURCE;
+    view.add("Text", "Contact", 1);
+    view.add("Accordion", "Row details", 1).agent_flags = FLAG_REVEALS_CHILDREN;
+    view.add("Accordion", "More details", 3).agent_flags = FLAG_REVEALS_CHILDREN;
+    view.add("Text", "Detail entry", 4);
+
+    Panel outer, inner;
+    Controller row, detail;
+    AgentHandle row_handle{}, inner_handle{};
+    bool allow = false;
+    size_t approvals = 0, page_reads = 0;
+    auto bridge = view.load({.allow = [&](const AgentInvocation& call, auto, auto, auto) {
+        check(call.reveal);
+        ++approvals;
+        return allow ? AgentDecision::Allow : AgentDecision::Deny;
+    }});
+    const auto root = bridge->mount({.template_id = ViewFixture::root, .structural_slot_id = 1,
+        .read = [] { return AgentState{.is_open = true}; },
+        .virtual_page = [&](size_t from, size_t limit) {
+            check(from == 7 && limit == VirtualDataSource::page_size);
+            ++page_reads;
+            return AgentVirtualPage{{{ViewFixture::root, 2, "Mounted row", row_handle},
+                                     {ViewFixture::root, 2, "Off-page row", {}}}, from + 2};
+        }});
+    row_handle = bridge->mount(row.bind(2, root));
+    const auto outer_handle = bridge->mount(outer.bind(3, root));
+    auto inner_mount = inner.bind(4, outer_handle);
+    inner_mount.disclose = [&, open = std::move(inner_mount.disclose)](const AgentInvocation& call) {
+        auto restore = open(call);
+        const auto transient = bridge->mount(detail.bind(5, inner_handle));
+        return [&, transient, restore = std::move(restore)] {
+            bridge->unmount(transient);
+            restore();
+        };
+    };
+    inner_handle = bridge->mount(std::move(inner_mount));
+
+    const Reply ordinary(bridge->query(R"({"within":"Directory","from":7})"));
+    check(ordinary.at("entries").items().size() == 2 && approvals == 0);
+    const Reply denied(bridge->query(R"({"within":"Directory","from":7,"closed":true})"));
+    check(denied.at("code").text() == "approval_denied" && approvals == 1 && !outer.open);
+
+    allow = true;
+    const Reply probed(bridge->query(R"({"within":"Directory","from":7,"probe_closed":true})"));
+    check(approvals == 3 && page_reads == 3 && !outer.open && !inner.open);
+    check(probed.at("from").number<size_t>() == 9);
+    const auto& entries = probed.at("entries").items();
+    check(entries.size() == 4);
+    check(entries[0].at("ref").text() == "c" + std::to_string(row_handle.generation));
+    check(entries[1].at("label").text() == "Off-page row" && entries[1].at("off_page").flag());
+    check(entries[2].at("label").text() == "More details");
+    check(entries[3].at("label").text() == "Detail entry" && entries[3].at("off_page").flag() &&
+          entries[3].at("ref").source.empty());
+}
+
 void cross_thread_commit_callback() {
     ViewFixture view;
     view.input("Input", "Remote field", CodecId::GermanString24);
@@ -731,7 +836,7 @@ void undo_drift_and_keyed_removal() {
     });
     check(restoration != journal.items().end() && restoration->at("value").flag());
     const Reply next(bridge->act(R"({"steps":[]})"));
-    check(next.at("turn_id").number<uint64_t>() == 2);
+    check(undo.at("turn_id").number<uint64_t>() == 2 && next.at("turn_id").number<uint64_t>() == 3);
 }
 
 void failed_undo_retries_original_baseline() {
@@ -804,6 +909,8 @@ void reveal_and_snapshot_limits() {
 constexpr std::string_view keel_program = R"KEEL(
 import std.collections.{Vec}
 import x.ui.agent
+import x.ui.command_reg
+import x.ui.controller
 import x.ui.history
 import x.ui.observe
 
@@ -824,12 +931,34 @@ fn main() {
     assert_eq(bridge.snapshot(), "[]")
     assert_eq(bridge.query("{}"), "{}")
     assert_eq(bridge.act("{}"), "{}")
+    assert_eq(bridge.commands(""), "{\"commands\":[]}")
     assert_eq(bridge.observe(0).len, 0)
-    let UndoResult { reverted_entry_ids: reverted, skipped: skipped, restored_keyed_items: restored } = bridge.history().undo_source(.Agent)
+    let UndoResult { turn_id: turn, reverted_entry_ids: reverted, skipped: skipped, restored_keyed_items: restored } = bridge.history().undo_source(.Agent)
+    assert_eq(turn, 0)
     assert_eq(reverted.len(), 0)
     reverted.destroy()
     skipped.destroy()
     restored.destroy()
+
+    let commands = CommandRegistry.create()
+    let enabled = Controller[bool].create(true, None, None)
+    assert(commands.add(Command {
+        id: "save", label: "Save editor", scope: 7, shortcut: "Cmd+S",
+        read: || CommandState { enabled: enabled.value() },
+        invoke: |_| true,
+    }))
+    let path: []u64 = [7]
+    assert(!commands.dispatch_shortcut("Cmd+S", []))
+    assert(commands.dispatch_shortcut("Cmd+S", path))
+    assert(commands.dispatch_shortcut("Cmd+K", path) && commands.palette_open())
+    let found = commands.search("EDITOR", path, true)
+    assert_eq(found.len(), 1)
+    found.destroy()
+    assert(commands.invoke_palette("save", path) && !commands.palette_open())
+    assert(enabled.apply_change(false, ChangeMeta.from_current(.Imperative, true)).is_ok())
+    assert(!commands.dispatch_shortcut("Cmd+S", path))
+    commands.destroy()
+    enabled.destroy()
 }
 )KEEL";
 
@@ -840,7 +969,7 @@ int run_keel(const std::filesystem::path& root, const std::filesystem::path& com
     const auto relative = fs::path("x") / "ui";
     const auto modules = fixture.path() / relative;
     fs::create_directories(modules);
-    for (const auto file : {"agent.keel", "controller.keel", "history.keel", "observe.keel"})
+    for (const auto file : {"agent.keel", "command_reg.keel", "controller.keel", "history.keel", "observe.keel"})
         fs::copy_file(root / relative / file, modules / file);
     write_file(fixture.path() / "main.keel", keel_program);
     const auto result = run_process(compiler, {"run", "main.keel"}, fixture.path());
@@ -862,6 +991,8 @@ int main(int argc, char** argv) {
         approval_drift_and_partial_turns();
         a_pending_approval_is_single_flight();
         closed_query_drops_retired_refs();
+        closed_virtual_probe_keeps_live_refs();
+        open_virtual_list_probes_closed_descendants();
         cross_thread_commit_callback();
         committed_postcondition_and_simulator();
         host_read_failures_are_contained();

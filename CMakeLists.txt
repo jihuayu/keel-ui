@@ -127,6 +127,7 @@ endforeach()
 add_library(keel_view_backend STATIC
     src/view_backend/agent_schema.cpp
     src/view_backend/view_hir.cpp
+    src/view_backend/grid_style.cpp
     src/view_backend/wgsl.cpp
     src/view_backend/html_emitter.cpp
     src/view_backend/kview_wire.cpp
@@ -155,15 +156,43 @@ if(APPLE AND NOT ICU_ROOT)
     endif()
 endif()
 find_package(ICU REQUIRED COMPONENTS uc i18n)
-add_library(keel_ui STATIC src/ui/evidence.cpp src/ui/gpu_view.cpp src/ui/hatch.cpp src/ui/agent_bridge.cpp
-    src/ui/layout_pipeline.cpp src/ui/shader_view.cpp src/ui/sim_window.cpp)
-target_link_libraries(keel_ui PUBLIC keel_view_backend PRIVATE keel_obs ICU::uc ICU::i18n Threads::Threads)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(KEEL_CANVAS REQUIRED IMPORTED_TARGET pangocairo>=1.44)
+pkg_check_modules(KEEL_WEBP REQUIRED IMPORTED_TARGET libwebp)
+add_library(keel_ui STATIC
+    src/obs/mcp_bridge.cpp
+    src/ui/agent_bridge.cpp
+    src/ui/canvas.cpp
+    src/ui/canvas_replay.cpp
+    src/ui/command_registry.cpp
+    src/ui/evidence.cpp
+    src/ui/gpu_view.cpp
+    src/ui/hatch.cpp
+    src/ui/layout_pipeline.cpp
+    src/ui/offscreen_canvas.cpp
+    src/ui/prepared_text.cpp
+    src/ui/shader_view.cpp
+    src/ui/sim_window.cpp)
+target_link_libraries(keel_ui PUBLIC keel_view_backend
+    PRIVATE keel_obs ICU::uc ICU::i18n Threads::Threads PkgConfig::KEEL_CANVAS PkgConfig::KEEL_WEBP)
+set_target_properties(keel_ui PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-add_library(keel_ui_host_gtk4 STATIC src/ui_host/gtk4/gtk4_host.cpp)
+add_library(keel_canvas SHARED src/ui/canvas_ffi.cpp)
+target_link_libraries(keel_canvas PRIVATE keel_ui)
+set_target_properties(keel_canvas PROPERTIES CXX_VISIBILITY_PRESET hidden)
+install(TARGETS keel_canvas LIBRARY DESTINATION lib RUNTIME DESTINATION bin ARCHIVE DESTINATION lib)
+
+add_library(keel_ui_host_gtk4 STATIC
+    src/ui_host/gtk4/gtk4_host.cpp
+    src/ui_host/gtk4/gtk4_agent_bridge.cpp
+    src/ui_host/gtk4/gtk4_portal.cpp)
 target_link_libraries(keel_ui_host_gtk4 PUBLIC keel_ui)
 if(KEEL_ENABLE_GTK4_NATIVE)
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(KEEL_GTK4 REQUIRED IMPORTED_TARGET gtk4)
+    pkg_check_modules(KEEL_GTK4 REQUIRED IMPORTED_TARGET gtk4 pangocairo>=1.50 gio-2.0)
+    target_sources(keel_ui PRIVATE src/ui/prepared_text_pango.cpp)
+    target_compile_definitions(keel_ui PRIVATE KEEL_HAVE_GTK4=1)
+    target_link_libraries(keel_ui PRIVATE PkgConfig::KEEL_GTK4)
     target_link_libraries(keel_ui_host_gtk4 PUBLIC PkgConfig::KEEL_GTK4)
     target_compile_definitions(keel_ui_host_gtk4 PUBLIC KEEL_HAVE_GTK4=1)
 endif()
@@ -171,6 +200,8 @@ endif()
 add_library(keel_ui_host_win32 STATIC src/ui_host/win32/win32_host.cpp)
 target_link_libraries(keel_ui_host_win32 PUBLIC keel_ui)
 if(WIN32)
+    target_sources(keel_ui PRIVATE src/ui/prepared_text_dwrite.cpp)
+    target_link_libraries(keel_ui PRIVATE dwrite)
     target_link_libraries(keel_ui_host_win32 PRIVATE d2d1 dwrite d3d11 dxgi dcomp dwmapi ole32 imm32)
 endif()
 
@@ -179,6 +210,9 @@ if(APPLE)
     set(CMAKE_OBJCXX_STANDARD 20)
     set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
     set(CMAKE_OBJCXX_EXTENSIONS OFF)
+    target_sources(keel_ui PRIVATE src/ui/prepared_text_coretext.mm)
+    set_source_files_properties(src/ui/prepared_text_coretext.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(keel_ui PRIVATE "-framework Foundation" "-framework CoreText")
     add_library(keel_ui_host_macos STATIC src/ui_host/macos/macos_host.mm)
     target_compile_options(keel_ui_host_macos PRIVATE -fobjc-arc)
     target_link_libraries(keel_ui_host_macos PUBLIC keel_ui

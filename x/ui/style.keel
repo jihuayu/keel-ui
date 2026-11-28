@@ -67,9 +67,38 @@ pub enum ShadowToken {
     Lg,
 }
 
+pub enum Display {
+    Stack,
+    Flex,
+    Grid,
+}
+
+pub enum FlexWrap {
+    NoWrap,
+    Wrap,
+    WrapReverse,
+}
+
+pub enum AlignContent {
+    Stretch,
+    Start,
+    Center,
+    End,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+
+pub enum FontVariantNumeric {
+    Normal,
+    TabularNums,
+}
+
 pub enum FlexDir {
     Row,
     Column,
+    RowReverse,
+    ColumnReverse,
 }
 
 pub enum Align {
@@ -78,6 +107,7 @@ pub enum Align {
     Center,
     End,
     Baseline,
+    Auto,
 }
 
 pub enum Justify {
@@ -145,6 +175,23 @@ pub struct Style {
     pub shadow: ShadowToken = ShadowToken.None,
     pub sized_by_parent: bool = false,
     pub repaint_boundary: bool = false,
+    pub display: Display = Display.Stack,
+    pub flex_wrap: FlexWrap = FlexWrap.NoWrap,
+    pub flex_grow: f32 = 0.0,
+    pub flex_shrink: f32 = -1.0,
+    pub flex_basis: i32 = -1,
+    pub align_self: Align = Align.Auto,
+    pub align_content: AlignContent = AlignContent.Stretch,
+    pub row_gap: i32 = -1,
+    pub column_gap: i32 = -1,
+    pub order: i32 = 0,
+    pub font_variant_numeric: FontVariantNumeric = FontVariantNumeric.Normal,
+    pub grid_template_columns: String = "",
+    pub grid_template_rows: String = "",
+    pub grid_column: String = "",
+    pub grid_row: String = "",
+    pub use_safe_area: bool = false,
+    pub use_keyboard_inset: bool = false,
 }
 
 impl Style {

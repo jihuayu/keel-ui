@@ -7,16 +7,15 @@ namespace {
 
 constexpr std::string_view kVocab = R"VOCAB(# keel-ui vocabulary v1
 
-Author views with `@x.ui.view fn name(args) -> UiNode` and return one root node.
-`Props` literals use named fields. Keep handlers `fn(...) -> void`. Runtime state is
-`Rx[T]`; mutate through `Controller[T]` and render from the latest snapshot.
+Views use `@x.ui.view fn name(args) -> UiNode` with one root.
+`Props` literals use named fields; handlers return void. Mutate `Rx[T]` via
+`Controller[T]`; render its latest snapshot.
 
 ## Composition
 View(ViewProps {style, role, platform bags, on_click, children}).
 Column(ColumnProps {gap, style, role, platform bags, on_click, children}).
 Row(RowProps {gap, style, role, platform bags, on_click, children}).
 Container(ContainerProps {style, role, platform bags, on_click, children}).
-Column and Row stack along the main axis; Container is an unconstrained box.
 Text(TextProps {text, font, color, style, role, platform bags, on_click}).
 Image(ImageProps {src, alt, style, role, platform bags, on_click}).
 Scroll(ScrollProps {scroll_x, scroll_y, style, role, platform bags, on_click, children}).
@@ -24,8 +23,8 @@ VirtualList(VirtualListProps {items, row_height, overscan, key, render_row, styl
 platform bags, on_click}).
 Input(InputProps {value, placeholder, style, role, platform bags, on_click, on_input}).
 Canvas(CanvasProps {style, role, platform bags, on_click}).
-ShaderView(wgsl, ShaderProps {style, uniforms, children}). WGSL defines
-fn shade(uv: vec2f) -> vec4f and reads keel.size, keel.time, keel.scale.
+ShaderView(wgsl, ShaderProps {style, uniforms, children}); WGSL shade(uv: vec2f) -> vec4f reads
+keel.size, keel.time, keel.scale.
 GpuView(CanvasProps) from std.ui.gpu_view. Bind a renderer to the mounted surface.
 Overlay(OverlayProps {style, role, platform bags, on_click, children}).
 When(WhenProps {cond, then_view, else_view}).
@@ -37,8 +36,8 @@ Dialog(DialogProps {open, title, modal, style, platform bags, on_close, children
 Popover(PopoverProps {open, anchor_id, style, platform bags, on_close, children}).
 Menu(MenuProps {items: []MenuItem{id, label, shortcut, disabled, on_select}, selected_index,
 style, platform bags, on_select}); MenuKey is Up, Down, Home, End, Activate.
-Select(SelectProps {label, open, disabled, options, open_controller, on_open_change}).
-RadioList(MenuProps {items, selected_index, style, platform bags, on_select}) renders mutually exclusive options.
+Select(SelectProps {label, open, disabled, options: MenuProps, open_controller, on_open_change}).
+RadioList(MenuProps {items, selected_index, on_select}); exclusive options.
 Switch(SwitchProps {label, checked, disabled, controller, on_change, style}).
 Field(FieldProps {label, input, description, error, disabled, read_only, control, style}).
 Tabs(TabsProps {items: []TabItem{id, label, disabled, on_select, children}, active_index,
@@ -52,12 +51,11 @@ on_row_click}). SortDirection is None, Ascending, Descending; SortState has colu
 ## Agent surface
 AgentPolicy is Allow, Confirm, Secret, Hidden, Redact, Deny. Policy attenuates down the tree:
 Hidden wins; Deny blocks actions; Secret masks values. Sensitive fields and PasswordInput or
-OtpInput require Secret or Hidden. Explicit `agent: AgentPolicy.Allow` is the hard error
-E_UI_SENSITIVE_EXPOSED and cannot be waived by `@allow` or `keel.baseline.json`.
-AgentNodeDescriptor actions are set_value(value), clear(), press(), open(optional key), and
-restore(key). The bridge-only expect(value) assertion has no side effects and is not a
-descriptor action. Action names, argument codecs, and controller methods must agree. A closed
-domain declares a static enum domain or an items reader. Labels come from visible label/title
+OtpInput require Secret or Hidden. Explicit `agent: AgentPolicy.Allow` is E_UI_SENSITIVE_EXPOSED
+and cannot be waived by `@allow` or `keel.baseline.json`. AgentNodeDescriptor actions:
+set_value(value), clear(), press(), open(optional key), restore(key). `expect(value)` is a
+side-effect-free bridge assertion. Action names, argument codecs, and controller methods must agree.
+A closed domain has a static enum or items reader. Labels come from visible label/title
 text, a named Field, or an accessibility name; repeated static labels in one section need a
 verb or object qualifier.
 
@@ -68,7 +66,7 @@ initial), Rx[T].peek_once(). UiKey is Signed(i64), Unsigned(u64), or Text(String
 Controller[T].create(initial, validate, on_value_change), value(), apply_change(next,
 ChangeMeta), unmount(), destroy(). Validate functions are @pure @no_alloc @no_suspend.
 ChangeMeta is {reason, source, committed}. ChangeSource is Mouse, Touch, Pen, Keyboard,
-Shortcut, Virtual, Programmatic, Agent{turn_id}. ChangeReason includes TriggerPress,
+Shortcut, Virtual, Human, Programmatic, Agent{turn_id}. ChangeReason includes TriggerPress,
 TriggerHover, TriggerFocus, ItemPress, Press, ClosePress, ClearPress, RemovePress,
 ListNavigation, InputChange, OutsidePress, EscapeKey, FocusOut, WindowBlur, ParentClose,
 SubmenuSwitch, Swipe, Back, Shortcut, CommandPalette, FindInPage, ItemRemoved, Reset, Restore,
@@ -78,14 +76,18 @@ ActionResolved, Timeout, Unmount, Imperative.
 UiClock: now_ms(), schedule(delay_ms, callback), cancel(handle).
 SystemFrameClock.create(start_ms), on_frame(timestamp_ms); SeekableClock.create(start_ms),
 advance(delta_ms), settle(max_budget_ms), is_quiescent(), film(duration_ms, step_ms, sample).
-ApprovalLease.start() or with_max_age(max_age_ms); is_expired(). Tests use virtual time, not
-physical sleeps. Approval is bound to the target generation, action, arguments, and policy.
+ApprovalLease.start()/with_max_age(max_age_ms); is_expired(). Tests use virtual time, not physical
+sleeps; approval binds generation, action, arguments, policy.
 
 ## Style
 Style fields: width, height, min_width, min_height, max_width, max_height, flex, gap,
 direction, align, justify, overflow, padding, margin, radius, border_width, opacity, bg,
 border_color, shadow, sized_by_parent, repaint_boundary.
-FlexDir: Row, Column. Align: Stretch, Start, Center, End, Baseline.
+Display: Stack, Flex, Grid. FlexDir: Row, Column, RowReverse, ColumnReverse.
+FlexWrap: NoWrap, Wrap, WrapReverse. Align: Stretch, Start, Center, End, Baseline, Auto.
+Flex: flex_grow, flex_shrink, flex_basis, align_self, align_content, row_gap, column_gap, order.
+Grid: grid_template_columns/rows, grid_column/row; use_safe_area, use_keyboard_inset.
+FontVariantNumeric: Normal, TabularNums.
 Justify: Start, Center, End, SpaceBetween, SpaceAround, SpaceEvenly.
 Overflow: Visible, Hidden, Scroll. Edges.all(n), symmetric(vertical, horizontal), zero().
 ColorToken: Transparent, FgPrimary, FgSecondary, Surface, SurfaceCard, BorderSubtle, Accent.
@@ -97,10 +99,11 @@ Platform bags: DesktopProps{window_drag, focusable}; MacOsProps{backdrop, vibran
 WinProps{backdrop, mica_alt}; LinuxProps{gtk_css_class}; WebProps{href, rel, aria_label, test_id}.
 
 ## Lints
-W1220 max nesting depth; W1221 inline complex compute; W1222 non-void handler;
+W1220 nesting depth; W1221 inline complex compute; W1222 non-void handler;
 W1223 missing list key; W1224 suspending view; W1225 unnamed agent control;
-W1226 ambiguous agent label; W1227 invalid AgentSpec. E_UI_SENSITIVE_EXPOSED is a
-non-waivable safety error.
+W1226 ambiguous agent label; W1227 invalid AgentSpec; W1228 touch target below 44×44pt.
+Enable W1229 via `lint --no-tells` for hardcoded chrome and missing control semantics.
+E_UI_SENSITIVE_EXPOSED is non-waivable.
 )VOCAB";
 
 } // namespace

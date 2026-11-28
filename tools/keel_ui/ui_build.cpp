@@ -300,8 +300,16 @@ int run_check(const KeelcClient& client, const Arguments& args) {
     }
     const auto verified = client.verified_ui_sources(opts.input, document);
     LowerOptions options;
+    options.verify_bundled_source = [&](const auto& source) {
+        return client.verify_bundled_ui_source(opts.input, source);
+    };
+    const auto libraries = client.ui_library_roots();
+    options.legacy_bare_views = result.legacy_bare_views;
     options.verified_ui_sources = verified;
     if (result.legacy_bundled_sources) options.legacy_bundled_sources = *result.legacy_bundled_sources;
+    options.trusted_ui_sources = result.trusted_ui_sources;
+    options.entry = opts.input;
+    options.ui_library_roots = libraries;
     const auto lowered = lower_analysis_json(document, options);
     if (!lowered.ok()) {
         print_diagnostics(lowered.diagnostics, opts.json);
@@ -336,9 +344,17 @@ int run_build(const KeelcClient& client, const Arguments& args, const fs::path& 
     }
     if (web || !opts.view_hir.empty()) {
         const auto verified = client.verified_ui_sources(opts.input, document);
+        const auto libraries = client.ui_library_roots();
         LowerOptions options;
+        options.verify_bundled_source = [&](const auto& source) {
+            return client.verify_bundled_ui_source(opts.input, source);
+        };
+        options.legacy_bare_views = checked.legacy_bare_views;
         options.verified_ui_sources = verified;
         if (checked.legacy_bundled_sources) options.legacy_bundled_sources = *checked.legacy_bundled_sources;
+        options.trusted_ui_sources = checked.trusted_ui_sources;
+        options.entry = opts.input;
+        options.ui_library_roots = libraries;
         const auto lowered = lower_analysis_json(document, options);
         if (!lowered.ok()) {
             print_diagnostics(lowered.diagnostics, false);

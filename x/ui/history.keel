@@ -37,6 +37,7 @@ pub struct UndoRestoration {
 }
 
 pub struct UndoResult {
+    pub turn_id: u64 = 0,
     pub reverted_entry_ids: Vec[u64],
     pub skipped: Vec[UndoSkip],
     pub restored_keyed_items: Vec[UndoRestoration],
@@ -54,5 +55,7 @@ impl History {
 
     pub fn entries(self) -> []HistoryEntry { return self.read() }
 
+    // The host restores the latest surviving write for each affected field.
+    // Restoration runs in the same mutation turn sequence as agent actions.
     pub fn undo_source(self, source: UndoSource) -> UndoResult { return self.undo(source) }
 }

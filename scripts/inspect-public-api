@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Inspect macOS host source, Mach-O files, and archives for private Apple APIs."""
+
+import argparse
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+FRAMEWORKS = (
+    "Apple80211", "AppSupport", "BackBoardServices", "CoreSymbolication", "CoreUI",
+    "FrontBoardServices", "GraphicsServices", "MobileInstallation", "RunningBoardServices",
+    "SkyLight", "SpringBoardServices", "UIFoundation", "UIKitCore", "ViewBridge",
+)
+PRIVATE_CLASS = r"(?:NSPrivate|NSConcrete|_+(?:NS|UI|CA|CT|AX)|UIKB)[A-Za-z0-9_]*"
+OBJC_CLASS = re.compile(r"\b_OBJC_(?:META)?CLASS_\$_(" + PRIVATE_CLASS + r")\b")
+SOURCE_CLASS = re.compile(r'(?<![\w$])(' + PRIVATE_CLASS + r')\b')
+FONT_KEY = re.compile(r"(?<!\w)_?(kCTFont[A-Za-z0-9_]*Attribute(?:Name|Key)?)\b")
+RAW_FONT_KEY = re.compile(r"\b((?:NSCTFont|CTFontDescriptor)[A-Za-z0-9_]+(?:Attribute|Key))\b")
+PRIVATE_FRAMEWORK = re.compile(
+    r"\bPrivateFrameworks(?:/|\b)|\b(?:" + "|".join(FRAMEWORKS) + r")\.framework\b"
+)
+PRIVATE_C_API = re.compile(r"(?<!\w)(?:_?(?:CGS|SLS)|__CTFont)[A-Z][A-Za-z0-9_]*\b")
+PRIVATE_SELECTOR = re.compile(
+    r'\b(?:NSSelectorFromString|sel_registerName|sel_getUid)\s*\(\s*@?"(_[A-Za-z][^"]*)"'
+)
+DYNAMIC_FRAMEWORK = re.compile(r'\bdlopen\s*\(\s*"[^"]*?([A-Za-z0-9_]+)\.framework/')
+SOURCE_TOKEN = re.compile(r'''//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*' ''',
+                          re.DOTALL | re.VERBOSE)
+SOURCE_EXTENSIONS = {".c", ".cc", ".cpp", ".h", ".hh", ".hpp", ".m", ".mm", ".swift"}
+
+
+def run(*command):
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode:
+        raise RuntimeError(f"{' '.join(map(str, command))}: {result.stderr.decode(errors='replace').strip()}")
+    return result.stdout.decode(errors="replace")
+
+
+def without_comments(source):
+    def replace(token):
+        value = token[0]
+        if not value.startswith(("//", "/*")):
+            return value
+        return "".join("\n" if char == "\n" else " " for char in value)
+
+    return SOURCE_TOKEN.sub(replace, source)
+
+
+def reported_matches(text, pattern, reason):
+    for match in pattern.finditer(text):
+        yield match.start(), reason, match[1] if match.lastindex else match[0]
+
+
+def scan(text, public_font_keys, public_frameworks, mode):
+    yield from reported_matches(text, OBJC_CLASS, "private Objective-C class symbol")
+    yield from reported_matches(text, PRIVATE_FRAMEWORK, "private framework")
+    yield from reported_matches(text, RAW_FONT_KEY, "private CoreText font descriptor key")
+    if mode != "strings":
+        yield from reported_matches(text, PRIVATE_C_API, "private WindowServer API")
+    for match in FONT_KEY.finditer(text):
+        if match[1] not in public_font_keys:
+            yield match.start(), "CoreText key absent from the public SDK", match[1]
+    if mode == "source":
+        yield from reported_matches(text, SOURCE_CLASS, "private Objective-C class reference")
+        yield from reported_matches(text, PRIVATE_SELECTOR, "private selector lookup")
+        for match in DYNAMIC_FRAMEWORK.finditer(text):
+            if match[1] not in public_frameworks:
+                yield match.start(), "framework absent from the public SDK", match[1]
+    if mode == "strings":
+        # Dynamic lookups can leave a class name in cstring with no nm import.
+        for match in SOURCE_CLASS.finditer(text):
+            start = text.rfind("\n", 0, match.start()) + 1
+            end = text.find("\n", match.end())
+            if text[start:end if end != -1 else len(text)].strip() == match[1]:
+                yield match.start(), "private Objective-C class string", match[1]
+
+
+def inspect_sources(paths, keys, frameworks):
+    for root in paths:
+        if not root.exists():
+            raise RuntimeError(f"missing source path {root}")
+        files = sorted(path for path in root.rglob("*") if path.suffix in SOURCE_EXTENSIONS) if root.is_dir() else [root]
+        for path in files:
+            source = without_comments(path.read_text(encoding="utf-8"))
+            for pos, reason, name in sorted(set(scan(source, keys, frameworks, "source"))):
+                yield f"{path}:{source.count(chr(10), 0, pos) + 1}: {reason}: {name}"
+
+
+def inspect_binary(path, keys, frameworks):
+    reports = set()
+    for mode, tool, flag in (("symbols", "nm", "-u"), ("links", "otool", "-L"), ("strings", "strings", "-a")):
+        text = run("xcrun", tool, flag, str(path))
+        reports.update((reason, name) for _, reason, name in scan(text, keys, frameworks, mode))
+    for reason, name in sorted(reports):
+        yield f"{path}: {reason}: {name}"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", action="append", type=Path, help="source file or directory (repeatable)")
+    parser.add_argument("--sdk", type=Path, help="macOS SDK directory (defaults to xcrun's macOS SDK)")
+    parser.add_argument("artifacts", type=Path, nargs="*", help="compiled Mach-O objects, binaries, or archives")
+    args = parser.parse_args()
+    sdk = args.sdk or Path(run("xcrun", "--sdk", "macosx", "--show-sdk-path").strip())
+    frameworks = sdk / "System/Library/Frameworks"
+    coretext = frameworks / "CoreText.framework/Headers"
+    headers = sorted(coretext.glob("*.h"))
+    if not headers:
+        raise RuntimeError(f"missing CoreText public SDK headers in {coretext}")
+    keys = {match[1] for header in headers
+            for match in FONT_KEY.finditer(without_comments(header.read_text(encoding="utf-8")))}
+    public_frameworks = {path.stem for path in frameworks.glob("*.framework")}
+    sources = args.source or [ROOT / "src/ui_host/macos", ROOT / "src/ui/prepared_text_coretext.mm"]
+    issues = set(inspect_sources(sources, keys, public_frameworks))
+    for artifact in args.artifacts:
+        issues.update(inspect_binary(artifact, keys, public_frameworks))
+    if issues:
+        print("\n".join(sorted(issues)), file=sys.stderr)
+        return 1
+    print(f"inspect-public-api: checked {len(sources)} source path(s) and {len(args.artifacts)} artifact(s)")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError) as error:
+        print(f"inspect-public-api: {error}", file=sys.stderr)
+        sys.exit(2)

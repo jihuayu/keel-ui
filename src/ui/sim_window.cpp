@@ -62,6 +62,12 @@ void check_property(PropertyId property, DirtyTier tier, const Literal& value) {
             "invalid HIR property codec or dirty tier");
 }
 
+template<class T>
+T style_enum(uint32_t tag, T last) {
+    require(tag <= static_cast<uint32_t>(last), "invalid HIR style enum");
+    return static_cast<T>(tag);
+}
+
 void apply_style(Style& s, PropertyId property, const Literal& v) {
     using enum PropertyId;
     const auto u = low(v);
@@ -87,18 +93,35 @@ void apply_style(Style& s, PropertyId property, const Literal& v) {
     case Margin: s.margin = Edges::all(f); break;
     case Gap: s.gap = f; break;
     case Flex: s.flex = f; break;
-    case Direction:
-        require(u <= static_cast<uint32_t>(ui::Direction::Column), "invalid HIR direction");
-        s.direction = static_cast<ui::Direction>(u);
+    case Direction: s.direction = style_enum(u, ui::Direction::ColumnReverse); break;
+    case Align: s.align = style_enum(u, ui::Align::Baseline); break;
+    case Justify: s.justify = style_enum(u, ui::Justify::SpaceEvenly); break;
+    case Display: s.display = style_enum(u, ui::Display::Grid); break;
+    case FlexWrap: s.flex_wrap = style_enum(u, ui::FlexWrap::WrapReverse); break;
+    case FlexGrow: s.flex_grow = f; break;
+    case FlexShrink: s.flex_shrink = f; break;
+    case FlexBasis: s.flex_basis = f; break;
+    case AlignSelf: s.align_self = style_enum(u, ui::Align::Auto); break;
+    case AlignContent: s.align_content = style_enum(u, ui::AlignContent::SpaceEvenly); break;
+    case RowGap: s.row_gap = f; break;
+    case ColumnGap: s.column_gap = f; break;
+    case Order: s.order = std::bit_cast<int32_t>(u); break;
+    case FontVariantNumeric:
+        s.font_variant_numeric = style_enum(u, ui::FontVariantNumeric::TabularNums);
         break;
-    case Align:
-        require(u <= static_cast<uint32_t>(ui::Align::Baseline), "invalid HIR alignment");
-        s.align = static_cast<ui::Align>(u);
+    case GridTemplateColumns: case GridTemplateRows: {
+        auto& tracks = property == GridTemplateColumns ? s.grid_template_columns : s.grid_template_rows;
+        require(parse_grid_tracks(v.text, &tracks), "invalid HIR grid tracks");
         break;
-    case Justify:
-        require(u <= static_cast<uint32_t>(ui::Justify::SpaceEvenly), "invalid HIR justification");
-        s.justify = static_cast<ui::Justify>(u);
+    }
+    case GridColumn: case GridRow: {
+        const auto placement = parse_grid_placement(v.text);
+        require(placement.has_value(), "invalid HIR grid placement");
+        (property == GridColumn ? s.grid_column : s.grid_row) = *placement;
         break;
+    }
+    case UseSafeArea: s.use_safe_area = u != 0; break;
+    case UseKeyboardInset: s.use_keyboard_inset = u != 0; break;
     case Font: s.font_token = u; break;
     case FontSize: s.font_size = f; break;
     case BorderWidth: s.border_width = f; break;
@@ -112,81 +135,6 @@ void apply_property(NodeSpec& n, const PropertyWrite& p) {
     check_property(p.property_id, p.dirty_tier, p.value);
     if (p.property_id == PropertyId::Text) n.text = p.value.text;
     else apply_style(n.style, p.property_id, p.value);
-}
-
-bool numeric(CodecId type) { return type >= I32 && type <= F64; }
-
-template<class T>
-T number(const Literal& value) {
-    if constexpr (sizeof(T) == 4) return std::bit_cast<T>(low(value));
-    else return std::bit_cast<T>(value.bits);
-}
-
-template<class T>
-Literal encode(CodecId type, T value) {
-    if constexpr (sizeof(T) == 4) return {type, std::bit_cast<uint32_t>(value), {}};
-    else return {type, std::bit_cast<uint64_t>(value), {}};
-}
-
-template<class T>
-Literal arithmetic(ExprOp op, const Literal& left, const Literal& right) {
-    using enum ExprOp;
-    const T a = number<T>(left), b = number<T>(right);
-    if (op == Less) return {Bool, a < b, {}};
-    if (op == Equal) return {Bool, a == b, {}};
-    if (op == Divide) {
-        require(b != 0, "division by zero in HIR expression");
-        if constexpr (std::is_integral_v<T> && std::is_signed_v<T>) {
-            require(a != std::numeric_limits<T>::min() || b != -1, "HIR integer division overflow");
-        }
-        return encode(left.codec_id, static_cast<T>(a / b));
-    }
-    // Integer arithmetic has the width of its codec, including on overflow.
-    if constexpr (std::is_integral_v<T>) {
-        using U = std::make_unsigned_t<T>;
-        const U x = static_cast<U>(a), y = static_cast<U>(b);
-        if (op == Add) return encode(left.codec_id, x + y);
-        if (op == Subtract) return encode(left.codec_id, x - y);
-        return encode(left.codec_id, x * y);
-    } else {
-        if (op == Add) return encode(left.codec_id, a + b);
-        if (op == Subtract) return encode(left.codec_id, a - b);
-        return encode(left.codec_id, a * b);
-    }
-}
-
-Literal arithmetic(ExprOp op, const Literal& a, const Literal& b) {
-    require(a.codec_id == b.codec_id && numeric(a.codec_id), "invalid HIR arithmetic operands");
-    switch (a.codec_id) {
-    case I32: return arithmetic<int32_t>(op, a, b);
-    case I64: return arithmetic<int64_t>(op, a, b);
-    case U32: return arithmetic<uint32_t>(op, a, b);
-    case U64: return arithmetic<uint64_t>(op, a, b);
-    case F32: return arithmetic<float>(op, a, b);
-    case F64: return arithmetic<double>(op, a, b);
-    default: throw std::logic_error("invalid HIR numeric codec");
-    }
-}
-
-template<class T>
-std::string format_number(T value) {
-    char buffer[64];
-    const auto result = std::to_chars(std::begin(buffer), std::end(buffer), value);
-    return {buffer, result.ptr};
-}
-
-std::string format(const Literal& value) {
-    switch (value.codec_id) {
-    case Bool: return value.bits ? "true" : "false";
-    case I32: return format_number(number<int32_t>(value));
-    case I64: return format_number(number<int64_t>(value));
-    case U32: case EnumTag32: return format_number(low(value));
-    case U64: return format_number(value.bits);
-    case F32: return format_number(number<float>(value));
-    case F64: return format_number(number<double>(value));
-    case GermanString24: return value.text;
-    default: throw std::invalid_argument("unsupported HIR string conversion");
-    }
 }
 
 void json_string(std::ostream& out, std::string_view value) {
@@ -403,8 +351,8 @@ struct SimWindow::State {
         std::variant<std::string, Style, GroupSyncPlan> value;
     };
 
-    State(Viewport viewport, TextMeasure measure, Viewport quantum)
-        : layout(viewport, 256, measure, quantum), clock(0) {}
+    State(Viewport viewport, TextMeasure measure, TextBackend backend, Viewport quantum)
+        : layout(viewport, 256, measure, backend, quantum), clock(0) {}
 
     LayoutPipeline layout;
     SimClock clock;
@@ -461,12 +409,6 @@ Literal SimWindow::State::evaluate(const Expression& e, const ProposedSignal* pr
     using enum ExprOp;
     std::vector<ui::Literal> stack;
     stack.reserve(e.code.size());
-    const auto pop = [&] {
-        require(!stack.empty(), "HIR expression stack underflow");
-        auto value = std::move(stack.back());
-        stack.pop_back();
-        return value;
-    };
     for (const auto& op : e.code) {
         switch (op.op) {
         case Literal: stack.push_back(op.value); break;
@@ -494,39 +436,7 @@ Literal SimWindow::State::evaluate(const Expression& e, const ProposedSignal* pr
             stack.push_back(std::move(result));
             break;
         }
-        case Not: {
-            const auto v = pop();
-            require(v.codec_id == Bool, "invalid HIR boolean operand");
-            stack.push_back({Bool, !v.bits, {}});
-            break;
-        }
-        case And: case Or: {
-            const auto b = pop(), a = pop();
-            require(a.codec_id == Bool && b.codec_id == Bool, "invalid HIR boolean operands");
-            const bool result = op.op == And ? a.bits && b.bits : a.bits || b.bits;
-            stack.push_back({Bool, result, {}});
-            break;
-        }
-        case ToString: stack.push_back({GermanString24, 0, format(pop())}); break;
-        case Concat: {
-            auto b = pop(), a = pop();
-            require(a.codec_id == GermanString24 && b.codec_id == GermanString24, "invalid HIR concatenation");
-            a.text += b.text;
-            stack.push_back(std::move(a));
-            break;
-        }
-        case Equal: {
-            const auto b = pop(), a = pop();
-            require(a.codec_id == b.codec_id, "invalid HIR equality operands");
-            stack.push_back(numeric(a.codec_id) ? arithmetic(op.op, a, b) : ui::Literal{Bool, a == b, {}});
-            break;
-        }
-        case Add: case Subtract: case Multiply: case Divide: case Less: {
-            const auto b = pop(), a = pop();
-            stack.push_back(arithmetic(op.op, a, b));
-            break;
-        }
-        default: throw std::invalid_argument("unknown HIR expression opcode");
+        default: apply_literal_operator(op.op, stack); break;
         }
     }
     require(stack.size() == 1, "HIR expression must produce one result");
@@ -828,8 +738,12 @@ void SimWindow::State::dispatch(SimWindow& sim, SimEvent event) {
     if (handler && layout.contains(event.node_id)) (*handler)(sim, event);
 }
 
+SimWindow::SimWindow(Viewport viewport, TextMeasure measure, TextBackend backend, Viewport quantum)
+    : state_(std::make_unique<State>(viewport, measure, backend, quantum)) {}
+
 SimWindow::SimWindow(Viewport viewport, TextMeasure measure, Viewport quantum)
-    : state_(std::make_unique<State>(viewport, measure, quantum)) {}
+    : SimWindow(viewport, measure, TextBackend::Deterministic, quantum) {}
+
 SimWindow::~SimWindow() = default;
 
 void SimWindow::mount_view_hir(const ViewHirUnit& unit, HirHostBindings host) {
@@ -909,6 +823,10 @@ void SimWindow::set_property(NodeId id, PropertyId property, const Literal& valu
 ShaderView* SimWindow::shader(NodeId id) { return state_->layout.shader(id); }
 
 void SimWindow::resize(Viewport viewport) { state_->layout.resize(viewport); }
+
+void SimWindow::set_environment(LayoutEnvironment environment) {
+    state_->layout.set_environment(environment);
+}
 
 SignalId SimWindow::create_signal(Literal value) {
     require(value.codec_id >= Bool && value.codec_id <= EnumTag32 && value.codec_id != SignalHandle8,
@@ -1059,6 +977,12 @@ const AgentBridge& SimWindow::agent() const {
 AgentHandle SimWindow::mount_agent(AgentMount mount) {
     const auto bridge = state_->agent;
     require(bool(bridge), "SimWindow has no AgentBridge");
+    if (mount.preview_node && !mount.preview_rect) {
+        mount.preview_rect = [this, node = *mount.preview_node]() -> std::optional<Rect> {
+            if (!layout().contains(node)) return {};
+            return layout().node(node).hitbox.rect;
+        };
+    }
     return bridge->mount(std::move(mount));
 }
 
@@ -1066,6 +990,15 @@ bool SimWindow::unmount_agent(AgentHandle handle) {
     const auto bridge = state_->agent;
     require(bool(bridge), "SimWindow has no AgentBridge");
     return bridge->unmount(handle);
+}
+
+std::optional<GhostPreviewOverlay> SimWindow::ghost_preview() const {
+    return state_->agent ? state_->agent->ghost_preview() : std::nullopt;
+}
+
+bool SimWindow::cancel_ghost_preview() {
+    const auto bridge = state_->agent;
+    return bridge && bridge->cancel_ghost_preview();
 }
 
 void SimWindow::record_agent_change(AgentHandle handle, std::optional<Literal> previous,

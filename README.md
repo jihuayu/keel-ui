@@ -16,9 +16,10 @@ ctest --test-dir build --output-on-failure
 ./build/keel-ui --help
 ```
 
-The native build uses the sources in this checkout. Set
-`-DKEEL_ENABLE_GTK4_NATIVE=ON` to link GTK 4 and Pango via pkg-config.
-CTest includes the web resume suite when Node.js is available.
+The native build uses ICU, PangoCairo, and libwebp. Install the development
+packages for PangoCairo and libwebp so pkg-config can find them. Set
+`-DKEEL_ENABLE_GTK4_NATIVE=ON` to also link GTK 4. CTest includes the web
+resume suite when Node.js is available.
 
 Native builds link a KView runtime archive for the requested target. The
 installed CLI looks for `lib/<target>/libkeel_kview_rt.a` under its installation
@@ -41,6 +42,17 @@ KEELC=/path/to/keelc ./scripts/test.sh
 
 The script builds in a temporary directory, runs CTest, and checks the CLI.
 At runtime, `KEELC_BIN` overrides the compiler used by `keel-ui`.
+
+Keel programs can import `x.ui.canvas` and link the native `keel_canvas`
+library. For example, run the Canvas 2D fixture on macOS with:
+
+```sh
+keelc run tests/fixtures/ui_canvas.keel \
+  --link-lib="$PWD/build/libkeel_canvas.dylib" \
+  --link-lib="-Wl,-rpath,$PWD/build"
+```
+
+On Linux, use `libkeel_canvas.so` and `--link-lib="--rpath=$PWD/build"`.
 
 ## Conformance verification
 

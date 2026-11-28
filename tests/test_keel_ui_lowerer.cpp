@@ -171,8 +171,133 @@ void check_legacy_view() {
     constexpr std::string_view provenance = R"(,"from_bundled":true)";
     legacy.erase(legacy.find(provenance), provenance.size());
     check(lower_analysis_json(legacy).views.empty(), "bare identity accepted without confirmed fallback");
+    check_controls(lower_analysis_json(legacy, {
+        .verify_bundled_source = [](const auto& source) {
+            return source.at("id").template number<int64_t>() == 1;
+        },
+        .legacy_bare_views = true,
+    }));
     const int64_t bundled[] = {1};
-    check_controls(lower_analysis_json(legacy, {.legacy_bundled_sources = std::span(bundled)}));
+    check_controls(lower_analysis_json(legacy, {.legacy_bare_views = true, .trusted_ui_sources = bundled}));
+}
+
+void check_baked_first_frame() {
+    std::string source = kControls;
+    const auto replace = [&](std::string_view original, std::string_view replacement) {
+        const auto at = source.find(original);
+        check(at != source.npos, "constant fixture");
+        source.replace(at, original.size(), replacement);
+    };
+    replace(R"(["str","\"Initial\""])", R"(["bin","++",["str","\"First \""],["str","\"frame\""]])");
+    replace(R"(["struct","ColumnProps",)", R"(["struct","ColumnProps",
+        "style=",["struct","Style","width=",["bin","+",["scalar","f32","40.5"],["int","3"]]],)");
+    const auto result = lower_analysis_json(source);
+    check_lowered(result);
+    const auto& unit = result.views.front();
+    const auto& nodes = unit.templates.front().nodes;
+    check(nodes[2].rx_bindings.empty(), "static text emitted as a first-frame property");
+    check(std::ranges::any_of(nodes[2].props, [](const auto& prop) {
+        return prop.property_id == PropertyId::Text && prop.value.text == "First frame";
+    }), "literal concatenation was baked");
+    check(std::ranges::any_of(unit.style_constants.at(nodes[0].style_idx).props, [](const auto& prop) {
+        return prop.property_id == PropertyId::Width && prop.value.bits == std::bit_cast<uint32_t>(43.5f);
+    }), "literal arithmetic was baked into the style table");
+    const std::array signal{ExprInstruction{ExprOp::ReadSignal, {}, 0}};
+    check(!fold_literal_expression(signal), "signal reads remain dynamic");
+}
+
+void check_declarative_layout() {
+    std::string source = kControls;
+    constexpr std::string_view marker = R"(["struct","ColumnProps",)";
+    source.insert(source.find(marker) + marker.size(), R"(
+        "style=",["struct","Style",
+          "display=",["enum","Display","Grid","2"],
+          "grid_template_columns=",["str","\"40px 1fr\""],
+          "grid_template_rows=",["str","\"50px\""],
+          "column_gap=",["int","4"],
+          "use_safe_area=",["bool","1"],
+          "use_keyboard_inset=",["bool","1"]],)");
+    constexpr std::string_view input_marker = R"(["struct","InputProps",)";
+    source.insert(source.find(input_marker) + input_marker.size(), R"(
+        "style=",["struct","Style","font_variant_numeric=",["enum","FontVariantNumeric","TabularNums","1"]],)");
+    const auto result = lower_analysis_json(source);
+    check_lowered(result);
+    const auto& unit = result.views.front();
+    keel::ui::HirHostBindings bindings;
+    bindings.event_ids[static_cast<size_t>(keel::ui::EventKind::Input)] = 1;
+    bindings.dispatch_event = [](auto&, const auto&, const auto&) {};
+    keel::ui::SimWindow sim({160, 100});
+    sim.set_environment({{6, 4, 10, 8}, {18}});
+    sim.mount_view_hir(unit, std::move(bindings));
+    const auto image = sim.layout().node(sim.layout().root()).first_child;
+    const auto input = sim.layout().node(image).next_sibling;
+    check(sim.layout().node(image).bounds == keel::ui::Rect{8, 6, 40, 50}, "native grid first cell");
+    check(sim.layout().node(input).bounds == keel::ui::Rect{52, 6, 104, 50}, "native grid fraction");
+    check(sim.layout().node(input).style.font_variant_numeric == keel::ui::FontVariantNumeric::TabularNums,
+          "numeric font variant reaches the layout engine");
+
+    ViewHostRegistry registry;
+    registry.target_abi_id = unit.target_abi_id;
+    registry.state_layout_fingerprint = unit.state_layout_fingerprint;
+    registry.callback_imports.push_back({unit.callback_imports[0], {CodecId::GermanString24}, {}});
+    const auto wire = encode_kview_module(unit);
+    check(bool(verify_kview_module(wire, registry, false)), "layout styles round-trip through KVW1");
+    const auto& label = unit.templates.front().nodes[2];
+    const SsrEventBinding input_event{{0, label.structural_slot_id}, 1, 0, "input", {}};
+    const auto web = compile_view_hir_to_ssr(unit, {.events = std::span(&input_event, 1), .host_registry = &registry});
+    for (auto css : {"display:grid", "grid-template-columns:40px 1fr", "column-gap:4px",
+                     "font-variant-numeric:tabular-nums", "env(safe-area-inset-bottom,0px)",
+                     "env(keyboard-inset-height,0px)"}) {
+        check(web.css().find(css) != std::string_view::npos, css);
+    }
+}
+
+void check_align_self_boundaries() {
+    for (const bool stretch : {false, true}) {
+        std::string source = kControls;
+        constexpr std::string_view parent = R"(["struct","ColumnProps",)";
+        source.insert(source.find(parent) + parent.size(), stretch ? R"(
+            "style=",["struct","Style","width=",["int","160"],"align=",["enum","Align","Center","2"]],)" : R"(
+            "style=",["struct","Style","width=",["int","160"],"align=",["enum","Align","Stretch","0"]],)");
+        constexpr std::string_view input = R"(["struct","InputProps",)";
+        source.insert(source.find(input) + input.size(), stretch ? R"(
+            "style=",["struct","Style","height=",["int","20"],"align_self=",["enum","Align","Stretch","0"]],)" : R"(
+            "style=",["struct","Style","height=",["int","20"],"align_self=",["enum","Align","Center","2"]],)");
+        const auto result = lower_analysis_json(source);
+        check_lowered(result);
+        const auto& node = result.views.front().templates.front().nodes.at(2);
+        check(bool(node.boundary_flags & BOUNDARY_RELAYOUT_RIGID) == stretch,
+              "rigidity must use the child's alignment override");
+    }
+}
+
+void check_align_auto() {
+    std::string source = kControls;
+    constexpr std::string_view parent = R"(["struct","ColumnProps",)";
+    source.insert(source.find(parent) + parent.size(), R"(
+        "style=",["struct","Style","align=",["enum","Align","Auto","5"]],)");
+    const auto rejected = lower_analysis_json(source);
+    check(!rejected.ok() && rejected.views.empty() && rejected.view_hir_jsonl.empty(),
+          "Align.Auto in Style.align must be rejected before mounting");
+    check(rejected.diagnostics.at(0).code == "E_UI_VIEW_HIR" &&
+          rejected.diagnostics.at(0).message.find("Style.align_self") != std::string::npos,
+          "Align.Auto diagnostic must identify the supported field");
+
+    source = kControls;
+    constexpr std::string_view input = R"(["struct","InputProps",)";
+    source.insert(source.find(input) + input.size(), R"(
+        "style=",["struct","Style","align_self=",["enum","Align","Auto","5"]],)");
+    const auto accepted = lower_analysis_json(source);
+    check_lowered(accepted);
+    keel::ui::HirHostBindings bindings;
+    bindings.event_ids[static_cast<size_t>(keel::ui::EventKind::Input)] = 1;
+    bindings.dispatch_event = [](auto&, const auto&, const auto&) {};
+    keel::ui::SimWindow sim({160, 100});
+    sim.mount_view_hir(accepted.views.front(), std::move(bindings));
+    const auto image = sim.layout().node(sim.layout().root()).first_child;
+    const auto id = sim.layout().node(image).next_sibling;
+    check(sim.layout().node(id).style.align_self == keel::ui::Align::Auto,
+          "Align.Auto remains valid for Style.align_self");
 }
 
 void check_diagnostics() {
@@ -334,6 +459,10 @@ int main(int argc, char** argv) {
     try {
         check_controls(lower_analysis_json(kControls));
         check_legacy_view();
+        check_baked_first_frame();
+        check_declarative_layout();
+        check_align_self_boundaries();
+        check_align_auto();
         check_diagnostics();
         const std::string_view mode = argc > 1 ? argv[1] : "";
         if (argc == 4 && mode == "--oracle") check_oracle(argv[2], argv[3]);

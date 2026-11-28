@@ -1064,6 +1064,34 @@ void test_flex_layout() {
     check(!pipeline.has_layout_overflow() && !pipeline.has_overlapping_hitboxes());
 }
 
+void test_stack_flex_minimums() {
+    LayoutPipeline pipeline({300, 40});
+    NodeSpec row;
+    row.style.direction = Direction::Row;
+    const auto root = pipeline.create_node(kNoNode, row);
+    auto child = box(-1, 20);
+    child.style.min_width = 60;
+    child.style.flex = 1;
+    const auto a = pipeline.create_node(root, child);
+    child.style.min_width = 30;
+    child.style.flex = 2;
+    const auto b = pipeline.create_node(root, child);
+    child.style.flex = 1;
+    const auto c = pipeline.create_node(root, child);
+    (void)pipeline.commit();
+    check(pipeline.node(a).bounds == Rect{0, 0, 105, 20});
+    check(pipeline.node(b).bounds == Rect{105, 0, 120, 20});
+    check(pipeline.node(c).bounds == Rect{225, 0, 75, 20});
+
+    auto capped = pipeline.node(a).style;
+    capped.max_width = 75;
+    pipeline.set_style(a, capped);
+    (void)pipeline.commit();
+    check(pipeline.node(a).bounds == Rect{0, 0, 75, 20});
+    check(pipeline.node(b).bounds == Rect{75, 0, 140, 20});
+    check(pipeline.node(c).bounds == Rect{215, 0, 85, 20});
+}
+
 void test_flex_intrinsic_cross_relayout() {
     constexpr std::string_view wrapped = "abcdefghijklmnopqrst";
     for (const bool nested : {false, true}) {
@@ -1121,6 +1149,32 @@ void test_flex_intrinsic_cross_relayout() {
     (void)pipeline.commit();
     check(pipeline.node(leaf).bounds.h == 36, "stretch must follow its parent's intrinsic height");
     check(pipeline.visited_in_last_layout(root));
+}
+
+void test_align_self_intrinsic_relayout() {
+    LayoutPipeline pipeline({35, 100});
+    NodeSpec row;
+    row.style.direction = Direction::Row;
+    const auto root = pipeline.create_node(kNoNode, row);
+    auto label = text("short");
+    label.boundary_flags = BOUNDARY_RELAYOUT_RIGID;
+    label.style.width = 35;
+    label.style.font_size = 10;
+    const auto leaf = pipeline.create_node(root, label);
+    (void)pipeline.commit();
+    check(pipeline.node(leaf).bounds == Rect{0, 0, 35, 100});
+    check(pipeline.node(leaf).boundary_flags & BOUNDARY_RELAYOUT_RIGID);
+
+    label.style.align_self = Align::Center;
+    pipeline.set_style(leaf, label.style);
+    (void)pipeline.commit();
+    check(pipeline.node(leaf).bounds == Rect{0, 44, 35, 12});
+    check(!(pipeline.node(leaf).boundary_flags & BOUNDARY_RELAYOUT_RIGID));
+
+    pipeline.set_text(leaf, "abcdefghijklmnopqrst");
+    (void)pipeline.commit();
+    check(pipeline.visited_in_last_layout(root));
+    check(pipeline.node(leaf).bounds == Rect{0, 32, 35, 36});
 }
 
 void test_text_cache() {
@@ -1514,6 +1568,7 @@ void test_settings_agent_full_loop() {
     const auto old_delete_ref = agent_ref(page.mateo_delete_handle);
     const auto old_delete_generation = page.mateo_delete_handle.generation;
     Reply undone(page.sim.undo_source(UndoSource::Agent));
+    check_semantic(undone.at("turn_id"), undo_expectation->at("turn_id"));
     check_semantic(undone.at("reverted_entry_ids"), undo_expectation->at("reverted_entry_ids"));
     check_semantic(undone.at("skipped"), undo_expectation->at("skipped"));
     const auto& restored = undone.at("restored_keyed_items").items();
@@ -1979,7 +2034,9 @@ int main(int argc, char** argv) {
     test_mount_abi();
     test_dirty_tiers();
     test_flex_layout();
+    test_stack_flex_minimums();
     test_flex_intrinsic_cross_relayout();
+    test_align_self_intrinsic_relayout();
     test_text_cache();
     test_text_run();
     test_sim_events_and_invariants();

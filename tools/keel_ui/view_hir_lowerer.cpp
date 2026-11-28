@@ -1,13 +1,17 @@
 #include "view_hir_lowerer.hpp"
+#include "keel/view_backend/grid_style.hpp"
 
 #include "state_snap.hpp"
 #include "ui_check.hpp"
 #include "keel/view_backend/wgsl.hpp"
 
+#include "keel/common/sha256.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <set>
 
 namespace keel::ui_tool {
@@ -15,6 +19,7 @@ namespace {
 
 using namespace detail;
 using namespace view_backend;
+namespace fs = std::filesystem;
 
 bool is_view(const Json& function) {
     return annotation(function, "x.ui.view");
@@ -58,10 +63,40 @@ std::string term_key(const Json& term) {
     return '[' + list + ']';
 }
 
+void add_local_ui_sources(const Json& analysis, const LowerOptions& options, std::set<int64_t>& trusted) {
+    if (options.entry.empty() || options.ui_library_roots.empty()) return;
+    // A split-repo compiler may report the UI library as ordinary source.
+    // Verify the canonical location and the analyzed contents in that case.
+    std::error_code error;
+    const auto directory = fs::is_directory(options.entry, error) ? options.entry : options.entry.parent_path();
+    std::vector<fs::path> libraries;
+    for (const auto& root : options.ui_library_roots) {
+        auto canonical = fs::canonical(root, error);
+        if (!error) libraries.push_back(std::move(canonical));
+    }
+    for (const auto& source : analysis.at("sources").items()) {
+        const auto id = source.at("id").number<int64_t>();
+        if (!id || trusted.contains(*id) || source.at("package").text() != "x.ui" ||
+            source.at("from_dependency").flag()) continue;
+        const auto path = fs::canonical(directory / source.at("path").text(), error);
+        if (error || !fs::is_regular_file(path, error)) continue;
+        const bool in_library = std::ranges::any_of(libraries, [&](const auto& library) {
+            const auto relative = path.lexically_relative(library);
+            return !relative.empty() && *relative.begin() != "..";
+        });
+        if (!in_library) continue;
+        std::ifstream input(path, std::ios::binary);
+        if (!input) continue;
+        const std::string bytes{std::istreambuf_iterator<char>(input), {}};
+        if (common::sha256_hex(bytes) == source.at("content_sha256").text()) trusted.insert(*id);
+    }
+}
+
 class Analysis {
 public:
     explicit Analysis(const Json& json, const LowerOptions& options)
         : abi(target_abi(json)), bundled_sources_(options.verified_ui_sources.begin(), options.verified_ui_sources.end()) {
+        bundled_sources_.insert(options.trusted_ui_sources.begin(), options.trusted_ui_sources.end());
         if (options.legacy_bundled_sources)
             bundled_sources_.insert(options.legacy_bundled_sources->begin(), options.legacy_bundled_sources->end());
         for (auto table : {"symbols", "functions"}) {
@@ -75,9 +110,12 @@ public:
             }
         }
         for (const auto& source : json.at("sources").items()) {
-            if (source.at("from_bundled").flag())
+            const auto& marker = source.at("from_bundled");
+            if (marker.flag() || (std::holds_alternative<std::monostate>(marker.value) &&
+                                  options.verify_bundled_source && options.verify_bundled_source(source)))
                 bundled_sources_.insert(source.at("id").number<int64_t>().value_or(-1));
         }
+        add_local_ui_sources(json, options, bundled_sources_);
         for (const auto& package : json.at("packages").items()) {
             const auto hash = package.at("bmeta_contract_hash").text();
             uint64_t value{};
@@ -154,6 +192,7 @@ struct Term {
 struct ChildLayout {
     bool row = false;
     bool flex_main = false;
+    bool definite_cross = false;
     bool stretch_cross = false;
 };
 
@@ -392,10 +431,9 @@ private:
 
     float number(Term term) {
         const auto value = resolve(term);
-        const auto op = value.op();
-        if (op == "scalar" || op == "int" || op == "bool")
-            return std::strtof(value.at(op == "scalar" ? 2 : 1).text().c_str(), nullptr);
-        return -1;
+        if (value.op() == "bool") return value.at(1).text() == "1" ? 1 : 0;
+        const auto literal = constant(value, CodecId::F32);
+        return literal ? std::bit_cast<float>(static_cast<uint32_t>(literal->bits)) : -1;
     }
 
     std::optional<Literal> edges(Term term) {
@@ -405,14 +443,14 @@ private:
             if (link == "$method.Edges.zero") return Literal{CodecId::F32, 0, {}};
             if (link == "$method.Edges.all"
                 || (link == "$method.Edges.symmetric" && number(value.at(2)) == number(value.at(3))))
-                return scalar(resolve(value.at(2)), CodecId::F32);
+                return constant(value.at(2), CodecId::F32);
         }
         if (!known_struct(value)) return {};
         const auto top = field(value, "top");
         const auto size = number(top);
         for (auto side : {"left", "right", "bottom"})
             if (size != number(field(value, side))) return {};
-        return scalar(resolve(top), CodecId::F32);
+        return constant(top, CodecId::F32);
     }
 
     uint32_t style(Term props, const std::string& builder, const SourceSpan& where) {
@@ -434,9 +472,22 @@ private:
             if (id == PropertyId::Direction && stack) {
                 result.props.push_back(write(id, {CodecId::EnumTag32, builder == "Column" ? 1u : 0u, {}}));
             } else if (member) {
+                if (id == PropertyId::Align && resolve(member).at(2).text() == "Auto") {
+                    diagnostics_.push_back(diagnostic("E_UI_VIEW_HIR",
+                        "`Align.Auto` is only valid for `Style.align_self`", span(member)));
+                    continue;
+                }
                 const auto literal = id == PropertyId::Padding || id == PropertyId::Margin
-                    ? edges(member) : scalar(resolve(member), schema.codec_id);
-                if (literal) result.props.push_back(write(id, *literal));
+                    ? edges(member) : constant(member, schema.codec_id);
+                const auto valid = [&] {
+                    if (!literal) return false;
+                    if (id == PropertyId::GridTemplateColumns || id == PropertyId::GridTemplateRows)
+                        return parse_grid_tracks(literal->text);
+                    if (id == PropertyId::GridColumn || id == PropertyId::GridRow)
+                        return parse_grid_placement(literal->text).has_value();
+                    return true;
+                };
+                if (valid()) result.props.push_back(write(id, *literal));
                 else fail(where, "style field `" + std::string(schema.name) + "`");
             }
         }
@@ -452,16 +503,23 @@ private:
     ChildLayout layout(ViewNode& node, Term style, const std::string& builder, ChildLayout parent) {
         const bool scroll = node.primitive == PrimitiveKind::Scroll || node.primitive == PrimitiveKind::VirtualList;
         const bool flex = parent.flex_main && number(field(style, "flex")) > 0;
-        const bool width = number(field(style, "width")) >= 0 || (parent.row ? flex : parent.stretch_cross);
-        const bool height = number(field(style, "height")) >= 0 || (parent.row ? parent.stretch_cross : flex);
+        const auto align_self = resolve(field(style, "align_self")).at(2).text();
+        const bool inherits_align = align_self.empty() || align_self == "Auto";
+        const bool stretch = parent.definite_cross && (inherits_align ? parent.stretch_cross : align_self == "Stretch");
+        const bool width = number(field(style, "width")) >= 0 || (parent.row ? flex : stretch);
+        const bool height = number(field(style, "height")) >= 0 || (parent.row ? stretch : flex);
         if (scroll || node.primitive == PrimitiveKind::Overlay || (width && height)
             || number(field(style, "sized_by_parent")) == 1) node.boundary_flags |= BOUNDARY_RELAYOUT_RIGID;
         if (scroll || number(field(style, "repaint_boundary")) == 1) node.boundary_flags |= BOUNDARY_REPAINT_LAYER;
         const auto direction = resolve(field(style, "direction"));
         const auto align = resolve(field(style, "align"));
-        const bool row = builder == "Row" || (builder != "Column" && direction.at(2).text() == "Row");
-        return {row, !scroll && (row ? width : height),
-                align.at(2).text() == "Stretch" && (row ? height : width)};
+        const auto axis = direction.at(2).text();
+        const bool row = builder == "Row" || (builder != "Column" && (axis == "Row" || axis == "RowReverse"));
+        const auto display = resolve(field(style, "display")).at(2).text();
+        const auto wrapping = resolve(field(style, "flex_wrap")).at(2).text();
+        const bool single_line = wrapping.empty() || wrapping == "NoWrap";
+        return {row, !scroll && display != "Grid" && single_line && (row ? width : height),
+                display != "Grid" && single_line && (row ? height : width), align.at(2).text() == "Stretch"};
     }
 
     void platform_bags(ViewNode& node, Term props) {
@@ -526,7 +584,7 @@ private:
                 if (inserted) {
                     unit_.field_imports.push_back({fingerprint(name), id, codec,
                         static_cast<uint16_t>(align), offset, width});
-                    initial_values_.fields.push_back(scalar({&member.at("default_value")}, codec)
+                    initial_values_.fields.push_back(constant({&member.at("default_value")}, codec)
                         .value_or(Literal{codec, 0, {}}));
                 }
                 return entry->second;
@@ -544,14 +602,22 @@ private:
         return returned(analysis_.function(target), closure, 3);
     }
 
-    bool expression(Term term, CodecId codec, std::vector<ExprInstruction>& out, unsigned depth = 0) {
+    std::optional<Literal> constant(Term term, CodecId codec) {
+        if (auto literal = scalar(resolve(term), codec)) return literal;
+        std::vector<ExprInstruction> code;
+        if (!expression(term, codec, code, 0, false)) return {};
+        return fold_literal_expression(code);
+    }
+
+    bool expression(Term term, CodecId codec, std::vector<ExprInstruction>& out,
+                    unsigned depth = 0, bool allow_imports = true) {
         if (depth >= 96) return false;
         const auto value = resolve(term);
         if (const auto literal = scalar(value, codec)) {
             out.push_back({ExprOp::Literal, *literal, 0});
             return true;
         }
-        if (value.op() == "field") {
+        if (allow_imports && value.op() == "field") {
             if (const auto index = field_import(value, codec)) {
                 out.push_back({ExprOp::ReadField, {}, *index});
                 return true;
@@ -560,7 +626,7 @@ private:
         if (value.op() == "call") {
             const auto link = value.at(1).text();
             const auto& callee = analysis_.function(link);
-            if ((codec == CodecId::Bool || codec == CodecId::GermanString24)
+            if (allow_imports && (codec == CodecId::Bool || codec == CodecId::GermanString24)
                 && is_rx_method(callee, link, "from_signal")) {
                 if (const auto index = field_import(resolve(value.at(2)), CodecId::SignalHandle8)) {
                     const auto initial = resolve(value.at(3));
@@ -577,12 +643,12 @@ private:
                 }
             }
             if (is_rx_method(callee, link, "bind"))
-                return expression(closure_result(resolve(value.at(4))), codec, out, depth + 1);
-            if (is_rx_method(callee, link, "bind_slot"))
-                return expression(value.at(3), codec, out, depth + 1);
+                return expression(closure_result(resolve(value.at(4))), codec, out, depth + 1, allow_imports);
+            if (allow_imports && is_rx_method(callee, link, "bind_slot"))
+                return expression(value.at(3), codec, out, depth + 1, allow_imports);
         }
         if (value.op() == "un" && value.at(1).text() == "!" && codec == CodecId::Bool) {
-            if (!expression(value.at(2), codec, out, depth + 1)) return false;
+            if (!expression(value.at(2), codec, out, depth + 1, allow_imports)) return false;
             out.push_back({ExprOp::Not, {}, 0});
             return true;
         }
@@ -600,8 +666,8 @@ private:
             if (symbol == "*") op = Multiply;
             if (symbol == "/") op = Divide;
         }
-        if (!op || !expression(value.at(2), codec, out, depth + 1)
-            || !expression(value.at(3), codec, out, depth + 1)) return false;
+        if (!op || !expression(value.at(2), codec, out, depth + 1, allow_imports)
+            || !expression(value.at(3), codec, out, depth + 1, allow_imports)) return false;
         out.push_back({*op, {}, 0});
         return true;
     }
@@ -616,9 +682,22 @@ private:
             return;
         }
         ReactiveBinding binding{id, schema->dirty_tier, {}};
-        if (expression(value, schema->codec_id, binding.expression))
-            node.rx_bindings.push_back(std::move(binding));
-        else fail(node.source_span, "property `" + std::string(name) + "`");
+        if (!expression(value, schema->codec_id, binding.expression)) {
+            fail(node.source_span, "property `" + std::string(name) + "`");
+            return;
+        }
+        // Reactive writes override platform bags. Keep that ordering when a
+        // platform bag also writes this property.
+        const bool platform_override = std::ranges::any_of(node.platform_bags, [&](const auto& bag) {
+            return std::ranges::any_of(bag.props, [&](const auto& prop) { return prop.property_id == id; });
+        });
+        if (!platform_override) {
+            if (auto literal = fold_literal_expression(binding.expression)) {
+                node.props.push_back(write(id, std::move(*literal)));
+                return;
+            }
+        }
+        node.rx_bindings.push_back(std::move(binding));
     }
 
     void event(ViewNode& node, Term props, std::string_view name, BuiltinEventId id) {
@@ -971,7 +1050,7 @@ LowerResult lower_analysis_json(std::string_view analysis_json, const LowerOptio
             return invalid_analysis("expected keel.analysis.v1");
         const auto width = doc.at("pointer_bytes").number<uint32_t>();
         if (width != 4 && width != 8) return invalid_analysis("invalid analysis pointer width");
-        if (opts.legacy_bundled_sources) normalize_legacy_annotations(doc);
+        if (opts.legacy_bare_views || opts.legacy_bundled_sources) normalize_legacy_annotations(doc);
         LowerResult result;
         if (opts.emit_state_schemas) result.state_catalog = build_state_catalog(doc);
         if (opts.check_policy) result.diagnostics = check_ui_policy(doc);

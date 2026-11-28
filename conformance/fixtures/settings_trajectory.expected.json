@@ -95,6 +95,7 @@
           "op": "undo_source",
           "source": "Agent",
           "expect": {
+            "turn_id": 2,
             "reverted_entry_ids": [1, 2, 4, 5],
             "skipped": [],
             "restored_keyed_items": [
@@ -115,7 +116,7 @@
           "op": "act",
           "request": { "steps": [{ "ref": "c8", "action": "press", "args": [] }] },
           "expect": {
-            "turn_id": 2,
+            "turn_id": 3,
             "ok": false,
             "steps": [],
             "reveals": [],

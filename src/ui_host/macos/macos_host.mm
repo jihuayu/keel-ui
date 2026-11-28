@@ -2,6 +2,7 @@
 
 #include "keel/common/json.hpp"
 #include "keel/ui/paint_color.hpp"
+#include "../../ui/prepared_text_coretext.hpp"
 
 #import <Cocoa/Cocoa.h>
 #import <CoreText/CoreText.h>
@@ -23,6 +24,34 @@
 @end
 @implementation KeelFlippedView
 - (BOOL)isFlipped { return YES; }
+@end
+
+@interface KeelPreparedLabel : NSTextField {
+@public
+    keel::ui::PreparedTextHandle prepared;
+    NSPoint textOrigin;
+}
+@end
+@implementation KeelPreparedLabel
+- (BOOL)isFlipped { return YES; }
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    if (!prepared || prepared->format != keel::ui::PreparedTextFormat::CoreText ||
+        !prepared->platform_runs) return;
+    const auto& lines = *static_cast<const keel::ui::CoreTextLines*>(prepared->platform_runs.get());
+    CGContextRef context = NSGraphicsContext.currentContext.CGContext;
+    CGContextSaveGState(context);
+    CGContextClipToRect(context, NSRectToCGRect(self.bounds));
+    CGContextTranslateCTM(context, textOrigin.x, textOrigin.y);
+    CGContextScaleCTM(context, 1, -1);
+    CGContextSetTextMatrix(context, CGAffineTransformIdentity);
+    CGContextSetFillColorWithColor(context, (self.textColor ?: NSColor.labelColor).CGColor);
+    for (const auto& line : lines) {
+        CGContextSetTextPosition(context, 0, -line.baseline);
+        CTLineDraw(static_cast<CTLineRef>(line.line.get()), context);
+    }
+    CGContextRestoreGState(context);
+}
 @end
 
 @interface KeelGpuSurfaceView : KeelFlippedView
@@ -166,16 +195,6 @@ std::string utf8(NSString* string) {
     return {string.UTF8String, length};
 }
 
-CTFontRef create_font(uint32_t token, CGFloat size) {
-    if (!std::isfinite(size) || size <= 0) throw std::invalid_argument("invalid UI font size");
-    CTFontUIFontType type = kCTFontUIFontSystem;
-    // FontToken.TitleMd, TitleLg, and Mono in x/ui/style.keel.
-    if (token == 2 || token == 3) type = kCTFontUIFontEmphasizedSystem;
-    if (token == 4) type = kCTFontUIFontUserFixedPitch;
-    CTFontRef font = CTFontCreateUIFontForLanguage(type, size, nullptr);
-    return font ? font : CTFontCreateWithName(CFSTR("Helvetica"), size, nullptr);
-}
-
 NSColor* rgba(uint32_t color) {
     constexpr CGFloat byte = 1.0 / 255;
     const auto rgba = ui::rgba8_from_rrggbbaa(color);
@@ -211,9 +230,12 @@ NSView* make_view(PrimitiveKind kind) {
     case PrimitiveKind::Overlay:
         return [[KeelFlippedView alloc] initWithFrame:NSZeroRect];
     case PrimitiveKind::Text: {
-        NSTextField* label = [NSTextField labelWithString:@""];
-        label.maximumNumberOfLines = 0;
-        label.lineBreakMode = NSLineBreakByWordWrapping;
+        KeelPreparedLabel* label = [[KeelPreparedLabel alloc] initWithFrame:NSZeroRect];
+        label.bordered = NO;
+        label.bezeled = NO;
+        label.drawsBackground = NO;
+        label.editable = NO;
+        label.selectable = NO;
         return label;
     }
     case PrimitiveKind::Image:
@@ -303,7 +325,10 @@ struct Node {
     NodeId parent = kNoNode;
     std::vector<NodeId> children;
     PrimitiveKind kind = PrimitiveKind::View;
-    uint32_t text_color = 0;
+    uint32_t text_color = 0, paint_order = 0;
+    KeelMountText text_spec{};
+    float legacy_width = -1;
+    bool legacy_text = false;
     float spring_frequency = 0;
     Composite target = identity;
     std::array<double, std::size(spring_fields)> displacement{};
@@ -370,13 +395,36 @@ struct Node {
         }
     }
 
-    void set_text(NSString* string, const KeelMountText& spec) {
-        set_text(string, spec.font_token, spec.font_size);
+    void set_text(NSString* string, const KeelMountText& spec, ui::PreparedTextHandle prepared) {
+        if (kind != PrimitiveKind::Text) {
+            set_text(string, spec.font_token, spec.font_size);
+            return;
+        }
+        auto* label = (KeelPreparedLabel*)field;
+        label.stringValue = string;
+        label->textOrigin = NSMakePoint(spec.origin_x, spec.origin_y);
+        legacy_text = !prepared || prepared->format != ui::PreparedTextFormat::CoreText;
+        legacy_width = -1;
+        text_spec = spec;
+        label->prepared = std::move(prepared);
+        label.needsDisplay = YES;
+    }
+
+    void sync_legacy_text() {
+        if (!legacy_text) return;
+        auto* label = (KeelPreparedLabel*)field;
+        const float width = std::max<CGFloat>(0, label.bounds.size.width - 2 * label.layer.borderWidth);
+        if (width == legacy_width) return;
+        label->prepared = ui::prepare_native_text(utf8(label.stringValue), text_spec.font_token,
+            text_spec.font_size, width, text_spec.tabular_nums ? ui::FontVariantNumeric::TabularNums
+                                                             : ui::FontVariantNumeric::Normal);
+        legacy_width = width;
+        label.needsDisplay = YES;
     }
 
     void set_text(NSString* string, uint32_t font_token, float font_size) {
         if (field) {
-            NSFont* font = CFBridgingRelease(create_font(font_token, font_size));
+            NSFont* font = CFBridgingRelease(ui::create_coretext_font(font_token, font_size, ui::FontVariantNumeric::Normal));
             if (![field.font isEqual:font]) field.font = font;
             if (![field.stringValue isEqualToString:string]) field.stringValue = string;
         } else {
@@ -555,6 +603,23 @@ struct MacOsNativeHost::State {
                                   positioned:visual_before == siblings.end() ? NSWindowAbove : NSWindowBelow
                                   relativeTo:visual_before == siblings.end() ? nil : nodes.at(*visual_before).view];
         node.apply_transform();
+    }
+
+    void sync_paint_order(NodeId id) {
+        const auto& parent = get(id);
+        auto* ranks = [NSMapTable<NSView*, NSNumber*> strongToStrongObjectsMapTable];
+        const auto count = parent.children.size();
+        for (size_t index = 0; index < count; ++index) {
+            const auto& node = nodes.at(parent.children[index]);
+            const auto fallback = index + 1 + (node.kind == PrimitiveKind::Overlay ? count : 0);
+            [ranks setObject:@(node.paint_order ? node.paint_order : fallback) forKey:node.view];
+        }
+        [parent.child_container() sortSubviewsUsingFunction:[](NSView* a, NSView* b, void* context) {
+            auto* table = (__bridge NSMapTable<NSView*, NSNumber*>*)context;
+            const auto first = [table objectForKey:a].unsignedLongLongValue;
+            const auto second = [table objectForKey:b].unsignedLongLongValue;
+            return first < second ? NSOrderedAscending : first > second ? NSOrderedDescending : NSOrderedSame;
+        } context:(__bridge void*)ranks];
     }
 
     void create(NodeId id, const KeelMountCreate& create, const ui::MountBatch& batch) {
@@ -947,7 +1012,7 @@ void MacOsNativeHost::apply(ui::MountBatch batch) {
     state_->flush_deferred_text();
     @autoreleasepool {
         const LayerTransaction transaction;
-        std::unordered_set<NodeId> resized_scrolls;
+        std::unordered_set<NodeId> resized_scrolls, reordered;
         const auto note_scroll = [&](NodeId id) {
             if (state_->get(id).scroll) resized_scrolls.insert(id);
         };
@@ -974,6 +1039,7 @@ void MacOsNativeHost::apply(ui::MountBatch batch) {
                     throw std::invalid_argument("MountBatch move must stay in the same parent");
                 }
                 state_->place(id, node, state_->get(node.parent), op.payload.move.before);
+                if (node.paint_order) reordered.insert(node.parent);
                 break;
             case SetComposite:
                 if (node.set_target(op.payload.composite)) state_->animating.insert(id);
@@ -983,6 +1049,10 @@ void MacOsNativeHost::apply(ui::MountBatch batch) {
                 node.set_paint(op.payload.paint);
                 break;
             case SetBounds:
+                if (node.paint_order != op.payload.bounds.paint_order) {
+                    node.paint_order = op.payload.bounds.paint_order;
+                    reordered.insert(node.parent);
+                }
                 node.set_bounds(op.payload.bounds);
                 note_scroll(id);
                 note_scroll(node.parent);
@@ -993,7 +1063,7 @@ void MacOsNativeHost::apply(ui::MountBatch batch) {
                     state_->deferred_text[id] = {
                         utf8(text), op.payload.text.font_token, op.payload.text.font_size};
                 } else {
-                    node.set_text(text, op.payload.text);
+                    node.set_text(text, op.payload.text, batch.prepared_text(op.payload.text));
                 }
                 break;
             }
@@ -1003,6 +1073,15 @@ void MacOsNativeHost::apply(ui::MountBatch batch) {
             default:
                 throw std::invalid_argument("unknown MountBatch opcode");
             }
+        }
+        for (uint32_t i = 0; i < batch.size(); ++i) {
+            const auto op = batch.op(i);
+            if (op.opcode != KEEL_MOUNT_SET_TEXT && op.opcode != KEEL_MOUNT_SET_BOUNDS) continue;
+            if (const auto found = state_->nodes.find(op.node_id); found != state_->nodes.end())
+                found->second.sync_legacy_text();
+        }
+        for (NodeId id : reordered) {
+            if (id == kNoNode || state_->nodes.contains(id)) state_->sync_paint_order(id);
         }
         for (NodeId id : resized_scrolls) {
             if (state_->nodes.contains(id)) state_->sync_scroll_document(id);
@@ -1191,60 +1270,7 @@ std::string MacOsNativeHost::accessibility_tree_json() const {
 
 ui::ShapedText MacOsNativeHost::measure_text(std::string_view text, uint32_t font_token,
                                              float font_size, float width) {
-    if (text.empty()) return {};
-    @autoreleasepool {
-        NSString* string = copy_string(text);
-        CTFontRef font = create_font(font_token, font_size);
-        NSDictionary* attributes = @{(__bridge NSString*)kCTFontAttributeName : (__bridge id)font};
-        const auto empty_height = CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font);
-        CFRelease(font);
-
-        ui::ShapedText result{};
-        const auto add_line = [&](CTLineRef line, bool wrapped) {
-            CGFloat ascent, descent, leading;
-            double advance = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
-            // CoreText includes the space consumed at a soft break in the advance.
-            if (wrapped) advance -= CTLineGetTrailingWhitespaceWidth(line);
-            result.w = std::max(result.w, static_cast<float>(advance));
-            result.h += static_cast<float>(ascent + descent + leading);
-            ++result.lines;
-            CFRelease(line);
-        };
-        for (NSUInteger start = 0, end = 0; start < string.length; start = end) {
-            NSUInteger contents_end;
-            [string getLineStart:nullptr end:&end contentsEnd:&contents_end forRange:NSMakeRange(start, 0)];
-            NSString* paragraph = [string substringWithRange:NSMakeRange(start, contents_end - start)];
-            if (paragraph.length == 0) {
-                result.h += static_cast<float>(empty_height);
-                ++result.lines;
-            } else {
-                NSAttributedString* attributed = [[NSAttributedString alloc] initWithString:paragraph
-                                                                               attributes:attributes];
-                auto chars = (__bridge CFAttributedStringRef)attributed;
-                if (!std::isfinite(width)) {
-                    add_line(CTLineCreateWithAttributedString(chars), false);
-                } else {
-                    CTTypesetterRef typesetter = CTTypesetterCreateWithAttributedString(chars);
-                    const auto length = static_cast<CFIndex>(paragraph.length);
-                    for (CFIndex pos = 0; pos < length;) {
-                        auto count = CTTypesetterSuggestLineBreak(typesetter, pos, std::max(0.0f, width));
-                        if (count == 0) {
-                            count = [paragraph rangeOfComposedCharacterSequenceAtIndex:pos].length;
-                        }
-                        add_line(CTTypesetterCreateLine(typesetter, CFRangeMake(pos, count)),
-                                 pos + count < length);
-                        pos += count;
-                    }
-                    CFRelease(typesetter);
-                }
-            }
-            if (end == string.length && end != contents_end) {
-                result.h += static_cast<float>(empty_height);
-                ++result.lines;
-            }
-        }
-        return result;
-    }
+    return ui::prepare_native_text(text, font_token, font_size, width)->bounds;
 }
 
 namespace {

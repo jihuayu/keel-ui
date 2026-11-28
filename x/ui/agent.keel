@@ -18,6 +18,7 @@ pub struct AgentHost {
     pub act: fn(String) -> String,
     pub observe: Observation,
     pub history: History,
+    pub commands: Option[fn(String) -> String] = None,
 }
 
 pub struct AgentBridge {
@@ -34,6 +35,11 @@ impl AgentBridge {
     pub fn query(self, request: String) -> String { return self.host.query(request) }
 
     pub fn act(self, request: String) -> String { return self.host.act(request) }
+
+    pub fn commands(self, text: String) -> String {
+        let commands = self.host.commands orelse { return "{\"commands\":[]}" }
+        return commands(text)
+    }
 
     pub fn observe(self, after_id: u64) -> []ObservedChange {
         return self.host.observe.since(after_id)

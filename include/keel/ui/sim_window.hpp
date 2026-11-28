@@ -89,7 +89,10 @@ private:
 
 class SimWindow {
 public:
-    explicit SimWindow(Viewport viewport, TextMeasure measure = nullptr, Viewport quantum = {});
+    explicit SimWindow(Viewport viewport, TextMeasure measure = nullptr,
+                       TextBackend backend = TextBackend::Deterministic,
+                       Viewport quantum = {});
+    explicit SimWindow(Viewport viewport, TextMeasure measure, Viewport quantum);
     ~SimWindow();
     SimWindow(const SimWindow&) = delete;
     SimWindow& operator=(const SimWindow&) = delete;
@@ -106,6 +109,7 @@ public:
     void set_property(NodeId id, PropertyId property, const Literal& value);
     [[nodiscard]] ShaderView* shader(NodeId id);
     void resize(Viewport viewport);
+    void set_environment(LayoutEnvironment environment);
 
     SignalId create_signal(Literal value);
     void bind_signal(NodeId id, PropertyId property, SignalId signal);
@@ -134,6 +138,8 @@ public:
 
     AgentHandle mount_agent(AgentMount mount);
     bool unmount_agent(AgentHandle handle);
+    [[nodiscard]] std::optional<GhostPreviewOverlay> ghost_preview() const;
+    bool cancel_ghost_preview();
     void record_agent_change(AgentHandle handle, std::optional<Literal> previous,
                              std::optional<Literal> value, ChangeMeta change);
     void record_agent_removal(AgentHandle item, AgentHandle collection, ChangeMeta change);

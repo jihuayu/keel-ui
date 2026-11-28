@@ -118,6 +118,8 @@ struct Win32ContractNode {
     NodeId id = keel::ui::kNoNode;
     NodeId parent = keel::ui::kNoNode;
     std::vector<NodeId> children;
+    std::vector<NodeId> paint_children; // Populated when layout overrides structural paint order.
+    uint32_t paint_order = 0;
     uint32_t structural_slot_id = 0;
     uint8_t boundary_flags = 0;
     bool repaint_layer = false;
@@ -129,6 +131,11 @@ struct Win32ContractNode {
     std::u16string name_utf16;
     std::string text;
     std::u16string text_utf16;
+    ui::PreparedTextHandle prepared_text;
+    float text_origin_x = 0, text_origin_y = 0;
+    float legacy_text_width = -1;
+    ui::FontVariantNumeric font_variant_numeric = ui::FontVariantNumeric::Normal;
+    bool legacy_text = true;
     uint32_t font_token = 0;
     float font_size = 14;
     float border_width = 0;

@@ -575,6 +575,31 @@ def check_image(temp):
     assert {prop["value"]["text"] for prop in node["props"]} >= {"image.png", "An image"}
 
 
+def check_first_frame_constants(temp):
+    source = temp / "first_frame.keel"
+    source.write_text("""import x.ui
+
+@x.ui.view fn first_frame() -> UiNode {
+    return View(ViewProps {
+        style: Style { display: Display.Grid, width: 40 * 4, grid_template_columns: "40px auto 1fr" },
+        children: [Text(TextProps {
+            text: Rx.const("Count: " ++ "00"),
+            style: Style { font_variant_numeric: FontVariantNumeric.TabularNums },
+        })],
+    })
+}
+""")
+    unit, = emit_view(source, temp / "first_frame.jsonl")
+    root, label = unit["templates"][0]["nodes"]
+    grid = {p["property_id"]: p["value"] for p in unit["style_constants"][root["style_idx"]]["props"]}
+    assert grid[33]["bits"] == 2 and grid[44]["text"] == "40px auto 1fr"
+    assert struct.unpack("<f", struct.pack("<I", grid[10]["bits"])) == (160,)
+    assert not label["rx_bindings"]
+    assert any(p["property_id"] == 9 and p["value"]["text"] == "Count: 00" for p in label["props"])
+    numeric = unit["style_constants"][label["style_idx"]]["props"]
+    assert any(p["property_id"] == 43 and p["value"]["bits"] == 1 for p in numeric)
+
+
 def check_gpu_view(temp):
     source = FIXTURES / "ui_gpu_view.keel"
     unit, = emit_view(source, temp / "gpu.jsonl")
@@ -586,7 +611,8 @@ def check_gpu_view(temp):
     assert "<canvas" in html
 
 
-with TemporaryDirectory(prefix="keel-ui-views-") as work:
+# Generated source files resolve the standalone x.ui package from an ancestor.
+with TemporaryDirectory(prefix=".keel-ui-views-", dir=FIXTURES.parent) as work:
     temp = Path(work)
     check_basic(temp)
     check_base_controls(temp)
@@ -604,4 +630,5 @@ with TemporaryDirectory(prefix="keel-ui-views-") as work:
     check_reactive_fields(temp)
     check_each(temp)
     check_image(temp)
+    check_first_frame_constants(temp)
     check_gpu_view(temp)
