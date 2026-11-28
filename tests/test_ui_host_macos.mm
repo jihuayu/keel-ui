@@ -378,6 +378,32 @@ void check_rgba(CGColorRef color, const std::array<int, 4>& expected) {
     }
 }
 
+void test_native_paint_order() {
+    MacOsNativeHost host;
+    SimWindow sim({120, 80});
+    const auto root = sim.create_node(kNoNode, {});
+    NodeSpec overlay;
+    overlay.primitive = Overlay;
+    const auto top = sim.create_node(root, overlay);
+    NodeSpec item;
+    item.style.height = 30;
+    const auto a = sim.create_node(root, item);
+    item.style.order = -1;
+    const auto b = sim.create_node(root, item);
+    host.apply(sim.commit());
+    auto* view = native(host, root);
+    check([view.subviews isEqualToArray:@[native(host, b), native(host, a), native(host, top)]],
+          "CSS order reaches AppKit's paint and hit-test order");
+    check(sim.layout().node(root).first_child == top && sim.layout().node(top).next_sibling == a,
+          "logical child order is retained");
+
+    item.style.order = 0;
+    sim.set_style(b, item.style);
+    host.apply(sim.commit());
+    check([view.subviews isEqualToArray:@[native(host, a), native(host, b), native(host, top)]],
+          "clearing CSS order restores normal stacking");
+}
+
 void test_native_mount_and_parity() {
     Workspace ws;
     check(ws.host.node_count() == 18);
@@ -1420,6 +1446,8 @@ void test_agent_expect_authorization_and_disclosures() {
 
 int main() {
     @autoreleasepool {
+        test_native_paint_order();
+        std::cout << "PASS native CSS paint order\n";
         test_native_mount_and_parity();
         std::cout << "PASS native mount and layout/accessibility parity\n";
         test_core_text_cache();
@@ -1438,6 +1466,6 @@ int main() {
         std::cout << "PASS agent policies, confirmations, and generations\n";
         test_agent_expect_authorization_and_disclosures();
         std::cout << "PASS agent assertion authorization and disclosures\n";
-        std::cout << "9/9 macOS native host contracts passed\n";
+        std::cout << "10/10 macOS native host contracts passed\n";
     }
 }

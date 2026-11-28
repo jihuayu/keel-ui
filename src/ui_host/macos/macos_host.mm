@@ -265,7 +265,7 @@ struct Node {
     NodeId parent = kNoNode;
     std::vector<NodeId> children;
     PrimitiveKind kind = PrimitiveKind::View;
-    uint32_t text_color = 0;
+    uint32_t text_color = 0, paint_order = 0;
     KeelMountText text_spec{};
     float legacy_width = -1;
     bool legacy_text = false;
@@ -517,6 +517,23 @@ struct MacOsNativeHost::State {
                                   positioned:visual_before == siblings.end() ? NSWindowAbove : NSWindowBelow
                                   relativeTo:visual_before == siblings.end() ? nil : nodes.at(*visual_before).view];
         node.apply_transform();
+    }
+
+    void sync_paint_order(NodeId id) {
+        const auto& parent = get(id);
+        auto* ranks = [NSMapTable<NSView*, NSNumber*> strongToStrongObjectsMapTable];
+        const auto count = parent.children.size();
+        for (size_t index = 0; index < count; ++index) {
+            const auto& node = nodes.at(parent.children[index]);
+            const auto fallback = index + 1 + (node.kind == PrimitiveKind::Overlay ? count : 0);
+            [ranks setObject:@(node.paint_order ? node.paint_order : fallback) forKey:node.view];
+        }
+        [parent.child_container() sortSubviewsUsingFunction:[](NSView* a, NSView* b, void* context) {
+            auto* table = (__bridge NSMapTable<NSView*, NSNumber*>*)context;
+            const auto first = [table objectForKey:a].unsignedLongLongValue;
+            const auto second = [table objectForKey:b].unsignedLongLongValue;
+            return first < second ? NSOrderedAscending : first > second ? NSOrderedDescending : NSOrderedSame;
+        } context:(__bridge void*)ranks];
     }
 
     void create(NodeId id, const KeelMountCreate& create, const ui::MountBatch& batch) {
@@ -901,7 +918,7 @@ void MacOsNativeHost::apply(ui::MountBatch batch) {
     state_->flush_deferred_text();
     @autoreleasepool {
         const LayerTransaction transaction;
-        std::unordered_set<NodeId> resized_scrolls;
+        std::unordered_set<NodeId> resized_scrolls, reordered;
         const auto note_scroll = [&](NodeId id) {
             if (state_->get(id).scroll) resized_scrolls.insert(id);
         };
@@ -927,6 +944,7 @@ void MacOsNativeHost::apply(ui::MountBatch batch) {
                     throw std::invalid_argument("MountBatch move must stay in the same parent");
                 }
                 state_->place(id, node, state_->get(node.parent), op.payload.move.before);
+                if (node.paint_order) reordered.insert(node.parent);
                 break;
             case SetComposite:
                 if (node.set_target(op.payload.composite)) state_->animating.insert(id);
@@ -936,6 +954,10 @@ void MacOsNativeHost::apply(ui::MountBatch batch) {
                 node.set_paint(op.payload.paint);
                 break;
             case SetBounds:
+                if (node.paint_order != op.payload.bounds.paint_order) {
+                    node.paint_order = op.payload.bounds.paint_order;
+                    reordered.insert(node.parent);
+                }
                 node.set_bounds(op.payload.bounds);
                 note_scroll(id);
                 note_scroll(node.parent);
@@ -962,6 +984,9 @@ void MacOsNativeHost::apply(ui::MountBatch batch) {
             if (op.opcode != KEEL_MOUNT_SET_TEXT && op.opcode != KEEL_MOUNT_SET_BOUNDS) continue;
             if (const auto found = state_->nodes.find(op.node_id); found != state_->nodes.end())
                 found->second.sync_legacy_text();
+        }
+        for (NodeId id : reordered) {
+            if (id == kNoNode || state_->nodes.contains(id)) state_->sync_paint_order(id);
         }
         for (NodeId id : resized_scrolls) {
             if (state_->nodes.contains(id)) state_->sync_scroll_document(id);

@@ -551,6 +551,10 @@ struct Win32NativeHost::Impl {
         for (const auto root_id : roots) visit(root_id, 0, 0);
     }
 
+    static std::span<const NodeId> ordered_children(const Win32ContractNode& node) noexcept {
+        return node.paint_children.empty() ? std::span(node.children) : std::span(node.paint_children);
+    }
+
     void rebuild_visuals(bool count_changes) {
         for (auto it = visual_ids.begin(); it != visual_ids.end();) {
             const auto node = nodes.find(it->first);
@@ -595,7 +599,14 @@ struct Win32NativeHost::Impl {
                     nearest_x = node.world_bounds.x;
                     nearest_y = node.world_bounds.y;
                 }
-                for (const auto child : node.children) {
+                const auto paint_order = [&](NodeId child) { return require_node(child).paint_order; };
+                if (std::ranges::any_of(node.children, paint_order)) {
+                    node.paint_children = node.children;
+                    std::ranges::stable_sort(node.paint_children, {}, paint_order);
+                } else {
+                    node.paint_children.clear();
+                }
+                for (const auto child : ordered_children(node)) {
                     visit(child, nearest_visual, nearest_x, nearest_y);
                 }
             };
@@ -1200,7 +1211,7 @@ struct Win32NativeHost::Impl {
             child_transform = D2D1::Matrix3x2F::Translation(-composite.scroll_x, -composite.scroll_y) *
                               transform;
         }
-        for (const auto child : node.children) {
+        for (const auto child : ordered_children(node)) {
             const auto found = nodes.find(child);
             if (found != nodes.end()) draw_node(target, brush, found->second, child_transform);
         }
@@ -1350,6 +1361,7 @@ struct Win32NativeHost::Impl {
                 auto& node = require_node(op.node_id);
                 node.bounds = op.payload.bounds.rect;
                 node.border_width = op.payload.bounds.border_width;
+                node.paint_order = op.payload.bounds.paint_order;
             }
             break;
         case keel::ui::MountOpcode::SetText: {

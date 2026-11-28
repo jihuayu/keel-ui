@@ -320,6 +320,7 @@ struct Gtk4NativeHost::Impl {
         TextMeasurement native_text_measurement;
         ui::PreparedTextHandle prepared;
         KeelMountText text_spec{};
+        uint32_t paint_order = 0;
 #if defined(KEEL_HAVE_GTK4)
         ui::PreparedTextHandle legacy_text;
         float legacy_width = -1;
@@ -661,7 +662,9 @@ struct Gtk4NativeHost::Impl {
         if (native_initialized && state.node.border_width != bounds.border_width) {
             paint_dirty.insert(op.node_id);
         }
+        if (native_initialized && state.paint_order != bounds.paint_order) structural_dirty.insert(op.node_id);
 #endif
+        state.paint_order = bounds.paint_order;
         state.node.border_width = bounds.border_width;
         ++state.node.paint_revision;
         update_text_shape(state);
@@ -1156,7 +1159,15 @@ struct Gtk4NativeHost::Impl {
             }
             previous = widget;
             GtkWidget* child_surface = native.surface ? native.surface : surface;
-            for (const NodeId child : require(id).node.children) self(self, child, child_surface);
+            const auto& children = require(id).node.children;
+            const auto paint_order = [&](NodeId child) { return require(child).paint_order; };
+            if (std::ranges::any_of(children, paint_order)) {
+                auto ordered = children;
+                std::ranges::stable_sort(ordered, {}, paint_order);
+                for (const NodeId child : ordered) self(self, child, child_surface);
+            } else {
+                for (const NodeId child : children) self(self, child, child_surface);
+            }
         };
         if (root_id != ui::kNoNode) sync(sync, root_id, native_root_widget);
     }

@@ -78,6 +78,7 @@ typedef struct KeelMountPaint {
 typedef struct KeelMountBounds {
     KeelUiRect rect;
     float border_width;
+    uint32_t paint_order; /* One-based sibling paint rank when CSS order is active. */
 } KeelMountBounds;
 
 typedef struct KeelMountText {

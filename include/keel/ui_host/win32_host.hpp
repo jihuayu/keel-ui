@@ -113,6 +113,8 @@ struct Win32ContractNode {
     NodeId id = keel::ui::kNoNode;
     NodeId parent = keel::ui::kNoNode;
     std::vector<NodeId> children;
+    std::vector<NodeId> paint_children; // Populated when layout overrides structural paint order.
+    uint32_t paint_order = 0;
     uint32_t structural_slot_id = 0;
     uint8_t boundary_flags = 0;
     bool repaint_layer = false;

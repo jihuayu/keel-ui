@@ -71,6 +71,25 @@ NodeSpec box(float width, float height) {
     return node;
 }
 
+void test_composition_paint_order() {
+    Win32NativeHost host;
+    SimWindow sim({120, 80});
+    const auto root = sim.create_node(kNoNode, {});
+    auto item = box(70, 30);
+    item.style.repaint_boundary = true;
+    const auto a = sim.create_node(root, item);
+    item.style.order = -1;
+    const auto b = sim.create_node(root, item);
+    host.apply(sim.commit());
+    auto visuals = host.visuals();
+    check(visuals.size() == 2 && visuals[0].node_id == b && visuals[1].node_id == a);
+    item.style.order = 0;
+    sim.set_style(b, item.style);
+    host.apply(sim.commit());
+    visuals = host.visuals();
+    check(visuals.size() == 2 && visuals[0].node_id == a && visuals[1].node_id == b);
+}
+
 std::vector<NodeId> children(const LayoutPipeline& layout, NodeId parent) {
     std::vector<NodeId> result;
     for (NodeId id = layout.node(parent).first_child; id != kNoNode;
@@ -1383,6 +1402,7 @@ void test_settings_fixture() {
 } // namespace
 
 int main() {
+    test_composition_paint_order();
     constexpr auto color = keel::ui::rgba8_from_rrggbbaa(0x1258b980);
     static_assert(color.r == 0x12 && color.g == 0x58 &&
                   color.b == 0xb9 && color.a == 0x80);

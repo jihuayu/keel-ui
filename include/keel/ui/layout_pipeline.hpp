@@ -167,6 +167,7 @@ private:
         PreparedTextHandle prepared;
         Rect text_box{};
         float sent_border_width = 0;
+        uint32_t paint_order = 0;
         Rect clip{};
         Composite world{};
         TextFingerprint fingerprint{};
@@ -219,7 +220,8 @@ private:
     Viewport layout_grid(NodeId id, Rect inner, bool arrange, bool definite_width, bool definite_height);
     Edges effective_padding(const Style& style) const;
     float flex_baseline(NodeId id, float width, float height);
-    void layout_overlays(NodeId id, Rect inner, uint32_t z);
+    void layout_child(NodeId id, Rect rect, uint32_t z, bool ordered);
+    void layout_overlays(NodeId id, Rect inner, uint32_t z, bool ordered);
     ShapedText measure_text(const Node& node, float width);
     void update_prepared_text(Node& node, Rect inner);
     Viewport measure(NodeId id, Viewport available, Viewport forced = {-1, -1});

@@ -671,7 +671,7 @@ void LayoutPipeline::emit(NodeId id, MountOpcode opcode) {
     switch (opcode) {
     case SetComposite: op.payload.composite = n.style.composite; ++trace_.composite_ops; break;
     case SetPaint: op.payload.paint = n.style.paint; break;
-    case SetBounds: op.payload.bounds = {n.bounds, n.style.border_width}; break;
+    case SetBounds: op.payload.bounds = {n.bounds, n.style.border_width, n.paint_order}; break;
     case SetText:
         op.payload.text = {arena_.copy_string(n.text), n.style.font_token, n.style.font_size,
                            arena_.add_prepared_text(n.prepared), n.text_box.x, n.text_box.y,
@@ -831,15 +831,23 @@ float LayoutPipeline::flex_baseline(NodeId id, float width, float height) {
     return inner.y + s.font_size * 0.9f;
 }
 
-void LayoutPipeline::layout_overlays(NodeId id, Rect inner, uint32_t z) {
+void LayoutPipeline::layout_child(NodeId id, Rect rect, uint32_t z, bool ordered) {
+    auto& child = get(id);
+    child.hitbox.z_index = z;
+    const uint32_t order = ordered ? z + 1 : 0;
+    if (child.paint_order != order) child.bounds_dirty = true;
+    child.paint_order = order;
+    layout(id, rect);
+}
+
+void LayoutPipeline::layout_overlays(NodeId id, Rect inner, uint32_t z, bool ordered) {
     for (NodeId child = get(id).first_child; child != kNoNode; child = get(child).next_sibling) {
         auto& node = get(child);
         if (node.primitive != PrimitiveKind::Overlay) continue;
         const auto size = measure(child, {inner.w, inner.h});
         const auto& s = node.style;
-        node.hitbox.z_index = z++;
-        layout(child, {inner.x + s.overlay_x + s.margin.left, inner.y + s.overlay_y + s.margin.top,
-                       size.w, size.h});
+        layout_child(child, {inner.x + s.overlay_x + s.margin.left, inner.y + s.overlay_y + s.margin.top,
+                             size.w, size.h}, z++, ordered);
     }
 }
 
@@ -1028,14 +1036,14 @@ Viewport LayoutPipeline::layout_flex(NodeId id, Rect inner, bool arrange,
             position += reverse ? axis.trailing(cs.margin) : axis.leading(cs.margin);
             const float main = reverse ? axis.main(inside) - position - item.main : position;
             if (wrap_reverse) cross = available_cross - cross - extent;
-            child.hitbox.z_index = static_cast<uint32_t>(j);
-            layout(item.id, axis.rect(main_origin + main, cross_origin + cross, item.main, extent));
+            layout_child(item.id, axis.rect(main_origin + main, cross_origin + cross, item.main, extent),
+                         static_cast<uint32_t>(j), ordered);
             position += item.main + (reverse ? axis.leading(cs.margin) : axis.trailing(cs.margin)) +
                         main_gap + distribution.between;
         }
         cross_position += cross_size + cross_gap + cross_spacing.between;
     }
-    layout_overlays(id, inner, static_cast<uint32_t>(flow.size()));
+    layout_overlays(id, inner, static_cast<uint32_t>(flow.size()), ordered);
     return axis.size(widest, total_cross);
 }
 
@@ -1183,10 +1191,10 @@ Viewport LayoutPipeline::layout_grid(NodeId id, Rect inner, bool arrange,
             float y = inner.y + rows[item.row].offset + cs.margin.top;
             if (align == Align::Center) y += (available_height - height) / 2;
             if (align == Align::End || align == Align::Baseline) y += available_height - height;
-            child.hitbox.z_index = z++;
-            layout(item.id, {inner.x + columns[item.column].offset + cs.margin.left, y, width, height});
+            layout_child(item.id, {inner.x + columns[item.column].offset + cs.margin.left, y, width, height},
+                         z++, ordered);
         }
-        layout_overlays(id, inner, z);
+        layout_overlays(id, inner, z, ordered);
     }
     return {width, height};
 }
