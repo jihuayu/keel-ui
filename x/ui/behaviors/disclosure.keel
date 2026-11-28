@@ -14,14 +14,21 @@ struct MountedPanel[K] {
 pub struct DisclosureGroup[K] {
     pub multiple: bool,
     equal: fn(K, K) -> bool,
+    parent: Option[OwnerHandle],
     open_panels: Vec[MountedPanel[K]],
     agent_kept_keys: Vec[MountedPanel[K]],
 }
 
 impl[K] DisclosureGroup[K] {
     pub fn create(multiple: bool, equal: fn(K, K) -> bool) -> DisclosureGroup[K] {
+        return DisclosureGroup[K].create_under(None, multiple, equal)
+    }
+
+    pub fn create_under(
+        parent: Option[OwnerHandle], multiple: bool, equal: fn(K, K) -> bool,
+    ) -> DisclosureGroup[K] {
         return DisclosureGroup[K] {
-            multiple: multiple, equal: equal,
+            multiple: multiple, equal: equal, parent: parent,
             open_panels: Vec[MountedPanel[K]].create(),
             agent_kept_keys: Vec[MountedPanel[K]].create(),
         }
@@ -69,6 +76,9 @@ impl[K] DisclosureGroup[K] {
         build: @no_suspend fn(WriteCtx, K) -> void,
     ) -> bool {
         if !change.committed || self.is_open(key) { return false }
+        if let Some(parent) = self.parent {
+            if !graph.owner_is_live(parent) { return false }
+        }
         let protected_key: Option[K] = match change.source { .Agent(_) => human_key, _ => None }
         if !self.multiple {
             if let Some(previous) = self.open_panels.pop() {
@@ -79,10 +89,15 @@ impl[K] DisclosureGroup[K] {
         if let Some(kept) = self.agent_kept_keys.remove(self.find(self.agent_kept_keys, key)) {
             self.open_panels.push(kept)
         } else {
-            let owner = graph.push_owner()
+            let previous = graph.current_owner()
+            let created: Option[OwnerHandle] = match self.parent {
+                Some(parent) => graph.push_owner_under(parent),
+                None => Some(graph.push_owner()),
+            }
+            let owner = created orelse { return false }
             self.open_panels.push(MountedPanel[K] { key: key, owner: owner })
             build(graph, key)
-            graph.pop_owner()
+            graph.restore_owner(previous)
         }
         return true
     }

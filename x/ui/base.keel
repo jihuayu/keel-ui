@@ -504,11 +504,12 @@ pub struct TabsController {
 impl TabsController {
     pub fn create(graph: WriteCtx, items: ListItems[TabItem], controller: Controller[i64]) -> TabsController {
         let selection = ControlSignal[i64].create(graph, controller)
+        let parent = graph.current_owner()
         return TabsController {
             selection: selection,
             selector: bind_index(graph, selection.rx()),
             items: items,
-            panels: DisclosureGroup[i64].create(false, |left, right| left == right),
+            panels: DisclosureGroup[i64].create_under(parent, false, |left, right| left == right),
         }
     }
 

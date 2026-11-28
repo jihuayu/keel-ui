@@ -489,6 +489,28 @@ fn check_tab_activation(mut graph: WriteCtx) {
     assert(graph.dispose_owner(owner))
 }
 
+fn check_tabs_mount_teardown(mut graph: WriteCtx) {
+    let mount = graph.push_owner()
+    let controller = Controller[i64].create(0, None, None)
+    let active = TabsController.create(graph, tab_items(), controller)
+    graph.pop_owner()
+
+    let event = graph.push_owner()
+    assert(active.publish(graph, press(), None, mount_panel))
+    graph.pop_owner()
+    let panel_owner = active.panel_owner(0) orelse { assert(false); return }
+    assert(graph.owner_is_live(panel_owner))
+
+    assert(graph.dispose_owner(mount))
+    assert(!graph.owner_is_live(panel_owner))
+    assert(active.apply_change(graph, 1, agent(), Some(0), mount_panel).is_err())
+    assert_eq(controller.value(), 0)
+
+    active.panels.destroy(graph)
+    controller.destroy()
+    assert(graph.dispose_owner(event))
+}
+
 fn check_lifetimes(mut graph: WriteCtx) {
     let owner = graph.push_owner()
     let controller = Controller[i64].create(0, None, None)
@@ -583,6 +605,7 @@ fn run(mut graph: WriteCtx) {
     check_focus_popup(graph)
     check_form_and_options()
     check_tab_activation(graph)
+    check_tabs_mount_teardown(graph)
     check_lifetimes(graph)
     assert_eq(graph.active_nodes(), 0)
     assert_eq(graph.active_edges(), 0)
