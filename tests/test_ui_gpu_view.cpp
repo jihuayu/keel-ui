@@ -185,34 +185,54 @@ void test_win32_layer_plan() {
     popup.id = 3;
     popup.parent = 1;
     popup.surface = Win32Surface::Overlay;
+    popup.bounds = {5, 5, 20, 20};
     Win32ContractNode web;
     web.id = 4;
+    web.parent = 1;
     web.bounds = {0, 0, 100, 30};
     Win32ContractNode approval;
     approval.id = 5;
     approval.surface = Win32Surface::Overlay;
-    const Win32ContractNode tree[]{scroll, gpu, popup, web, approval};
+    Win32ContractNode foreground;
+    foreground.id = 6;
+    foreground.parent = 1;
+    foreground.bounds = {0, 0, 50, 50};
+    foreground.composite.opacity = .75f;
+    Win32ContractNode gpu_child;
+    gpu_child.id = 7;
+    gpu_child.parent = 2;
+    gpu_child.bounds = {0, 0, 30, 20};
+    const Win32ContractNode tree[]{scroll, gpu, gpu_child, popup, web, foreground, approval};
     const Win32SurfaceBinding surfaces[]{{2, Win32LayerKind::GpuView}, {4, Win32LayerKind::WebView2}};
 
     const auto plain = plan_win32_layers(tree, {}, 2);
-    check(plain.size() == 1 && plain[0].paint_nodes == std::vector<NodeId>{1, 2, 3, 4, 5},
+    check(plain.size() == 1 && plain[0].paint_nodes == std::vector<NodeId>{1, 2, 7, 3, 4, 6, 5},
           "normal windows require a single paint band");
 
     const auto layered = plan_win32_layers(tree, surfaces, 2);
-    check(layered.size() == 5 && layered[0].paint_nodes == std::vector<NodeId>{1, 2} &&
-              layered[1].kind == Win32LayerKind::GpuView && layered[1].node_id == 2 &&
-              layered[2].paint_nodes == std::vector<NodeId>{4} &&
-              layered[3].kind == Win32LayerKind::WebView2 &&
-              layered[4].overlay_nodes == std::vector<NodeId>{3, 5},
-          "GPU and WebView2 are not sandwiched between paint bands");
+    check(layered.size() == 11 && layered[0].paint_nodes.empty() &&
+              layered[1].kind == Win32LayerKind::OpacityGroup && layered[1].node_id == 1 &&
+              layered[1].parent_group == kNoNode && layered[1].opacity == .5f &&
+              layered[2].parent_group == 1 && layered[2].paint_nodes == std::vector<NodeId>{1} &&
+              layered[3].kind == Win32LayerKind::OpacityGroup && layered[3].node_id == 2 &&
+              layered[3].parent_group == 1 && layered[3].opacity == .5f &&
+              layered[4].parent_group == 2 && layered[4].paint_nodes == std::vector<NodeId>{2} &&
+              layered[5].parent_group == 2 && layered[5].kind == Win32LayerKind::GpuView &&
+              layered[6].parent_group == 2 && layered[6].paint_nodes == std::vector<NodeId>{7} &&
+              layered[7].parent_group == 1 && layered[7].paint_nodes == std::vector<NodeId>{4} &&
+              layered[8].parent_group == 1 && layered[8].kind == Win32LayerKind::WebView2 &&
+              layered[9].parent_group == 1 && layered[9].paint_nodes == std::vector<NodeId>{6} &&
+              layered[9].overlay_nodes == std::vector<NodeId>{3} &&
+              layered[10].parent_group == kNoNode && layered[10].overlay_nodes == std::vector<NodeId>{5},
+          "mixed subtree backgrounds, surfaces, and foreground bands must share their opacity groups");
 
-    const auto& layer = layered[1];
+    const auto& layer = layered[5];
     const auto clip = layer.scroll_clip.value_or(keel::ui::Rect{});
     check(layer.transform == std::array<float, 6>{1, 0, 0, 1, 34, 44} &&
-              layer.viewport == GpuViewport{180, 60, 2} && layer.opacity == .25f &&
+              layer.viewport == GpuViewport{180, 60, 2} && layer.opacity == 1 &&
               layer.radius == 8 && layer.local_clip.w == 180 && layer.local_clip.h == 60 &&
               clip.x == 20 && clip.y == 30 && clip.w == 200 && clip.h == 100,
-          "the external visual lost the paint band's DPI, clipping, or opacity");
+          "the GPU visual must keep its DPI and clipping and inherit opacity from its group");
 
     Win32NativeHost host;
     FrameArena arena;
@@ -224,6 +244,16 @@ void test_win32_layer_plan() {
         create.payload.create.primitive = static_cast<uint8_t>(
             node.surface == Win32Surface::Overlay ? PrimitiveKind::Overlay : PrimitiveKind::View);
         arena.push(create);
+        KeelMountOp bounds{};
+        bounds.opcode = KEEL_MOUNT_SET_BOUNDS;
+        bounds.node_id = node.id;
+        bounds.payload.bounds.rect = node.bounds;
+        arena.push(bounds);
+        KeelMountOp composite{};
+        composite.opcode = KEEL_MOUNT_SET_COMPOSITE;
+        composite.node_id = node.id;
+        composite.payload.composite = node.composite;
+        arena.push(composite);
     }
     host.apply(arena.seal());
     RenderProbe probe;
@@ -231,16 +261,17 @@ void test_win32_layer_plan() {
     host.set_gpu_view(2, renderer);
     host.set_webview2_visual(4, [](IDCompositionVisual*, GpuViewport) { return true; });
     const auto mounted = host.composition_layers();
-    check(mounted.size() == layered.size() && mounted[1].node_id == 2 && mounted[3].node_id == 4 &&
+    check(mounted.size() == layered.size() && mounted[5].node_id == 2 && mounted[8].node_id == 4 &&
+              mounted[5].parent_group == 2 && mounted[8].parent_group == 1 &&
               mounted.back().overlay_nodes == layered.back().overlay_nodes,
           "the host did not use the layered paint plan");
     KeelMountOp remove{};
     remove.opcode = static_cast<uint8_t>(MountOpcode::RemoveNode);
-    remove.node_id = 1;
+    remove.node_id = 2;
     arena.push(remove);
     host.apply(arena.seal());
-    check(probe.destroyed && host.composition_layers().size() == 3,
-          "node removal left a GPU renderer mounted");
+    check(probe.destroyed && host.composition_layers().size() == 6,
+          "node removal left a GPU renderer or its opacity group mounted");
     host.set_webview2_visual(4, {});
     check(host.composition_layers().size() == 1, "detached window retained its foreground swap chain plan");
 }

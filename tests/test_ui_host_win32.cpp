@@ -594,6 +594,7 @@ void test_webview_binding_can_replace_and_remove_itself_during_paint() {
     FrameArena arena;
     arena.push(make_create(arena, 1, kNoNode, kNoNode, 1, PrimitiveKind::View, Role::Group, 0, ""));
     arena.push(make_bounds(1, {0, 0, 100, 80}));
+    arena.push(make_composite(1, .5f));
     arena.push(make_create(arena, 2, 1, kNoNode, 2, PrimitiveKind::Canvas, Role::Group, 0, ""));
     arena.push(make_bounds(2, {10, 10, 40, 30}));
     host.apply(arena.seal());

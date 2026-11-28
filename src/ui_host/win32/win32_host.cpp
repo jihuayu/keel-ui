@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <iterator>
 #include <locale>
 #include <mutex>
 #include <ranges>
@@ -322,17 +323,13 @@ bool scroll_surface(Win32Surface surface) noexcept {
 
 template <typename Nodes>
 std::vector<Win32Layer> plan_layers(Nodes&& nodes,
-                                        std::span<const Win32SurfaceBinding> surfaces,
-                                        float scale) {
+                                    std::span<const Win32SurfaceBinding> surfaces,
+                                    float scale) {
     struct Geometry {
         Affine transform{1, 0, 0, 1, 0, 0};
         std::optional<Rect> clip;
-        float opacity = 1;
+        NodeId group = kNoNode;
         bool overlay = false;
-    };
-    struct OverlayItem {
-        NodeId id;
-        std::optional<Win32Layer> external;
     };
     std::vector<Win32Layer> layers(1);
     if (surfaces.empty()) {
@@ -341,16 +338,19 @@ std::vector<Win32Layer> plan_layers(Nodes&& nodes,
     }
 
     std::unordered_map<NodeId, Win32LayerKind> external;
+    std::unordered_set<NodeId> external_subtrees;
     for (const auto& surface : surfaces) {
-        if (surface.kind != Win32LayerKind::Direct2D) external[surface.node_id] = surface.kind;
+        if (surface.kind == Win32LayerKind::GpuView || surface.kind == Win32LayerKind::WebView2) {
+            external[surface.node_id] = surface.kind;
+            external_subtrees.insert(surface.node_id);
+        }
+    }
+    for (const auto& node : nodes | std::views::reverse) {
+        if (node.parent != kNoNode && external_subtrees.contains(node.id)) external_subtrees.insert(node.parent);
     }
     std::unordered_map<NodeId, Geometry> child_geometry;
     child_geometry.reserve(nodes.size());
-    std::vector<OverlayItem> overlays;
-    const auto append_surface = [&](Win32Layer&& layer) {
-        layers.push_back(std::move(layer));
-        layers.emplace_back();
-    };
+    std::vector<Win32Layer> overlays;
     for (const auto& node : nodes) {
         auto geometry = node.parent == kNoNode ? Geometry{} : child_geometry.at(node.parent);
         const auto& bounds = node.bounds;
@@ -359,27 +359,40 @@ std::vector<Win32Layer> plan_layers(Nodes&& nodes,
             {composite.a, composite.b, composite.c, composite.d,
              (bounds.x + composite.tx) * scale, (bounds.y + composite.ty) * scale},
             geometry.transform);
-        geometry.opacity *= bounds.w > 0 && bounds.h > 0
+        const float opacity = bounds.w > 0 && bounds.h > 0
             ? std::clamp(composite.opacity, 0.0f, 1.0f) : 0.0f;
         geometry.overlay |= node.surface == Win32Surface::Overlay;
-        if (geometry.overlay) overlays.push_back({node.id, std::nullopt});
-        else layers.back().paint_nodes.push_back(node.id);
+        auto& order = geometry.overlay ? overlays : layers;
+        // An effect on a common parent blends the already-composited subtree.
+        // Pure Direct2D subtrees can keep their existing render-target layers.
+        if (opacity < 1 && external_subtrees.contains(node.id)) {
+            auto& group = order.emplace_back();
+            group.kind = Win32LayerKind::OpacityGroup;
+            group.node_id = node.id;
+            group.parent_group = geometry.group;
+            group.opacity = opacity;
+            geometry.group = node.id;
+        }
+        if (order.empty() || order.back().kind != Win32LayerKind::Direct2D ||
+            order.back().parent_group != geometry.group) {
+            order.emplace_back().parent_group = geometry.group;
+        }
+        auto& band = order.back();
+        (geometry.overlay ? band.overlay_nodes : band.paint_nodes).push_back(node.id);
         const float width = bounds.w * scale;
         const float height = bounds.h * scale;
 
         if (const auto surface = external.find(node.id); surface != external.end()) {
-            Win32Layer layer;
+            auto& layer = order.emplace_back();
             layer.kind = surface->second;
             layer.node_id = node.id;
+            layer.parent_group = geometry.group;
             layer.transform = geometry.transform;
             layer.scroll_clip = geometry.clip;
             layer.local_clip = {0, 0, width, height};
             layer.radius = std::clamp(node.paint.radius * scale, 0.0f,
                                       std::max(0.0f, std::min(width, height) / 2));
-            layer.opacity = geometry.opacity;
             layer.viewport = ui::GpuViewport::from_logical(bounds.w, bounds.h, scale);
-            if (geometry.overlay) overlays.back().external = std::move(layer);
-            else append_surface(std::move(layer));
         }
 
         if (scroll_surface(node.surface)) {
@@ -391,10 +404,15 @@ std::vector<Win32Layer> plan_layers(Nodes&& nodes,
         }
         child_geometry.emplace(node.id, geometry);
     }
-    for (auto& overlay : overlays) {
-        layers.back().overlay_nodes.push_back(overlay.id);
-        if (overlay.external) append_surface(std::move(*overlay.external));
+    auto first_overlay = overlays.begin();
+    if (first_overlay != overlays.end() && first_overlay->kind == Win32LayerKind::Direct2D &&
+        layers.back().kind == Win32LayerKind::Direct2D &&
+        first_overlay->parent_group == layers.back().parent_group) {
+        layers.back().overlay_nodes = std::move(first_overlay->overlay_nodes);
+        ++first_overlay;
     }
+    layers.insert(layers.end(), std::make_move_iterator(first_overlay),
+                  std::make_move_iterator(overlays.end()));
     return layers;
 }
 
@@ -413,15 +431,12 @@ D2D_RECT_F dcomp_rect(Rect rect) noexcept {
 struct NativeExternalVisual {
     ComPtr<IDCompositionVisual> parent;
     ComPtr<IDCompositionVisual> anchor;
-    ComPtr<IDCompositionEffectGroup> effect;
     ComPtr<IDCompositionRectangleClip> clip;
 
     bool create(IDCompositionDevice& device) noexcept {
         return SUCCEEDED(device.CreateVisual(parent.GetAddressOf())) &&
                SUCCEEDED(device.CreateVisual(anchor.GetAddressOf())) &&
-               SUCCEEDED(device.CreateEffectGroup(effect.GetAddressOf())) &&
                SUCCEEDED(device.CreateRectangleClip(clip.GetAddressOf())) &&
-               SUCCEEDED(parent->SetEffect(effect.Get())) &&
                SUCCEEDED(parent->AddVisual(anchor.Get(), TRUE, nullptr)) &&
                SUCCEEDED(anchor->SetClip(clip.Get()));
     }
@@ -434,7 +449,7 @@ struct NativeExternalVisual {
         const HRESULT parent_clip = layer.scroll_clip
             ? parent->SetClip(dcomp_rect(*layer.scroll_clip))
             : parent->SetClip(static_cast<IDCompositionClip*>(nullptr));
-        return SUCCEEDED(parent_clip) && SUCCEEDED(effect->SetOpacity(layer.opacity)) &&
+        return SUCCEEDED(parent_clip) &&
                SUCCEEDED(anchor->SetTransform(matrix)) &&
                SUCCEEDED(clip->SetLeft(local.left)) && SUCCEEDED(clip->SetTop(local.top)) &&
                SUCCEEDED(clip->SetRight(local.right)) && SUCCEEDED(clip->SetBottom(local.bottom)) &&
@@ -452,6 +467,17 @@ struct LayeredGraphics {
         ComPtr<IDCompositionVisual> visual;
     };
 
+    struct OpacityGroup {
+        ComPtr<IDCompositionVisual> visual;
+        ComPtr<IDCompositionEffectGroup> effect;
+
+        bool create(IDCompositionDevice& device) noexcept {
+            return SUCCEEDED(device.CreateVisual(visual.GetAddressOf())) &&
+                   SUCCEEDED(device.CreateEffectGroup(effect.GetAddressOf())) &&
+                   SUCCEEDED(visual->SetEffect(effect.Get()));
+        }
+    };
+
     ComPtr<ID3D11Device> d3d;
     ComPtr<IDXGIFactory2> factory;
     ComPtr<ID2D1DeviceContext> d2d;
@@ -459,6 +485,7 @@ struct LayeredGraphics {
     ComPtr<IDCompositionTarget> target;
     ComPtr<IDCompositionVisual> root;
     std::vector<Band> bands;
+    std::unordered_map<NodeId, OpacityGroup> groups;
     D2D1_SIZE_U size{};
 
     bool initialize(HWND hwnd) noexcept {
@@ -518,6 +545,14 @@ struct LayeredGraphics {
             if (!create_band(band)) return false;
             bands.push_back(std::move(band));
         }
+        return true;
+    }
+
+    bool prepare_groups(const std::unordered_set<NodeId>& group_ids) noexcept {
+        for (const auto& entry : groups) {
+            if (FAILED(entry.second.visual->RemoveAllVisuals())) return false;
+        }
+        std::erase_if(groups, [&](const auto& entry) { return !group_ids.contains(entry.first); });
         return true;
     }
 };
@@ -1531,7 +1566,8 @@ struct Win32NativeHost::Impl {
     void draw_node(ID2D1RenderTarget& target, ID2D1SolidColorBrush& brush,
                    const Win32ContractNode& node,
                    const D2D1::Matrix3x2F& parent_transform,
-                   const std::unordered_set<NodeId>* paint_nodes) noexcept {
+                   const std::unordered_set<NodeId>* paint_nodes,
+                   const std::unordered_set<NodeId>* composition_groups) noexcept {
         const auto& bounds = node.bounds;
         const auto& composite = node.composite;
         const float opacity = std::clamp(composite.opacity, 0.0f, 1.0f);
@@ -1546,7 +1582,7 @@ struct Win32NativeHost::Impl {
         // Composite the whole subtree together so overlapping children blend
         // before group opacity is applied.
         ID2D1Layer* layer = nullptr;
-        if (opacity < 1) {
+        if (opacity < 1 && (!composition_groups || !composition_groups->contains(node.id))) {
             if (FAILED(target.CreateLayer(nullptr, &layer))) return;
             auto params = D2D1::LayerParameters();
             params.opacity = opacity;
@@ -1589,7 +1625,9 @@ struct Win32NativeHost::Impl {
         }
         for (const auto child : node.children) {
             const auto found = nodes.find(child);
-            if (found != nodes.end()) draw_node(target, brush, found->second, child_transform, paint_nodes);
+            if (found != nodes.end()) {
+                draw_node(target, brush, found->second, child_transform, paint_nodes, composition_groups);
+            }
         }
         if (scrolls) target.PopAxisAlignedClip();
         if (layer != nullptr) {
@@ -1600,14 +1638,16 @@ struct Win32NativeHost::Impl {
     }
 
     HRESULT draw_frame(ID2D1RenderTarget& target, const Win32Layer* band = nullptr,
-                       bool clear_background = true) {
+                       bool clear_background = true,
+                       const std::unordered_set<NodeId>* composition_groups = nullptr) {
         ComPtr<ID2D1SolidColorBrush> brush;
         const HRESULT result = target.CreateSolidColorBrush(D2D1_COLOR_F{1, 1, 1, 1}, brush.GetAddressOf());
         if (FAILED(result)) return result;
 
         const auto draw_roots = [&](const std::unordered_set<NodeId>* paint_nodes) {
             for (const auto root_id : roots) {
-                draw_node(target, *brush.Get(), require_node(root_id), D2D1::Matrix3x2F::Identity(), paint_nodes);
+                draw_node(target, *brush.Get(), require_node(root_id), D2D1::Matrix3x2F::Identity(),
+                          paint_nodes, composition_groups);
             }
         };
         std::unordered_set<NodeId> nodes_in_band;
@@ -1637,10 +1677,14 @@ struct Win32NativeHost::Impl {
             layered = std::move(graphics);
             release_render_target();
         }
-        const size_t band_count = static_cast<size_t>(std::ranges::count_if(layers, [](const auto& layer) {
-            return layer.kind == Win32LayerKind::Direct2D;
-        }));
-        if (FAILED(layered->root->RemoveAllVisuals()) || !layered->prepare_bands(pixel_size, band_count)) {
+        size_t band_count = 0;
+        std::unordered_set<NodeId> group_ids;
+        for (const auto& layer : layers) {
+            if (layer.kind == Win32LayerKind::Direct2D) ++band_count;
+            else if (layer.kind == Win32LayerKind::OpacityGroup) group_ids.insert(layer.node_id);
+        }
+        if (FAILED(layered->root->RemoveAllVisuals()) || !layered->prepare_groups(group_ids) ||
+            !layered->prepare_bands(pixel_size, band_count)) {
             return false;
         }
 
@@ -1651,7 +1695,7 @@ struct Win32NativeHost::Impl {
                 auto& band = layered->bands[band_index];
                 layered->d2d->SetTarget(band.bitmap.Get());
                 layered->d2d->SetDpi(static_cast<float>(dpi), static_cast<float>(dpi));
-                const HRESULT draw = draw_frame(*layered->d2d.Get(), &layer, band_index == 0);
+                const HRESULT draw = draw_frame(*layered->d2d.Get(), &layer, band_index == 0, &group_ids);
                 layered->d2d->SetTarget(nullptr);
                 if (FAILED(draw)) return false;
                 const HRESULT result = band.chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
@@ -1660,13 +1704,20 @@ struct Win32NativeHost::Impl {
                 } else if (FAILED(result)) return false;
                 visual = band.visual.Get();
                 ++band_index;
+            } else if (layer.kind == Win32LayerKind::OpacityGroup) {
+                auto& group = layered->groups[layer.node_id];
+                if (!group.visual && !group.create(*layered->composition.Get())) return false;
+                if (FAILED(group.effect->SetOpacity(layer.opacity))) return false;
+                visual = group.visual.Get();
             } else {
                 auto& surface = *surfaces.at(layer.node_id);
                 if (!prepare_external(layer, surface)) return false;
                 visual = surface.visual->parent.Get();
             }
             // Appending each child above its predecessors preserves paint order.
-            if (FAILED(layered->root->AddVisual(visual, TRUE, nullptr))) return false;
+            auto* parent = layer.parent_group == kNoNode ? layered->root.Get()
+                : layered->groups.at(layer.parent_group).visual.Get();
+            if (FAILED(parent->AddVisual(visual, TRUE, nullptr))) return false;
         }
         (void)present_gpu_frames();
         return SUCCEEDED(layered->composition->Commit());

@@ -154,7 +154,7 @@ struct Win32CompositionVisual {
     float opacity = 1;
 };
 
-enum class Win32LayerKind { Direct2D, GpuView, WebView2 };
+enum class Win32LayerKind { Direct2D, GpuView, WebView2, OpacityGroup };
 
 struct Win32SurfaceBinding {
     NodeId node_id;
@@ -164,6 +164,7 @@ struct Win32SurfaceBinding {
 struct Win32Layer {
     Win32LayerKind kind = Win32LayerKind::Direct2D;
     NodeId node_id = keel::ui::kNoNode;
+    NodeId parent_group = keel::ui::kNoNode; // Composition root when no group encloses this layer.
     std::vector<NodeId> paint_nodes;
     std::vector<NodeId> overlay_nodes;
     // External content maps its local device pixels into window device pixels.
@@ -171,12 +172,12 @@ struct Win32Layer {
     std::optional<Rect> scroll_clip;
     Rect local_clip{};
     float radius = 0;
-    float opacity = 1;
+    float opacity = 1; // Local opacity of an OpacityGroup.
     ui::GpuViewport viewport;
 };
 
-// Build a bottom-to-top composition tree from nodes in mount pre-order. The
-// background and subsequent Direct2D bands share the normal host draw order.
+// Build a composition tree from nodes in mount pre-order, with parents before
+// their children and siblings ordered bottom-to-top.
 [[nodiscard]] std::vector<Win32Layer> plan_win32_layers(
     std::span<const Win32ContractNode> nodes, std::span<const Win32SurfaceBinding> surfaces,
     float scale);
