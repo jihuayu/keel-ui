@@ -26,11 +26,18 @@ set(KEEL_UI_SIM_CASE_RESULTS "${PROJECT_BINARY_DIR}/.keel-cache/sim-case-results
 set(KEEL_UI_SIM_EVIDENCE "${PROJECT_BINARY_DIR}/.keel-cache/ui-evidence.jsonl")
 
 keel_ui_test(keel_ui_layout_parity_tests test_layout_parity.cpp keel_ui)
+keel_ui_test(test_ui_host_android test_ui_host_android.cpp keel_ui_host_android)
 
 keel_ui_test(keel_ui_conformance_tests test_ui_conformance.cpp keel_ui_conformance)
 keel_ui_test(keel_ui_canvas_tests test_ui_canvas.cpp keel_ui PkgConfig::KEEL_CANVAS PkgConfig::KEEL_WEBP)
 target_compile_definitions(keel_ui_conformance_tests PRIVATE
     KEEL_UI_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+
+add_executable(test_ui_package_cli test_ui_package_cli.cpp)
+target_include_directories(test_ui_package_cli PRIVATE "${PROJECT_SOURCE_DIR}/include")
+target_link_libraries(test_ui_package_cli PRIVATE keel_ui_compiler_client)
+add_dependencies(test_ui_package_cli keel-ui)
+add_test(NAME test_ui_package_cli COMMAND test_ui_package_cli "$<TARGET_FILE:keel-ui>")
 
 add_executable(test_ui_verify_cli test_ui_verify_cli.cpp)
 target_compile_definitions(test_ui_verify_cli PRIVATE

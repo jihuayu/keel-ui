@@ -228,6 +228,10 @@ install(TARGETS keel_canvas LIBRARY DESTINATION lib RUNTIME DESTINATION bin ARCH
 add_library(keel_ui_workbench STATIC src/ui/data_table.cpp src/ui/dock_area.cpp src/ui/code_editor.cpp src/ui/diff_view.cpp)
 target_link_libraries(keel_ui_workbench PUBLIC keel_ui PRIVATE ICU::uc)
 
+add_library(keel_ui_host_android STATIC
+    src/ui_host/android/android_host.cpp src/ui_host/android/android_agent.cpp)
+target_link_libraries(keel_ui_host_android PUBLIC keel_ui)
+
 add_library(keel_ui_host_gtk4 STATIC
     src/ui_host/gtk4/gtk4_host.cpp
     src/ui_host/gtk4/gtk4_agent_bridge.cpp

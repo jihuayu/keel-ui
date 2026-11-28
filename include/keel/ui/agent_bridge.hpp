@@ -85,11 +85,14 @@ struct AgentHost {
     bool require_approval = false;
     // Pure check of existing authorization for a guarded, read-only assertion.
     std::function<bool(const AgentInvocation&)> authorize_expect;
+    // A host-owned temporary guard, checked after approval, before validation,
+    // and again on the controller executor before dispatch.
+    std::function<bool(const AgentInvocation&)> allow_dispatch;
     // Trusted overlay layer, outside the semantic mount registry. Called for
     // publication and removal. Render without changing the human focus channel.
     std::function<void(const std::optional<GhostPreviewOverlay>&)> ghost_preview_changed;
-    // Run controller entry on the UI thread and return when entry returns.
-    // Run inline if already on that thread. If omitted, tools enter inline.
+    // Run the final guard check and controller entry on the controller or UI
+    // thread and return when entry returns. Run inline if omitted.
     std::function<void(const std::function<void()>&)> dispatch_to_ui;
 };
 

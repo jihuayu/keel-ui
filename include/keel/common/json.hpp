@@ -11,6 +11,14 @@
 #include <variant>
 #include <vector>
 
+#if defined(__ANDROID__)
+#include <cerrno>
+#include <cmath>
+#include <locale.h>
+#include <stdlib.h>
+#include <type_traits>
+#endif
+
 namespace keel::sema {
 
 struct Json {
@@ -44,8 +52,30 @@ struct Json {
         T result{};
         const auto begin = number->text.data();
         const auto end = begin + number->text.size();
-        const auto parsed = std::from_chars(begin, end, result);
-        if (parsed.ec == std::errc{} && parsed.ptr == end) return result;
+#if defined(__ANDROID__)
+        // NDK r27/r28 libc++ ships only the integer from_chars overloads.
+        if constexpr (std::is_floating_point_v<T> &&
+                      !requires { std::from_chars(begin, end, result); }) {
+            static const auto numeric_locale = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+            if (!numeric_locale) return {};
+            const std::string text(number->text);
+            char* parsed_end = nullptr;
+            errno = 0;
+            if constexpr (std::is_same_v<T, float>)
+                result = strtof_l(text.c_str(), &parsed_end, numeric_locale);
+            else if constexpr (std::is_same_v<T, double>)
+                result = strtod_l(text.c_str(), &parsed_end, numeric_locale);
+            else
+                result = strtold_l(text.c_str(), &parsed_end, numeric_locale);
+            if (!text.empty() && parsed_end == text.c_str() + text.size() &&
+                std::isfinite(result) && (errno != ERANGE || result != 0))
+                return result;
+        } else
+#endif
+        {
+            const auto parsed = std::from_chars(begin, end, result);
+            if (parsed.ec == std::errc{} && parsed.ptr == end) return result;
+        }
         return {};
     }
 
