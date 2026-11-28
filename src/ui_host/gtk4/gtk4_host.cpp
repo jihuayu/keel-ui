@@ -702,6 +702,7 @@ struct Gtk4NativeHost::Impl {
     struct NodeState {
         HostNode node;
         std::array<Spring, 9> springs;
+        std::array<float, 2> mount_scroll{};
         bool has_composite = false;
         std::optional<GpuAttachment> gpu;
         bool native_focus = false;
@@ -921,7 +922,16 @@ struct Gtk4NativeHost::Impl {
     }
 
     void set_composite(NodeState& state, const Composite& composite) {
-        const auto values = composite_fields(composite);
+        auto values = composite_fields(composite);
+        const auto previous_scroll = std::exchange(state.mount_scroll,
+                                                   {composite.scroll_x, composite.scroll_y});
+        // SetComposite carries both offsets even when only opacity or transform
+        // changed. Keep native input on each axis until the model changes it.
+        for (size_t axis = 0; axis < state.mount_scroll.size(); ++axis) {
+            if (state.mount_scroll[axis] == previous_scroll[axis]) {
+                values[7 + axis] = state.springs[7 + axis].value;
+            }
+        }
         if (!state.has_composite) {
             for (size_t i = 0; i < values.size(); ++i) {
                 state.springs[i].value = values[i];
@@ -940,7 +950,7 @@ struct Gtk4NativeHost::Impl {
                 state.springs[i].velocity = 0;
             }
         }
-        state.node.composite = composite;
+        state.node.composite = composite_from_fields(values);
         ++state.node.composite_revision;
     }
 

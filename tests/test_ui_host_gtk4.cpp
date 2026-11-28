@@ -1066,6 +1066,45 @@ void test_scroll_offsets() {
 #endif
 }
 
+#if defined(KEEL_HAVE_GTK4)
+void test_native_scroll_composite_updates() {
+    SimWindow sim({220, 170});
+    auto spec = primitive_box(Scroll, 220, 170);
+    spec.style.composite.scroll_y = 20;
+    const auto scroll = sim.create_node(kNoNode, std::move(spec));
+    sim.create_node(scroll, box(640, 720));
+    Gtk4NativeHost host({220, 170});
+    host.apply(sim.commit());
+    if (!host.initialize_native()) return;
+    host.present_native();
+    gtk_test_widget_wait_for_draw(host.native_window());
+
+    auto* widget = GTK_SCROLLED_WINDOW(host.native_widget(scroll));
+    auto* x = gtk_scrolled_window_get_hadjustment(widget);
+    auto* y = gtk_scrolled_window_get_vadjustment(widget);
+    gtk_adjustment_set_value(x, 40);
+    gtk_adjustment_set_value(y, 60);
+
+    auto style = sim.layout().node(scroll).style;
+    style.composite.opacity = 0.5f;
+    sim.set_style(scroll, style);
+    auto batch = sim.commit();
+    check(batch.size() == 1 && batch.op(0).opcode == KEEL_MOUNT_SET_COMPOSITE);
+    host.apply(batch);
+    check(gtk_adjustment_get_value(x) == 40 && gtk_adjustment_get_value(y) == 60 &&
+          host.node(scroll).composite.scroll_x == 40 && host.node(scroll).composite.scroll_y == 60,
+          "an opacity update reset native scrolling");
+
+    style.composite.tx = 8;
+    style.composite.scroll_y = 0;
+    sim.set_style(scroll, style);
+    host.apply(sim.commit());
+    check(gtk_adjustment_get_value(x) == 40 && gtk_adjustment_get_value(y) == 0 &&
+          host.presented_composite(scroll).scroll_x == 40 && host.presented_composite(scroll).scroll_y == 0,
+          "a model scroll update did not preserve native input on the other axis");
+}
+#endif
+
 void test_gpu_view() {
     SimWindow sim({120, 100});
     auto spec = primitive_box(Canvas, 120, 100);
@@ -1649,6 +1688,7 @@ int main() {
         test_prepared_text,
 #if defined(KEEL_HAVE_GTK4)
         test_native_text_typography,
+        test_native_scroll_composite_updates,
 #endif
         test_ime_deferral,
         test_scroll_offsets,
