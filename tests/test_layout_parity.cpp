@@ -111,6 +111,110 @@ void test_flex_growth_and_shrink() {
     expect_rect(layout, c, {155.5625f, 0, 44.4375f, 100});
 }
 
+void test_grid_tracks_and_spans() {
+    LayoutPipeline layout({400, 180});
+    NodeSpec grid;
+    grid.style.display = Display::Grid;
+    grid.style.grid_template_columns = {GridTrack::px(80), {}, GridTrack::fr(1), GridTrack::fr(2)};
+    grid.style.grid_template_rows = {GridTrack::px(30), {}, GridTrack::fr(1)};
+    grid.style.column_gap = 10;
+    grid.style.row_gap = 8;
+    const auto root = layout.create_node(kNoNode, grid);
+    const auto cell = [&](GridPlacement column, GridPlacement row, float width = -1, float height = -1) {
+        NodeSpec spec;
+        spec.style.grid_column = column;
+        spec.style.grid_row = row;
+        spec.style.width = width;
+        spec.style.height = height;
+        return layout.create_node(root, spec);
+    };
+    const auto a = cell({1, 1}, {1, 1});
+    const auto b = cell({2, 1}, {1, 1}, 60, 20);
+    const auto c = cell({3, 2}, {1, 2});
+    const auto d = cell({1, 2}, {2, 1}, -1, 24);
+    const auto e = cell({}, {});
+    const auto f = cell({2, 3}, {3, 1});
+    const auto g = cell({3, 1}, {3, 1});
+    (void)layout.commit();
+
+    expect_rect(layout, a, {0, 0, 80, 30});
+    expect_rect(layout, b, {90, 0, 60, 20});
+    expect_rect(layout, c, {160, 0, 240, 62});
+    expect_rect(layout, d, {0, 38, 150, 24});
+    expect_rect(layout, e, {0, 70, 80, 110});
+    expect_rect(layout, f, {90, 70, 310, 110});
+    expect_rect(layout, g, {160, 70, 76.65625f, 110});
+
+    auto wide = layout.node(b).style;
+    wide.width = 100;
+    layout.set_style(b, wide);
+    (void)layout.commit();
+    expect_rect(layout, b, {90, 0, 100, 20});
+    expect_rect(layout, c, {200, 0, 200, 62});
+}
+
+void test_grid_intrinsic_and_implicit_rows() {
+    LayoutPipeline layout({220, 160});
+    const auto root = layout.create_node(kNoNode, {});
+    NodeSpec grid;
+    grid.style.display = Display::Grid;
+    grid.style.width = 160;
+    grid.style.grid_template_columns = {GridTrack::fr(1), GridTrack::fr(1)};
+    grid.style.row_gap = 6;
+    const auto container = layout.create_node(root, grid);
+    NodeSpec first;
+    first.style.height = 10;
+    first.style.grid_column = {0, 2};
+    const auto a = layout.create_node(container, first);
+    NodeSpec text;
+    text.primitive = PrimitiveKind::Text;
+    text.text = "012345678901234567890";
+    text.style.font_size = 10;
+    const auto b = layout.create_node(container, text);
+    const auto c = layout.create_node(container, {});
+    (void)layout.commit();
+
+    expect_rect(layout, container, {0, 0, 160, 40});
+    expect_rect(layout, a, {0, 0, 160, 10});
+    expect_rect(layout, b, {0, 16, 80, 24});
+    expect_rect(layout, c, {80, 16, 80, 24});
+
+    layout.set_text(b, "0");
+    (void)layout.commit();
+    expect_rect(layout, container, {0, 0, 160, 28});
+    expect_rect(layout, b, {0, 16, 80, 12});
+}
+
+void test_environment_insets() {
+    LayoutPipeline layout({320, 500});
+    NodeSpec viewport;
+    viewport.style.display = Display::Flex;
+    viewport.style.padding = Edges::all(4);
+    viewport.style.use_safe_area = true;
+    viewport.style.use_keyboard_inset = true;
+    const auto root = layout.create_node(kNoNode, viewport);
+    NodeSpec content;
+    content.style.flex_grow = 1;
+    const auto child = layout.create_node(root, content);
+    NodeSpec overlay;
+    overlay.primitive = PrimitiveKind::Overlay;
+    overlay.style.width = 24;
+    overlay.style.height = 14;
+    const auto decoration = layout.create_node(root, overlay);
+
+    LayoutEnvironment environment{{24, 5, 34, 7}, {190}};
+    layout.set_environment(environment);
+    (void)layout.commit();
+    expect_rect(layout, child, {11, 28, 300, 278});
+    expect_rect(layout, decoration, {11, 28, 24, 14});
+    environment.keyboard.bottom = 0;
+    layout.set_environment(environment);
+    (void)layout.commit();
+    expect_rect(layout, child, {11, 28, 300, 434});
+    layout.set_environment(environment);
+    check(layout.commit().size() == 0 && layout.trace().relayout_nodes == 0);
+}
+
 void test_prepared_cache() {
     PreparedTextCache cache(2);
     const auto first = cache.prepare("A蟹\nB", 0, 10, 30.01f);
@@ -169,6 +273,9 @@ int main() {
     try {
         test_flex_wrap();
         test_flex_growth_and_shrink();
+        test_grid_tracks_and_spans();
+        test_grid_intrinsic_and_implicit_rows();
+        test_environment_insets();
         test_prepared_cache();
         test_counter(TextBackend::Deterministic);
         test_counter(TextBackend::Native);

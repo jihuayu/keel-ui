@@ -29,10 +29,10 @@ bool sized_by_parent(const NodeSpec& spec) {
 bool same_external_size(const Style& a, const Style& b) {
     return std::tie(a.width, a.height, a.min_width, a.min_height, a.max_width, a.max_height,
                     a.flex, a.sized_by_parent, a.margin, a.overlay_x, a.overlay_y,
-                    a.flex_grow, a.flex_shrink, a.flex_basis, a.align_self, a.order) ==
+                    a.flex_grow, a.flex_shrink, a.flex_basis, a.align_self, a.order, a.grid_column, a.grid_row) ==
            std::tie(b.width, b.height, b.min_width, b.min_height, b.max_width, b.max_height,
                     b.flex, b.sized_by_parent, b.margin, b.overlay_x, b.overlay_y,
-                    b.flex_grow, b.flex_shrink, b.flex_basis, b.align_self, b.order);
+                    b.flex_grow, b.flex_shrink, b.flex_basis, b.align_self, b.order, b.grid_column, b.grid_row);
 }
 
 void validate_viewport(Viewport v) {
@@ -51,10 +51,10 @@ Viewport clamp_size(const Style& s, Viewport size) {
     return {limit(size.w, s.min_width, s.max_width), limit(size.h, s.min_height, s.max_height)};
 }
 
-Rect inset(Rect box, const Style& s) {
-    return {box.x + s.padding.left + s.border_width, box.y + s.padding.top + s.border_width,
-            std::max(0.0f, box.w - s.padding.left - s.padding.right - 2 * s.border_width),
-            std::max(0.0f, box.h - s.padding.top - s.padding.bottom - 2 * s.border_width)};
+Rect inset(Rect box, Edges padding, float border) {
+    return {box.x + padding.left + border, box.y + padding.top + border,
+            std::max(0.0f, box.w - padding.left - padding.right - 2 * border),
+            std::max(0.0f, box.h - padding.top - padding.bottom - 2 * border)};
 }
 
 bool is_row(Direction direction) {
@@ -98,6 +98,125 @@ Spacing spacing(Justify distribution, float remaining, size_t count) {
     }
     }
     return {};
+}
+
+struct GridTrackSize {
+    GridTrack track;
+    float minimum = 0, preferred = 0, size = 0, offset = 0;
+};
+
+std::pmr::vector<GridTrackSize> grid_tracks(std::span<const GridTrack> declared, size_t count,
+                                           std::pmr::memory_resource* memory) {
+    std::pmr::vector<GridTrackSize> tracks(count, memory);
+    for (size_t i = 0; i < declared.size(); ++i) {
+        const auto track = declared[i];
+        const float size = track.unit == GridUnit::Px ? track.value : 0;
+        tracks[i] = {track, size, size, size};
+    }
+    return tracks;
+}
+
+void grid_contribute(std::span<GridTrackSize> span, float gap, float minimum, float preferred) {
+    const bool flexible = std::ranges::any_of(span, [](const auto& t) { return t.track.unit == GridUnit::Fr; });
+    const auto eligible = flexible ? GridUnit::Fr : GridUnit::Auto;
+    const auto contribute = [&](float desired, float GridTrackSize::*member) {
+        float spare = desired - static_cast<float>(span.size() - 1) * gap;
+        float weight = 0;
+        for (const auto& track : span) {
+            spare -= track.*member;
+            if (track.track.unit == eligible) weight += flexible ? track.track.value : 1;
+        }
+        if (spare <= 0 || weight == 0) return;
+        for (auto& track : span) {
+            if (track.track.unit == eligible)
+                track.*member += spare * ((flexible ? track.track.value : 1) / weight);
+        }
+    };
+    contribute(minimum, &GridTrackSize::minimum);
+    contribute(preferred, &GridTrackSize::preferred);
+}
+
+float size_grid_tracks(std::span<GridTrackSize> tracks, float gap, float available, bool definite,
+                       bool stretch, Justify justify) {
+    float remaining = available - static_cast<float>(tracks.size() - 1) * gap;
+    for (auto& track : tracks) {
+        track.preferred = std::max(track.minimum, track.preferred);
+        track.size = definite ? track.minimum : track.preferred;
+        remaining -= track.size;
+    }
+    if (definite) {
+        // Maximize intrinsic tracks before giving the remaining space to fr.
+        while (remaining > 0) {
+            size_t growing = 0;
+            for (const auto& track : tracks)
+                growing += track.track.unit == GridUnit::Auto && track.size < track.preferred;
+            if (!growing) break;
+            const float share = remaining / static_cast<float>(growing);
+            float used = 0;
+            for (auto& track : tracks) {
+                if (track.track.unit != GridUnit::Auto) continue;
+                const float next = std::min(track.preferred, track.size + share);
+                used += next - track.size;
+                track.size = next;
+            }
+            if (used <= 0) break;
+            remaining -= used;
+        }
+    }
+
+    float flex_fraction = 0;
+    if (definite) {
+        // Freeze tracks whose minimum exceeds their share and recompute the fr.
+        float space = std::max(0.0f, remaining);
+        float factors = 0;
+        for (const auto& track : tracks) {
+            if (track.track.unit != GridUnit::Fr) continue;
+            space += track.size;
+            factors += track.track.value;
+        }
+        flex_fraction = space / std::max(1.0f, factors);
+        while (factors > 0) {
+            float usable = space, active = factors;
+            for (const auto& track : tracks) {
+                if (track.track.unit != GridUnit::Fr || track.size <= flex_fraction * track.track.value) continue;
+                usable -= track.size;
+                active -= track.track.value;
+            }
+            const float fraction = std::max(0.0f, usable) / std::max(1.0f, active);
+            if (fraction >= flex_fraction) break;
+            flex_fraction = fraction;
+        }
+    } else {
+        for (const auto& track : tracks) {
+            if (track.track.unit == GridUnit::Fr)
+                flex_fraction = std::max(flex_fraction, track.size / track.track.value);
+        }
+    }
+    for (auto& track : tracks) {
+        if (track.track.unit != GridUnit::Fr) continue;
+        const float size = std::max(track.size, flex_fraction * track.track.value);
+        remaining -= size - track.size;
+        track.size = size;
+    }
+
+    const auto auto_count = std::ranges::count_if(tracks, [](const auto& t) {
+        return t.track.unit == GridUnit::Auto;
+    });
+    const float extra = stretch && definite && auto_count
+        ? std::max(0.0f, remaining) / static_cast<float>(auto_count) : 0;
+    const auto distribution = definite && extra == 0 ? spacing(justify, remaining, tracks.size()) : Spacing{};
+    float offset = distribution.start;
+    for (auto& track : tracks) {
+        if (track.track.unit == GridUnit::Auto) track.size += extra;
+        track.offset = offset;
+        offset += track.size + gap + distribution.between;
+    }
+    return offset - gap - distribution.between;
+}
+
+float grid_span(std::span<const GridTrackSize> tracks, size_t start, size_t count) {
+    const auto& end = tracks[start + count - 1];
+    return end.offset + end.size - tracks[start].offset;
 }
 
 struct Axis {
@@ -175,10 +294,19 @@ void LayoutPipeline::validate_style(const Style& s) {
         s.row_gap < -1 || s.column_gap < -1 || s.flex_wrap > FlexWrap::WrapReverse ||
         s.direction > Direction::ColumnReverse || s.align > Align::Baseline ||
         s.align_self > Align::Auto || s.align_content > AlignContent::SpaceEvenly ||
-        s.display > Display::Flex ||
+        s.display > Display::Grid ||
         s.padding.top < 0 || s.padding.right < 0 || s.padding.bottom < 0 || s.padding.left < 0) {
         throw std::invalid_argument("invalid UI style");
     }
+    const auto valid_tracks = [](const auto& tracks) {
+        return tracks.size() <= UINT16_MAX && std::ranges::all_of(tracks, [](GridTrack t) {
+            return t.unit <= GridUnit::Fr && std::isfinite(t.value) && t.value >= 0 &&
+                   (t.unit != GridUnit::Fr || t.value > 0);
+        });
+    };
+    if (!valid_tracks(s.grid_template_columns) || !valid_tracks(s.grid_template_rows) ||
+        s.grid_column.span == 0 || s.grid_row.span == 0)
+        throw std::invalid_argument("invalid UI grid tracks or span");
 }
 
 void* LayoutPipeline::FrameMemory::do_allocate(size_t bytes, size_t alignment) {
@@ -234,6 +362,7 @@ void LayoutPipeline::reserve_frame(size_t nodes, size_t strings, size_t tree_cha
     for (auto* v : {&retired_, &prepaint_, &overlap_, &overlap_scratch_}) reserve(*v, nodes);
     reserve(tree_changes_, tree_changes);
     reserve(flex_items_, nodes);
+    reserve(grid_items_, nodes);
     reserve(flex_lines_, nodes);
 }
 
@@ -429,6 +558,24 @@ void LayoutPipeline::resize(Viewport viewport) {
     if (root_ != kNoNode) queue(root_, DIRTY_LAYOUT);
 }
 
+void LayoutPipeline::set_environment(LayoutEnvironment environment) {
+    const auto& s = environment.safe_area;
+    const float insets[] = {s.top, s.right, s.bottom, s.left, environment.keyboard.bottom};
+    if (!std::ranges::all_of(insets, [](float v) { return std::isfinite(v) && v >= 0; }))
+        throw std::invalid_argument("invalid UI environment inset");
+    if (environment == environment_) return;
+    environment_ = environment;
+    if (root_ != kNoNode) queue(root_, DIRTY_LAYOUT);
+}
+
+Edges LayoutPipeline::effective_padding(const Style& style) const {
+    const auto safe = style.use_safe_area ? environment_.safe_area : SafeAreaInsets{};
+    const float keyboard = style.use_keyboard_inset ? environment_.keyboard.bottom : 0;
+    // Both bottom insets are measured from the viewport's bottom edge.
+    return {style.padding.top + safe.top, style.padding.right + safe.right,
+            style.padding.bottom + std::max(safe.bottom, keyboard), style.padding.left + safe.left};
+}
+
 void LayoutPipeline::queue(NodeId id, DirtyTier tier) {
     auto& n = get(id);
     if (!(n.pending & bit(tier))) {
@@ -441,7 +588,9 @@ bool LayoutPipeline::definite_extent(const Node& node, bool width) const {
     // Follow inherited constraints back to an explicit extent or the viewport.
     for (const Node* n = &node; n->parent != kNoNode;) {
         const auto& parent = get(n->parent);
-        const bool main = width == (is_row(parent.style.direction));
+        if (parent.style.display == Display::Grid)
+            return (width ? n->style.width : n->style.height) >= 0;
+        const bool main = width == is_row(parent.style.direction);
         const bool overlay = n->primitive == PrimitiveKind::Overlay;
         const bool unbounded = main && scrolls(parent.primitive) && !overlay;
         const bool flexed = main && n->style.flex > 0 && !unbounded && !overlay;
@@ -459,6 +608,7 @@ bool LayoutPipeline::definite_extent(const Node& node, bool width) const {
 bool LayoutPipeline::relayout_stops_here(const Node& node) const {
     const auto& style = node.style;
     if ((style.width >= 0 && style.height >= 0) || sized_by_parent(node)) return true;
+    if (node.parent != kNoNode && get(node.parent).style.display == Display::Grid) return false;
     if (style.flex <= 0) return (node.declared_boundaries & BOUNDARY_RELAYOUT_RIGID) != 0;
     if (node.parent == kNoNode) return false;
     const auto& parent = get(node.parent);
@@ -572,14 +722,17 @@ Viewport LayoutPipeline::measure(NodeId id, Viewport available, Viewport forced)
     }
     const bool auto_w = result.w < 0, auto_h = result.h < 0;
     if (auto_w || auto_h) {
-        const float pad_x = s.padding.left + s.padding.right + 2 * s.border_width;
-        const float pad_y = s.padding.top + s.padding.bottom + 2 * s.border_width;
+        const auto padding = effective_padding(s);
+        const float pad_x = padding.left + padding.right + 2 * s.border_width;
+        const float pad_y = padding.top + padding.bottom + 2 * s.border_width;
         const Viewport limit_box = clamp_size(s, {auto_w ? available.w : result.w, auto_h ? available.h : result.h});
         const Viewport inner{std::max(0.0f, limit_box.w - pad_x), std::max(0.0f, limit_box.h - pad_y)};
         Viewport content{};
         if (has_text(n.primitive)) {
             const auto shape = measure_text(n, inner.w);
             content = {shape.w, shape.h};
+        } else if (s.display == Display::Grid) {
+            content = layout_grid(id, {0, 0, inner.w, inner.h}, false, !auto_w, !auto_h);
         } else if (s.display == Display::Flex || s.flex_wrap != FlexWrap::NoWrap) {
             const bool row = is_row(s.direction);
             content = layout_flex(id, {0, 0, inner.w, inner.h}, false,
@@ -640,12 +793,12 @@ void LayoutPipeline::update_prepared_text(Node& n, Rect inner) {
 void LayoutPipeline::layout(NodeId id, Rect rect) {
     auto& n = get(id);
     const auto& s = n.style;
-    if (s.flex > 0) n.boundary_flags = boundaries(n);
+    n.boundary_flags = boundaries(n);
     n.layout_frame = frame_;
     ++trace_.relayout_nodes;
     if (n.bounds != rect || n.sent_border_width != s.border_width) n.bounds_dirty = true;
     n.bounds = rect;
-    const Rect inner = inset({0, 0, rect.w, rect.h}, s);
+    const Rect inner = inset({0, 0, rect.w, rect.h}, effective_padding(s), s.border_width);
     if (has_text(n.primitive)) update_prepared_text(n, inner);
     if (n.bounds_dirty) {
         emit(id, SetBounds);
@@ -662,14 +815,15 @@ void LayoutPipeline::layout(NodeId id, Rect rect) {
     }
     if (n.first_child == kNoNode) return;
 
-    (void)layout_flex(id, inner, true, true, true);
+    if (s.display == Display::Grid) (void)layout_grid(id, inner, true, true, true);
+    else (void)layout_flex(id, inner, true, true, true);
 }
 
 float LayoutPipeline::flex_baseline(NodeId id, float width, float height) {
     const auto& node = get(id);
     if (!has_text(node.primitive) || node.text.empty()) return height;
-    const auto inner = inset({0, 0, width, height}, node.style);
     const auto& s = node.style;
+    const auto inner = inset({0, 0, width, height}, effective_padding(s), s.border_width);
     if (text_backend_ == TextBackend::Native) {
         return inner.y + text_cache_.prepare(node.text, node.fingerprint, s.font_token, s.font_size,
                                              inner.w, s.font_variant_numeric)->first_baseline;
@@ -883,6 +1037,158 @@ Viewport LayoutPipeline::layout_flex(NodeId id, Rect inner, bool arrange,
     }
     layout_overlays(id, inner, static_cast<uint32_t>(flow.size()));
     return axis.size(widest, total_cross);
+}
+
+Viewport LayoutPipeline::layout_grid(NodeId id, Rect inner, bool arrange,
+                                     bool definite_width, bool definite_height) {
+    const auto& parent = get(id);
+    const auto& s = parent.style;
+    const float x_gap = column_gap(s), y_gap = row_gap(s);
+    ScratchScope scratch{grid_items_};
+    constexpr size_t auto_line = std::numeric_limits<size_t>::max();
+    const auto start = [](GridPlacement p) { return p.start ? size_t{p.start} - 1 : auto_line; };
+
+    size_t column_count = std::max(size_t{1}, s.grid_template_columns.size());
+    size_t row_count = std::max(size_t{1}, s.grid_template_rows.size());
+    bool ordered = false;
+    for (NodeId child = parent.first_child; child != kNoNode; child = get(child).next_sibling) {
+        const auto& node = get(child);
+        if (node.primitive == PrimitiveKind::Overlay) continue;
+        const auto& cs = node.style;
+        const size_t column = start(cs.grid_column), row = start(cs.grid_row);
+        grid_items_.push_back({child, grid_items_.size() - scratch.saved, column, row,
+                               cs.grid_column.span, cs.grid_row.span,
+                               column != auto_line && row != auto_line});
+        column_count = std::max(column_count, (column == auto_line ? 0 : column) + cs.grid_column.span);
+        if (row != auto_line) row_count = std::max(row_count, row + cs.grid_row.span);
+        ordered |= cs.order != 0;
+    }
+    auto items = std::span(grid_items_).subspan(scratch.saved);
+    if (ordered) {
+        std::sort(items.begin(), items.end(), [&](const auto& a, const auto& b) {
+            return std::tie(get(a.id).style.order, a.index) < std::tie(get(b.id).style.order, b.index);
+        });
+    }
+
+    const auto first_collision = [&](const GridItem& item, size_t column, size_t row) -> const GridItem* {
+        for (const auto& other : items) {
+            if (!other.placed) continue;
+            if (row < other.row + other.rows && other.row < row + item.rows &&
+                column < other.column + other.columns && other.column < column + item.columns)
+                return &other;
+        }
+        return nullptr;
+    };
+    const auto place = [&](GridItem& item, size_t column, size_t row) {
+        item.column = column;
+        item.row = row;
+        item.placed = true;
+        column_count = std::max(column_count, column + item.columns);
+        row_count = std::max(row_count, row + item.rows);
+    };
+
+    // Definite rows are placed before the sparse row-major auto-flow cursor.
+    for (auto& item : items) {
+        if (item.placed || item.row == auto_line) continue;
+        size_t column = 0;
+        for (const auto& previous : items.first(static_cast<size_t>(&item - items.data()))) {
+            if (previous.placed && previous.row == item.row && get(previous.id).style.grid_column.start == 0)
+                column = std::max(column, previous.column + previous.columns);
+        }
+        for (const auto* overlap = first_collision(item, column, item.row); overlap;
+             overlap = first_collision(item, column, item.row)) {
+            column = overlap->column + overlap->columns;
+        }
+        place(item, column, item.row);
+    }
+
+    size_t column = 0, row = 0;
+    for (auto& item : items) {
+        if (item.placed) continue;
+        if (item.column != auto_line) {
+            if (item.column < column) ++row;
+            column = item.column;
+            for (const auto* overlap = first_collision(item, column, row); overlap;
+                 overlap = first_collision(item, column, row)) {
+                row = overlap->row + overlap->rows;
+            }
+        } else {
+            while (true) {
+                if (column + item.columns > column_count) {
+                    column = 0;
+                    ++row;
+                }
+                const auto* overlap = first_collision(item, column, row);
+                if (!overlap) break;
+                column = overlap->column + overlap->columns;
+            }
+        }
+        place(item, column, row);
+    }
+
+    auto columns = grid_tracks(s.grid_template_columns, column_count, &frame_memory_);
+    auto rows = grid_tracks(s.grid_template_rows, row_count, &frame_memory_);
+    const auto width_span = [&](const GridItem& item) {
+        return grid_span(columns, item.column, item.columns);
+    };
+    const auto contribute = [&](bool horizontal) {
+        auto tracks = horizontal ? std::span(columns) : std::span(rows);
+        const float gap = horizontal ? x_gap : y_gap;
+        for (bool single : {true, false}) {
+            for (const auto& item : items) {
+                const size_t length = horizontal ? item.columns : item.rows;
+                if ((length == 1) != single) continue;
+                auto span = tracks.subspan(horizontal ? item.column : item.row, length);
+                if (std::ranges::all_of(span, [](const auto& t) { return t.track.unit == GridUnit::Px; }))
+                    continue;
+                const auto& cs = get(item.id).style;
+                const float margin_x = cs.margin.left + cs.margin.right;
+                if (horizontal) {
+                    const auto max = measure(item.id, {infinity, infinity}).w + margin_x;
+                    const auto min = measure(item.id, {0, infinity}).w + margin_x;
+                    grid_contribute(span, gap, min, max);
+                } else {
+                    const float offer = std::max(0.0f, width_span(item) - margin_x);
+                    const float forced = cs.width < 0 ? offer : -1;
+                    const auto height = measure(item.id, {offer, infinity}, {forced, -1}).h +
+                                        cs.margin.top + cs.margin.bottom;
+                    grid_contribute(span, gap, height, height);
+                }
+            }
+        }
+    };
+    contribute(true);
+    const float width = size_grid_tracks(columns, x_gap, inner.w, definite_width,
+                                         s.justify == Justify::Start, s.justify);
+    contribute(false);
+    const bool stretch = s.align_content == AlignContent::Stretch;
+    const auto align_rows = stretch ? Justify::Start
+        : static_cast<Justify>(static_cast<unsigned>(s.align_content) - 1);
+    const bool definite_rows = definite_height && !scrolls(parent.primitive);
+    const float height = size_grid_tracks(rows, y_gap, inner.h, definite_rows, stretch, align_rows);
+
+    if (arrange) {
+        uint32_t z = 0;
+        for (const auto& item : items) {
+            auto& child = get(item.id);
+            const auto& cs = child.style;
+            const auto align = alignment(s, cs);
+            const float available_width = std::max(0.0f, width_span(item) - cs.margin.left - cs.margin.right);
+            const float available_height = std::max(0.0f, grid_span(rows, item.row, item.rows) -
+                                                             cs.margin.top - cs.margin.bottom);
+            const float width = limit(cs.width < 0 ? available_width : cs.width, cs.min_width, cs.max_width);
+            const float height = cs.height < 0 && align == Align::Stretch
+                ? limit(available_height, cs.min_height, cs.max_height)
+                : measure(item.id, {width, available_height}, {width, -1}).h;
+            float y = inner.y + rows[item.row].offset + cs.margin.top;
+            if (align == Align::Center) y += (available_height - height) / 2;
+            if (align == Align::End || align == Align::Baseline) y += available_height - height;
+            child.hitbox.z_index = z++;
+            layout(item.id, {inner.x + columns[item.column].offset + cs.margin.left, y, width, height});
+        }
+        layout_overlays(id, inner, z);
+    }
+    return {width, height};
 }
 
 void LayoutPipeline::schedule_prepaint(NodeId id) {

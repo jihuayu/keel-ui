@@ -772,6 +772,10 @@ void SimWindow::set_property(NodeId id, PropertyId property, const Literal& valu
 
 void SimWindow::resize(Viewport viewport) { state_->layout.resize(viewport); }
 
+void SimWindow::set_environment(LayoutEnvironment environment) {
+    state_->layout.set_environment(environment);
+}
+
 SignalId SimWindow::create_signal(Literal value) {
     require(value.codec_id >= Bool && value.codec_id <= EnumTag32 && value.codec_id != SignalHandle8,
             "invalid SimWindow signal codec");

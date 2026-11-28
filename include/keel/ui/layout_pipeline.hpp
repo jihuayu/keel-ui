@@ -21,7 +21,7 @@ enum class Role : uint8_t {
     None, Group, Heading, Text, Button, Link, Image, List, ListItem, Option,
     TextBox, Dialog, Status,
 };
-enum class Display : uint8_t { Stack, Flex };
+enum class Display : uint8_t { Stack, Flex, Grid };
 enum class Direction : uint8_t { Row, Column, RowReverse, ColumnReverse };
 enum class FlexWrap : uint8_t { NoWrap, Wrap, WrapReverse };
 enum class Align : uint8_t { Stretch, Start, Center, End, Baseline, Auto };
@@ -40,6 +40,34 @@ struct Edges {
     bool operator==(const Edges&) const = default;
 };
 
+using SafeAreaInsets = Edges;
+
+struct KeyboardInset {
+    float bottom = 0;
+    bool operator==(const KeyboardInset&) const = default;
+};
+
+struct LayoutEnvironment {
+    SafeAreaInsets safe_area;
+    KeyboardInset keyboard;
+    bool operator==(const LayoutEnvironment&) const = default;
+};
+
+enum class GridUnit : uint8_t { Auto, Px, Fr };
+struct GridTrack {
+    GridUnit unit = GridUnit::Auto;
+    float value = 0;
+    static constexpr GridTrack px(float size) noexcept { return {GridUnit::Px, size}; }
+    static constexpr GridTrack fr(float weight) noexcept { return {GridUnit::Fr, weight}; }
+    bool operator==(const GridTrack&) const = default;
+};
+
+struct GridPlacement {
+    uint16_t start = 0; // CSS line numbers are one-based. Zero requests auto placement.
+    uint16_t span = 1;
+    bool operator==(const GridPlacement&) const = default;
+};
+
 struct Style {
     // Negative extents are auto. Overlay offsets are relative to its parent.
     float width = -1, height = -1;
@@ -53,6 +81,9 @@ struct Style {
     FlexWrap flex_wrap = FlexWrap::NoWrap;
     Align align_self = Align::Auto;
     AlignContent align_content = AlignContent::Stretch;
+    std::vector<GridTrack> grid_template_columns, grid_template_rows;
+    GridPlacement grid_column, grid_row;
+    bool use_safe_area = false, use_keyboard_inset = false;
     Edges padding, margin;
     float overlay_x = 0, overlay_y = 0;
     Direction direction = Direction::Column;
@@ -115,6 +146,7 @@ public:
     void set_style(NodeId id, Style style);
     void set_text(NodeId id, std::string_view text);
     void resize(Viewport viewport);
+    void set_environment(LayoutEnvironment environment);
     void mark_dirty(NodeId id, DirtyTier tier);
 
     [[nodiscard]] MountBatch commit();
@@ -162,6 +194,13 @@ private:
         float main = 0, cross = 0, baseline = 0;
     };
 
+    struct GridItem {
+        NodeId id;
+        size_t index;
+        size_t column, row, columns, rows;
+        bool placed = false;
+    };
+
     struct TreeChange {
         MountOpcode opcode;
         NodeId id;
@@ -187,6 +226,8 @@ private:
     void emit_tree(const TreeChange& change);
     void layout(NodeId id, Rect rect);
     Viewport layout_flex(NodeId id, Rect inner, bool arrange, bool definite_main, bool definite_cross);
+    Viewport layout_grid(NodeId id, Rect inner, bool arrange, bool definite_width, bool definite_height);
+    Edges effective_padding(const Style& style) const;
     float flex_baseline(NodeId id, float width, float height);
     void layout_overlays(NodeId id, Rect inner, uint32_t z);
     ShapedText measure_text(const Node& node, float width);
@@ -210,6 +251,7 @@ private:
     };
 
     Viewport viewport_;
+    LayoutEnvironment environment_;
     NodeId root_ = kNoNode, next_id_ = 1;
     std::unordered_map<NodeId, Node> nodes_;
     FrameMemory frame_memory_;
@@ -218,6 +260,7 @@ private:
     std::pmr::vector<NodeId> retired_{&frame_memory_}, prepaint_{&frame_memory_};
     std::pmr::vector<NodeId> overlap_{&frame_memory_}, overlap_scratch_{&frame_memory_};
     std::pmr::vector<FlexItem> flex_items_{&frame_memory_};
+    std::pmr::vector<GridItem> grid_items_{&frame_memory_};
     std::pmr::vector<FlexLine> flex_lines_{&frame_memory_};
     FrameArena arena_{4096, &frame_memory_};
     PreparedTextCache text_cache_;

@@ -106,6 +106,7 @@ public:
     void set_text(NodeId id, std::string_view text);
     void set_property(NodeId id, PropertyId property, const Literal& value);
     void resize(Viewport viewport);
+    void set_environment(LayoutEnvironment environment);
 
     SignalId create_signal(Literal value);
     void bind_signal(NodeId id, PropertyId property, SignalId signal);
