@@ -791,11 +791,13 @@ struct Win32NativeHost::Impl {
         enable_per_monitor_dpi_awareness();
         if (!register_window_class()) return false;
 
-        const HRESULT com_result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        if (SUCCEEDED(com_result)) {
-            com_initialized = true;
-        } else if (com_result != RPC_E_CHANGED_MODE) {
-            return false;
+        if (!com_initialized) {
+            const HRESULT com_result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            if (SUCCEEDED(com_result)) {
+                com_initialized = true;
+            } else if (com_result != RPC_E_CHANGED_MODE) {
+                return false;
+            }
         }
 
         const std::u16string title = utf8_to_utf16(options.title);
@@ -811,13 +813,7 @@ struct Win32NativeHost::Impl {
             window_rect.right - window_rect.left,
             window_rect.bottom - window_rect.top,
             accessory_owner, nullptr, GetModuleHandleW(nullptr), this);
-        if (created == nullptr) {
-            if (com_initialized) {
-                CoUninitialize();
-                com_initialized = false;
-            }
-            return false;
-        }
+        if (created == nullptr) return false;
         hwnd = created;
         native_window_created = true;
         dpi = window_dpi(hwnd);

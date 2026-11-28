@@ -19,10 +19,12 @@
 #include <source_location>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
+#include <objbase.h>
 #endif
 
 namespace {
@@ -584,6 +586,33 @@ void test_spring_and_host_animation() {
 }
 
 #ifdef _WIN32
+void test_accessory_recreation_com_lifetime() {
+    std::thread([] {
+        const HRESULT initial = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        check(initial == S_OK, "test thread unexpectedly owns COM initialization");
+        CoUninitialize();
+
+        {
+            Win32NativeHost host({.window_mode = Win32WindowMode::Accessory});
+            check(host.create_window());
+            HWND window = static_cast<HWND>(host.native_window_handle());
+            check(window != nullptr);
+            SendMessageW(window, WM_CLOSE, 0, 0);
+            check(!host.window_created());
+
+            check(host.create_window());
+            window = static_cast<HWND>(host.native_window_handle());
+            check(window != nullptr);
+            SendMessageW(window, WM_CLOSE, 0, 0);
+            check(!host.window_created());
+        }
+
+        const HRESULT after = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        check(after == S_OK, "window recreation leaked COM initialization");
+        CoUninitialize();
+    }).join();
+}
+
 void test_subtree_pixels() {
     Win32NativeHost host({.width = 100, .height = 80});
     check(host.create_window(), "could not create Win32 render test window");
@@ -1370,6 +1399,7 @@ int main() {
     test_agent_binding_lifetime();
     test_settings_fixture();
 #ifdef _WIN32
+    test_accessory_recreation_com_lifetime();
     test_subtree_pixels();
 #endif
     std::cout << "test_ui_host_win32: PASS\n";
