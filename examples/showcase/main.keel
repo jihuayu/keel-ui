@@ -9,6 +9,8 @@
 
 package examples.showcase
 
+import std.mem.{MutIsland}
+import std.text.{parse_i64}
 import std.ui.gpu_view.{GpuView}
 import x.ui
 import style.{
@@ -26,22 +28,52 @@ pub struct ShowcaseState {
     pub title: String = "Keel UI Showcase",
 }
 
-// Exported event symbols are the stable host/agent dispatch surface.
-pub fn increment_count() -> void { println("showcase: increment") }
-pub fn toggle_running() -> void { println("showcase: toggle") }
-pub fn choose_canvas() -> void { println("showcase: canvas") }
-pub fn choose_shader() -> void { println("showcase: shader") }
-pub fn choose_gpu() -> void { println("showcase: gpu") }
-pub fn update_note(value: String) -> void { println(value) }
+@view struct ShowcaseMount {
+    graph: WriteCtx,
+    state: ShowcaseState,
+}
+
+// Dispatch scopes supply the graph and handles for this instance of the view.
+const ACTIVE_SHOWCASE: Key[ShowcaseMount] = Key[ShowcaseMount] {}
+const initial_count = "12"
+const initial_mode = "Canvas"
+const initial_note = "Ship the perceptual review."
+
+pub fn increment_count() {
+    let mut mount = context.get(ACTIVE_SHOWCASE) orelse { return }
+    let text = mount.graph.peek_str(mount.state.count) orelse { return }
+    let count = parse_i64(text) orelse { return }
+    let _ = mount.graph.set_str(mount.state.count, f"{count + 1}")
+}
+
+pub fn toggle_running() {
+    let mut mount = context.get(ACTIVE_SHOWCASE) orelse { return }
+    let running = mount.graph.peek_bool(mount.state.running) orelse { return }
+    let _ = mount.graph.set_bool(mount.state.running, !running)
+}
+
+fn choose_lane(value: String) {
+    let mut mount = context.get(ACTIVE_SHOWCASE) orelse { return }
+    let _ = mount.graph.set_str(mount.state.mode, value)
+}
+
+pub fn choose_canvas() { choose_lane("Canvas") }
+pub fn choose_shader() { choose_lane("ShaderView") }
+pub fn choose_gpu() { choose_lane("GpuView") }
+
+pub fn update_note(value: String) {
+    let mut mount = context.get(ACTIVE_SHOWCASE) orelse { return }
+    let _ = mount.graph.set_str(mount.state.note, value)
+}
 
 const shader_source = "struct Uniforms { tint: vec4f, }\nfn shade(uv: vec2f) -> vec4f {\n    let glow = 0.65 + 0.35 * sin(keel.time * 2.0 + uv.x * 3.0);\n    return vec4f(uniforms.tint[0] * glow, uniforms.tint[1] * glow, uniforms.tint[2] * glow, 1.0);\n}\n"
 
 @x.ui.view
 pub fn showcase(state: ref ShowcaseState) -> UiNode {
-    let count = Rx[String].from_signal(state.count, "12")
+    let count = Rx[String].from_signal(state.count, initial_count)
     let running = Rx[bool].from_signal(state.running, false)
-    let mode = Rx[String].from_signal(state.mode, "Canvas")
-    let note = Rx[String].from_signal(state.note, "Ship the perceptual review.")
+    let mode = Rx[String].from_signal(state.mode, initial_mode)
+    let note = Rx[String].from_signal(state.note, initial_note)
     return Column(ColumnProps {
         style: page_style(),
         children: [
@@ -240,6 +272,80 @@ pub fn showcase(state: ref ShowcaseState) -> UiNode {
     })
 }
 
+pub fn mount_showcase(mut graph: WriteCtx, run: fn(UiNode) -> void) {
+    let owner = graph.push_owner()
+    defer { let _ = graph.dispose_owner(owner) }
+    let state = ShowcaseState {
+        count: graph.create_str(initial_count),
+        running: graph.create_bool(false),
+        mode: graph.create_str(initial_mode),
+        note: graph.create_str(initial_note),
+    }
+    with (ACTIVE_SHOWCASE: ShowcaseMount { graph: graph, state: state }) {
+        run(showcase(new state))
+    }
+}
+
+fn child(node: UiNode, index: i64) -> UiNode {
+    return node.children.get(index) orelse {
+        assert_msg(false, "missing showcase child")
+        UiNode { kind: PrimitiveKind.View }
+    }
+}
+
+fn click(node: UiNode) {
+    let callback = node.on_click orelse { assert_msg(false, "missing showcase click callback"); return }
+    callback()
+}
+
+fn render_text(graph: WriteCtx, value: Rx[String]) -> String {
+    return match value.binding {
+        .Signal(handle) => graph.peek_str(handle) orelse value.initial,
+        _ => value.initial,
+    }
+}
+
+// The native headless host renders the mounted KPI and input values.
+fn render_status(kpis: UiNode, input: UiNode) {
+    let mount = context.get(ACTIVE_SHOWCASE) orelse { assert_msg(false, "missing showcase mount"); return }
+    let count = child(child(kpis, 0), 1).text orelse { assert_msg(false, "missing count"); return }
+    let runtime = match child(child(kpis, 1), 1).control {
+        .Conditional(props) => props,
+        _ => { assert_msg(false, "missing runtime branch"); return },
+    }
+    let running = match runtime.cond.binding {
+        .Signal(handle) => mount.graph.peek_bool(handle) orelse runtime.cond.initial,
+        _ => runtime.cond.initial,
+    }
+    let status = runtime.select(running)
+    let status_text = status.text orelse { assert_msg(false, "missing runtime status"); return }
+    let mode = child(child(kpis, 2), 1).text orelse { assert_msg(false, "missing surface mode"); return }
+    let note = input.value orelse { assert_msg(false, "missing note"); return }
+    println(f"Live count: {render_text(mount.graph, count)}")
+    println(f"Runtime: {render_text(mount.graph, status_text)}")
+    println(f"Surface: {render_text(mount.graph, mode)}")
+    println(f"Note: {render_text(mount.graph, note)}")
+}
+
+fn preview(root: UiNode) {
+    let kpis = child(root, 1)
+    let controls = child(child(root, 2), 0)
+    let input = child(controls, controls.children.len() - 1)
+    let on_input = input.on_input orelse { assert_msg(false, "missing note input callback"); return }
+    render_status(kpis, input)
+    click(child(controls, 1))
+    click(child(controls, 2))
+    click(child(controls, 4))
+    on_input("Reviewed")
+    render_status(kpis, input)
+}
+
 fn main() {
-    println("showcase ready: run keel-ui dev examples/showcase or build --target=web")
+    let island = MutIsland[i64].create(1048576, 0)
+    island.with_mut(|_: ref mut i64| -> void {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(|write: WriteCtx| mount_showcase(write, preview))
+        graph.destroy()
+    })
+    island.destroy()
 }

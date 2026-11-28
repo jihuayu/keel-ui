@@ -87,7 +87,16 @@ def main():
             timeout=60,
         )
         assert native.returncode == 0, (native.stdout, native.stderr)
-        assert "showcase ready" in native.stdout
+        assert native.stdout.splitlines() == [
+            "Live count: 12",
+            "Runtime: Paused",
+            "Surface: Canvas",
+            "Note: Ship the perceptual review.",
+            "Live count: 13",
+            "Runtime: Running",
+            "Surface: ShaderView",
+            "Note: Reviewed",
+        ], native.stdout
 
 
 if __name__ == "__main__":
