@@ -1,0 +1,245 @@
+//! Runnable functional showcase for reactive state, layout, and visual lanes.
+//!
+//! Preview the app with:
+//!   KEELC_BIN=/path/to/keelc ./build/keel-ui dev examples/showcase
+//!
+//! Export SSR/web assets with:
+//!   ./build/keel-ui build examples/showcase/main.keel --target=web \
+//!     -o examples/showcase/dist
+
+package examples.showcase
+
+import std.ui.gpu_view.{GpuView}
+import x.ui
+import style.{
+    accent_style, card_style, control_style, page_style, preview_style, surface_style,
+}
+
+// Initial values are rendered by SSR and replaced by live host signals when
+// the view is mounted. The state layout stays intentionally concrete.
+@x.ui.state
+pub struct ShowcaseState {
+    pub count: SignalHandle,
+    pub running: SignalHandle,
+    pub mode: SignalHandle,
+    pub note: SignalHandle,
+    pub title: String = "Keel UI Showcase",
+}
+
+// Exported event symbols are the stable host/agent dispatch surface.
+pub fn increment_count() -> void { println("showcase: increment") }
+pub fn toggle_running() -> void { println("showcase: toggle") }
+pub fn choose_canvas() -> void { println("showcase: canvas") }
+pub fn choose_shader() -> void { println("showcase: shader") }
+pub fn choose_gpu() -> void { println("showcase: gpu") }
+pub fn update_note(value: String) -> void { println(value) }
+
+const shader_source = "struct Uniforms { tint: vec4f, }\nfn shade(uv: vec2f) -> vec4f {\n    let glow = 0.65 + 0.35 * sin(keel.time * 2.0 + uv.x * 3.0);\n    return vec4f(uniforms.tint[0] * glow, uniforms.tint[1] * glow, uniforms.tint[2] * glow, 1.0);\n}\n"
+
+@x.ui.view
+pub fn showcase(state: ref ShowcaseState) -> UiNode {
+    let count = Rx[String].from_signal(state.count, "12")
+    let running = Rx[bool].from_signal(state.running, false)
+    let mode = Rx[String].from_signal(state.mode, "Canvas")
+    let note = Rx[String].from_signal(state.note, "Ship the perceptual review.")
+    return Column(ColumnProps {
+        style: page_style(),
+        children: [
+            Row(RowProps {
+                style: Style { justify: Justify.SpaceBetween, gap: 16 },
+                children: [
+                    Column(ColumnProps {
+                        gap: 4,
+                        children: [
+                            Text(TextProps {
+                                text: Rx.const(state.title),
+                                font: FontToken.TitleLg,
+                            }),
+                            Text(TextProps {
+                                text: Rx.const(
+                                    "Reactive state, retained layout, and native visual surfaces.",
+                                ),
+                                color: ColorToken.FgSecondary,
+                            }),
+                        ],
+                    }),
+                    Text(TextProps {
+                        text: Rx.const("functional preview"),
+                        color: ColorToken.Accent,
+                    }),
+                ],
+            }),
+            Row(RowProps {
+                gap: 12,
+                children: [
+                    Column(ColumnProps {
+                        gap: 4,
+                        style: card_style(),
+                        children: [
+                            Text(TextProps {
+                                text: Rx.const("Live count"),
+                                color: ColorToken.FgSecondary,
+                            }),
+                            Text(TextProps {
+                                text: count,
+                                font: FontToken.TitleMd,
+                                color: ColorToken.Accent,
+                            }),
+                        ],
+                    }),
+                    Column(ColumnProps {
+                        gap: 4,
+                        style: card_style(),
+                        children: [
+                            Text(TextProps {
+                                text: Rx.const("Runtime"),
+                                color: ColorToken.FgSecondary,
+                            }),
+                            When(WhenProps {
+                                cond: running,
+                                then_view: || Text(TextProps {
+                                    text: Rx.const("Running"),
+                                    color: ColorToken.Accent,
+                                }),
+                                else_view: || Text(TextProps {
+                                    text: Rx.const("Paused"),
+                                    color: ColorToken.FgPrimary,
+                                }),
+                            }),
+                        ],
+                    }),
+                    Column(ColumnProps {
+                        gap: 4,
+                        style: card_style(),
+                        children: [
+                            Text(TextProps {
+                                text: Rx.const("Surface"),
+                                color: ColorToken.FgSecondary,
+                            }),
+                            Text(TextProps {
+                                text: mode,
+                                font: FontToken.TitleMd,
+                            }),
+                        ],
+                    }),
+                ],
+            }),
+            Row(RowProps {
+                gap: 16,
+                children: [
+                    Column(ColumnProps {
+                        gap: 12,
+                        style: card_style(),
+                        children: [
+                            Text(TextProps {
+                                text: Rx.const("Controls"),
+                                font: FontToken.TitleMd,
+                            }),
+                            Row(RowProps {
+                                style: accent_style(),
+                                on_click: Some(increment_count),
+                                children: [Text(TextProps {
+                                    text: Rx.const("Increment"),
+                                    color: ColorToken.SurfaceCard,
+                                })],
+                            }),
+                            Row(RowProps {
+                                style: control_style(),
+                                on_click: Some(toggle_running),
+                                children: [
+                                    Text(TextProps {
+                                        text: Rx.const("Toggle runtime"),
+                                        color: ColorToken.FgPrimary,
+                                    }),
+                                    When(WhenProps {
+                                        cond: running,
+                                        then_view: || Text(TextProps {
+                                            text: Rx.const("On"),
+                                            color: ColorToken.Accent,
+                                        }),
+                                        else_view: || Text(TextProps {
+                                            text: Rx.const("Off"),
+                                            color: ColorToken.FgSecondary,
+                                        }),
+                                    }),
+                                ],
+                            }),
+                            Row(RowProps {
+                                style: control_style(),
+                                on_click: Some(choose_canvas),
+                                children: [Text(TextProps {
+                                    text: Rx.const("Canvas lane"),
+                                })],
+                            }),
+                            Row(RowProps {
+                                style: control_style(),
+                                on_click: Some(choose_shader),
+                                children: [Text(TextProps {
+                                    text: Rx.const("Shader lane"),
+                                })],
+                            }),
+                            Row(RowProps {
+                                style: control_style(),
+                                on_click: Some(choose_gpu),
+                                children: [Text(TextProps {
+                                    text: Rx.const("GpuView lane"),
+                                })],
+                            }),
+                            Input(InputProps {
+                                value: note,
+                                placeholder: "Add a note",
+                                on_input: Some(update_note),
+                                style: control_style(),
+                            }),
+                        ],
+                    }),
+                    Column(ColumnProps {
+                        gap: 12,
+                        style: card_style(),
+                        children: [
+                            Text(TextProps {
+                                text: Rx.const("Canvas · Shader · GpuView"),
+                                font: FontToken.TitleMd,
+                            }),
+                            ShaderView(shader_source, ShaderProps {
+                                style: preview_style(),
+                                uniforms: [
+                                    ShaderUniform {
+                                        name: "tint",
+                                        value: ShaderUniformValue.Vec4f(
+                                            [0.18, 0.42, 0.92, 1.0],
+                                        ),
+                                    },
+                                ],
+                                children: [],
+                            }),
+                            Row(RowProps {
+                                gap: 12,
+                                children: [
+                                    Canvas(CanvasProps {
+                                        style: surface_style(),
+                                        on_click: Some(choose_canvas),
+                                    }),
+                                    GpuView(CanvasProps {
+                                        style: surface_style(),
+                                        on_click: Some(choose_gpu),
+                                    }),
+                                ],
+                            }),
+                        ],
+                    }),
+                ],
+            }),
+            Text(TextProps {
+                text: Rx.const(
+                    "Signals drive labels and branches; exported callbacks are ready for host dispatch.",
+                ),
+                color: ColorToken.FgSecondary,
+            }),
+        ],
+    })
+}
+
+fn main() {
+    println("showcase ready: run keel-ui dev examples/showcase or build --target=web")
+}

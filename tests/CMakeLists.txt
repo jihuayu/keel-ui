@@ -177,6 +177,13 @@ set_tests_properties(keelc_ui_fmt_lint_tests PROPERTIES WORKING_DIRECTORY "${PRO
         "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_behaviors_base.keel")
     set_tests_properties(keelc_stage1_ui_behaviors_base PROPERTIES
         TIMEOUT 60 ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
+    add_test(NAME keelc_showcase_app COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/test_showcase.py" "$<TARGET_FILE:keel-ui>"
+        "${PROJECT_SOURCE_DIR}/examples/showcase" "${KEEL_UI_KEELC}")
+    set_tests_properties(keelc_showcase_app PROPERTIES
+        TIMEOUT 120
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+        ENVIRONMENT "KEELC_BIN=${KEEL_UI_KEELC};KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
 endif()
 
 find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)

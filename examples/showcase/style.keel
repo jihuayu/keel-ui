@@ -1,0 +1,75 @@
+//! Structural styles and layout tokens for the functional showcase.
+//!
+//! Keep visual tokens in this module so a dedicated polish pass can adjust
+//! colors, radii, spacing, and preview dimensions without touching behavior.
+
+package examples.showcase
+
+import x.ui
+
+@pure @no_suspend
+pub fn page_style() -> Style {
+    return Style {
+        gap: 16,
+        padding: Edges.all(24),
+        bg: ColorToken.Surface,
+    }
+}
+
+@pure @no_suspend
+pub fn card_style() -> Style {
+    return Style {
+        gap: 12,
+        padding: Edges.all(14),
+        radius: 14,
+        bg: ColorToken.SurfaceCard,
+        border_width: 1,
+        border_color: ColorToken.BorderSubtle,
+    }
+}
+
+@pure @no_suspend
+pub fn control_style() -> Style {
+    return Style {
+        gap: 8,
+        padding: Edges.all(12),
+        radius: 10,
+        bg: ColorToken.SurfaceCard,
+        border_width: 1,
+        border_color: ColorToken.BorderSubtle,
+    }
+}
+
+@pure @no_suspend
+pub fn accent_style() -> Style {
+    return Style {
+        gap: 8,
+        padding: Edges.all(12),
+        radius: 10,
+        bg: ColorToken.Accent,
+    }
+}
+
+@pure @no_suspend
+pub fn preview_style() -> Style {
+    return Style {
+        width: 520,
+        height: 180,
+        radius: 12,
+        bg: ColorToken.Surface,
+        border_width: 1,
+        border_color: ColorToken.BorderSubtle,
+    }
+}
+
+@pure @no_suspend
+pub fn surface_style() -> Style {
+    return Style {
+        width: 250,
+        height: 100,
+        radius: 10,
+        bg: ColorToken.Surface,
+        border_width: 1,
+        border_color: ColorToken.BorderSubtle,
+    }
+}
