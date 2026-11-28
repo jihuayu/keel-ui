@@ -235,6 +235,19 @@ void cli(const std::filesystem::path& tool) {
     require(window.layout().node(root).first_child != kNoNode, "native child mounted");
     const auto* mounted = window.layout().shader(root);
     require(mounted && mounted->is_static() && mounted->clip().corner_radius == 18, "shader layer mounted");
+    const auto web = files.path() / "web";
+    const auto built = run_process(tool, {"build", source.string(), "--target=web", "-o", web.string()});
+    require(built.status == 0, built.err);
+    const auto html = read_file(web / "index.html");
+    const auto css = read_file(web / "app.css");
+    const auto layer = html.find("<canvas");
+    const auto child = html.find("Native child");
+    require(layer != html.npos && child != html.npos && layer < child &&
+            html.find("data-keel-shader-static") != html.npos &&
+            html.find("keel-ui-shader.mjs") != html.npos &&
+            std::filesystem::is_regular_file(web / "keel-ui-shader.mjs"), "web emits the shader before its children");
+    require(css.find("isolation:isolate") != css.npos && css.find("z-index:-1") != css.npos,
+            "web shader stacks inside the container background");
 
     const auto malformed = prefix + layout + "fn shade(uv: vec2f) -> f32 { return 0.0; }" + suffix;
     write_file(source, malformed);

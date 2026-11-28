@@ -185,6 +185,7 @@ add_subdirectory(tools/keel_ui)
 
 install(FILES std/wasm/loader/keel-ui-resume.mjs std/wasm/loader/keel-ui-resume.src.mjs
     std/wasm/loader/keel-ui-agent.mjs std/wasm/loader/keel-ui-agent.src.mjs
+    std/wasm/loader/keel-ui-shader.mjs
     DESTINATION std/wasm/loader)
 install(DIRECTORY x/ui DESTINATION x)
 

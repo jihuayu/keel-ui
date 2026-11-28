@@ -190,10 +190,18 @@ SsrRenderResult render_web_view(WebViews& views, WebView& view, std::set<uint64_
     }
 }
 
+fs::path loader_path(std::string_view name) {
+    const auto relative = fs::path("std/wasm/loader") / name;
+    const auto installed = executable_directory("keel-ui").parent_path() / relative;
+    if (fs::is_regular_file(installed)) return installed;
+    return fs::path(KEEL_UI_SOURCE_ROOT) / relative;
+}
+
 void emit_web(const LowerResult& lowered, const fs::path& output, const fs::path& loader) {
     if (lowered.views.empty()) throw std::runtime_error("no views to build");
     WebViews views;
     std::set<uint64_t> children;
+    bool has_shader = false;
     for (const auto& unit : lowered.views) {
         std::unique_ptr<SsrInitialState> initial;
         if (const auto it = lowered.initial_values.find(unit.view_id); it != lowered.initial_values.end())
@@ -204,6 +212,11 @@ void emit_web(const LowerResult& lowered, const fs::path& output, const fs::path
         auto ssr = compile_view_hir_to_ssr(unit, options);
         views.emplace(unit.view_id, WebView{unit, std::move(ssr), std::move(initial), {}});
         for (const auto& child : unit.child_imports) children.insert(child.child_view_id);
+        for (const auto& view : unit.templates)
+            for (const auto& node : view.nodes)
+                has_shader |= std::ranges::any_of(node.props, [](const auto& property) {
+                    return property.property_id == view_backend::PropertyId::ShaderSource;
+                });
     }
     std::string html, css;
     std::set<uint64_t> active;
@@ -239,19 +252,22 @@ void emit_web(const LowerResult& lowered, const fs::path& output, const fs::path
         artifacts.push_back({id + ".kview", id + ".agent.v1.json", !artifact.sidecar.empty()});
     publish_web_artifacts(staged.path(), output, artifacts);
     write_file(output / "app.css", css);
+    std::string shader_loader;
+    if (has_shader) {
+        const auto script = loader_path("keel-ui-shader.mjs");
+        fs::copy_file(script, output / script.filename(), fs::copy_options::overwrite_existing);
+        shader_loader = "<script type=\"module\" src=\"./keel-ui-shader.mjs\"></script>";
+    }
     write_file(output / "index.html",
         "<!doctype html><html><head><meta charset=\"utf-8\">"
-        "<link rel=\"stylesheet\" href=\"app.css\"></head><body>" + html + "</body></html>\n");
+        "<link rel=\"stylesheet\" href=\"app.css\">" + shader_loader + "</head><body>" + html + "</body></html>\n");
     fs::copy_file(loader, output / loader.filename(), fs::copy_options::overwrite_existing);
 }
 
 } // namespace
 
 fs::path resume_loader() {
-    const fs::path relative = "std/wasm/loader/keel-ui-resume.mjs";
-    const auto installed = executable_directory("keel-ui").parent_path() / relative;
-    if (fs::is_regular_file(installed)) return installed;
-    return fs::path(KEEL_UI_SOURCE_ROOT) / relative;
+    return loader_path("keel-ui-resume.mjs");
 }
 
 int run_check(const KeelcClient& client, const Arguments& args) {
