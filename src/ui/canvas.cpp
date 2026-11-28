@@ -72,7 +72,7 @@ public:
 
 private:
     void whitespace() {
-        while (!input_.empty() && std::string_view(" \r\n\t").find(input_.front()) != std::string_view::npos)
+        while (!input_.empty() && std::string_view(" \r\n\t\f").find(input_.front()) != std::string_view::npos)
             input_.remove_prefix(1);
     }
 
@@ -281,8 +281,7 @@ Path2D Path2D::from_svg(std::string_view svg) {
         case 'A': {
             const float rx = input.number();
             const float ry = input.number();
-            const float angle = input.number() * (std::numbers::pi_v<float> / 180);
-            if (rx < 0 || ry < 0) SvgCursor::fail();
+            const float angle = std::remainder(input.number(), 360.f) * (std::numbers::pi_v<float> / 180);
             const bool large = input.flag();
             const bool sweep = input.flag();
             x = read_x();

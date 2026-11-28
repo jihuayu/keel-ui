@@ -98,7 +98,7 @@ void test_hit_testing() {
     canvas.save();
     canvas.translate(30, 10);
     canvas.scale(2, 1);
-    canvas.append_path(Path2D::from_svg("M0 0 a10 10 0 0 1 20 0 a10 10 0 0 1 -20 0z"));
+    canvas.append_path(Path2D::from_svg("M0 0\fa-10 10 360 0 1 20 0 a10 -10 -360 0 1 -20 0z"));
     canvas.restore();
     check(is_point_in_path(canvas.frame(), 50, 19), "scaled SVG arcs");
     check(!is_point_in_path(canvas.frame(), 32, 19), "outside ellipse inside its bounds");

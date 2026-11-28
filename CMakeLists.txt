@@ -148,7 +148,7 @@ if(APPLE AND NOT ICU_ROOT)
 endif()
 find_package(ICU REQUIRED COMPONENTS uc i18n)
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(KEEL_CANVAS REQUIRED IMPORTED_TARGET pangocairo)
+pkg_check_modules(KEEL_CANVAS REQUIRED IMPORTED_TARGET pangocairo>=1.44)
 pkg_check_modules(KEEL_WEBP REQUIRED IMPORTED_TARGET libwebp)
 add_library(keel_ui STATIC
     src/ui/agent_bridge.cpp src/ui/canvas.cpp src/ui/canvas_replay.cpp src/ui/offscreen_canvas.cpp
