@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <limits>
@@ -585,6 +586,7 @@ struct TuiNativeHost::Impl {
     mutable std::mutex approval_mutex;
     std::condition_variable_any approval_changed;
     std::optional<Approval> approval;
+    std::function<AgentHost::Time()> monotonic_now = std::chrono::steady_clock::now;
     std::unique_ptr<TuiAgentBridge> agent;
 
     Impl(int columns, int rows, Viewport cell_size) : grid(columns, rows), units(cell_size) {
@@ -819,11 +821,12 @@ struct TuiNativeHost::Impl {
             !event.ctrl || event.key != TuiKey::Text || (event.text != "y" && event.text != "n")) return false;
         std::lock_guard lock(approval_mutex);
         if (!approval) return false;
-        if (approval->drawn && !approval->decision && std::chrono::steady_clock::now() < approval->deadline) {
-            if (event.text == "n" || approval->complete) {
-                approval->decision = event.text == "y" ? AgentDecision::Allow : AgentDecision::Deny;
-                approval_changed.notify_all();
-            }
+        const auto now = monotonic_now();
+        if (now >= approval->deadline) {
+            approval_changed.notify_all();
+        } else if (approval->drawn && !approval->decision && (event.text == "n" || approval->complete)) {
+            approval->decision = event.text == "y" ? AgentDecision::Allow : AgentDecision::Deny;
+            approval_changed.notify_all();
         }
         return true;
     }
@@ -971,10 +974,13 @@ TuiAgentBridge& TuiNativeHost::install_agent_bridge(std::string_view hir, std::s
     auto& s = *impl_;
     if (s.agent) throw std::logic_error("terminal already has an agent bridge");
     const auto allow = std::move(host.allow);
+    if (!host.monotonic_now) host.monotonic_now = std::chrono::steady_clock::now;
+    s.monotonic_now = host.monotonic_now;
+    const auto monotonic_now = host.monotonic_now;
     s.interactive = interactive && !allow;
     if (allow || s.interactive) {
-        host.allow = [&s, allow](const AgentInvocation& invocation, std::string_view prompt,
-                                AgentHost::Time deadline, std::stop_token cancel) {
+        host.allow = [&s, allow, monotonic_now](const AgentInvocation& invocation, std::string_view prompt,
+                                               AgentHost::Time deadline, std::stop_token cancel) {
             {
                 std::lock_guard lock(s.approval_mutex);
                 const auto message = !prompt.empty() ? prompt :
@@ -984,7 +990,10 @@ TuiAgentBridge& TuiNativeHost::install_agent_bridge(std::string_view hir, std::s
             const auto decide = [&]() {
                 if (allow) return allow(invocation, prompt, deadline, cancel);
                 std::unique_lock lock(s.approval_mutex);
-                s.approval_changed.wait_until(lock, cancel, deadline, [&] { return s.approval->decision.has_value(); });
+                const auto remaining = deadline - monotonic_now();
+                if (remaining > std::chrono::steady_clock::duration::zero())
+                    s.approval_changed.wait_for(lock, cancel, remaining,
+                                                [&] { return s.approval->decision.has_value(); });
                 if (cancel.stop_requested()) return AgentDecision::Cancel;
                 return s.approval->decision.value_or(AgentDecision::Deny);
             };

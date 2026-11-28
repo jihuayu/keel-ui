@@ -334,6 +334,28 @@ void test_agent_policy_and_overlay() {
     clipped_worker.join();
     check(JsonReader(clipped_receipt).read().at("failed_step").at("code").text() == "approval_denied");
 
+    TuiNativeHost clocked(36, 8);
+    clocked.present(layout);
+    auto fake_now = AgentHost::Time{};
+    auto& clocked_bridge = clocked.install_agent_bridge(hir, sidecar,
+        {.monotonic_now = [&] { return fake_now; }, .max_approval_age = 2s}, true);
+    const auto clocked_section = clocked_bridge.mount({.template_id = 1, .structural_slot_id = 1,
+        .read = [] { return AgentState{.is_open = true}; }});
+    clocked.mount_agent_node(save, {.template_id = 1, .structural_slot_id = 2, .parent = clocked_section,
+        .dispatch = [](const AgentInvocation&, std::stop_token) { return AgentDispatch{.committed = true}; }});
+    std::string clocked_receipt;
+    std::jthread clocked_worker([&](std::stop_token stop) {
+        clocked_receipt = clocked_bridge.act(action("Save", "press"), stop);
+    });
+    const auto clocked_deadline = std::chrono::steady_clock::now() + 2s;
+    while (clocked.confirmation() != "Save changes?" && std::chrono::steady_clock::now() < clocked_deadline)
+        std::this_thread::yield();
+    check(clocked.confirmation() == "Save changes?");
+    check(clocked.frame().plain_text().find("Save changes?") != std::string::npos);
+    check(clocked.handle({.key = TuiKey::Text, .text = "y", .ctrl = true}));
+    clocked_worker.join();
+    check(JsonReader(clocked_receipt).read().at("ok").flag());
+
     layout.remove_node(save);
     (void)layout.commit();
     host.present(layout);
