@@ -219,8 +219,10 @@ fn Input(props: InputProps) -> UiNode {
 
 @allow(E_UI_SENSITIVE_EXPOSED, reason: "this acknowledgement must not suppress a safety error")
 @x.ui.view fn login(credential: Credential) -> UiNode {
+    let exposed = credential.secret
+    let forwarded = exposed
     return Input(InputProps {
-        value: credential.secret,
+        value: forwarded,
         agent: AgentPolicy.Allow,
     })
 }

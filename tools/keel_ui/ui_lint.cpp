@@ -447,6 +447,63 @@ bool has_key(const Tokens& tokens, const PropsLiteral& literal) {
     return named_field(tokens, literal.fields, "key") != nullptr;
 }
 
+bool line_break_between(const Tokens& tokens, std::string_view source, size_t left, size_t right) {
+    const auto begin = tokens[left].offset + tokens[left].text.size();
+    const auto end = tokens[right].offset;
+    return begin <= end && source.substr(begin, end - begin).find('\n') != std::string_view::npos;
+}
+
+bool expression_continues(std::string_view previous, std::string_view next) {
+    constexpr std::string_view continuations[] = {
+        "=", "=>", "->", ":", ".", "::", ",", "+", "-", "*", "/", "%", "|", "&",
+        "<", ">", "orelse", "else", "catch",
+    };
+    return std::ranges::find(continuations, previous) != std::end(continuations) ||
+        std::ranges::find(continuations, next) != std::end(continuations);
+}
+
+size_t statement_end(const Tokens& tokens, std::string_view source, size_t begin, size_t limit) {
+    for (auto i = begin; i < limit;) {
+        if (tokens[i].text == ";") return i;
+        if (i > begin && line_break_between(tokens, source, i - 1, i) &&
+            !expression_continues(tokens[i - 1].text, tokens[i].text))
+            return i;
+        i = skip_group(tokens, i);
+    }
+    return limit;
+}
+
+size_t assignment_operator(const Tokens& tokens, std::string_view source, size_t begin,
+                           size_t limit) {
+    for (auto i = begin; i < limit;) {
+        if (tokens[i].text == "=") return i;
+        if (i > begin && line_break_between(tokens, source, i - 1, i) &&
+            !expression_continues(tokens[i - 1].text, tokens[i].text))
+            return npos;
+        i = skip_group(tokens, i);
+    }
+    return npos;
+}
+
+using LocalBindings = std::map<std::string, std::vector<Field>, std::less<>>;
+
+LocalBindings collect_local_bindings(const Tokens& tokens, std::string_view source, size_t begin,
+                                     size_t end) {
+    LocalBindings bindings;
+    for (auto i = begin; i < end; ++i) {
+        if (tokens[i].text != "let") continue;
+        auto name = i + 1;
+        if (name < end && tokens[name].text == "mut") ++name;
+        if (name >= end || tokens[name].kind != SourceTokenKind::Word) continue;
+        const auto assignment = assignment_operator(tokens, source, name + 1, end);
+        if (assignment == npos || assignment + 1 >= end) continue;
+        const auto first = assignment + 1;
+        const auto last = statement_end(tokens, source, first, end);
+        bindings[std::string(tokens[name].text)].push_back({name, first, last});
+    }
+    return bindings;
+}
+
 struct SensitiveFacts {
     std::set<std::string, std::less<>> fields, types;
 };
@@ -478,14 +535,33 @@ SensitiveFacts sensitive_facts(const Tokens& tokens) {
     return facts;
 }
 
-bool references_sensitive(const Tokens& tokens, const PropsLiteral& literal,
-                          const SensitiveFacts& facts) {
-    for (const auto& field : literal.fields) {
-        for (auto i = field.first; i < field.end; ++i) {
-            if (tokens[i].kind != SourceTokenKind::Word) continue;
-            if (facts.fields.contains(tokens[i].text) || facts.types.contains(tokens[i].text))
+bool range_references_sensitive(const Tokens& tokens, size_t begin, size_t end,
+                                const SensitiveFacts& facts, const LocalBindings& bindings,
+                                std::set<std::string_view, std::less<>>& resolving) {
+    for (auto i = begin; i < end; ++i) {
+        if (tokens[i].kind != SourceTokenKind::Word) continue;
+        if (facts.fields.contains(tokens[i].text) || facts.types.contains(tokens[i].text))
+            return true;
+        const auto binding = bindings.find(std::string(tokens[i].text));
+        if (binding == bindings.end() || !resolving.emplace(tokens[i].text).second) continue;
+        for (const auto& value : binding->second) {
+            if (range_references_sensitive(tokens, value.first, value.end, facts, bindings,
+                                           resolving)) {
+                resolving.erase(tokens[i].text);
                 return true;
+            }
         }
+        resolving.erase(tokens[i].text);
+    }
+    return false;
+}
+
+bool references_sensitive(const Tokens& tokens, const PropsLiteral& literal,
+                          const SensitiveFacts& facts, const LocalBindings& bindings) {
+    std::set<std::string_view, std::less<>> resolving;
+    for (const auto& field : literal.fields) {
+        if (range_references_sensitive(tokens, field.first, field.end, facts, bindings, resolving))
+            return true;
     }
     return false;
 }
@@ -768,17 +844,18 @@ struct LabelOccurrence {
     std::string section;
 };
 
-void lint_agent_surface(const Tokens& tokens, const UiDeclarations& declarations,
-                        std::vector<Warning>& warnings) {
+void lint_agent_surface(const Tokens& tokens, std::string_view source,
+                        const UiDeclarations& declarations, std::vector<Warning>& warnings) {
     const auto sensitive = sensitive_facts(tokens);
     for (const auto& view : declarations.views) {
+        const auto bindings = collect_local_bindings(tokens, source, view.open + 1, view.close);
         const auto literals = find_props_literals(tokens, view.open + 1, view.close);
         for (const auto& literal : literals) {
             const auto policy = policy_span(tokens, literal.fields);
             if (policy.first == npos) continue;
             const bool password =
                 literal.owner_name == "PasswordInput" || literal.owner_name == "OtpInput";
-            if (!password && !references_sensitive(tokens, literal, sensitive)) continue;
+            if (!password && !references_sensitive(tokens, literal, sensitive, bindings)) continue;
             add_span(warnings, "ui-sensitive-exposed", "E_UI_SENSITIVE_EXPOSED",
                 "sensitive UI data cannot use an explicit `AgentPolicy.Allow`; "
                 "use `Secret` or `Hidden`.",
@@ -910,7 +987,7 @@ std::vector<Warning> lint_source(const KeelcClient& client, const fs::path& file
             }
         }
     }
-    lint_agent_surface(tokens, declarations, warnings);
+    lint_agent_surface(tokens, source, declarations, warnings);
     std::ranges::stable_sort(warnings, {}, &Warning::offset);
     return warnings;
 }
