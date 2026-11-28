@@ -318,6 +318,33 @@ void private_confirmation() {
     check(pin.state.value == word("new-human-secret"));
 }
 
+void cancelled_secret_step_is_not_committed() {
+    ViewFixture view;
+    auto& token = view.input("PasswordInput", "Access token", CodecId::GermanString24);
+    token.origin = AgentValueOrigin::Sensitive;
+    Controller secret{.state = {.value = word("old-secret"), .is_set = true}};
+    size_t validations = 0;
+    std::stop_source stop;
+    auto binding = secret.bind(1);
+    binding.validate = [&](const auto&) -> std::optional<std::string> {
+        ++validations;
+        stop.request_stop();
+        return "private-validation-detail";
+    };
+    auto bridge = view.load();
+    bridge->mount(std::move(binding));
+
+    const Reply result(bridge->act(
+        R"({"steps":[{"ref":"Access token","action":"set_value","args":["new-secret"]}]})",
+        stop.get_token()));
+    check(result.code() == "cancelled" && result.at("steps").items().empty());
+    check(result.wire.find("private-validation-detail") == std::string::npos &&
+          result.wire.find("old-secret") == std::string::npos &&
+          result.wire.find("new-secret") == std::string::npos);
+    check(validations == 1 && secret.writes == 0 && secret.state.value == word("old-secret"));
+    check(bridge->history() == "[]");
+}
+
 void preflight_and_reveal() {
     ViewFixture view;
     auto& outer = view.add("Tabs", "Settings");
@@ -826,6 +853,7 @@ int main(int argc, char** argv) {
         semantic_resolution();
         same_row_and_virtual_query();
         private_confirmation();
+        cancelled_secret_step_is_not_committed();
         preflight_and_reveal();
         approval_drift_and_partial_turns();
         a_pending_approval_is_single_flight();

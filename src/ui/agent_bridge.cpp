@@ -1051,13 +1051,13 @@ struct AgentBridge::Impl {
             result.error = "controller rejected the action";
         }
 
-        if (!dispatched && cancel.stop_requested()) return {false, failed("cancelled", node)};
         const auto current = live(node.handle);
         if (!current) return {result.committed, failed("stale_ref", node)};
 
         // Once authorized, acknowledge a blind write independently of its
         // private validation result, commit notification and value readback.
         if (node.policy.mask == Secret) {
+            if (!dispatched && cancel.stop_requested()) return {false, failed("cancelled", node)};
             record(*current, key, {}, {}, call.change);
             return {true, {}};
         }
