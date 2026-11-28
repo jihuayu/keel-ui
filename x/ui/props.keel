@@ -14,6 +14,7 @@ package x.ui
     pub linux: Option[LinuxProps] = None,
     pub web: Option[WebProps] = None,
     pub on_click: Option[fn() -> void] = None,
+    pub on_click_ctx: Option[fn(WriteCtx) -> void] = None,
     pub children: []UiNode,
 }
 
@@ -28,6 +29,7 @@ package x.ui
     pub linux: Option[LinuxProps] = None,
     pub web: Option[WebProps] = None,
     pub on_click: Option[fn() -> void] = None,
+    pub on_click_ctx: Option[fn(WriteCtx) -> void] = None,
     pub children: []UiNode,
 }
 
@@ -42,6 +44,7 @@ package x.ui
     pub linux: Option[LinuxProps] = None,
     pub web: Option[WebProps] = None,
     pub on_click: Option[fn() -> void] = None,
+    pub on_click_ctx: Option[fn(WriteCtx) -> void] = None,
     pub children: []UiNode,
 }
 
@@ -54,6 +57,7 @@ package x.ui
     pub linux: Option[LinuxProps] = None,
     pub web: Option[WebProps] = None,
     pub on_click: Option[fn() -> void] = None,
+    pub on_click_ctx: Option[fn(WriteCtx) -> void] = None,
     pub children: []UiNode,
 }
 

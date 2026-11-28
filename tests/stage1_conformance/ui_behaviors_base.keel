@@ -89,6 +89,11 @@ fn click(node: UiNode) {
     action()
 }
 
+fn click_ctx(node: UiNode, mut graph: WriteCtx) {
+    let action = node.on_click_ctx orelse { assert_msg(false, "expected context click handler"); return }
+    action(graph)
+}
+
 fn edit(node: UiNode, text: String) {
     let action = node.on_input orelse { assert_msg(false, "expected input handler"); return }
     action(text)
@@ -434,11 +439,51 @@ fn mount_panel(mut graph: WriteCtx, key: i64) {
     let _ = graph.bind_bool(BindingSource.Signal(value), 0, 0, DIRTY_PAINT, ignore_bool, 0)
 }
 
+fn check_tab_activation(mut graph: WriteCtx) {
+    let owner = graph.push_owner()
+    let controller = Controller[i64].create(0, None, None)
+    let active = TabsController.create(graph, tab_items(), controller)
+    assert(active.publish(graph, press(), None, mount_panel))
+    let tabs = Tabs(active.props(Some(0), mount_panel))
+    let tab_list = child(child(tabs, 0), 0)
+    let tab_0 = mount_branch(graph, row(tab_list, 0), DIRTY_PAINT)
+    let tab_1 = mount_branch(graph, row(tab_list, 1), DIRTY_PAINT)
+    let panels = child(child(tabs, 1), 0)
+    let panel_0 = mount_branch(graph, row(panels, 0), DIRTY_TREE)
+    let panel_1 = mount_branch(graph, row(panels, 1), DIRTY_TREE)
+    assert(graph.flush_frame())
+    assert(tab_0.current().on_click.is_none() && tab_0.current().on_click_ctx.is_some())
+    assert(panel_0.last().value && !panel_1.last().value)
+
+    let agent_source = agent().source
+    with (UI_CHANGE_SOURCE: agent_source) {
+        click_ctx(tab_1.current(), graph)
+    }
+    assert_eq(controller.value(), 1)
+    assert(graph.flush_frame())
+    assert(tab_0.current().style.bg != ColorToken.Accent)
+    assert(tab_1.current().style.bg == ColorToken.Accent)
+    assert(!panel_0.last().value && panel_1.last().value)
+    assert(active.panels.is_kept(0) && active.panels.is_open(1))
+
+    click_ctx(tab_0.current(), graph)
+    assert_eq(controller.value(), 0)
+    assert(graph.flush_frame())
+    assert(tab_0.current().style.bg == ColorToken.Accent)
+    assert(tab_1.current().style.bg != ColorToken.Accent)
+    assert(panel_0.last().value && !panel_1.last().value)
+    assert(active.panels.is_open(0) && !active.panels.is_kept(0))
+
+    active.panels.destroy(graph)
+    controller.destroy()
+    assert(graph.dispose_owner(owner))
+}
+
 fn check_lifetimes(mut graph: WriteCtx) {
     let owner = graph.push_owner()
     let controller = Controller[i64].create(0, None, None)
     let active = TabsController.create(graph, tab_items(), controller)
-    let tabs = Tabs(active.props())
+    let tabs = Tabs(active.props(None, mount_panel))
     let panels = child(child(tabs, 1), 0)
     let first = mount_branch(graph, row(panels, 0), DIRTY_TREE)
     let second = mount_branch(graph, row(panels, 1), DIRTY_TREE)
@@ -527,6 +572,7 @@ fn run(mut graph: WriteCtx) {
     check_settings(graph)
     check_focus_popup(graph)
     check_form_and_options()
+    check_tab_activation(graph)
     check_lifetimes(graph)
     assert_eq(graph.active_nodes(), 0)
     assert_eq(graph.active_edges(), 0)

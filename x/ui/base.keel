@@ -474,6 +474,7 @@ pub struct TabsProps {
     pub active_index: Rx[i64],
     pub selector: Option[SelectorHandle] = None,
     pub controller: Option[Controller[i64]] = None,
+    pub on_activate: Option[fn(WriteCtx, i64, ChangeMeta) -> Result[void, String]] = None,
     pub style: Style = Style {},
     pub desktop: Option[DesktopProps] = None,
     pub macos: Option[MacOsProps] = None,
@@ -510,10 +511,17 @@ impl TabsController {
         }
     }
 
-    pub fn props(self) -> TabsProps {
+    pub fn props(
+        self, human_panel: Option[i64],
+        mount: @no_suspend fn(WriteCtx, i64) -> void,
+    ) -> TabsProps {
+        let activate = |graph: WriteCtx, index: i64, change: ChangeMeta| {
+            return self.apply_change(graph, index, change, human_panel, mount)
+        }
         return TabsProps {
             items: self.items, active_index: self.selection.rx(),
             selector: self.selector, controller: Some(self.selection.controller),
+            on_activate: Some(activate),
         }
     }
 
@@ -566,11 +574,30 @@ fn tab_entries(items: ListItems[TabItem]) -> ListItems[IndexedTab] {
 @pure
 fn tab_node(entry: IndexedTab, props: TabsProps, selected: bool) -> UiNode {
     let style = if selected { Style { bg: ColorToken.Accent } } else { Style {} }
+    let route = props.on_activate
+    let local = entry.item.on_select
+    let notify = props.on_change
+    let on_click_ctx: Option[fn(WriteCtx) -> void] = match route {
+        Some(activate) => Some(|graph: WriteCtx| {
+            let change = ChangeMeta.from_current(ChangeReason.TriggerPress, true)
+            if activate(graph, entry.index, change).is_ok() {
+                if let Some(callback) = local { callback() }
+                if let Some(callback) = notify { callback(entry.index) }
+            }
+        }),
+        None => None,
+    }
+    let on_click: Option[fn() -> void] = if route.is_some() {
+        None
+    } else {
+        selection_click(entry.item.disabled, entry.index, props.controller, local, notify)
+    }
     return Container(ContainerProps {
         style: style,
         role: Role.Tab,
         desktop: focusable(None, !entry.item.disabled),
-        on_click: selection_click(entry.item.disabled, entry.index, props.controller, entry.item.on_select, props.on_change),
+        on_click: if entry.item.disabled { None } else { on_click },
+        on_click_ctx: if entry.item.disabled { None } else { on_click_ctx },
         children: [Text(TextProps { text: Rx.const (entry.item.label) })],
     })
 }
