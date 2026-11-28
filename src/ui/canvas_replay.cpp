@@ -84,17 +84,56 @@ cairo_fill_rule_t fill_rule(bool even_odd) {
     return even_odd ? CAIRO_FILL_RULE_EVEN_ODD : CAIRO_FILL_RULE_WINDING;
 }
 
-void arc_to(cairo_t* cr, double x1, double y1, double x2, double y2, double radius) {
-    if (!cairo_has_current_point(cr)) {
+struct Point {
+    double x = 0, y = 0;
+};
+
+struct PathCursor {
+    Point current, subpath;
+    bool has_current = false, has_subpath = false;
+};
+
+Point to_device(cairo_t* cr, double x, double y) {
+    cairo_matrix_t matrix;
+    cairo_get_matrix(cr, &matrix);
+    cairo_matrix_transform_point(&matrix, &x, &y);
+    return {x, y};
+}
+
+void track_current(cairo_t* cr, PathCursor& cursor, double x, double y) {
+    cursor.current = to_device(cr, x, y);
+    cursor.has_current = true;
+}
+
+void track_move(cairo_t* cr, PathCursor& cursor, double x, double y) {
+    track_current(cr, cursor, x, y);
+    cursor.subpath = cursor.current;
+    cursor.has_subpath = true;
+}
+
+bool current_user(cairo_t* cr, const PathCursor& cursor, double& x, double& y) {
+    if (cursor.has_current) {
+        x = cursor.current.x;
+        y = cursor.current.y;
+        cairo_device_to_user(cr, &x, &y);
+        return true;
+    }
+    return cairo_has_current_point(cr);
+}
+
+void arc_to(cairo_t* cr, PathCursor& cursor, double x1, double y1, double x2, double y2,
+            double radius) {
+    double x0, y0;
+    if (!current_user(cr, cursor, x0, y0)) {
         cairo_move_to(cr, x1, y1);
+        track_move(cr, cursor, x1, y1);
         return;
     }
-    double x0, y0;
-    cairo_get_current_point(cr, &x0, &y0);
     double ux = x0 - x1, uy = y0 - y1, vx = x2 - x1, vy = y2 - y1;
     const double ulen = std::hypot(ux, uy), vlen = std::hypot(vx, vy);
     if (ulen == 0 || vlen == 0 || radius <= 0) {
         cairo_line_to(cr, x1, y1);
+        track_current(cr, cursor, x1, y1);
         return;
     }
     ux /= ulen;
@@ -104,6 +143,7 @@ void arc_to(cairo_t* cr, double x1, double y1, double x2, double y2, double radi
     const double cross = ux * vy - uy * vx;
     if (std::abs(cross) < 1e-12) {
         cairo_line_to(cr, x1, y1);
+        track_current(cr, cursor, x1, y1);
         return;
     }
     const double distance = radius * (1 + ux * vx + uy * vy) / std::abs(cross);
@@ -114,15 +154,15 @@ void arc_to(cairo_t* cr, double x1, double y1, double x2, double y2, double radi
     const double end = std::atan2(direction * vx, -direction * vy);
     if (cross < 0) cairo_arc(cr, cx, cy, radius, start, end);
     else cairo_arc_negative(cr, cx, cy, radius, start, end);
+    track_current(cr, cursor, cx + radius * std::cos(end), cy + radius * std::sin(end));
 }
 
-void ellipse_to(cairo_t* cr, double rx, double ry, double rotation, bool large, bool sweep,
-                double x2, double y2) {
-    double x1, y1;
-    cairo_get_current_point(cr, &x1, &y1);
+void ellipse_to(cairo_t* cr, PathCursor& cursor, double x1, double y1, double rx, double ry,
+                double rotation, bool large, bool sweep, double x2, double y2) {
     if (x1 == x2 && y1 == y2) return;
     if (rx == 0 || ry == 0) {
         cairo_line_to(cr, x2, y2);
+        track_current(cr, cursor, x2, y2);
         return;
     }
 
@@ -132,7 +172,10 @@ void ellipse_to(cairo_t* cr, double rx, double ry, double rotation, bool large, 
     double x = (cosine * dx + sine * dy) / rx;
     double y = (-sine * dx + cosine * dy) / ry;
     double length = std::hypot(x, y);
-    if (length == 0) return;
+    if (length == 0) {
+        track_current(cr, cursor, x2, y2);
+        return;
+    }
     if (length > 1) {
         rx *= length;
         ry *= length;
@@ -154,17 +197,19 @@ void ellipse_to(cairo_t* cr, double rx, double ry, double rotation, bool large, 
     if (sweep) cairo_arc(cr, 0, 0, 1, start, end);
     else cairo_arc_negative(cr, 0, 0, 1, start, end);
     cairo_restore(cr);
+    track_current(cr, cursor, x2, y2);
 }
 
-void rounded_rect(cairo_t* cr, double x, double y, double w, double h, double r) {
+Point rounded_rect(cairo_t* cr, double x, double y, double w, double h, double r) {
     r = std::clamp(r, 0., std::min(std::abs(w), std::abs(h)) * .5);
     if (r == 0) {
         cairo_rectangle(cr, x, y, w, h);
-        return;
+        return {x, y};
     }
+    const auto sx = std::copysign(1., w);
     cairo_save(cr);
     cairo_translate(cr, x, y);
-    cairo_scale(cr, std::copysign(1., w), std::copysign(1., h));
+    cairo_scale(cr, sx, std::copysign(1., h));
     w = std::abs(w);
     h = std::abs(h);
     cairo_new_sub_path(cr);
@@ -174,6 +219,7 @@ void rounded_rect(cairo_t* cr, double x, double y, double w, double h, double r)
     cairo_arc(cr, r, r, r, pi, 3 * pi / 2);
     cairo_close_path(cr);
     cairo_restore(cr);
+    return {x + sx * (w - r), y};
 }
 
 using Layout = std::unique_ptr<PangoLayout, decltype(&g_object_unref)>;
@@ -312,6 +358,7 @@ void check_status(cairo_status_t status) {
 bool replay(cairo_t* cr, CanvasFrame frame, AnimSnapshot slots,
             const DrawObserver& draw, const AnimSnapshot* compare) {
     State state;
+    PathCursor path;
     cairo_get_matrix(cr, &state.transform);
     cairo_set_line_width(cr, 1);
     std::vector<State> stack;
@@ -348,40 +395,66 @@ bool replay(cairo_t* cr, CanvasFrame frame, AnimSnapshot slots,
         switch (op.opcode) {
         case CanvasOpcode::BeginPath:
             cairo_new_path(cr);
+            path = {};
             path_changed = false;
             break;
         case CanvasOpcode::MoveTo:
             cairo_move_to(cr, v[0], v[1]);
+            track_move(cr, path, v[0], v[1]);
             break;
         case CanvasOpcode::LineTo:
             cairo_line_to(cr, v[0], v[1]);
+            if (cairo_has_current_point(cr)) track_current(cr, path, v[0], v[1]);
             break;
         case CanvasOpcode::QuadTo: {
-            if (!cairo_has_current_point(cr)) cairo_move_to(cr, v[0], v[1]);
+            if (!cairo_has_current_point(cr)) {
+                cairo_move_to(cr, v[0], v[1]);
+                track_move(cr, path, v[0], v[1]);
+            }
             double x, y;
             cairo_get_current_point(cr, &x, &y);
             cairo_curve_to(cr, x + (v[0] - x) * (2. / 3), y + (v[1] - y) * (2. / 3),
                            v[2] + (v[0] - v[2]) * (2. / 3), v[3] + (v[1] - v[3]) * (2. / 3),
                            v[2], v[3]);
+            track_current(cr, path, v[2], v[3]);
             break;
         }
         case CanvasOpcode::CubicTo:
+            if (!cairo_has_current_point(cr)) track_move(cr, path, v[0], v[1]);
             cairo_curve_to(cr, v[0], v[1], v[2], v[3], v[4], v[5]);
+            track_current(cr, path, v[4], v[5]);
             break;
         case CanvasOpcode::ArcTo:
-            arc_to(cr, v[0], v[1], v[2], v[3], v[4]);
+            arc_to(cr, path, v[0], v[1], v[2], v[3], v[4]);
             break;
-        case CanvasOpcode::EllipseTo:
-            ellipse_to(cr, std::abs(v[0]), std::abs(v[1]), v[2], v[3] != 0, v[4] != 0, v[5], v[6]);
+        case CanvasOpcode::EllipseTo: {
+            double x1, y1;
+            if (!current_user(cr, path, x1, y1)) {
+                cairo_get_current_point(cr, &x1, &y1);
+            }
+            ellipse_to(cr, path, x1, y1, std::abs(v[0]), std::abs(v[1]), v[2], v[3] != 0,
+                       v[4] != 0, v[5], v[6]);
             break;
+        }
         case CanvasOpcode::Rect:
             cairo_rectangle(cr, v[0], v[1], v[2], v[3]);
+            track_move(cr, path, v[0], v[1]);
             break;
-        case CanvasOpcode::RoundedRect:
-            rounded_rect(cr, v[0], v[1], v[2], v[3], v[4]);
+        case CanvasOpcode::RoundedRect: {
+            const auto current = rounded_rect(cr, v[0], v[1], v[2], v[3], v[4]);
+            track_move(cr, path, current.x, current.y);
             break;
+        }
         case CanvasOpcode::ClosePath:
             cairo_close_path(cr);
+            if (path.has_subpath) {
+                path.current = path.subpath;
+                path.has_current = true;
+            } else if (cairo_has_current_point(cr)) {
+                double x, y;
+                cairo_get_current_point(cr, &x, &y);
+                track_move(cr, path, x, y);
+            }
             break;
         case CanvasOpcode::Save:
             stack.push_back(state);

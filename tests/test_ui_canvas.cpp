@@ -1,5 +1,7 @@
 #include "keel/ui/canvas.hpp"
 
+#include "../src/ui/canvas_replay.hpp"
+
 #include <cairo.h>
 #include <webp/decode.h>
 
@@ -68,6 +70,21 @@ void test_svg() {
         catch (const std::invalid_argument&) { rejected = true; }
         check(rejected, "malformed SVG accepted");
     }
+}
+
+void test_svg_arc_preserves_unrounded_start() {
+    CanvasRecorder canvas;
+    canvas.append_path(Path2D::from_svg("M0.101 10a10 10 0 0 1 0.0025 0"));
+    const auto context = canvas_detail::make_context(nullptr);
+    check(canvas_detail::replay(context.get(), canvas.frame(), {}), "SVG arc replay");
+    const canvas_detail::Path path(cairo_copy_path(context.get()), cairo_path_destroy);
+    canvas_detail::check_status(path->status);
+    size_t segments = 0;
+    for (size_t i = 0; i < path->num_data; i += path->data[i].header.length) {
+        const auto type = path->data[i].header.type;
+        if (type != CAIRO_PATH_MOVE_TO && type != CAIRO_PATH_CLOSE_PATH) ++segments;
+    }
+    check(segments > 0, "SVG arc rounded its start into the endpoint and disappeared");
 }
 
 void test_hit_testing() {
@@ -317,6 +334,7 @@ int main() {
     try {
         test_recorder();
         test_svg();
+        test_svg_arc_preserves_unrounded_start();
         test_hit_testing();
         test_animation_and_damage();
         test_measure_text();
