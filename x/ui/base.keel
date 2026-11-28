@@ -1,9 +1,12 @@
 //! Unstyled accessible controls composed only from x.ui host primitives.
+//! List props retain owned snapshots. For literals, use ListItems.from_array
+//! and UiChildren.from_slice. Call bind in the mount owner for index signals.
 
 package x.ui
 
 import x.ui.controller.{ChangeMeta, ChangeReason, Controller}
 import x.ui.behaviors.focus.{FocusKey, RovingFocus}
+import x.ui.behaviors.disclosure.{DisclosureGroup}
 import x.ui.behaviors.form.{FieldControl}
 import x.ui.behaviors.popup.{ModalMode, PopupPreset}
 
@@ -203,6 +206,7 @@ impl MenuProps {
         return MenuProps { selector: bind_index(graph, self.selected_index), ..self }
     }
 
+    // Snapshot helper. Mounted hosts use navigate to read the current index.
     @pure @no_alloc
     pub fn selection_for_key(self, key: MenuKey) -> i64 {
         let count = self.items.len
@@ -483,6 +487,66 @@ impl TabsProps {
     pub fn bind(self, graph: WriteCtx) -> TabsProps {
         if self.selector.is_some() { return self }
         return TabsProps { selector: bind_index(graph, self.active_index), ..self }
+    }
+}
+
+// The host mounts a panel's reactive state through publish or apply_change.
+// Agent navigation hides the previous human panel while its owner stays live.
+pub struct TabsController {
+    selection: ControlSignal[i64],
+    selector: Option[SelectorHandle],
+    items: ListItems[TabItem],
+    pub panels: DisclosureGroup[i64],
+}
+
+impl TabsController {
+    pub fn create(graph: WriteCtx, items: ListItems[TabItem], controller: Controller[i64]) -> TabsController {
+        let selection = ControlSignal[i64].create(graph, controller)
+        return TabsController {
+            selection: selection,
+            selector: bind_index(graph, selection.rx()),
+            items: items,
+            panels: DisclosureGroup[i64].create(false, |left, right| left == right),
+        }
+    }
+
+    pub fn props(self) -> TabsProps {
+        return TabsProps {
+            items: self.items, active_index: self.selection.rx(),
+            selector: self.selector, controller: Some(self.selection.controller),
+        }
+    }
+
+    fn enabled(self, index: i64) -> bool {
+        return index >= 0 && index < self.items.len && !self.items.at(index).disabled
+    }
+
+    fn mounted(self, graph: WriteCtx) -> bool {
+        return !graph.is_in_compute_phase() && graph.peek_i64(self.selection.signal).is_some()
+    }
+
+    pub fn publish(
+        self, graph: WriteCtx, change: ChangeMeta, human_panel: Option[i64],
+        mount: @no_suspend fn(WriteCtx, i64) -> void,
+    ) -> bool {
+        if !change.committed || !self.mounted(graph) { return false }
+        let index = self.selection.controller.value()
+        if !self.enabled(index) { return false }
+        let opened = self.panels.open(graph, index, change, human_panel, mount)
+        let updated = self.selection.publish(graph)
+        return opened || updated
+    }
+
+    pub fn apply_change(
+        self, graph: WriteCtx, index: i64, change: ChangeMeta, human_panel: Option[i64],
+        mount: @no_suspend fn(WriteCtx, i64) -> void,
+    ) -> Result[void, String] {
+        if !change.committed || !self.mounted(graph) { return Err("cannot commit tab selection") }
+        if !self.enabled(index) { return Err("tab unavailable") }
+        let controller = self.selection.controller
+        controller.apply_change(index, change) catch |message| { return Err(message) }
+        if controller.value() == index { let _ = self.publish(graph, change, human_panel, mount) }
+        return Ok(void)
     }
 }
 

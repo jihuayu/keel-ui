@@ -7,7 +7,6 @@ import x.ui.controller
 import x.ui.behaviors.focus
 import x.ui.behaviors.popup
 import x.ui.behaviors.listbox
-import x.ui.behaviors.disclosure
 import x.ui.behaviors.form
 
 struct BoolCommit {
@@ -438,12 +437,12 @@ fn mount_panel(mut graph: WriteCtx, key: i64) {
 fn check_lifetimes(mut graph: WriteCtx) {
     let owner = graph.push_owner()
     let controller = Controller[i64].create(0, None, None)
-    let active = ControlSignal[i64].create(graph, controller)
-    let tabs = Tabs(TabsProps { items: tab_items(), active_index: active.rx(), controller: Some(controller) }.bind(graph))
+    let active = TabsController.create(graph, tab_items(), controller)
+    let tabs = Tabs(active.props())
     let panels = child(child(tabs, 1), 0)
     let first = mount_branch(graph, row(panels, 0), DIRTY_TREE)
     let second = mount_branch(graph, row(panels, 1), DIRTY_TREE)
-    let group = DisclosureGroup[i64].create(false, |left, right| left == right)
+    let group = active.panels
     let focus = DualFocusChannel.create()
     let draft = keel_typed_alloc_raw[SignalHandle](1)
     let mut popup = PopupLayer[i64].create(PopupPreset {})
@@ -454,10 +453,13 @@ fn check_lifetimes(mut graph: WriteCtx) {
     let base_edges = graph.active_edges()
     let base_bindings = graph.active_bindings()
     let base_owners = graph.active_owners()
+    assert(active.apply_change(graph, -1, agent(), Some(0), mount_panel).is_err())
+    assert_eq(controller.value(), 0)
+    assert(!graph.flush_frame())
 
     let mut cycle = 0
     while cycle < 10000 {
-        assert(group.open(graph, 0, press(), None, |write, _| {
+        assert(active.publish(graph, press(), None, |write, _| {
             let mut cx = write
             let value = cx.create_i64(1)
             unsafe { ptr_store[SignalHandle](draft, 0, value) }
@@ -483,8 +485,7 @@ fn check_lifetimes(mut graph: WriteCtx) {
         assert(async.complete(graph, fresh, options))
         assert(async.snapshot(graph).is_none())
 
-        assert(active.apply_change(graph, 1, agent()).is_ok())
-        assert(group.open(graph, 1, agent(), Some(0), mount_panel))
+        assert(active.apply_change(graph, 1, agent(), Some(0), mount_panel).is_ok())
         assert(graph.flush_frame())
         assert(!first.last().value && second.last().value)
         assert(group.is_kept(0) && group.is_open(1))
@@ -493,8 +494,7 @@ fn check_lifetimes(mut graph: WriteCtx) {
         assert_eq(delivered.at(0), 42)
 
         // Restore the human panel owner without rebuilding its draft.
-        assert(group.open(graph, 0, press(), None, |_, _| { assert(false) }))
-        assert(active.apply_change(graph, 0, press()).is_ok())
+        assert(active.apply_change(graph, 0, press(), None, |_, _| { assert(false) }).is_ok())
         assert(graph.flush_frame())
         assert(first.last().value && !second.last().value)
         assert(graph.peek_i64(input) == Some(37))
@@ -517,8 +517,10 @@ fn check_lifetimes(mut graph: WriteCtx) {
     }
     focus.destroy()
     group.destroy(graph)
-    controller.destroy()
     assert(graph.dispose_owner(owner))
+    assert(active.apply_change(graph, 1, agent(), Some(0), mount_panel).is_err())
+    assert_eq(controller.value(), 0)
+    controller.destroy()
 }
 
 fn run(mut graph: WriteCtx) {
