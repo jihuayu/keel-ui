@@ -1028,6 +1028,40 @@ void test_scroll_offsets() {
         check(gtk_adjustment_get_value(x) == 7 && host.presented_composite(scroll).scroll_x == 7 &&
               gtk_adjustment_get_value(y) == 110,
               "range growth did not restore the latest requested offsets");
+
+        g_object_ref(x);
+        g_object_ref(y);
+        auto* next_x = GTK_ADJUSTMENT(g_object_ref_sink(gtk_adjustment_new(0, 0, 0, 1, 10, 0)));
+        auto* next_y = GTK_ADJUSTMENT(g_object_ref_sink(gtk_adjustment_new(0, 0, 0, 1, 10, 0)));
+        gtk_scrolled_window_set_hadjustment(widget, next_x);
+        gtk_scrolled_window_set_vadjustment(widget, next_y);
+        gtk_adjustment_set_value(x, 11);
+        gtk_adjustment_set_value(y, 12);
+        check(host.presented_composite(scroll).scroll_x == 7 &&
+              host.presented_composite(scroll).scroll_y == 110,
+              "replaced adjustments still publish input to the host");
+        resize_range(next_x, 200);
+        resize_range(next_y, 200);
+        check(gtk_adjustment_get_value(next_x) == 7 && gtk_adjustment_get_value(next_y) == 110,
+              "replacement adjustments did not restore the requested offsets");
+        gtk_adjustment_set_value(next_x, 26);
+        gtk_adjustment_set_value(next_y, 42);
+        check(host.presented_composite(scroll).scroll_x == 26 &&
+              host.presented_composite(scroll).scroll_y == 42,
+              "replacement adjustments did not publish input for both axes");
+
+        g_object_ref(widget);
+        host.shutdown_native();
+        for (auto* adjustment : {x, y, next_x, next_y}) {
+            resize_range(adjustment, 200);
+            gtk_adjustment_set_value(adjustment, 15);
+            g_object_unref(adjustment);
+        }
+        gtk_scrolled_window_set_hadjustment(widget, nullptr);
+        g_object_unref(widget);
+        check(host.presented_composite(scroll).scroll_x == 26 &&
+              host.presented_composite(scroll).scroll_y == 42,
+              "adjustments still publish input after node teardown");
     }
 #endif
 }

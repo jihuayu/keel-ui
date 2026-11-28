@@ -1297,6 +1297,17 @@ struct Gtk4NativeHost::Impl {
 
 #if defined(KEEL_HAVE_GTK4)
     struct NativeNode {
+        struct ScrollAxis {
+            NativeNode* node = nullptr;
+            size_t index = 0;
+            GtkAdjustment* adjustment = nullptr;
+            gulong notify_handler = 0;
+            gulong changed_handler = 0;
+            gulong value_handler = 0;
+            bool setting = false;
+            double effective = 0;
+        };
+
         GtkWidget* widget = nullptr;
         GtkWidget* surface = nullptr;
         KeelGtkMount* mount = nullptr;
@@ -1308,8 +1319,7 @@ struct Gtk4NativeHost::Impl {
         Impl* host = nullptr;
         NodeId id = ui::kNoNode;
         GtkEventController* focus_controller = nullptr;
-        bool setting_scroll[2]{};
-        double effective_scroll[2]{};
+        std::array<ScrollAxis, 2> scroll;
     };
 
     GtkWidget* native_window_widget = nullptr;
@@ -1377,39 +1387,65 @@ struct Gtk4NativeHost::Impl {
     }
 
     void native_apply_scroll(NativeNode& native, size_t axis) {
-        auto* adjustment = scroll_adjustment(native.widget, axis);
+        auto& binding = native.scroll[axis];
         const auto requested = require(native.id).springs[7 + axis].value;
-        native.setting_scroll[axis] = true;
-        gtk_adjustment_set_value(adjustment, requested);
-        native.effective_scroll[axis] = gtk_adjustment_get_value(adjustment);
-        native.setting_scroll[axis] = false;
+        binding.setting = true;
+        gtk_adjustment_set_value(binding.adjustment, requested);
+        binding.effective = gtk_adjustment_get_value(binding.adjustment);
+        binding.setting = false;
+    }
+
+    static void native_disconnect_adjustment(NativeNode::ScrollAxis& binding) {
+        if (!binding.adjustment) return;
+        g_signal_handler_disconnect(binding.adjustment, binding.changed_handler);
+        g_signal_handler_disconnect(binding.adjustment, binding.value_handler);
+        g_clear_object(&binding.adjustment);
+    }
+
+    void native_bind_adjustment(NativeNode::ScrollAxis& binding) {
+        auto& native = *binding.node;
+        auto* adjustment = scroll_adjustment(native.widget, binding.index);
+        if (adjustment == binding.adjustment) return;
+
+        native_disconnect_adjustment(binding);
+        binding.adjustment = GTK_ADJUSTMENT(g_object_ref(adjustment));
+        binding.changed_handler = g_signal_connect(adjustment, "changed", G_CALLBACK(+[](GtkAdjustment*,
+                                                                                         gpointer data) {
+            auto& binding = *static_cast<NativeNode::ScrollAxis*>(data);
+            auto& native = *binding.node;
+            // GTK emits changed before value-changed when layout configures
+            // the range. Reapply the requested offset and record the clamp.
+            native.host->native_apply_scroll(native, binding.index);
+        }), &binding);
+        binding.value_handler = g_signal_connect(adjustment, "value-changed", G_CALLBACK(+[](GtkAdjustment* adjustment,
+                                                                                             gpointer data) {
+            auto& binding = *static_cast<NativeNode::ScrollAxis*>(data);
+            const auto value = gtk_adjustment_get_value(adjustment);
+            if (binding.setting || value == binding.effective) return;
+            binding.effective = value;
+            auto& native = *binding.node;
+            auto& state = native.host->require(native.id);
+            const auto offset = static_cast<float>(value);
+            auto& spring = state.springs[7 + binding.index];
+            spring.value = spring.target = offset;
+            if (binding.index == 0) state.node.composite.scroll_x = offset;
+            else state.node.composite.scroll_y = offset;
+        }), &binding);
+        native_apply_scroll(native, binding.index);
     }
 
     void native_connect_scroll(NativeNode& native) {
-        for (size_t axis = 0; axis < 2; ++axis) {
-            auto* adjustment = scroll_adjustment(native.widget, axis);
-            g_signal_connect(adjustment, "changed", G_CALLBACK(+[](GtkAdjustment* adjustment,
-                                                                   gpointer data) {
-                auto& native = *static_cast<NativeNode*>(data);
-                const size_t axis = adjustment != scroll_adjustment(native.widget, 0);
-                // GTK emits changed before value-changed when layout configures
-                // the range. Reapply the requested offset and record the clamp.
-                native.host->native_apply_scroll(native, axis);
-            }), &native);
-            g_signal_connect(adjustment, "value-changed", G_CALLBACK(+[](GtkAdjustment* adjustment,
-                                                                         gpointer data) {
-                auto& native = *static_cast<NativeNode*>(data);
-                const size_t axis = adjustment != scroll_adjustment(native.widget, 0);
-                const auto value = gtk_adjustment_get_value(adjustment);
-                if (native.setting_scroll[axis] || value == native.effective_scroll[axis]) return;
-                native.effective_scroll[axis] = value;
-                auto& state = native.host->require(native.id);
-                const auto offset = static_cast<float>(value);
-                auto& spring = state.springs[7 + axis];
-                spring.value = spring.target = offset;
-                if (axis == 0) state.node.composite.scroll_x = offset;
-                else state.node.composite.scroll_y = offset;
-            }), &native);
+        for (size_t axis = 0; axis < native.scroll.size(); ++axis) {
+            auto& binding = native.scroll[axis];
+            binding.node = &native;
+            binding.index = axis;
+            binding.notify_handler = g_signal_connect(
+                native.widget, axis == 0 ? "notify::hadjustment" : "notify::vadjustment",
+                G_CALLBACK(+[](GObject*, GParamSpec*, gpointer data) {
+                    auto& binding = *static_cast<NativeNode::ScrollAxis*>(data);
+                    binding.node->host->native_bind_adjustment(binding);
+                }), &binding);
+            native_bind_adjustment(binding);
         }
     }
 
@@ -1564,8 +1600,9 @@ struct Gtk4NativeHost::Impl {
             state.native_focus = state.native_marked = false;
         }
         if (GTK_IS_SCROLLED_WINDOW(native.widget)) {
-            for (size_t axis = 0; axis < 2; ++axis) {
-                g_signal_handlers_disconnect_by_data(scroll_adjustment(native.widget, axis), &native);
+            for (auto& binding : native.scroll) {
+                g_signal_handler_disconnect(native.widget, binding.notify_handler);
+                native_disconnect_adjustment(binding);
             }
         }
         native_remove_style_provider(native.widget, native.paint_provider);
