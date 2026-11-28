@@ -34,6 +34,10 @@ Dialog(DialogProps {open, title, modal, style, platform bags, on_close, children
 Popover(PopoverProps {open, anchor_id, style, platform bags, on_close, children}).
 Menu(MenuProps {items: []MenuItem{id, label, shortcut, disabled, on_select}, selected_index,
 style, platform bags, on_select}); MenuKey is Up, Down, Home, End, Activate.
+RadioList(MenuProps {items, selected_index, style, platform bags, on_select}).
+Select(SelectProps {label, open, disabled, options, open_controller, on_open_change}).
+Switch(SwitchProps {label, checked, disabled, controller, on_change, style}).
+Field(FieldProps {label, input, description, error, disabled, read_only, control, style}).
 Tabs(TabsProps {items: []TabItem{id, label, disabled, on_select, children}, active_index,
 style, platform bags, on_change}).
 Tree(TreeProps {nodes: []TreeNode{id, label, expanded, disabled, on_toggle, children},
