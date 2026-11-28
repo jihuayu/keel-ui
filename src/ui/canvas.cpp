@@ -284,9 +284,11 @@ Path2D Path2D::from_svg(std::string_view svg) {
             const float angle = std::remainder(input.number(), 360.f) * (std::numbers::pi_v<float> / 180);
             const bool large = input.flag();
             const bool sweep = input.flag();
+            const float old_x = x, old_y = y;
             x = read_x();
             y = read_y();
-            output.ellipse_to(rx, ry, angle, large, sweep, x, y);
+            if (x != old_x || y != old_y)
+                output.ellipse_to(rx, ry, angle, large, sweep, x, y);
             break;
         }
         case 'Z':

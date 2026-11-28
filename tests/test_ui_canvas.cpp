@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <iostream>
+#include <numbers>
 
 using namespace keel::ui;
 
@@ -85,6 +86,21 @@ void test_svg_arc_preserves_unrounded_start() {
         if (type != CAIRO_PATH_MOVE_TO && type != CAIRO_PATH_CLOSE_PATH) ++segments;
     }
     check(segments > 0, "SVG arc rounded its start into the endpoint and disappeared");
+}
+
+void test_svg_arc_coincident_endpoints_under_transform() {
+    CanvasRecorder canvas;
+    canvas.rotate(std::numbers::pi_v<float> / 6);
+    canvas.translate(3.7f, 1.3f);
+    canvas.append_path(Path2D::from_svg("M10 10 A5 5 0 1 0 10 10"));
+    const auto context = canvas_detail::make_context(nullptr);
+    check(canvas_detail::replay(context.get(), canvas.frame(), {}), "transformed SVG arc replay");
+    const canvas_detail::Path path(cairo_copy_path(context.get()), cairo_path_destroy);
+    canvas_detail::check_status(path->status);
+    for (size_t i = 0; i < path->num_data; i += path->data[i].header.length) {
+        const auto type = path->data[i].header.type;
+        check(type == CAIRO_PATH_MOVE_TO, "coincident SVG arc became a full ellipse under a transform");
+    }
 }
 
 void test_hit_testing() {
@@ -349,6 +365,7 @@ int main() {
         test_recorder();
         test_svg();
         test_svg_arc_preserves_unrounded_start();
+        test_svg_arc_coincident_endpoints_under_transform();
         test_hit_testing();
         test_close_path_under_singular_transform();
         test_animation_and_damage();
