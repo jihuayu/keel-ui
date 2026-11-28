@@ -1021,7 +1021,10 @@ struct AgentBridge {
         std::vector<QueryEntry> matches;
         std::unordered_set<uint64_t> seen;
         for (const auto& node : ordered_nodes()) {
-            if (has_closed_disclosure(*node) || !query_match(*node)) continue;
+            if (has_closed_disclosure(*node) || !query_match(*node) ||
+                !is_live(node->handle)) {
+                continue;
+            }
             seen.insert(node->handle.generation);
             matches.push_back({node->handle, agent_entry_json(*node, matches.size() >= 50)});
         }
@@ -1069,6 +1072,7 @@ struct AgentBridge {
                         });
                     if (nearest == reversed.end() ||
                         *nearest != container ||
+                        !is_live(child->handle) ||
                         !seen.insert(child->handle.generation).second) {
                         continue;
                     }
