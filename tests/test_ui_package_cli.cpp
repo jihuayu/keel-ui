@@ -50,6 +50,23 @@ void make_file(const fs::path& path, std::string_view content) {
     write_file(path, content);
 }
 
+constexpr std::string_view test_arch() {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return "aarch64";
+#elif defined(__i386__) || defined(_M_IX86)
+    return "i686";
+#else
+    return "x86_64";
+#endif
+}
+
+bool is_package_compiler_target(std::string_view target) {
+    return target == "wasm32-unknown-unknown" ||
+           target == std::string(test_arch()) + "-apple-darwin" ||
+           target == std::string(test_arch()) + "-unknown-linux-gnu" ||
+           target == std::string(test_arch()) + "-pc-windows-msvc";
+}
+
 int packager(const std::string& name, const Arguments& args) {
     std::ofstream log(std::getenv("KEEL_UI_PACKAGE_TEST_LOG"), std::ios::app);
     log << name << '\n';
@@ -63,8 +80,8 @@ int packager(const std::string& name, const Arguments& args) {
             check(fs::is_regular_file(property(args, "--link-lib=")), "compiler runtime archive");
             make_file(output, "native executable");
         } else {
-            check(args.front() == "check" && property(args, "--target=") == "wasm32-unknown-unknown",
-                  "portable compiler target");
+            check(args.front() == "check" && is_package_compiler_target(property(args, "--target=")),
+                  "package compiler target");
             make_file(property(args, "--emit-analysis="), R"json({
                 "schema":"keel.analysis.v1","pointer_bytes":8,
                 "sources":[{"id":1,"package":"x.ui","from_bundled":true}],
@@ -184,16 +201,6 @@ void batch_launcher_ignores_working_directory(const fs::path& root, const fs::pa
     status(run_process(shadow / "safe.bat", {}, shadow), 0);
 }
 #endif
-
-constexpr std::string_view test_arch() {
-#if defined(__aarch64__) || defined(_M_ARM64)
-    return "aarch64";
-#elif defined(__i386__) || defined(_M_IX86)
-    return "i686";
-#else
-    return "x86_64";
-#endif
-}
 
 void package_cli(const fs::path& self, const fs::path& built_tool) {
     const ScratchDirectory fixture;
