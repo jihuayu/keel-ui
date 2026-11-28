@@ -6,7 +6,7 @@ than pre-recorded timings. Numeric budgets are reported, not silently tuned.
 ## B9: SSR and 50-package Fast Refresh
 
 ```sh
-python3 benchmarks/bench_ui_b9.py --bench build/benchmarks/keel_ui_b9_bench \
+python3 benchmarks/bench_ui_b9.py --bin build/benchmarks/keel_ui_b9_bench \
   --iterations 301 --warmup 64 --refresh-iterations 21 --packages 50
 ```
 

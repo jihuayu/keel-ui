@@ -12,23 +12,26 @@ import subprocess
 import sys
 
 
+def find_build_bench(build_dir: Path) -> Path | None:
+    for directory in (build_dir / "benchmarks", build_dir):
+        for name in ("keel_ui_b9_bench", "keel_ui_b9_bench.exe"):
+            candidate = directory / name
+            if candidate.is_file():
+                return candidate
+    return None
+
+
 def discover_bench() -> Path | None:
+    build_dir = os.environ.get("BUILD_DIR")
+    if build_dir:
+        return find_build_bench(Path(build_dir))
     configured = os.environ.get("KEEL_UI_BENCH")
     if configured:
         return Path(configured)
     executable = shutil.which("keel_ui_b9_bench")
     if executable:
         return Path(executable)
-    root = Path(__file__).resolve().parents[1]
-    for candidate in (
-        root / "build" / "benchmarks" / "keel_ui_b9_bench",
-        root / "build" / "keel_ui_b9_bench",
-        Path("/tmp/kui-build-u2/benchmarks/keel_ui_b9_bench"),
-        Path("/tmp/kui-build-u2/keel_ui_b9_bench"),
-    ):
-        if candidate.is_file():
-            return candidate
-    return None
+    return find_build_bench(Path(__file__).resolve().parents[1] / "build")
 
 
 def format_metric(value: float, unit: str) -> str:
@@ -39,7 +42,7 @@ def format_metric(value: float, unit: str) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bench", type=Path, help="Path to keel_ui_b9_bench")
+    parser.add_argument("--bin", "--bench", type=Path, help="Path to keel_ui_b9_bench")
     parser.add_argument("--iterations", type=int, default=301, help="Measured SSR renders")
     parser.add_argument("--warmup", type=int, default=64, help="Warmup SSR renders")
     parser.add_argument("--refresh-iterations", type=int, default=21,
@@ -53,11 +56,11 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="Print the raw benchmark JSON")
     args = parser.parse_args()
 
-    bench = args.bench or discover_bench()
+    bench = args.bin or discover_bench()
     if not bench or not bench.is_file():
-        parser.error("cannot find keel_ui_b9_bench; pass --bench or set KEEL_UI_BENCH")
+        parser.error("cannot find keel_ui_b9_bench; pass --bin or set BUILD_DIR")
 
-    command = [str(bench), "--json"]
+    command = [str(bench.resolve()), "--json"]
     if args.smoke:
         command.append("--smoke")
     else:
@@ -93,6 +96,7 @@ def main() -> int:
         )
         print(
             f"  Fast Refresh: {refresh['packages']} packages, {refresh['path']}, "
+            f"{refresh['lowering']}, "
             f"{refresh['throughput_refreshes_per_second']:,.1f} refreshes/s, "
             f"P50 {format_metric(refresh['p50_ms'], 'ms')}, "
             f"P95 {format_metric(refresh['p95_ms'], 'ms')}, "

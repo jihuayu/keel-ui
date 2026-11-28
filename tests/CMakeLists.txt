@@ -140,7 +140,6 @@ if(KEEL_UI_KEELC)
         "${PROJECT_SOURCE_DIR}" "${KEEL_UI_KEELC}")
     set_tests_properties(keel_ui_agent_keel_tests PROPERTIES
         TIMEOUT 60 ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
-    find_package(Python3 REQUIRED COMPONENTS Interpreter)
     add_test(NAME test_keel_ui_cli COMMAND test_keel_ui_cli
         "$<TARGET_FILE:keel-ui>" "${KEEL_UI_KEELC}" "$<TARGET_FILE:keel_ui_sim>")
     set_tests_properties(test_keel_ui_cli PROPERTIES TIMEOUT 120)

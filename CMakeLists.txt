@@ -20,6 +20,13 @@ if(KEEL_UI_KEELC)
 endif()
 
 include(CTest)
+if(BUILD_TESTING)
+    if(KEEL_UI_KEELC)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    else()
+        find_package(Python3 QUIET COMPONENTS Interpreter)
+    endif()
+endif()
 find_package(Threads REQUIRED)
 
 add_library(keel_obs STATIC src/obs/agent_stream.cpp)
