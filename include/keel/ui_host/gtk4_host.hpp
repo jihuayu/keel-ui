@@ -1,5 +1,6 @@
 #pragma once
 
+#include "keel/ui/agent_bridge.hpp"
 #include "keel/ui/layout_pipeline.hpp"
 #include "keel/ui/gpu_view.hpp"
 
@@ -188,6 +189,14 @@ public:
     [[nodiscard]] AccessibilityNode accessibility_tree() const;
     [[nodiscard]] std::string accessibility_tree_json() const;
 
+    // The prompt lives outside the retained tree and leaves keyboard focus
+    // on the current editor. A second prompt is rejected while one is pending.
+    bool present_confirmation(std::string prompt,
+                              std::function<void(ui::AgentDecision)> resolution);
+    void resolve_confirmation(ui::AgentDecision decision);
+    [[nodiscard]] bool confirmation_visible() const noexcept;
+    [[nodiscard]] std::string_view confirmation_prompt() const noexcept;
+
     [[nodiscard]] TextMeasurement measure_text(std::string_view text, uint32_t font_token,
                                                float font_size, float width) const;
     [[nodiscard]] TextMeasurement text_measurement(NodeId id) const;
@@ -224,6 +233,38 @@ public:
     [[nodiscard]] unsigned native_accessible_role(NodeId id) const noexcept;
     [[nodiscard]] TextMeasurement native_text_measurement(NodeId id) const;
 #endif
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+struct Gtk4AgentOptions {
+    std::function<ui::AgentDecision(std::string_view, const ui::AgentInvocation&)> confirm;
+    bool present_non_activating_prompt = true;
+    std::function<bool(const ui::AgentInvocation&)> authorize_expect;
+};
+
+// Use the trusted view and its sidecar to install semantic bindings. Serialize
+// calls on the host thread, which is the GTK thread for a native host.
+class Gtk4AgentBridge {
+public:
+    Gtk4AgentBridge(std::string_view trusted_view_hir, std::string_view sidecar,
+                    Gtk4NativeHost* host = nullptr, Gtk4AgentOptions options = {});
+    Gtk4AgentBridge(std::span<const uint8_t> trusted_kview,
+                    const view_backend::ViewHostRegistry& registry, bool sandbox_mode,
+                    std::string_view sidecar, Gtk4NativeHost* host = nullptr,
+                    Gtk4AgentOptions options = {});
+    ~Gtk4AgentBridge();
+
+    ui::AgentHandle mount(ui::AgentMount mount);
+    bool unmount(ui::AgentHandle handle);
+    [[nodiscard]] bool is_live(ui::AgentHandle handle) const noexcept;
+    void set_host(Gtk4NativeHost* host) noexcept;
+    void set_options(Gtk4AgentOptions options);
+    [[nodiscard]] std::string snapshot();
+    [[nodiscard]] std::string query(std::string_view request, std::stop_token cancel = {});
+    [[nodiscard]] std::string act(std::string_view request, std::stop_token cancel = {});
 
 private:
     struct Impl;

@@ -1,3 +1,4 @@
+#include "keel/common/json.hpp"
 #include "keel/ui/paint_color.hpp"
 #include "keel/ui/sim_window.hpp"
 #include "keel/ui_host/gtk4_host.hpp"
@@ -766,18 +767,183 @@ void test_invalid_operations() {
     check(host.node_count() == 0 && host.root() == kNoNode, "empty batch mutated the host");
 }
 
+void test_agent_bridge() {
+    using keel::common::JsonReader;
+    const auto code = [](const std::string& reply) {
+        return JsonReader(reply).read().at("failed_step").at("code").text();
+    };
+    ViewHirUnit hir;
+    hir.templates.push_back({1, {}});
+    auto& tree = hir.templates.front().nodes;
+    const auto add = [&](std::string kind, std::string label, bool field, uint32_t parent) {
+        const auto index = static_cast<uint32_t>(tree.size());
+        if (parent) tree[parent - 1].children.push_back({ChildKind::Node, index});
+        tree.emplace_back().structural_slot_id = index + 1;
+        auto& node = hir.agent_descriptors.emplace_back();
+        node.template_id = 1;
+        node.structural_slot_id = index + 1;
+        node.component_kind = std::move(kind);
+        node.label = std::move(label);
+        node.origin = AgentValueOrigin::Public;
+        if (field) {
+            const auto import = static_cast<uint32_t>(hir.callback_imports.size());
+            hir.callback_imports.push_back(
+                {import + 1, import + 101, CallbackRole::AgentActionEntry, true, "set_value"});
+            node.actions.push_back({"set_value", import, {GermanString24}});
+        }
+        return &node;
+    };
+    add("Accordion", "Preferences", false, 0)->agent_flags = FLAG_REVEALS_CHILDREN;
+    add("Input", "Alias", true, 1)->section_chain = {"Preferences"};
+    add("Input", "Token", true, 0)->origin = AgentValueOrigin::Sensitive;
+    add("Input", "Private note", true, 0)->policy_kind = AgentPolicy::Redact;
+    auto* guarded = add("Input", "Guarded", true, 0);
+    guarded->policy_kind = AgentPolicy::Confirm;
+    guarded->confirmation_prompt = "Change guarded value?";
+    const auto view = serialize_view_hir_json(hir);
+
+    Gtk4NativeHost host;
+    Gtk4AgentBridge bridge(view, generate_view_hir_agent_sidecar(view));
+    bridge.set_host(&host);
+    const auto word = [](std::string text) { return Literal{GermanString24, 0, std::move(text)}; };
+    bool open = false;
+    uint64_t panel_version = 0;
+    const auto panel = bridge.mount({
+        .template_id = 1, .structural_slot_id = 1,
+        .read = [&] { return AgentState{.is_open = open, .version = panel_version}; },
+        .disclose = [&](const AgentInvocation& call) -> std::function<void()> {
+            check(call.reveal && !open && call.expected_version == panel_version);
+            open = true;
+            ++panel_version;
+            return [&] { open = false; ++panel_version; };
+        },
+    });
+    AgentState alias{.value = word("before")};
+    AgentState token{.value = word("private-token"), .is_set = true, .error = "private-error"};
+    AgentState note{.value = word("private-note"), .is_set = true};
+    AgentState value{.value = word("current")};
+    uint64_t last_turn = 0;
+    const auto bind = [&](uint32_t slot, AgentState& state, std::optional<AgentHandle> parent = {}) {
+        return bridge.mount({
+            .template_id = 1, .structural_slot_id = slot, .parent = parent,
+            .read = [&state] { return state; },
+            .dispatch = [&](const AgentInvocation& call, std::stop_token) {
+                check(call.change.source == ChangeSource::Agent && call.change.turn_id > last_turn);
+                check(call.expected_version == state.version);
+                last_turn = call.change.turn_id;
+                state.value = call.args.front();
+                ++state.version;
+                return AgentDispatch{.committed = true};
+            },
+        });
+    };
+    const auto old = bind(2, alias, panel);
+    bind(3, token);
+    bind(4, note);
+    const auto guard = bind(5, value);
+    const auto snapshot = bridge.snapshot();
+    check(snapshot.find("[redacted]") != std::string::npos &&
+          snapshot.find("private-") == std::string::npos);
+    check(bridge.query(R"({"text":"Token"})").find("private-token") == std::string::npos);
+    check(code(bridge.act(R"({"steps":[{"ref":"Token","action":"expect","args":["private-token"]}]})"))
+          == "policy_denied");
+    check(JsonReader(bridge.act(
+        R"({"steps":[{"ref":"Private note","action":"expect","args":["is_set"]}]})"))
+          .read().at("ok").flag());
+
+    int confirmations = 0;
+    int authorizations = 0;
+    auto decision = AgentDecision::Allow;
+    auto authorized = false;
+    bridge.set_options({
+        .confirm = [&](std::string_view prompt, const AgentInvocation& call) {
+            ++confirmations;
+            check(call.reveal ? call.target == panel : call.target == guard &&
+                  prompt == "Change guarded value?");
+            return decision;
+        },
+        .authorize_expect = [&](const AgentInvocation& call) {
+            ++authorizations;
+            check(call.action == "expect" && call.target == guard);
+            return authorized;
+        },
+    });
+    constexpr std::string_view expect =
+        R"({"steps":[{"ref":"Guarded","action":"expect","args":["current"]}]})";
+    check(code(bridge.act(expect)) == "policy_denied" && confirmations == 0);
+    authorized = true;
+    check(JsonReader(bridge.act(expect)).read().at("ok").flag());
+    check(confirmations == 0 && authorizations == 2 && value.version == 0);
+    check(JsonReader(bridge.query(R"({"text":"Alias","closed":true})")).read()
+              .at("entries").items().size() == 1 && !open && confirmations == 1);
+    check(JsonReader(bridge.act(R"({"steps":[{"ref":"Alias","action":"set_value","args":["after"]}]})"))
+              .read().at("ok").flag() && open && alias.value == word("after"));
+    constexpr std::string_view write =
+        R"({"steps":[{"ref":"Guarded","action":"set_value","args":["new"]}]})";
+    decision = AgentDecision::Cancel;
+    check(code(bridge.act(write)) == "cancelled" && value.version == 0);
+    decision = AgentDecision::Allow;
+    check(JsonReader(bridge.act(write)).read().at("ok").flag() && value.value == word("new"));
+    const auto old_ref = "c" + std::to_string(old.generation);
+    check(bridge.is_live(old) && bridge.unmount(panel) && !bridge.is_live(old));
+    check(!bridge.unmount(old) && bridge.is_live(guard));
+    check(code(bridge.act("{\"steps\":[{\"ref\":\"" + old_ref +
+                          "\",\"action\":\"set_value\",\"args\":[\"stale\"]}]}")) == "stale_ref");
+    bridge.set_options({});
+    check(code(bridge.act(write)) == "approval_denied");
+
+    std::optional<AgentDecision> response;
+    check(host.present_confirmation("Continue?", [&](AgentDecision choice) { response = choice; }));
+    check(host.confirmation_visible() && host.confirmation_prompt() == "Continue?");
+    check(!host.present_confirmation("Second prompt", [](AgentDecision) {}));
+    host.resolve_confirmation(AgentDecision::Allow);
+    check(response == AgentDecision::Allow && !host.confirmation_visible());
+
+#if defined(KEEL_HAVE_GTK4)
+    if (host.initialize_native()) {
+        SimWindow sim({300, 150});
+        const auto input = sim.create_node(kNoNode, primitive_box(Input, 200, 40, Role::TextBox));
+        (void)sim.commit();
+        host.apply(sim.last_batch());
+        host.present_native();
+        gtk_test_widget_wait_for_draw(host.native_window());
+        gtk_widget_grab_focus(host.native_widget(input));
+        struct Approval {
+            Gtk4NativeHost& host;
+            GtkWidget* focused;
+        } approval{host, gtk_window_get_focus(GTK_WINDOW(host.native_window()))};
+        check(approval.focused != nullptr);
+        const auto click = g_idle_add(+[](gpointer data) -> gboolean {
+            const auto& [host, focused] = *static_cast<Approval*>(data);
+            check(host.confirmation_visible() && host.confirmation_prompt() == "Change guarded value?");
+            check(gtk_window_get_focus(GTK_WINDOW(host.native_window())) == focused);
+            auto* overlay = gtk_widget_get_parent(host.native_root());
+            auto* allow = gtk_widget_get_last_child(gtk_widget_get_last_child(overlay));
+            check(GTK_IS_BUTTON(allow) && !gtk_widget_get_focusable(allow));
+            g_signal_emit_by_name(allow, "clicked");
+            return G_SOURCE_REMOVE;
+        }, &approval);
+        const auto approved = JsonReader(bridge.act(write)).read().at("ok").flag();
+        if (!approved) g_source_remove(click);
+        check(approved && !host.confirmation_visible() &&
+              gtk_window_get_focus(GTK_WINDOW(host.native_window())) == approval.focused);
+    }
+#endif
+}
+
 } // namespace
 
 int main() {
     constexpr auto color = keel::ui::rgba8_from_rrggbbaa(0x1258b980);
     static_assert(color.r == 0x12 && color.g == 0x58 &&
                   color.b == 0xb9 && color.a == 0x80);
-    constexpr size_t test_count = 6;
+    constexpr size_t test_count = 7;
     test_all_primitives_and_parity();
     test_owned_batch_memory();
     test_dirty_tiers_and_repaint_isolation();
     test_keyed_hir_reorder_and_removal();
     test_spring_clock();
     test_invalid_operations();
+    test_agent_bridge();
     std::cout << "100% PASS (" << test_count << '/' << test_count << " tests)\n";
 }

@@ -152,7 +152,9 @@ add_library(keel_ui STATIC src/ui/gpu_view.cpp src/ui/hatch.cpp src/ui/agent_bri
     src/ui/layout_pipeline.cpp src/ui/shader_view.cpp src/ui/sim_window.cpp)
 target_link_libraries(keel_ui PUBLIC keel_view_backend PRIVATE keel_obs ICU::uc ICU::i18n Threads::Threads)
 
-add_library(keel_ui_host_gtk4 STATIC src/ui_host/gtk4/gtk4_host.cpp)
+add_library(keel_ui_host_gtk4 STATIC
+    src/ui_host/gtk4/gtk4_host.cpp
+    src/ui_host/gtk4/gtk4_agent_bridge.cpp)
 target_link_libraries(keel_ui_host_gtk4 PUBLIC keel_ui)
 if(KEEL_ENABLE_GTK4_NATIVE)
     find_package(PkgConfig REQUIRED)

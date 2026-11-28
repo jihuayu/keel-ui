@@ -446,6 +446,8 @@ struct Gtk4NativeHost::Impl {
     uint64_t next_gsk_render_id = 1;
     int64_t pending_frame_ns = 0;
     mutable std::unique_ptr<ui::ShapedTextCache> text_cache;
+    std::string confirmation_prompt;
+    std::function<void(ui::AgentDecision)> confirmation_resolution;
 
     void advance_clock(int64_t elapsed_ns) {
         if (elapsed_ns < 0) throw std::invalid_argument("negative GTK4 frame interval");
@@ -904,6 +906,8 @@ struct Gtk4NativeHost::Impl {
 
     GtkWidget* native_window_widget = nullptr;
     GtkWidget* native_box_widget = nullptr;
+    GtkWidget* native_overlay_widget = nullptr;
+    GtkWidget* native_confirmation = nullptr;
     GtkWidget* native_root_widget = nullptr;
     std::unordered_map<NodeId, NativeNode> native_nodes;
     std::unordered_map<NodeId, std::unique_ptr<GtkGpuMount>> gpu_mounts;
@@ -917,6 +921,32 @@ struct Gtk4NativeHost::Impl {
     guint native_tick_id = 0;
     int64_t last_tick_microseconds = 0;
     bool native_initialized = false;
+
+    void native_show_confirmation() {
+        auto* banner = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        gtk_widget_add_css_class(banner, "osd");
+        gtk_widget_set_halign(banner, GTK_ALIGN_CENTER);
+        gtk_widget_set_valign(banner, GTK_ALIGN_START);
+        gtk_widget_set_margin_top(banner, 12);
+        auto* label = gtk_label_new(confirmation_prompt.c_str());
+        gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+        gtk_box_append(GTK_BOX(banner), label);
+        auto* deny = gtk_button_new_with_label("Deny");
+        auto* allow = gtk_button_new_with_label("Allow");
+        for (auto* button : {deny, allow}) {
+            gtk_widget_set_focusable(button, FALSE);
+            gtk_widget_set_focus_on_click(button, FALSE);
+            gtk_box_append(GTK_BOX(banner), button);
+        }
+        g_signal_connect(deny, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+            static_cast<Impl*>(data)->finish_confirmation(ui::AgentDecision::Deny);
+        }), this);
+        g_signal_connect(allow, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+            static_cast<Impl*>(data)->finish_confirmation(ui::AgentDecision::Allow);
+        }), this);
+        native_confirmation = banner;
+        gtk_overlay_add_overlay(GTK_OVERLAY(native_overlay_widget), banner);
+    }
 
     static GtkAccessibleRole native_role(Role role) {
         switch (role) {
@@ -1290,8 +1320,10 @@ struct Gtk4NativeHost::Impl {
         gtk_window_set_default_size(
             GTK_WINDOW(native_window_widget), pixel_extent(view_size.w), pixel_extent(view_size.h));
         native_box_widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        native_overlay_widget = gtk_overlay_new();
         native_root_widget = gtk_fixed_new();
-        gtk_box_append(GTK_BOX(native_box_widget), native_root_widget);
+        gtk_overlay_set_child(GTK_OVERLAY(native_overlay_widget), native_root_widget);
+        gtk_box_append(GTK_BOX(native_box_widget), native_overlay_widget);
         gtk_window_set_child(GTK_WINDOW(native_window_widget), native_box_widget);
         native_initialized = true;
         for (const auto& [id, state] : nodes) {
@@ -1299,6 +1331,7 @@ struct Gtk4NativeHost::Impl {
             native_mark_created(id);
         }
         native_sync_batch();
+        if (confirmation_resolution) native_show_confirmation();
         native_tick_id = gtk_widget_add_tick_callback(
             native_root_widget, frame_tick, this, nullptr);
         if (error) error->clear();
@@ -1306,6 +1339,7 @@ struct Gtk4NativeHost::Impl {
     }
 
     void native_shutdown() {
+        finish_confirmation(ui::AgentDecision::Cancel);
         if (native_root_widget && native_tick_id != 0) {
             gtk_widget_remove_tick_callback(native_root_widget, native_tick_id);
         }
@@ -1317,6 +1351,7 @@ struct Gtk4NativeHost::Impl {
         native_clear_dirty();
         native_initialized = false;
         native_root_widget = nullptr;
+        native_overlay_widget = nullptr;
         native_box_widget = nullptr;
         if (native_window_widget) {
             gtk_window_destroy(GTK_WINDOW(native_window_widget));
@@ -1325,6 +1360,17 @@ struct Gtk4NativeHost::Impl {
         }
     }
 #endif
+
+    void finish_confirmation(ui::AgentDecision decision) {
+        auto resolution = std::exchange(confirmation_resolution, {});
+        confirmation_prompt.clear();
+#if defined(KEEL_HAVE_GTK4)
+        if (auto* banner = std::exchange(native_confirmation, nullptr)) {
+            gtk_overlay_remove_overlay(GTK_OVERLAY(native_overlay_widget), banner);
+        }
+#endif
+        if (resolution) resolution(decision);
+    }
 };
 
 Gtk4NativeHost::Gtk4NativeHost(Viewport viewport) : impl_(std::make_unique<Impl>(viewport)) {}
@@ -1436,6 +1482,29 @@ TextMeasurement Gtk4NativeHost::measure_text(std::string_view text, uint32_t fon
     };
 }
 
+bool Gtk4NativeHost::present_confirmation(std::string prompt,
+                                          std::function<void(ui::AgentDecision)> resolution) {
+    if (!resolution || impl_->confirmation_resolution) return false;
+    impl_->confirmation_prompt = std::move(prompt);
+    impl_->confirmation_resolution = std::move(resolution);
+#if defined(KEEL_HAVE_GTK4)
+    if (impl_->native_initialized) impl_->native_show_confirmation();
+#endif
+    return true;
+}
+
+void Gtk4NativeHost::resolve_confirmation(ui::AgentDecision decision) {
+    impl_->finish_confirmation(decision);
+}
+
+bool Gtk4NativeHost::confirmation_visible() const noexcept {
+    return static_cast<bool>(impl_->confirmation_resolution);
+}
+
+std::string_view Gtk4NativeHost::confirmation_prompt() const noexcept {
+    return impl_->confirmation_prompt;
+}
+
 TextMeasurement Gtk4NativeHost::text_measurement(NodeId id) const {
     return impl_->require(id).node.text_measurement;
 }
@@ -1499,6 +1568,7 @@ uint64_t Gtk4NativeHost::gsk_render_node_id(NodeId boundary) const {
 }
 
 void Gtk4NativeHost::reset() noexcept {
+    impl_->finish_confirmation(ui::AgentDecision::Cancel);
 #if defined(KEEL_HAVE_GTK4)
     impl_->native_shutdown();
 #endif
