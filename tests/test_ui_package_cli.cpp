@@ -175,6 +175,14 @@ void batch_arguments_reject_cmd_expansion(const fs::path& tools) {
               std::string("unsafe batch argument was launched: ") + argument);
     }
 }
+
+void batch_launcher_ignores_working_directory(const fs::path& root, const fs::path& self) {
+    const auto shadow = root / "cmd-shadow";
+    fs::create_directory(shadow);
+    fs::copy_file(self, shadow / "cmd.exe");
+    write_file(shadow / "safe.bat", "@exit /b 0\r\n");
+    status(run_process(shadow / "safe.bat", {}, shadow), 0);
+}
 #endif
 
 constexpr std::string_view test_arch() {
@@ -195,6 +203,7 @@ void package_cli(const fs::path& self, const fs::path& built_tool) {
     fake_tools(self, tools);
 #ifdef _WIN32
     batch_arguments_reject_cmd_expansion(tools);
+    batch_launcher_ignores_working_directory(root, self);
 #endif
     environment("KEEL_UI_PACKAGE_TEST_LOG", log.string());
     const auto tool = tools / built_tool.filename();

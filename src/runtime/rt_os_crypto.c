@@ -461,8 +461,13 @@ static bool process_start(process_t* process, const char* const argv[], const ch
     const bool batch = process_is_batch(extension);
     const wchar_t* launch = executable;
     if (batch) {
-        DWORD cmd_length = SearchPathW(NULL, L"cmd.exe", NULL, 32768, command, NULL);
+        static const wchar_t name[] = L"cmd.exe";
+        const size_t name_size = sizeof(name) / sizeof(name[0]);
+        DWORD cmd_length = GetSystemDirectoryW(command, 32768);
         if (!cmd_length || cmd_length >= 32768) goto done;
+        if (cmd_length && command[cmd_length - 1] != L'\\') command[cmd_length++] = L'\\';
+        if (cmd_length + name_size > 32768) goto done;
+        wmemcpy(command + cmd_length, name, name_size);
         launch = command;
     }
     size_t used = 0;
