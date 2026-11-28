@@ -245,7 +245,7 @@ void test_prepared_cache() {
     check(first->glyphs.back().y == 12);
 }
 
-void test_counter(TextBackend backend) {
+void test_counter(TextBackend backend, bool formatted) {
     LayoutPipeline layout({250, 100}, 32, nullptr, backend);
     NodeSpec row;
     row.style.direction = Direction::Row;
@@ -253,7 +253,10 @@ void test_counter(TextBackend backend) {
     NodeSpec counter;
     counter.primitive = PrimitiveKind::Text;
     counter.style.font_variant_numeric = FontVariantNumeric::TabularNums;
-    counter.text = "00";
+    const auto format = [&](std::string_view digits) {
+        return formatted ? "Count: -" + std::string(digits) + ".00" : std::string(digits);
+    };
+    counter.text = format("00");
     const auto label = layout.create_node(root, counter);
     const OwnedMountBatch first(layout.commit());
     const auto prepared_in = [](MountBatch batch) {
@@ -272,14 +275,15 @@ void test_counter(TextBackend backend) {
 #endif
     const auto rect = layout.node(label).bounds;
     for (char digit = '1'; digit <= '9'; ++digit) {
-        layout.set_text(label, std::string(2, digit));
+        layout.set_text(label, format(std::string(2, digit)));
         const auto batch = layout.commit();
         const auto prepared = prepared_in(batch);
         check(batch.size() == 1 && prepared && prepared->bounds == first_text->bounds);
+        check(prepared->first_baseline == first_text->first_baseline);
         check(layout.node(label).bounds == rect && layout.trace().relayout_nodes == 0);
     }
     check(prepared_in(first.view()) == first_text);
-    layout.set_text(label, "100");
+    layout.set_text(label, format("100"));
     (void)layout.commit();
     check(layout.trace().relayout_nodes > 0 && layout.node(label).bounds.w > rect.w);
 }
@@ -297,8 +301,10 @@ int main(int argc, char** argv) {
         test_grid_intrinsic_and_implicit_rows();
         test_environment_insets(oracle);
         test_prepared_cache();
-        test_counter(TextBackend::Deterministic);
-        test_counter(TextBackend::Native);
+        for (bool formatted : {false, true}) {
+            test_counter(TextBackend::Deterministic, formatted);
+            test_counter(TextBackend::Native, formatted);
+        }
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

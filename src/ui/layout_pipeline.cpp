@@ -532,20 +532,27 @@ void LayoutPipeline::set_text(NodeId id, std::string_view text) {
     if (n.text == text) return;
     const size_t strings = string_bytes_ - n.text.size() + text.size();
     reserve_frame(nodes_.size(), strings, tree_changes_.size());
-    const auto digits = [](std::string_view value) {
-        return value.find_first_not_of("0123456789") == value.npos;
-    };
+    const auto digit = [](char ch) { return ch >= '0' && ch <= '9'; };
     bool same_metrics = n.mounted && has_text(n.primitive) &&
         n.style.font_variant_numeric == FontVariantNumeric::TabularNums &&
-        n.text.size() == text.size() && digits(n.text) && digits(text);
+        std::ranges::equal(n.text, text, [&](char a, char b) { return a == b || (digit(a) && digit(b)); });
+    const auto content = TextFingerprint::of(text);
     if (same_metrics && n.prepared && text_backend_ == TextBackend::Native) {
-        const auto next = text_cache_.prepare(text, n.style.font_token, n.style.font_size,
-                                              n.text_box.w, n.style.font_variant_numeric);
-        same_metrics = n.prepared->bounds == next->bounds;
+        const auto& s = n.style;
+        const auto prepare = [&](std::string_view value, TextFingerprint fingerprint, float width) {
+            return text_cache_.prepare(value, fingerprint, s.font_token, s.font_size, width,
+                                       s.font_variant_numeric);
+        };
+        const auto matches = [](const auto& a, const auto& b) {
+            return a->bounds == b->bounds && a->first_baseline == b->first_baseline;
+        };
+        // Check the fitted text and its intrinsic contribution to parent sizing.
+        same_metrics = matches(n.prepared, prepare(text, content, n.text_box.w)) &&
+                       matches(prepare(n.text, n.fingerprint, infinity), prepare(text, content, infinity));
     }
     n.text.assign(text);
     string_bytes_ = strings;
-    n.fingerprint = TextFingerprint::of(n.text);
+    n.fingerprint = content;
     n.text_dirty = true;
     if (same_metrics) queue(id, DIRTY_PAINT);
     else mark_dirty(id, DIRTY_LAYOUT);
