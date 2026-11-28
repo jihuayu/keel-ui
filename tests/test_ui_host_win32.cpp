@@ -586,6 +586,57 @@ void test_spring_and_host_animation() {
 }
 
 #ifdef _WIN32
+void test_webview_binding_can_replace_and_remove_itself_during_paint() {
+    Win32NativeHost host({.width = 100, .height = 80, .window_mode = Win32WindowMode::Accessory});
+    check(host.create_window());
+    const auto window = static_cast<HWND>(host.native_window_handle());
+
+    FrameArena arena;
+    arena.push(make_create(arena, 1, kNoNode, kNoNode, 1, PrimitiveKind::View, Role::Group, 0, ""));
+    arena.push(make_bounds(1, {0, 0, 100, 80}));
+    arena.push(make_composite(1, .5f));
+    arena.push(make_create(arena, 2, 1, kNoNode, 2, PrimitiveKind::Canvas, Role::Group, 0, ""));
+    arena.push(make_bounds(2, {10, 10, 40, 30}));
+    host.apply(arena.seal());
+
+    int original_detaches = 0;
+    int replacement_binds = 0;
+    int replacement_detaches = 0;
+    auto lifetime = std::make_shared<int>();
+    const std::weak_ptr<int> original_lifetime = lifetime;
+    host.set_webview2_visual(2, [&, lifetime = std::move(lifetime)](IDCompositionVisual* visual, GpuViewport) {
+        if (!visual) {
+            ++original_detaches;
+            return true;
+        }
+        host.set_webview2_visual(2, [&](IDCompositionVisual* replacement, GpuViewport) {
+            if (!replacement) {
+                ++replacement_detaches;
+                return true;
+            }
+            ++replacement_binds;
+            FrameArena removal;
+            KeelMountOp op{};
+            op.opcode = KEEL_MOUNT_REMOVE_NODE;
+            op.node_id = 2;
+            removal.push(op);
+            host.apply(removal.seal());
+            check(replacement_detaches == 0, "node removal detached a WebView during paint");
+            return true;
+        });
+        check(!original_lifetime.expired() && original_detaches == 0,
+              "binding replacement retired the active callback during paint");
+        return true;
+    });
+
+    SendMessageW(window, WM_PAINT, 0, 0);
+    check(original_lifetime.expired() && original_detaches == 1 && replacement_binds == 0,
+          "the original binding did not retire after the paint traversal");
+    SendMessageW(window, WM_PAINT, 0, 0);
+    check(replacement_binds == 1 && replacement_detaches == 1 && host.node(2) == nullptr,
+          "node removal did not retire the replacement after paint");
+}
+
 void test_accessory_recreation_com_lifetime() {
     std::thread([] {
         const HRESULT initial = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -1399,6 +1450,7 @@ int main() {
     test_agent_binding_lifetime();
     test_settings_fixture();
 #ifdef _WIN32
+    test_webview_binding_can_replace_and_remove_itself_during_paint();
     test_accessory_recreation_com_lifetime();
     test_subtree_pixels();
 #endif

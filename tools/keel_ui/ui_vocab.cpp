@@ -26,6 +26,7 @@ Input(InputProps {value, placeholder, style, role, platform bags, on_click, on_i
 Canvas(CanvasProps {style, role, platform bags, on_click}).
 ShaderView(wgsl, ShaderProps {style, uniforms, children}). WGSL defines
 fn shade(uv: vec2f) -> vec4f and reads keel.size, keel.time, keel.scale.
+GpuView(CanvasProps) from std.ui.gpu_view. Bind a renderer to the mounted surface.
 Overlay(OverlayProps {style, role, platform bags, on_click, children}).
 When(WhenProps {cond, then_view, else_view}).
 Each(EachProps {items, key, render}).
@@ -37,7 +38,7 @@ Popover(PopoverProps {open, anchor_id, style, platform bags, on_close, children}
 Menu(MenuProps {items: []MenuItem{id, label, shortcut, disabled, on_select}, selected_index,
 style, platform bags, on_select}); MenuKey is Up, Down, Home, End, Activate.
 Select(SelectProps {label, open, disabled, options, open_controller, on_open_change}).
-RadioList(MenuProps {items, selected_index, style, platform bags, on_select}).
+RadioList(MenuProps {items, selected_index, style, platform bags, on_select}) renders mutually exclusive options.
 Switch(SwitchProps {label, checked, disabled, controller, on_change, style}).
 Field(FieldProps {label, input, description, error, disabled, read_only, control, style}).
 Tabs(TabsProps {items: []TabItem{id, label, disabled, on_select, children}, active_index,

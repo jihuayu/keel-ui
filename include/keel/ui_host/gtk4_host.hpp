@@ -1,6 +1,7 @@
 #pragma once
 
 #include "keel/ui/layout_pipeline.hpp"
+#include "keel/ui/gpu_view.hpp"
 
 #include <array>
 #include <chrono>
@@ -14,6 +15,7 @@
 #include <vector>
 
 struct _GtkWidget;
+struct _GtkGLArea;
 struct _GskRenderNode;
 
 namespace keel::ui_host {
@@ -117,6 +119,42 @@ struct HostStats {
     uint64_t frame_steps = 0;
 };
 
+struct Gtk4MemorySurface final : ui::GpuSurface {
+    // Premultiplied BGRA8, with stride measured in bytes.
+    std::vector<std::byte> bytes;
+    size_t stride = 0;
+};
+
+struct Gtk4DmaBufPlane {
+    int fd = -1;
+    uint32_t stride = 0;
+    uint32_t offset = 0;
+};
+
+struct Gtk4DmaBufSurface final : ui::GpuSurface {
+    uint32_t fourcc = 0;
+    uint64_t modifier = 0x00ffffffffffffff; // DRM_FORMAT_MOD_INVALID
+    std::vector<Gtk4DmaBufPlane> planes;
+    bool premultiplied = true;
+    // Owns the FDs and keeps them open until GTK releases the texture.
+    std::shared_ptr<const void> storage;
+    std::shared_ptr<const Gtk4MemorySurface> fallback;
+};
+
+class Gtk4GlSurface : public ui::GpuSurface {
+public:
+    // Present the prepared frame with the GtkGLArea context and framebuffer
+    // current. This callback runs on the UI thread and must not wait for the
+    // render thread.
+    virtual bool present(_GtkGLArea* area) const noexcept = 0;
+};
+
+enum class Gtk4GpuPresentation { Texture, GlArea };
+
+#if defined(KEEL_HAVE_GTK4)
+[[nodiscard]] _GtkWidget* gtk4_view(ui::HatchView<ui::Gtk4View> view) noexcept;
+#endif
+
 class Gtk4NativeHost {
 public:
     explicit Gtk4NativeHost(Viewport viewport = {1280, 800});
@@ -175,6 +213,12 @@ public:
     [[nodiscard]] _GtkWidget* native_window() const noexcept;
     [[nodiscard]] _GtkWidget* native_root() const noexcept;
     [[nodiscard]] _GtkWidget* native_widget(NodeId id) const noexcept;
+    [[nodiscard]] ui::Hatch<ui::Gtk4View> hatch(NodeId id = ui::kNoNode);
+    // Mount in a Canvas or a node with a native child container. Null detaches and stops
+    // the renderer. Texture mode imports DMA-BUF on Linux with GTK 4.14+.
+    void set_gpu_view(NodeId id, std::shared_ptr<ui::GpuViewHost> view,
+                      Gtk4GpuPresentation presentation = Gtk4GpuPresentation::Texture);
+    size_t present_gpu_frames();
     // Borrowed snapshot of a repaint boundary, available after GTK renders it.
     [[nodiscard]] _GskRenderNode* native_render_node(NodeId boundary) const noexcept;
     [[nodiscard]] unsigned native_accessible_role(NodeId id) const noexcept;

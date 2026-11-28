@@ -1,0 +1,446 @@
+#include "keel/ui/gpu_view.hpp"
+#include "keel/ui_host/win32_host.hpp"
+
+#ifdef __APPLE__
+#include "keel/ui_host/macos_host.hpp"
+#import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
+#endif
+
+#if defined(KEEL_HAVE_GTK4)
+#include "keel/ui_host/gtk4_host.hpp"
+#include <gtk/gtk.h>
+#endif
+
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
+#include <semaphore>
+#include <thread>
+
+extern "C" int64_t keel_ui_hatch_acquire(int64_t key, uint32_t kind) noexcept;
+extern "C" uint64_t keel_ui_hatch_resolve(int64_t lease, uint32_t kind) noexcept;
+extern "C" void keel_ui_hatch_release(int64_t lease) noexcept;
+
+using namespace keel::ui;
+using namespace std::chrono_literals;
+
+namespace {
+
+void check(bool result, const char* message) {
+    if (!result) {
+        std::cerr << message << '\n';
+        std::abort();
+    }
+}
+
+struct Surface final : GpuSurface {};
+
+struct RenderProbe {
+    std::binary_semaphore entered{0};
+    std::binary_semaphore resume{0};
+    std::thread::id thread;
+    std::thread::id shutdown_thread;
+    std::atomic<unsigned> renders{0};
+    std::atomic<bool> block_for_stop{false};
+    bool stopped = false;
+    bool destroyed = false;
+};
+
+class Renderer final : public GpuRenderer {
+public:
+    explicit Renderer(RenderProbe& probe) : probe_(probe) {}
+    ~Renderer() override { probe_.destroyed = true; }
+
+    void resize(GpuViewport viewport) noexcept override { viewport_ = viewport; }
+
+    std::shared_ptr<const GpuSurface> render(std::stop_token stop) noexcept override {
+        const auto count = ++probe_.renders;
+        probe_.thread = std::this_thread::get_id();
+        if (count == 1 || probe_.block_for_stop) {
+            probe_.entered.release();
+            if (count == 1) {
+                probe_.resume.acquire();
+            } else {
+                std::binary_semaphore canceled{0};
+                std::stop_callback callback(stop, [&] { canceled.release(); });
+                canceled.acquire();
+                probe_.stopped = stop.stop_requested();
+            }
+        }
+        check(viewport_.pixel_width > 0 && viewport_.pixel_height > 0, "rendered an empty viewport");
+        return std::make_shared<Surface>();
+    }
+
+    void shutdown() noexcept override { probe_.shutdown_thread = std::this_thread::get_id(); }
+
+private:
+    RenderProbe& probe_;
+    GpuViewport viewport_;
+};
+
+GpuFrame next_frame(GpuViewHost& host) {
+    const auto deadline = std::chrono::steady_clock::now() + 4s;
+    do {
+        if (auto frame = host.take_frame()) return std::move(*frame);
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < deadline);
+    check(false, "frame was not published");
+    std::abort();
+}
+
+void test_render_thread() {
+    RenderProbe probe;
+    GpuViewHost host(std::make_unique<Renderer>(probe));
+    host.resize({200, 100, 1});
+    check(probe.entered.try_acquire_for(4s), "render thread did not start");
+    const auto render_thread = probe.thread;
+    check(render_thread != std::this_thread::get_id(), "render ran on the UI thread");
+    check(!host.take_frame(), "unfinished frame escaped");
+    const GpuViewport resized{500, 300, 2};
+    host.resize(resized);
+    std::thread engine([&] {
+        check(render_thread != std::this_thread::get_id(), "render ran on the engine thread");
+        for (int i = 0; i < 1000; ++i) host.request_frame();
+    });
+    engine.join();
+    probe.resume.release();
+    const auto frame = next_frame(host);
+    check(frame.viewport == resized && frame.sequence == 2, "resize did not discard the stale frame");
+    host.request_frame();
+    check(next_frame(host).sequence == 3, "new frame was not submitted");
+    check(!host.take_frame(), "frame was delivered twice");
+
+    probe.block_for_stop = true;
+    host.request_frame();
+    check(probe.entered.try_acquire_for(4s), "cancelable render did not start");
+    host.shutdown();
+    host.shutdown();
+    check(probe.stopped && probe.destroyed && probe.shutdown_thread == render_thread,
+          "renderer did not stop and release on its own thread");
+    check(!host.take_frame() && frame.surface, "shutdown did not preserve the presented frame");
+}
+
+void test_hatch() {
+    static_assert(!std::is_convertible_v<Hatch<AppKitView>, Hatch<Win32View>>);
+    static_assert(!std::is_convertible_v<HatchView<AppKitView>, HatchView<Win32View>>);
+    int native = 0;
+    const auto raw = reinterpret_cast<uintptr_t>(&native);
+    HatchRegistry registry;
+    const auto key = registry.publish<AppKitView>(raw);
+    HatchRegistry other_registry;
+    check(!other_registry.revoke(key), "foreign registry revoked a view");
+
+    std::optional<HatchView<AppKitView>> escaped;
+    check(HatchRegistry::with_view(key, [&](HatchView<AppKitView> view) {
+        check(view.raw() == raw, "live hatch resolved incorrectly");
+        escaped = view;
+        std::thread other([&] {
+            check(!view.raw() && !HatchRegistry::with_view(key, [](auto) {}),
+                  "hatch crossed UI thread affinity");
+        });
+        other.join();
+    }), "live hatch failed to acquire");
+    check(escaped->raw() == 0, "hatch lease survived its scope");
+
+    const auto appkit = static_cast<uint32_t>(NativeViewKind::AppKit);
+    const auto win32 = static_cast<uint32_t>(NativeViewKind::Win32);
+    check(!keel_ui_hatch_acquire(key.key(), win32), "wrong native kind was accepted at the ABI");
+    const auto lease = keel_ui_hatch_acquire(key.key(), appkit);
+    check(lease && keel_ui_hatch_resolve(lease, appkit) == raw &&
+              !keel_ui_hatch_resolve(lease, win32), "ABI lease did not check its kind");
+    check(registry.revoke(key) && !keel_ui_hatch_resolve(lease, appkit),
+          "unmount left an active lease valid");
+    keel_ui_hatch_release(lease);
+    const auto replacement = registry.publish<AppKitView>(raw);
+    check(replacement.key() != key.key() && !HatchRegistry::with_view(key, [](auto) {}),
+          "stale hatch resolved a replacement view");
+
+    Hatch<Gtk4View> destroyed;
+    {
+        HatchRegistry temporary;
+        destroyed = temporary.publish<Gtk4View>(raw);
+    }
+    check(!HatchRegistry::with_view(destroyed, [](auto) {}), "destroyed registry left a live key");
+}
+
+void test_win32_layer_plan() {
+    using namespace keel::ui_host;
+    Win32ContractNode scroll;
+    scroll.id = 1;
+    scroll.surface = Win32Surface::Scroll;
+    scroll.bounds = {10, 15, 100, 50};
+    scroll.composite.opacity = .5f;
+    scroll.composite.scroll_x = 5;
+
+    Win32ContractNode gpu;
+    gpu.id = 2;
+    gpu.parent = 1;
+    gpu.bounds = {12, 7, 90, 30};
+    gpu.composite.opacity = .5f;
+    gpu.paint.radius = 4;
+
+    Win32ContractNode popup;
+    popup.id = 3;
+    popup.parent = 1;
+    popup.surface = Win32Surface::Overlay;
+    popup.bounds = {5, 5, 20, 20};
+    Win32ContractNode web;
+    web.id = 4;
+    web.parent = 1;
+    web.bounds = {0, 0, 100, 30};
+    Win32ContractNode approval;
+    approval.id = 5;
+    approval.surface = Win32Surface::Overlay;
+    Win32ContractNode foreground;
+    foreground.id = 6;
+    foreground.parent = 1;
+    foreground.bounds = {0, 0, 50, 50};
+    foreground.composite.opacity = .75f;
+    Win32ContractNode gpu_child;
+    gpu_child.id = 7;
+    gpu_child.parent = 2;
+    gpu_child.bounds = {0, 0, 30, 20};
+    const Win32ContractNode tree[]{scroll, gpu, gpu_child, popup, web, foreground, approval};
+    const Win32SurfaceBinding surfaces[]{{2, Win32LayerKind::GpuView}, {4, Win32LayerKind::WebView2}};
+
+    const auto plain = plan_win32_layers(tree, {}, 2);
+    check(plain.size() == 1 && plain[0].paint_nodes == std::vector<NodeId>{1, 2, 7, 3, 4, 6, 5},
+          "normal windows require a single paint band");
+
+    const auto layered = plan_win32_layers(tree, surfaces, 2);
+    check(layered.size() == 11 && layered[0].paint_nodes.empty() &&
+              layered[1].kind == Win32LayerKind::OpacityGroup && layered[1].node_id == 1 &&
+              layered[1].parent_group == kNoNode && layered[1].opacity == .5f &&
+              layered[2].parent_group == 1 && layered[2].paint_nodes == std::vector<NodeId>{1} &&
+              layered[3].kind == Win32LayerKind::OpacityGroup && layered[3].node_id == 2 &&
+              layered[3].parent_group == 1 && layered[3].opacity == .5f &&
+              layered[4].parent_group == 2 && layered[4].paint_nodes == std::vector<NodeId>{2} &&
+              layered[5].parent_group == 2 && layered[5].kind == Win32LayerKind::GpuView &&
+              layered[6].parent_group == 2 && layered[6].paint_nodes == std::vector<NodeId>{7} &&
+              layered[7].parent_group == 1 && layered[7].paint_nodes == std::vector<NodeId>{4} &&
+              layered[8].parent_group == 1 && layered[8].kind == Win32LayerKind::WebView2 &&
+              layered[9].parent_group == 1 && layered[9].paint_nodes == std::vector<NodeId>{6} &&
+              layered[9].overlay_nodes == std::vector<NodeId>{3} &&
+              layered[10].parent_group == kNoNode && layered[10].overlay_nodes == std::vector<NodeId>{5},
+          "mixed subtree backgrounds, surfaces, and foreground bands must share their opacity groups");
+
+    const auto& layer = layered[5];
+    const auto clip = layer.scroll_clip.value_or(keel::ui::Rect{});
+    check(layer.transform == std::array<float, 6>{1, 0, 0, 1, 34, 44} &&
+              layer.viewport == GpuViewport{180, 60, 2} && layer.opacity == 1 &&
+              layer.radius == 8 && layer.local_clip.w == 180 && layer.local_clip.h == 60 &&
+              clip.x == 20 && clip.y == 30 && clip.w == 200 && clip.h == 100,
+          "the GPU visual must keep its DPI and clipping and inherit opacity from its group");
+
+    Win32NativeHost host;
+    FrameArena arena;
+    for (const auto& node : tree) {
+        KeelMountOp create{};
+        create.opcode = static_cast<uint8_t>(MountOpcode::CreateNode);
+        create.node_id = node.id;
+        create.payload.create.placement.parent = node.parent;
+        create.payload.create.primitive = static_cast<uint8_t>(
+            node.surface == Win32Surface::Overlay ? PrimitiveKind::Overlay : PrimitiveKind::View);
+        arena.push(create);
+        KeelMountOp bounds{};
+        bounds.opcode = KEEL_MOUNT_SET_BOUNDS;
+        bounds.node_id = node.id;
+        bounds.payload.bounds.rect = node.bounds;
+        arena.push(bounds);
+        KeelMountOp composite{};
+        composite.opcode = KEEL_MOUNT_SET_COMPOSITE;
+        composite.node_id = node.id;
+        composite.payload.composite = node.composite;
+        arena.push(composite);
+    }
+    host.apply(arena.seal());
+    RenderProbe probe;
+    auto renderer = std::make_shared<GpuViewHost>(std::make_unique<Renderer>(probe));
+    host.set_gpu_view(2, renderer);
+    host.set_webview2_visual(4, [](IDCompositionVisual*, GpuViewport) { return true; });
+    const auto mounted = host.composition_layers();
+    check(mounted.size() == layered.size() && mounted[5].node_id == 2 && mounted[8].node_id == 4 &&
+              mounted[5].parent_group == 2 && mounted[8].parent_group == 1 &&
+              mounted.back().overlay_nodes == layered.back().overlay_nodes,
+          "the host did not use the layered paint plan");
+    KeelMountOp remove{};
+    remove.opcode = static_cast<uint8_t>(MountOpcode::RemoveNode);
+    remove.node_id = 2;
+    arena.push(remove);
+    host.apply(arena.seal());
+    check(probe.destroyed && host.composition_layers().size() == 6,
+          "node removal left a GPU renderer or its opacity group mounted");
+    host.set_webview2_visual(4, {});
+    check(host.composition_layers().size() == 1, "detached window retained its foreground swap chain plan");
+}
+
+#ifdef __APPLE__
+class SurfaceRenderer final : public GpuRenderer {
+public:
+    void resize(GpuViewport viewport) noexcept override { viewport_ = viewport; }
+    std::shared_ptr<const GpuSurface> render(std::stop_token) noexcept override {
+        @autoreleasepool {
+            NSDictionary* properties = @{
+                (__bridge NSString*)kIOSurfaceWidth: @(viewport_.pixel_width),
+                (__bridge NSString*)kIOSurfaceHeight: @(viewport_.pixel_height),
+                (__bridge NSString*)kIOSurfaceBytesPerElement: @4,
+                (__bridge NSString*)kIOSurfacePixelFormat: @(0x42475241), // BGRA
+            };
+            IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+            check(surface != nullptr, "IOSurface allocation failed");
+            id_.store(IOSurfaceGetID(surface));
+            auto frame = keel::ui_host::macos_gpu_surface(surface);
+            CFRelease(surface);
+            return frame;
+        }
+    }
+
+    IOSurfaceID id() const { return id_.load(); }
+
+private:
+    GpuViewport viewport_;
+    std::atomic<IOSurfaceID> id_{0};
+};
+
+void test_macos_composition() {
+    using namespace keel::ui_host;
+    MacOsNativeHost mac;
+    FrameArena arena;
+    const auto make_node = [&](NodeId id, NodeId parent) {
+        KeelMountOp create{};
+        create.node_id = id;
+        create.opcode = static_cast<uint8_t>(MountOpcode::CreateNode);
+        create.payload.create.placement.parent = parent;
+        arena.push(create);
+        KeelMountOp bounds{};
+        bounds.node_id = id;
+        bounds.opcode = static_cast<uint8_t>(MountOpcode::SetBounds);
+        bounds.payload.bounds.rect = {0, 0, 24, 12};
+        arena.push(bounds);
+    };
+    make_node(1, kNoNode);
+    make_node(2, 1);
+    mac.apply(arena.seal());
+
+    const auto hatch = mac.hatch(1);
+    NSView* node = (__bridge NSView*)mac.native_view_of(1);
+    check(HatchRegistry::with_view(hatch, [&](auto view) {
+        check(appkit_view(view) == node, "AppKit hatch resolved a different NSView");
+    }), "AppKit hatch failed to acquire");
+
+    auto renderer = std::make_unique<SurfaceRenderer>();
+    auto* renderer_ptr = renderer.get();
+    auto gpu = std::make_shared<GpuViewHost>(std::move(renderer));
+    mac.set_gpu_view(1, gpu);
+    const auto deadline = std::chrono::steady_clock::now() + 4s;
+    size_t presented = 0;
+    while (!(presented = mac.present_gpu_frames()) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    check(presented == 1 && node.subviews.count == 2 && (__bridge void*)node.subviews.lastObject ==
+              mac.native_view_of(2), "GPU layer was not placed below native children");
+    NSView* gpu_view = node.subviews.firstObject;
+    CFTypeRef contents = (__bridge CFTypeRef)gpu_view.layer.contents;
+    check(contents && CFGetTypeID(contents) == IOSurfaceGetTypeID(),
+          "CALayer contents is not an IOSurface");
+    IOSurfaceRef surface = (IOSurfaceRef)contents;
+    check(IOSurfaceGetID(surface) == renderer_ptr->id() &&
+              IOSurfaceGetWidth(surface) == 24 && IOSurfaceGetHeight(surface) == 12,
+          "CALayer did not receive the original IOSurface");
+
+    KeelMountOp remove{};
+    remove.node_id = 1;
+    remove.opcode = static_cast<uint8_t>(MountOpcode::RemoveNode);
+    arena.push(remove);
+    mac.apply(arena.seal());
+    check(!HatchRegistry::with_view(hatch, [](auto) {}) && !gpu->take_frame() &&
+              mac.present_gpu_frames() == 0 && gpu_view.layer.contents == nil,
+          "unmount left an AppKit hatch or GPU surface attached");
+}
+#endif
+
+#if defined(KEEL_HAVE_GTK4)
+class GtkRenderer final : public GpuRenderer {
+public:
+    void resize(GpuViewport viewport) noexcept override { viewport_ = viewport; }
+    std::shared_ptr<const GpuSurface> render(std::stop_token) noexcept override {
+        auto memory = std::make_shared<keel::ui_host::Gtk4MemorySurface>();
+        memory->stride = viewport_.pixel_width * 4;
+        memory->bytes.resize(memory->stride * viewport_.pixel_height, std::byte{0xff});
+        auto frame = std::make_shared<keel::ui_host::Gtk4DmaBufSurface>();
+        frame->fallback = std::move(memory);
+        return frame;
+    }
+
+private:
+    GpuViewport viewport_;
+};
+
+void test_gtk4_composition() {
+    using namespace keel::ui_host;
+    Gtk4NativeHost gtk;
+    if (!gtk.initialize_native()) {
+        std::cout << "GTK4 presentation test skipped because no display is available\n";
+        return;
+    }
+    FrameArena arena;
+    for (const NodeId id : {1u, 2u}) {
+        KeelMountOp create{};
+        create.opcode = static_cast<uint8_t>(MountOpcode::CreateNode);
+        create.node_id = id;
+        create.payload.create.placement.parent = id == 1 ? kNoNode : 1;
+        if (id == 2) create.payload.create.primitive = static_cast<uint8_t>(keel::ui_host::PrimitiveKind::Canvas);
+        arena.push(create);
+        KeelMountOp bounds{};
+        bounds.node_id = id;
+        bounds.opcode = static_cast<uint8_t>(MountOpcode::SetBounds);
+        bounds.payload.bounds.rect = {0, 0, 24, 12};
+        arena.push(bounds);
+    }
+    gtk.apply(arena.seal());
+    auto renderer = std::make_shared<GpuViewHost>(std::make_unique<GtkRenderer>());
+    gtk.set_gpu_view(1, renderer);
+    const auto deadline = std::chrono::steady_clock::now() + 4s;
+    while (!gtk.present_gpu_frames() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    GtkWidget* node = gtk.native_widget(1);
+    GtkWidget* picture = gtk_widget_get_first_child(node);
+    check(GTK_IS_PICTURE(picture) && gtk_widget_get_next_sibling(picture) ==
+              gtk_widget_get_parent(gtk.native_widget(2)), "GTK4 GPU view covered a native child");
+    GdkPaintable* texture = gtk_picture_get_paintable(GTK_PICTURE(picture));
+    const int scale = gtk_widget_get_scale_factor(picture);
+    check(GDK_IS_MEMORY_TEXTURE(texture) && gdk_texture_get_width(GDK_TEXTURE(texture)) == 24 * scale &&
+              gdk_texture_get_height(GDK_TEXTURE(texture)) == 12 * scale, "GTK4 lost the DMA-BUF fallback");
+    const auto hatch = gtk.hatch(1);
+    check(HatchRegistry::with_view(hatch, [&](auto view) {
+        check(gtk4_view(view) == node, "GTK4 hatch resolved a different widget");
+    }), "GTK4 hatch failed to acquire");
+
+    gtk.set_gpu_view(1, nullptr);
+    auto gl = std::make_shared<GpuViewHost>(std::make_unique<GtkRenderer>());
+    gtk.set_gpu_view(2, gl, Gtk4GpuPresentation::GlArea);
+    GtkWidget* canvas = gtk.native_widget(2);
+    check(GTK_IS_DRAWING_AREA(canvas) && GTK_IS_GL_AREA(gtk_widget_get_next_sibling(canvas)),
+          "GTK4 did not mount a GLArea in the Canvas");
+    gtk.shutdown_native();
+    check(!HatchRegistry::with_view(hatch, [](auto) {}) && !gl->take_frame(),
+          "GTK4 shutdown left a hatch or renderer active");
+}
+#endif
+
+} // namespace
+
+int main() {
+    test_render_thread();
+    test_hatch();
+    test_win32_layer_plan();
+#ifdef __APPLE__
+    @autoreleasepool { test_macos_composition(); }
+#endif
+#if defined(KEEL_HAVE_GTK4)
+    test_gtk4_composition();
+#endif
+}

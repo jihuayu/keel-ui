@@ -90,10 +90,12 @@ public:
     const Json& type(std::string_view ref) const { return find(types_, ref); }
 
     std::string ui_builder(const Json& function) const {
-        if (function.at("package").text() != "x.ui") return {};
         const auto source = function.at("span").at("source_id").number<int64_t>();
         if (!source || !bundled_sources_.contains(*source)) return {};
-        return function.at("name").text();
+        const auto package = function.at("package").text();
+        auto name = function.at("name").text();
+        if (package == "std.ui.gpu_view" && name == "GpuView") return "Canvas";
+        return package == "x.ui" ? name : std::string{};
     }
 
     uint64_t contract(std::string_view package) const {

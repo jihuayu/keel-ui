@@ -299,7 +299,10 @@ int run_check(const KeelcClient& client, const Arguments& args) {
         return 1;
     }
     const auto verified = client.verified_ui_sources(opts.input, document);
-    const auto lowered = lower_analysis_json(document, {.verified_ui_sources = verified});
+    LowerOptions options;
+    options.verified_ui_sources = verified;
+    if (result.legacy_bundled_sources) options.legacy_bundled_sources = *result.legacy_bundled_sources;
+    const auto lowered = lower_analysis_json(document, options);
     if (!lowered.ok()) {
         print_diagnostics(lowered.diagnostics, opts.json);
         return 1;
@@ -333,7 +336,10 @@ int run_build(const KeelcClient& client, const Arguments& args, const fs::path& 
     }
     if (web || !opts.view_hir.empty()) {
         const auto verified = client.verified_ui_sources(opts.input, document);
-        const auto lowered = lower_analysis_json(document, {.verified_ui_sources = verified});
+        LowerOptions options;
+        options.verified_ui_sources = verified;
+        if (checked.legacy_bundled_sources) options.legacy_bundled_sources = *checked.legacy_bundled_sources;
+        const auto lowered = lower_analysis_json(document, options);
         if (!lowered.ok()) {
             print_diagnostics(lowered.diagnostics, false);
             return 1;

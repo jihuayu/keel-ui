@@ -77,11 +77,19 @@ add_test(NAME keel_ui_clock_controller_tests COMMAND keel_ui_clock_controller_te
     "${PROJECT_SOURCE_DIR}" "${KEEL_UI_KEELC}")
 set_tests_properties(keel_ui_clock_controller_tests PROPERTIES
     TIMEOUT 60 ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
+keel_ui_test(keel_ui_gpu_view_tests test_ui_gpu_view.cpp keel_ui_host_win32 Threads::Threads)
+set_tests_properties(keel_ui_gpu_view_tests PROPERTIES TIMEOUT 20)
+if(KEEL_ENABLE_GTK4_NATIVE)
+    target_link_libraries(keel_ui_gpu_view_tests PRIVATE keel_ui_host_gtk4)
+endif()
 keel_ui_test(keel_ui_host_gtk4_tests test_ui_host_gtk4.cpp keel_ui_host_gtk4)
 keel_ui_test(keel_ui_host_win32_tests test_ui_host_win32.cpp keel_ui_host_win32)
 target_compile_definitions(keel_ui_host_win32_tests PRIVATE
     KEEL_UI_FIXTURES_DIR="${PROJECT_SOURCE_DIR}/conformance/fixtures")
 if(APPLE)
+    set_source_files_properties(test_ui_gpu_view.cpp PROPERTIES LANGUAGE OBJCXX)
+    target_compile_options(keel_ui_gpu_view_tests PRIVATE -fobjc-arc)
+    target_link_libraries(keel_ui_gpu_view_tests PRIVATE keel_ui_host_macos)
     keel_ui_test(keel_ui_host_macos_tests test_ui_host_macos.mm keel_ui_host_macos)
     target_compile_options(keel_ui_host_macos_tests PRIVATE -fobjc-arc)
     target_compile_definitions(keel_ui_host_macos_tests PRIVATE
@@ -135,6 +143,14 @@ set_tests_properties(keelc_ui_fmt_lint_tests PROPERTIES WORKING_DIRECTORY "${PRO
         ENVIRONMENT "KEELC_BIN=${KEEL_UI_KEELC};KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
     set_property(TEST test_keel_ui_cli APPEND PROPERTY
         ENVIRONMENT "KEEL_TOOL_PATH=$<TARGET_FILE_DIR:keel-ui>")
+    add_test(NAME keelc_ui_gpu_view COMMAND "${KEEL_UI_KEELC}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_gpu_view.keel")
+    set_tests_properties(keelc_ui_gpu_view PROPERTIES
+        ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
+    add_test(NAME keelc_ui_hatch_check COMMAND "${KEEL_UI_KEELC}" check
+        "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_hatch.keel")
+    set_tests_properties(keelc_ui_hatch_check PROPERTIES
+        ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
     add_test(NAME keelc_stage1_ui_rx_selector COMMAND "${CMAKE_COMMAND}" -E env "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache" "${KEEL_UI_KEELC}" run "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_rx_selector.keel")
     add_test(NAME keelc_stage1_ui_behaviors_base COMMAND "${KEEL_UI_KEELC}" run
         "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_behaviors_base.keel")
