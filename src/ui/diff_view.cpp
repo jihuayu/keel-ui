@@ -241,6 +241,57 @@ WordChanges word_changes(std::string_view old_text, std::string_view new_text) {
     return result;
 }
 
+std::pair<TextRange, TextRange> long_line_change(std::string_view before, std::string_view after) {
+    // Long lines get a single changed range between their common prefix and suffix.
+    const auto match = std::mismatch(before.begin(), before.end(), after.begin(), after.end()).first;
+    size_t start = match - before.begin();
+    const auto boundary = [](std::string_view text, size_t byte) {
+        return byte == text.size() || glyph_columns(text[byte]) != 0;
+    };
+    while (start && (!boundary(before, start) || !boundary(after, start))) --start;
+    size_t a = before.size(), b = after.size();
+    while (a > start && b > start && before[a - 1] == after[b - 1]) {
+        --a;
+        --b;
+    }
+    while (!boundary(before, a) || !boundary(after, b)) {
+        ++a;
+        ++b;
+    }
+    return {{start, a}, {start, b}};
+}
+
+struct LineColumns {
+    std::vector<TextPosition> checkpoints{{0, 0}};
+
+    explicit LineColumns(std::string_view line) {
+        size_t column = 0;
+        for (size_t byte = 0; byte < line.size(); ++byte) {
+            const auto width = glyph_columns(line[byte]);
+            if (width && byte - checkpoints.back().byte >= 512) checkpoints.push_back({byte, column});
+            column += width;
+        }
+        checkpoints.push_back({line.size(), column});
+    }
+
+    TextPosition position(std::string_view line, size_t target) const {
+        const auto point = std::prev(std::ranges::upper_bound(checkpoints, target, {}, &TextPosition::column));
+        const auto local = position_at_column(line.substr(point->byte), target - point->column);
+        return {point->byte + local.byte, point->column + local.column};
+    }
+};
+
+using LongLines = std::unordered_map<size_t, LineColumns>;
+
+LongLines index_long_lines(Parts lines) {
+    LongLines result;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const auto text = split_line_ending(lines[i]).text;
+        if (text.size() > inline_text_bytes) result.try_emplace(i, text);
+    }
+    return result;
+}
+
 struct IndexedRow {
     DiffRowKind kind;
     size_t hunk;
@@ -257,12 +308,15 @@ std::string format_range(WorkbenchRange range) {
 struct DiffModel::Impl {
     const std::string before, after;
     const std::vector<std::string_view> old_lines, new_lines;
+    const LongLines old_columns, new_columns;
+    std::unordered_map<size_t, std::pair<TextRange, TextRange>> long_changes;
     std::vector<DiffHunk> hunks;
     std::vector<std::string> headings;
     std::vector<IndexedRow> unified, split;
 
     Impl(std::string_view old_text, std::string_view new_text, size_t context)
-        : before(old_text), after(new_text), old_lines(document_lines(before)), new_lines(document_lines(after)) {
+        : before(old_text), after(new_text), old_lines(document_lines(before)), new_lines(document_lines(after)),
+          old_columns(index_long_lines(old_lines)), new_columns(index_long_lines(new_lines)) {
         const auto edits = edit_blocks(old_lines, new_lines);
         for (size_t i = 0; i < edits.size();) {
             size_t end = i + 1;
@@ -313,6 +367,12 @@ void DiffModel::Impl::add_hunk(std::span<const EditBlock> edits, size_t context)
             const auto unified_index = unified_start + i + (i < old_count ? 0 : old_count);
             split.push_back({kind, id, i < old_count ? a + i : no_line,
                              i < new_count ? b + i : no_line, unified_index});
+            if (kind == DiffRowKind::Modified &&
+                (old_columns.contains(a + i) || new_columns.contains(b + i))) {
+                const auto old_text = split_line_ending(old_lines[a + i]).text;
+                const auto new_text = split_line_ending(new_lines[b + i]).text;
+                long_changes.emplace(a + i, long_line_change(old_text, new_text));
+            }
         }
         a = edit.before.end;
         b = edit.after.end;
@@ -346,8 +406,16 @@ DiffRow DiffModel::row(DiffMode mode, size_t index) const {
     const auto after = split_line_ending(has_after ? impl_->new_lines[entry.after] : std::string_view{});
     const bool paired = has_before && has_after;
     const bool ending_changed = paired && before.ending != after.ending;
-    auto spans = paired && entry.kind != DiffRowKind::Context
-        ? word_changes(before.text, after.text) : WordChanges{};
+    WordChanges spans;
+    if (paired && entry.kind != DiffRowKind::Context) {
+        if (const auto change = impl_->long_changes.find(entry.before); change != impl_->long_changes.end()) {
+            const auto [old_range, new_range] = change->second;
+            if (old_range.begin != old_range.end) spans.first.push_back(old_range);
+            if (new_range.begin != new_range.end) spans.second.push_back(new_range);
+        } else {
+            spans = word_changes(before.text, after.text);
+        }
+    }
     if (has_before && (mode == DiffMode::SideBySide || entry.kind != DiffRowKind::Added))
         result.before = DiffLine{entry.before + 1, before.text, std::move(spans.first), before.ending,
                                  ending_changed || (!paired && before.ending == DiffLineEnding::None)};
@@ -365,11 +433,15 @@ constexpr uint32_t remove_bg = 0xffececff, remove_word = 0xffbfc4ff;
 struct DiffPane {
     NodeId node = kNoNode, numbers = kNoNode, content = kNoNode;
     std::vector<NodeId> spans;
+    WorkbenchRange columns;
+    size_t first_column = 0;
 };
 
 struct MountedDiffRow {
     NodeId node;
     DiffPane left, right;
+    std::optional<size_t> index;
+    DiffRow row{};
 };
 
 }
@@ -379,20 +451,27 @@ struct DiffView::Impl {
     Viewport viewport;
     DiffModel model;
     DiffMode mode;
-    float height;
+    float height, font_size, mono_advance;
     double x = 0, y = 0;
     NodeId root = kNoNode;
     WorkbenchRange visible;
     std::vector<MountedDiffRow> mounted;
 
     Impl(SimWindow& window, Viewport viewport, DiffModel model, DiffMode mode, float height)
-        : window(window), viewport(viewport), model(std::move(model)), mode(mode), height(height) {}
+        : window(window), viewport(viewport), model(std::move(model)), mode(mode), height(height),
+          font_size(std::min(14.0f, height * 0.75f)), mono_advance(mono_column_advance(font_size)) {}
     ~Impl() { unmount(window, root); }
 
     void render();
-    void render_pane(NodeId row, DiffPane& pane, float width, const DiffLine* line,
+    void invalidate_rows() {
+        for (auto& row : mounted) row.index.reset();
+    }
+    void render_pane(NodeId row, DiffPane& pane, float width, bool rebind,
+                     const DiffLine* line, const LineColumns* index,
                      uint32_t background, uint32_t emphasis, std::string_view mark,
                      std::string_view heading = {}, std::optional<size_t> previous = {});
+    void render_spans(DiffPane& pane, const DiffLine* line, std::string_view heading,
+                      const LineColumns* index, WorkbenchRange columns, uint32_t emphasis);
 };
 
 DiffView::DiffView(SimWindow& window, NodeId parent, Viewport viewport,
@@ -410,9 +489,10 @@ DiffView::DiffView(SimWindow& window, NodeId parent, Viewport viewport,
 
 DiffView::~DiffView() = default;
 
-void DiffView::Impl::render_pane(NodeId row, DiffPane& pane, float width, const DiffLine* line,
-                                  uint32_t background, uint32_t emphasis, std::string_view mark,
-                                  std::string_view heading, std::optional<size_t> previous) {
+void DiffView::Impl::render_pane(NodeId row, DiffPane& pane, float width, bool rebind,
+                                const DiffLine* line, const LineColumns* index,
+                                uint32_t background, uint32_t emphasis, std::string_view mark,
+                                std::string_view heading, std::optional<size_t> previous) {
     auto style = box(width, height, Direction::Row);
     style.paint.bg = background;
     if (!pane.node) {
@@ -421,7 +501,6 @@ void DiffView::Impl::render_pane(NodeId row, DiffPane& pane, float width, const 
         pane.content = mount(window, pane.node, PrimitiveKind::Scroll, Role::Group, {});
     }
     patch(window, pane.node, style);
-    const auto font_size = std::min(14.0f, height * 0.75f);
     const float gutter_width = heading.empty()
         ? std::min(width, previous ? 130.0f : 78.0f) : 0;
     auto number_style = box(gutter_width, height);
@@ -429,24 +508,34 @@ void DiffView::Impl::render_pane(NodeId row, DiffPane& pane, float width, const 
     number_style.font_token = static_cast<uint32_t>(FontToken::TabularNums);
     number_style.paint.color = gutter_fg;
     patch(window, pane.numbers, number_style);
-    std::string numbers;
-    if (line) {
-        if (previous) numbers = std::to_string(*previous) + "   ";
-        numbers += mark;
-        numbers += std::to_string(line->number);
+    if (rebind) {
+        std::string numbers;
+        if (line) {
+            if (previous) numbers = std::to_string(*previous) + "   ";
+            numbers += mark;
+            numbers += std::to_string(line->number);
+        }
+        window.set_text(pane.numbers, numbers);
     }
-    window.set_text(pane.numbers, numbers);
     auto content_style = box(width - gutter_width, height, Direction::Row);
-    content_style.composite.scroll_x = heading.empty() ? static_cast<float>(x) : 0;
+    const auto columns = index ? text_window(x, content_style.width, mono_advance) : WorkbenchRange{};
+    if (rebind || pane.columns != columns) render_spans(pane, line, heading, index, columns, emphasis);
+    content_style.composite.scroll_x = heading.empty()
+        ? static_cast<float>(x - double(pane.first_column) * mono_advance) : 0;
     patch(window, pane.content, content_style);
+}
 
+void DiffView::Impl::render_spans(DiffPane& pane, const DiffLine* line, std::string_view heading,
+                                 const LineColumns* index, WorkbenchRange columns, uint32_t emphasis) {
     const auto text = line ? line->text : heading;
+    const auto first = index ? index->position(text, columns.begin) : TextPosition{0, 0};
+    const auto end = index ? index->position(text, columns.end).byte : text.size();
     size_t used = 0;
     const auto span = [&](std::string_view part, uint32_t bg) {
         if (part.empty()) return;
-        const auto measure = window.measure_text(part, FontToken::Mono, font_size,
-                                                 std::numeric_limits<float>::infinity());
-        auto span_style = box(measure.w + 0.001f, height);
+        const auto width = index ? double(text_columns(part)) * mono_advance
+            : window.measure_text(part, FontToken::Mono, font_size, std::numeric_limits<float>::infinity()).w + 0.001f;
+        auto span_style = box(static_cast<float>(width), height);
         span_style.font_token = static_cast<uint32_t>(FontToken::Mono);
         span_style.font_size = font_size;
         span_style.paint.color = fg;
@@ -456,43 +545,58 @@ void DiffView::Impl::render_pane(NodeId row, DiffPane& pane, float width, const 
         patch(window, pane.spans[used], span_style);
         window.set_text(pane.spans[used++], part);
     };
-    size_t offset = 0;
+    size_t offset = first.byte;
     if (line) {
         for (const auto& change : line->changed_words) {
-            span(text.substr(offset, change.begin - offset), 0);
-            span(text.substr(change.begin, change.end - change.begin), emphasis);
-            offset = change.end;
+            const auto start = std::clamp(change.begin, first.byte, end);
+            const auto stop = std::clamp(change.end, first.byte, end);
+            span(text.substr(offset, start - offset), 0);
+            span(text.substr(start, stop - start), emphasis);
+            offset = stop;
         }
     }
-    span(text.substr(offset), 0);
-    if (line && line->show_ending) span(line_ending_marker(line->ending), emphasis);
+    span(text.substr(offset, end - offset), 0);
+    if (line && line->show_ending && end == text.size()) span(line_ending_marker(line->ending), emphasis);
     while (pane.spans.size() > used) {
         window.remove_node(pane.spans.back());
         pane.spans.pop_back();
     }
+    pane.columns = columns;
+    pane.first_column = first.column;
 }
 
 void DiffView::Impl::render() {
     const auto total = model.row_count(mode);
     y = scroll_offset(y, double(total) * height, viewport.h);
     x = std::isnan(x) ? 0.0 : std::clamp(x, 0.0, double(std::numeric_limits<float>::max()));
+    const auto previous_visible = visible;
     visible = fixed_window(total, height, y, viewport.h);
     auto style = box(viewport.w, viewport.h);
     style.composite.scroll_y = visible.size() ? static_cast<float>(y - double(visible.begin) * height) : 0;
     patch(window, root, style);
+    const auto row_style = box(viewport.w, height, Direction::Row);
+    while (mounted.size() < visible.size())
+        mounted.push_back({mount(window, root, PrimitiveKind::View, Role::Row, row_style), {}, {}, {}});
+    const bool reordered = align_rows(mounted, previous_visible, visible);
     while (mounted.size() > visible.size()) {
         window.remove_node(mounted.back().node);
         mounted.pop_back();
     }
+    const auto lookup = [](const LongLines& lines, const DiffLine* line) -> const LineColumns* {
+        if (!line || line->text.size() <= inline_text_bytes) return nullptr;
+        return &lines.at(line->number - 1);
+    };
     for (size_t i = 0; i < visible.size(); ++i) {
-        const auto row_style = box(viewport.w, height, Direction::Row);
-        if (i == mounted.size())
-            mounted.push_back({mount(window, root, PrimitiveKind::View, Role::Row, row_style), {}, {}});
         auto& m = mounted[i];
         patch(window, m.node, row_style);
-        const auto row = model.row(mode, visible.begin + i);
+        const auto index = visible.begin + i;
+        const bool rebind = m.index != index;
+        if (rebind) m.row = model.row(mode, index);
+        const auto& row = m.row;
         const auto* before = row.before ? &*row.before : nullptr;
         const auto* after = row.after ? &*row.after : nullptr;
+        const auto* old_columns = lookup(model.impl_->old_columns, before);
+        const auto* new_columns = lookup(model.impl_->new_columns, after);
         const bool heading = row.kind == DiffRowKind::HunkHeader;
         const bool paired = !heading && mode == DiffMode::SideBySide;
         if (!paired && m.right.node) {
@@ -500,20 +604,22 @@ void DiffView::Impl::render() {
             m.right = {};
         }
         if (heading) {
-            render_pane(m.node, m.left, viewport.w, nullptr, 0xe2e8f0ff, 0, {}, row.heading);
+            render_pane(m.node, m.left, viewport.w, rebind, nullptr, nullptr, 0xe2e8f0ff, 0, {}, row.heading);
         } else if (paired) {
             const auto half = viewport.w / 2;
             const bool changed = row.kind != DiffRowKind::Context;
-            render_pane(m.node, m.left, half, before, changed && before ? remove_bg : 0, remove_word, {});
-            render_pane(m.node, m.right, viewport.w - half, after, changed && after ? add_bg : 0, add_word, {});
+            render_pane(m.node, m.left, half, rebind, before, old_columns, changed && before ? remove_bg : 0, remove_word, {});
+            render_pane(m.node, m.right, viewport.w - half, rebind, after, new_columns, changed && after ? add_bg : 0, add_word, {});
         } else {
             const bool removed = row.kind == DiffRowKind::Removed, added = row.kind == DiffRowKind::Added;
             const auto previous = before && after ? std::optional<size_t>{before->number} : std::nullopt;
-            render_pane(m.node, m.left, viewport.w, after ? after : before,
+            render_pane(m.node, m.left, viewport.w, rebind, after ? after : before, after ? new_columns : old_columns,
                         removed ? remove_bg : added ? add_bg : 0, removed ? remove_word : add_word,
                         removed ? "- " : added ? "+ " : "  ", {}, previous);
         }
+        m.index = index;
     }
+    if (reordered) order_rows(window, root, mounted);
 }
 
 void DiffView::resize(Viewport viewport) {
@@ -523,6 +629,7 @@ void DiffView::resize(Viewport viewport) {
 }
 
 void DiffView::set_model(DiffModel model) {
+    impl_->invalidate_rows();
     impl_->model = std::move(model);
     impl_->render();
 }
@@ -536,6 +643,7 @@ void DiffView::set_mode(DiffMode mode) {
         v.y = double(row) * v.height + offset;
     }
     v.mode = mode;
+    v.invalidate_rows();
     v.render();
 }
 

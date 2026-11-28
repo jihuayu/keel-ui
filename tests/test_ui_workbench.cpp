@@ -416,6 +416,13 @@ bool has_text(const LayoutPipeline& layout, NodeId node, std::string_view text, 
     return false;
 }
 
+size_t largest_text(const LayoutPipeline& layout, NodeId node) {
+    size_t bytes = layout.node(node).text.size();
+    for (auto child = layout.node(node).first_child; child; child = layout.node(child).next_sibling)
+        bytes = std::max(bytes, largest_text(layout, child));
+    return bytes;
+}
+
 void diff_mode_scroll_anchor() {
     const DiffModel model("a\nb\nc\nd\ne\nf\nend\n", "u\nv\nw\nx\ny\nz\nextra\nend\n");
     SimWindow window({360, 20});
@@ -460,6 +467,43 @@ void diff_line_endings() {
     check(has_text(window.layout(), view.node(), " [No newline]", 0xb8edc8ff));
     view.set_model(DiffModel("old\n", "new\n"));
     check(!has_text(window.layout(), view.node(), " [LF]", 0xffbfc4ff));
+}
+
+void diff_long_line() {
+    const size_t length = 1'000'000;
+    const std::string prefix = "é\t" + std::string(length, 'a');
+    const DiffModel model(prefix + "🐈 tail\nend\n", prefix + "🐉 tail\r\nend\n");
+    const auto row = model.row(DiffMode::SideBySide, 1);
+    check(row.before->changed_words == std::vector<TextRange>{{prefix.size(), prefix.size() + 4}});
+    check(row.after->changed_words == row.before->changed_words);
+    SimWindow window({500, 40});
+    DiffView view(window, kNoNode, {500, 40}, model, DiffMode::SideBySide);
+    (void)window.commit();
+    check(largest_text(window.layout(), view.node()) < 256);
+    check(!has_text(window.layout(), view.node(), "🐈", 0xffbfc4ff));
+
+    const auto x = (length + 5) * double(14.0f * 0.6f);
+    (void)window.frame([&] { view.scroll_to(0, x); });
+    check(largest_text(window.layout(), view.node()) < 256);
+    check(has_text(window.layout(), view.node(), "🐈", 0xffbfc4ff));
+    check(has_text(window.layout(), view.node(), "🐉", 0xb8edc8ff));
+    check(has_text(window.layout(), view.node(), " [CRLF]", 0xb8edc8ff));
+    const auto& cache = window.layout().text_cache();
+    const auto measures = cache.cache_hits() + cache.cache_misses();
+    for (size_t i = 1; i <= 20; ++i) {
+        (void)window.frame([&] { view.scroll_to(0, x + i * 0.25); });
+        check_budget(window);
+        check(window.last_commit_relayout_nodes() == 0 && cache.cache_hits() + cache.cache_misses() == measures);
+    }
+
+    const auto heading = window.layout().node(view.node()).first_child;
+    const auto retained = window.layout().node(heading).next_sibling;
+    (void)window.frame([&] { view.scroll_to(20, x); });
+    check(window.layout().node(view.node()).first_child == retained);
+    check(has_text(window.layout(), retained, "🐉", 0xb8edc8ff));
+    view.set_mode(DiffMode::Unified);
+    check(has_text(window.layout(), view.node(), "🐈", 0xffbfc4ff));
+    check(has_text(window.layout(), view.node(), "🐉", 0xb8edc8ff));
 }
 
 void diff_view() {
@@ -547,6 +591,7 @@ int main() {
         code_editor_long_line();
         diff_mode_scroll_anchor();
         diff_line_endings();
+        diff_long_line();
         diff_view();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
