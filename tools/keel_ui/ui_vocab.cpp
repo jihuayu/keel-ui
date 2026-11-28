@@ -80,7 +80,11 @@ physical sleeps. Approval is bound to the target generation, action, arguments, 
 Style fields: width, height, min_width, min_height, max_width, max_height, flex, gap,
 direction, align, justify, overflow, padding, margin, radius, border_width, opacity, bg,
 border_color, shadow, sized_by_parent, repaint_boundary.
-FlexDir: Row, Column. Align: Stretch, Start, Center, End, Baseline.
+Display: Stack, Flex, Grid. FlexDir: Row, Column, RowReverse, ColumnReverse.
+FlexWrap: NoWrap, Wrap, WrapReverse. Align: Stretch, Start, Center, End, Baseline, Auto.
+Flex: flex_grow, flex_shrink, flex_basis, align_self, align_content, row_gap, column_gap, order.
+Grid tracks: grid_template_columns/rows ("80px auto 1fr"). Grid placement: grid_column/row ("2 / span 2").
+use_safe_area, use_keyboard_inset. FontVariantNumeric: Normal, TabularNums.
 Justify: Start, Center, End, SpaceBetween, SpaceAround, SpaceEvenly.
 Overflow: Visible, Hidden, Scroll. Edges.all(n), symmetric(vertical, horizontal), zero().
 ColorToken: Transparent, FgPrimary, FgSecondary, Surface, SurfaceCard, BorderSubtle, Accent.

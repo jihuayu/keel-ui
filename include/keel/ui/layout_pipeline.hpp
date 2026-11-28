@@ -3,6 +3,7 @@
 #include "keel/ui/mount_batch.hpp"
 #include "keel/ui/prepared_text.hpp"
 #include "keel/view_backend/view_hir.hpp"
+#include "keel/view_backend/grid_style.hpp"
 
 #include <array>
 #include <unordered_map>
@@ -53,20 +54,9 @@ struct LayoutEnvironment {
     bool operator==(const LayoutEnvironment&) const = default;
 };
 
-enum class GridUnit : uint8_t { Auto, Px, Fr };
-struct GridTrack {
-    GridUnit unit = GridUnit::Auto;
-    float value = 0;
-    static constexpr GridTrack px(float size) noexcept { return {GridUnit::Px, size}; }
-    static constexpr GridTrack fr(float weight) noexcept { return {GridUnit::Fr, weight}; }
-    bool operator==(const GridTrack&) const = default;
-};
-
-struct GridPlacement {
-    uint16_t start = 0; // CSS line numbers are one-based. Zero requests auto placement.
-    uint16_t span = 1;
-    bool operator==(const GridPlacement&) const = default;
-};
+using view_backend::GridUnit;
+using view_backend::GridTrack;
+using view_backend::GridPlacement;
 
 struct Style {
     // Negative extents are auto. Overlay offsets are relative to its parent.

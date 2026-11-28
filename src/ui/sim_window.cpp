@@ -62,6 +62,12 @@ void check_property(PropertyId property, DirtyTier tier, const Literal& value) {
             "invalid HIR property codec or dirty tier");
 }
 
+template<class T>
+T style_enum(uint32_t tag, T last) {
+    require(tag <= static_cast<uint32_t>(last), "invalid HIR style enum");
+    return static_cast<T>(tag);
+}
+
 void apply_style(Style& s, PropertyId property, const Literal& v) {
     using enum PropertyId;
     const auto u = low(v);
@@ -87,18 +93,35 @@ void apply_style(Style& s, PropertyId property, const Literal& v) {
     case Margin: s.margin = Edges::all(f); break;
     case Gap: s.gap = f; break;
     case Flex: s.flex = f; break;
-    case Direction:
-        require(u <= static_cast<uint32_t>(ui::Direction::Column), "invalid HIR direction");
-        s.direction = static_cast<ui::Direction>(u);
+    case Direction: s.direction = style_enum(u, ui::Direction::ColumnReverse); break;
+    case Align: s.align = style_enum(u, ui::Align::Baseline); break;
+    case Justify: s.justify = style_enum(u, ui::Justify::SpaceEvenly); break;
+    case Display: s.display = style_enum(u, ui::Display::Grid); break;
+    case FlexWrap: s.flex_wrap = style_enum(u, ui::FlexWrap::WrapReverse); break;
+    case FlexGrow: s.flex_grow = f; break;
+    case FlexShrink: s.flex_shrink = f; break;
+    case FlexBasis: s.flex_basis = f; break;
+    case AlignSelf: s.align_self = style_enum(u, ui::Align::Auto); break;
+    case AlignContent: s.align_content = style_enum(u, ui::AlignContent::SpaceEvenly); break;
+    case RowGap: s.row_gap = f; break;
+    case ColumnGap: s.column_gap = f; break;
+    case Order: s.order = std::bit_cast<int32_t>(u); break;
+    case FontVariantNumeric:
+        s.font_variant_numeric = style_enum(u, ui::FontVariantNumeric::TabularNums);
         break;
-    case Align:
-        require(u <= static_cast<uint32_t>(ui::Align::Baseline), "invalid HIR alignment");
-        s.align = static_cast<ui::Align>(u);
+    case GridTemplateColumns: case GridTemplateRows: {
+        auto& tracks = property == GridTemplateColumns ? s.grid_template_columns : s.grid_template_rows;
+        require(parse_grid_tracks(v.text, &tracks), "invalid HIR grid tracks");
         break;
-    case Justify:
-        require(u <= static_cast<uint32_t>(ui::Justify::SpaceEvenly), "invalid HIR justification");
-        s.justify = static_cast<ui::Justify>(u);
+    }
+    case GridColumn: case GridRow: {
+        const auto placement = parse_grid_placement(v.text);
+        require(placement.has_value(), "invalid HIR grid placement");
+        (property == GridColumn ? s.grid_column : s.grid_row) = *placement;
         break;
+    }
+    case UseSafeArea: s.use_safe_area = u != 0; break;
+    case UseKeyboardInset: s.use_keyboard_inset = u != 0; break;
     case Font: s.font_token = u; break;
     case FontSize: s.font_size = f; break;
     case BorderWidth: s.border_width = f; break;

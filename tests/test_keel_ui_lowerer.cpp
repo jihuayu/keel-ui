@@ -200,6 +200,52 @@ void check_baked_first_frame() {
     check(!fold_literal_expression(signal), "signal reads remain dynamic");
 }
 
+void check_declarative_layout() {
+    std::string source = kControls;
+    constexpr std::string_view marker = R"(["struct","ColumnProps",)";
+    source.insert(source.find(marker) + marker.size(), R"(
+        "style=",["struct","Style",
+          "display=",["enum","Display","Grid","2"],
+          "grid_template_columns=",["str","\"40px 1fr\""],
+          "grid_template_rows=",["str","\"50px\""],
+          "column_gap=",["int","4"],
+          "use_safe_area=",["bool","1"],
+          "use_keyboard_inset=",["bool","1"]],)");
+    constexpr std::string_view input_marker = R"(["struct","InputProps",)";
+    source.insert(source.find(input_marker) + input_marker.size(), R"(
+        "style=",["struct","Style","font_variant_numeric=",["enum","FontVariantNumeric","TabularNums","1"]],)");
+    const auto result = lower_analysis_json(source);
+    check_lowered(result);
+    const auto& unit = result.views.front();
+    keel::ui::HirHostBindings bindings;
+    bindings.event_ids[static_cast<size_t>(keel::ui::EventKind::Input)] = 1;
+    bindings.dispatch_event = [](auto&, const auto&, const auto&) {};
+    keel::ui::SimWindow sim({160, 100});
+    sim.set_environment({{6, 4, 10, 8}, {18}});
+    sim.mount_view_hir(unit, std::move(bindings));
+    const auto image = sim.layout().node(sim.layout().root()).first_child;
+    const auto input = sim.layout().node(image).next_sibling;
+    check(sim.layout().node(image).bounds == keel::ui::Rect{8, 6, 40, 50}, "native grid first cell");
+    check(sim.layout().node(input).bounds == keel::ui::Rect{52, 6, 104, 50}, "native grid fraction");
+    check(sim.layout().node(input).style.font_variant_numeric == keel::ui::FontVariantNumeric::TabularNums,
+          "numeric font variant reaches the layout engine");
+
+    ViewHostRegistry registry;
+    registry.target_abi_id = unit.target_abi_id;
+    registry.state_layout_fingerprint = unit.state_layout_fingerprint;
+    registry.callback_imports.push_back({unit.callback_imports[0], {CodecId::GermanString24}, {}});
+    const auto wire = encode_kview_module(unit);
+    check(bool(verify_kview_module(wire, registry, false)), "layout styles round-trip through KVW1");
+    const auto& label = unit.templates.front().nodes[2];
+    const SsrEventBinding input_event{{0, label.structural_slot_id}, 1, 0, "input", {}};
+    const auto web = compile_view_hir_to_ssr(unit, {.events = std::span(&input_event, 1), .host_registry = &registry});
+    for (auto css : {"display:grid", "grid-template-columns:40px 1fr", "column-gap:4px",
+                     "font-variant-numeric:tabular-nums", "env(safe-area-inset-bottom,0px)",
+                     "env(keyboard-inset-height,0px)"}) {
+        check(web.css().find(css) != std::string_view::npos, css);
+    }
+}
+
 void check_diagnostics() {
     check(!lower_analysis_json("[]").ok(), "invalid schema");
     check(!lower_analysis_json("{").ok(), "invalid JSON");
@@ -360,6 +406,7 @@ int main(int argc, char** argv) {
         check_controls(lower_analysis_json(kControls));
         check_legacy_view();
         check_baked_first_frame();
+        check_declarative_layout();
         check_diagnostics();
         const std::string_view mode = argc > 1 ? argv[1] : "";
         if (argc == 4 && mode == "--oracle") check_oracle(argv[2], argv[3]);

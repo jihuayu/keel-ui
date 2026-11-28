@@ -1,4 +1,5 @@
 #include "view_hir_lowerer.hpp"
+#include "keel/view_backend/grid_style.hpp"
 
 #include "state_snap.hpp"
 #include "ui_check.hpp"
@@ -434,7 +435,15 @@ private:
             } else if (member) {
                 const auto literal = id == PropertyId::Padding || id == PropertyId::Margin
                     ? edges(member) : constant(member, schema.codec_id);
-                if (literal) result.props.push_back(write(id, *literal));
+                const auto valid = [&] {
+                    if (!literal) return false;
+                    if (id == PropertyId::GridTemplateColumns || id == PropertyId::GridTemplateRows)
+                        return parse_grid_tracks(literal->text);
+                    if (id == PropertyId::GridColumn || id == PropertyId::GridRow)
+                        return parse_grid_placement(literal->text).has_value();
+                    return true;
+                };
+                if (valid()) result.props.push_back(write(id, *literal));
                 else fail(where, "style field `" + std::string(schema.name) + "`");
             }
         }
@@ -457,9 +466,13 @@ private:
         if (scroll || number(field(style, "repaint_boundary")) == 1) node.boundary_flags |= BOUNDARY_REPAINT_LAYER;
         const auto direction = resolve(field(style, "direction"));
         const auto align = resolve(field(style, "align"));
-        const bool row = builder == "Row" || (builder != "Column" && direction.at(2).text() == "Row");
-        return {row, !scroll && (row ? width : height),
-                align.at(2).text() == "Stretch" && (row ? height : width)};
+        const auto axis = direction.at(2).text();
+        const bool row = builder == "Row" || (builder != "Column" && (axis == "Row" || axis == "RowReverse"));
+        const auto display = resolve(field(style, "display")).at(2).text();
+        const auto wrapping = resolve(field(style, "flex_wrap")).at(2).text();
+        const bool single_line = wrapping.empty() || wrapping == "NoWrap";
+        return {row, !scroll && display != "Grid" && single_line && (row ? width : height),
+                display != "Grid" && single_line && align.at(2).text() == "Stretch" && (row ? height : width)};
     }
 
     void platform_bags(ViewNode& node, Term props) {

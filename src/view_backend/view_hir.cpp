@@ -135,6 +135,23 @@ constexpr std::array kProperties{
     PropertySchema{Backdrop, "backdrop", DIRTY_PAINT, EnumTag32},
     PropertySchema{Src, "src", DIRTY_PAINT, GermanString24},
     PropertySchema{Placeholder, "placeholder", DIRTY_LAYOUT, GermanString24},
+    PropertySchema{Display, "display", DIRTY_LAYOUT, EnumTag32},
+    PropertySchema{FlexWrap, "flex_wrap", DIRTY_LAYOUT, EnumTag32},
+    PropertySchema{FlexGrow, "flex_grow", DIRTY_LAYOUT, F32},
+    PropertySchema{FlexShrink, "flex_shrink", DIRTY_LAYOUT, F32},
+    PropertySchema{FlexBasis, "flex_basis", DIRTY_LAYOUT, F32},
+    PropertySchema{AlignSelf, "align_self", DIRTY_LAYOUT, EnumTag32},
+    PropertySchema{AlignContent, "align_content", DIRTY_LAYOUT, EnumTag32},
+    PropertySchema{RowGap, "row_gap", DIRTY_LAYOUT, F32},
+    PropertySchema{ColumnGap, "column_gap", DIRTY_LAYOUT, F32},
+    PropertySchema{Order, "order", DIRTY_LAYOUT, I32},
+    PropertySchema{FontVariantNumeric, "font_variant_numeric", DIRTY_LAYOUT, EnumTag32},
+    PropertySchema{GridTemplateColumns, "grid_template_columns", DIRTY_LAYOUT, GermanString24},
+    PropertySchema{GridTemplateRows, "grid_template_rows", DIRTY_LAYOUT, GermanString24},
+    PropertySchema{GridColumn, "grid_column", DIRTY_LAYOUT, GermanString24},
+    PropertySchema{GridRow, "grid_row", DIRTY_LAYOUT, GermanString24},
+    PropertySchema{UseSafeArea, "use_safe_area", DIRTY_LAYOUT, Bool},
+    PropertySchema{UseKeyboardInset, "use_keyboard_inset", DIRTY_LAYOUT, Bool},
 };
 
 static_assert([] {
