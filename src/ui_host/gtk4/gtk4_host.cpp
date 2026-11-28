@@ -8,14 +8,17 @@
 #include <cmath>
 #include <cstddef>
 #include <iterator>
+#include <list>
 #include <limits>
 #include <locale>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -23,6 +26,7 @@
 
 #if defined(KEEL_HAVE_GTK4)
 #include <gtk/gtk.h>
+#include <pango/pangocairo.h>
 #endif
 
 namespace keel::ui_host {
@@ -115,6 +119,162 @@ void json_string(std::ostream& out, std::string_view value) {
 }
 
 #if defined(KEEL_HAVE_GTK4)
+template <class T>
+auto own_object(T* object) {
+    return std::unique_ptr<T, decltype(&g_object_unref)>(object, g_object_unref);
+}
+
+PangoFontMap* text_font_map() {
+    // Pango objects are confined to the thread using this font map. Only
+    // serialized font identities and glyph geometry cross the handoff.
+    thread_local auto map = own_object(pango_cairo_font_map_new());
+    return map.get();
+}
+
+int pango_units(float pixels) {
+    return static_cast<int>(std::clamp(std::round(double(pixels) * PANGO_SCALE), 1.0, double(INT_MAX)));
+}
+
+Gtk4PreparedText pango_prepare(std::string_view text, uint32_t token, float size, float width,
+                              bool tabular_nums) {
+    if (text.empty()) return {};
+    if (text.size() > INT_MAX) throw std::length_error("GTK4 text exceeds Pango length limit");
+    const auto context = own_object(pango_font_map_create_context(text_font_map()));
+    const auto layout = own_object(pango_layout_new(context.get()));
+    auto* font = pango_font_description_new();
+    pango_font_description_set_family(font, token == 4 ? "monospace" : "Sans");
+    pango_font_description_set_absolute_size(font, pango_units(size));
+    if (token == 2 || token == 3) pango_font_description_set_weight(font, PANGO_WEIGHT_SEMIBOLD);
+    pango_layout_set_font_description(layout.get(), font);
+    pango_font_description_free(font);
+    pango_layout_set_text(layout.get(), text.data(), static_cast<int>(text.size()));
+    pango_layout_set_width(layout.get(), width > 0 ? pango_units(width) : -1);
+    pango_layout_set_wrap(layout.get(), PANGO_WRAP_WORD_CHAR);
+    if (tabular_nums) {
+        auto* attrs = pango_attr_list_new();
+        pango_attr_list_insert(attrs, pango_attr_font_features_new("tnum=1"));
+        pango_layout_set_attributes(layout.get(), attrs);
+        pango_attr_list_unref(attrs);
+    }
+
+    int measured_width, measured_height;
+    pango_layout_get_size(layout.get(), &measured_width, &measured_height);
+    constexpr float scale = PANGO_SCALE;
+    Gtk4PreparedText prepared{
+        .measurement = {measured_width / scale, measured_height / scale,
+                        static_cast<uint32_t>(pango_layout_get_line_count(layout.get()))},
+    };
+    std::map<PangoFont*, std::string> fonts;
+    std::unique_ptr<PangoLayoutIter, decltype(&pango_layout_iter_free)> iter(
+        pango_layout_get_iter(layout.get()), pango_layout_iter_free);
+    do {
+        const auto* run = pango_layout_iter_get_run_readonly(iter.get());
+        if (!run || !run->item->analysis.font) continue;
+        auto [entry, inserted] = fonts.try_emplace(run->item->analysis.font);
+        if (inserted) {
+            auto* identity = pango_font_serialize(entry->first);
+            gsize bytes = 0;
+            const auto* data = static_cast<const char*>(g_bytes_get_data(identity, &bytes));
+            entry->second.assign(data, bytes);
+            g_bytes_unref(identity);
+        }
+        PangoRectangle logical{};
+        pango_layout_iter_get_run_extents(iter.get(), nullptr, &logical);
+        auto& glyph_run = prepared.runs.emplace_back(
+            Gtk4PreparedText::Run{entry->second, logical.x / scale,
+                                 pango_layout_iter_get_run_baseline(iter.get()) / scale, {}});
+        glyph_run.glyphs.reserve(run->glyphs->num_glyphs);
+        for (int i = 0; i < run->glyphs->num_glyphs; ++i) {
+            const auto& glyph = run->glyphs->glyphs[i];
+            glyph_run.glyphs.push_back({glyph.glyph, glyph.geometry.width, glyph.geometry.x_offset,
+                                      glyph.geometry.y_offset, bool(glyph.attr.is_cluster_start),
+                                      bool(glyph.attr.is_color)});
+        }
+    } while (pango_layout_iter_next_run(iter.get()));
+    return prepared;
+}
+
+GskRenderNode* text_render_node(const Gtk4PreparedText& text, const GdkRGBA& color) {
+    const auto context = own_object(pango_font_map_create_context(text_font_map()));
+    auto* snapshot = gtk_snapshot_new();
+    using Font = decltype(own_object(static_cast<PangoFont*>(nullptr)));
+    std::map<std::string_view, Font> fonts;
+    for (const auto& run : text.runs) {
+        auto font = fonts.find(run.font);
+        if (font == fonts.end()) {
+            auto* identity = g_bytes_new_static(run.font.data(), run.font.size());
+            font = fonts.emplace(run.font, own_object(
+                pango_font_deserialize(context.get(), identity, nullptr))).first;
+            g_bytes_unref(identity);
+        }
+        if (!font->second) continue;
+        auto* glyphs = pango_glyph_string_new();
+        pango_glyph_string_set_size(glyphs, static_cast<int>(run.glyphs.size()));
+        for (int i = 0; i < glyphs->num_glyphs; ++i) {
+            const auto& glyph = run.glyphs[i];
+            glyphs->glyphs[i] = {glyph.index, {glyph.advance, glyph.x_offset, glyph.y_offset},
+                                 {glyph.cluster_start, glyph.color}};
+            glyphs->log_clusters[i] = 0;
+        }
+        const graphene_point_t offset{run.x, run.baseline};
+        if (auto* node = gsk_text_node_new(font->second.get(), glyphs, &color, &offset)) {
+            gtk_snapshot_append_node(snapshot, node);
+            gsk_render_node_unref(node);
+        }
+        pango_glyph_string_free(glyphs);
+    }
+    return gtk_snapshot_free_to_node(snapshot);
+}
+
+struct KeelGtkText {
+    GtkWidget parent_instance;
+    std::shared_ptr<const Gtk4PreparedText>* prepared;
+    GskRenderNode* glyph_node;
+    GdkRGBA color;
+};
+
+struct KeelGtkTextClass {
+    GtkWidgetClass parent_class;
+};
+
+G_DEFINE_TYPE(KeelGtkText, keel_gtk_text, GTK_TYPE_WIDGET)
+
+void keel_gtk_text_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
+    auto& text = *reinterpret_cast<KeelGtkText*>(widget);
+    if (!text.prepared) return;
+    GdkRGBA color;
+#if GTK_CHECK_VERSION(4, 10, 0)
+    gtk_widget_get_color(widget, &color);
+#else
+    gtk_style_context_get_color(gtk_widget_get_style_context(widget), &color);
+#endif
+    if (!text.glyph_node || !gdk_rgba_equal(&color, &text.color)) {
+        g_clear_pointer(&text.glyph_node, gsk_render_node_unref);
+        text.color = color;
+        text.glyph_node = text_render_node(**text.prepared, color);
+    }
+    if (text.glyph_node) gtk_snapshot_append_node(snapshot, text.glyph_node);
+}
+
+void keel_gtk_text_dispose(GObject* object) {
+    auto& text = *reinterpret_cast<KeelGtkText*>(object);
+    delete std::exchange(text.prepared, nullptr);
+    g_clear_pointer(&text.glyph_node, gsk_render_node_unref);
+    G_OBJECT_CLASS(keel_gtk_text_parent_class)->dispose(object);
+}
+
+void keel_gtk_text_class_init(KeelGtkTextClass* klass) {
+    G_OBJECT_CLASS(klass)->dispose = keel_gtk_text_dispose;
+    auto* widget_class = GTK_WIDGET_CLASS(klass);
+    widget_class->snapshot = keel_gtk_text_snapshot;
+    gtk_widget_class_set_css_name(widget_class, "label");
+    gtk_widget_class_set_accessible_role(widget_class, GTK_ACCESSIBLE_ROLE_LABEL);
+}
+
+void keel_gtk_text_init(KeelGtkText* text) {
+    gtk_widget_set_overflow(GTK_WIDGET(text), GTK_OVERFLOW_HIDDEN);
+}
+
 struct KeelGtkMount {
     GtkWidget parent_instance;
     gboolean repaint_boundary;
@@ -418,7 +578,7 @@ struct Gtk4NativeHost::Impl {
         HostNode node;
         std::array<Spring, 9> springs;
         bool has_composite = false;
-        TextMeasurement native_text_measurement;
+        std::shared_ptr<const Gtk4PreparedText> prepared;
 
         [[nodiscard]] Composite presented_composite() const {
             std::array<float, 9> fields{};
@@ -429,7 +589,6 @@ struct Gtk4NativeHost::Impl {
 
     explicit Impl(Viewport initial) : view_size(initial) {
         if (!valid_viewport(initial)) throw std::invalid_argument("invalid GTK4 host viewport");
-        text_cache = std::make_unique<ui::ShapedTextCache>(512);
     }
 
     ~Impl() {
@@ -445,7 +604,16 @@ struct Gtk4NativeHost::Impl {
     HostStats stats;
     uint64_t next_gsk_render_id = 1;
     int64_t pending_frame_ns = 0;
-    mutable std::unique_ptr<ui::ShapedTextCache> text_cache;
+    mutable std::mutex text_mutex;
+#if defined(KEEL_HAVE_GTK4)
+    using TextKey = std::tuple<std::string, uint32_t, float, float, bool>;
+    mutable std::list<TextKey> text_recency;
+    mutable std::map<TextKey, std::pair<std::shared_ptr<const Gtk4PreparedText>,
+                                       std::list<TextKey>::iterator>> text_cache;
+#else
+    mutable ui::ShapedTextCache text_cache{512};
+#endif
+    std::unordered_set<NodeId> shape_dirty;
     std::string confirmation_prompt;
     std::function<void(ui::AgentDecision)> confirmation_resolution;
 
@@ -480,6 +648,41 @@ struct Gtk4NativeHost::Impl {
         ++stats.dirty_ops[tier_index(tier)];
     }
 
+    std::shared_ptr<const Gtk4PreparedText> prepare_text(std::string_view text, uint32_t token,
+                                                        float size, float width, bool tabular) const {
+#if defined(KEEL_HAVE_GTK4)
+        TextKey key{std::string(text), token, size, width, tabular};
+        {
+            const std::lock_guard lock(text_mutex);
+            if (auto found = text_cache.find(key); found != text_cache.end()) {
+                text_recency.splice(text_recency.end(), text_recency, found->second.second);
+                return found->second.first;
+            }
+        }
+        auto prepared = std::make_shared<const Gtk4PreparedText>(
+            pango_prepare(text, token, size, width, tabular));
+        const std::lock_guard lock(text_mutex);
+        auto [found, inserted] = text_cache.try_emplace(key, prepared, text_recency.end());
+        if (inserted) {
+            text_recency.push_back(std::move(key));
+            found->second.second = std::prev(text_recency.end());
+            if (text_cache.size() > 512) {
+                text_cache.erase(text_recency.front());
+                text_recency.pop_front();
+            }
+        }
+        return found->second.first;
+#else
+        (void)tabular;
+        const std::lock_guard lock(text_mutex);
+        const auto shaped = text_cache.measure(text, token, size, width);
+        return std::make_shared<const Gtk4PreparedText>(Gtk4PreparedText{
+            .measurement = {shaped.w, shaped.h, static_cast<uint32_t>(
+                std::min<size_t>(shaped.lines, std::numeric_limits<uint32_t>::max()))},
+        });
+#endif
+    }
+
     void update_text_shape(NodeState& state) {
         const auto& node = state.node;
         if (node.primitive != PrimitiveKind::Text && node.primitive != PrimitiveKind::Input) {
@@ -487,12 +690,9 @@ struct Gtk4NativeHost::Impl {
             return;
         }
         const float width = std::max(0.0f, node.bounds.w - 2 * node.border_width);
-        const auto shaped = text_cache->measure(node.text, node.font_token, node.font_size, width);
-        state.node.text_measurement = {
-            shaped.w,
-            shaped.h,
-            static_cast<uint32_t>(std::min<size_t>(shaped.lines, std::numeric_limits<uint32_t>::max())),
-        };
+        state.prepared = prepare_text(node.text, node.font_token, node.font_size, width,
+                                      node.tabular_nums);
+        state.node.text_measurement = state.prepared->measurement;
     }
 
     void refresh_layer_ids(NodeId id, NodeId inherited) {
@@ -628,7 +828,10 @@ struct Gtk4NativeHost::Impl {
         }
 #endif
         for (const NodeId node : removed) layers.erase(node);
-        for (const NodeId node : removed) nodes.erase(node);
+        for (const NodeId node : removed) {
+            shape_dirty.erase(node);
+            nodes.erase(node);
+        }
     }
 
     void insert_child(NodeState& parent, NodeId id, NodeId before) {
@@ -684,13 +887,11 @@ struct Gtk4NativeHost::Impl {
             inherited = parent->second.node.repaint_layer;
         }
 
-        auto [position, inserted] = nodes.emplace(op.node_id, std::move(state));
-        (void)inserted;
+        nodes.emplace(op.node_id, std::move(state));
         if (create.placement.parent != ui::kNoNode) {
             insert_child(nodes.at(create.placement.parent), op.node_id, create.placement.before);
         }
         assign_layers(op.node_id, inherited);
-        update_text_shape(position->second);
         invalidate_layer(inherited);
 #if defined(KEEL_HAVE_GTK4)
         if (native_initialized) native_mark_created(op.node_id);
@@ -760,7 +961,7 @@ struct Gtk4NativeHost::Impl {
 #endif
         state.node.border_width = bounds.border_width;
         ++state.node.paint_revision;
-        update_text_shape(state);
+        shape_dirty.insert(op.node_id);
         invalidate_effective_layer(op.node_id);
 #if defined(KEEL_HAVE_GTK4)
         if (native_initialized) bounds_dirty.insert(op.node_id);
@@ -778,7 +979,7 @@ struct Gtk4NativeHost::Impl {
         state.node.font_token = text.font_token;
         state.node.font_size = text.font_size;
         ++state.node.paint_revision;
-        update_text_shape(state);
+        shape_dirty.insert(op.node_id);
         invalidate_effective_layer(op.node_id);
 #if defined(KEEL_HAVE_GTK4)
         if (native_initialized) text_dirty.insert(op.node_id);
@@ -868,6 +1069,8 @@ struct Gtk4NativeHost::Impl {
                 throw std::invalid_argument("unknown GTK4 host mount opcode");
             }
         }
+        for (const auto id : shape_dirty) update_text_shape(require(id));
+        shape_dirty.clear();
 #if defined(KEEL_HAVE_GTK4)
         native_sync_batch();
 #endif
@@ -1013,11 +1216,7 @@ struct Gtk4NativeHost::Impl {
             native.surface = native.widget;
             break;
         case PrimitiveKind::Text:
-            native.widget = gtk_label_new(nullptr);
-            gtk_label_set_wrap(GTK_LABEL(native.widget), TRUE);
-            gtk_label_set_xalign(GTK_LABEL(native.widget), 0);
-            gtk_label_set_yalign(GTK_LABEL(native.widget), 0);
-            gtk_label_set_ellipsize(GTK_LABEL(native.widget), PANGO_ELLIPSIZE_END);
+            native.widget = GTK_WIDGET(g_object_new(keel_gtk_text_get_type(), nullptr));
             break;
         case PrimitiveKind::Image:
             native.widget = gtk_picture_new();
@@ -1092,30 +1291,14 @@ struct Gtk4NativeHost::Impl {
         applied = desired;
     }
 
-    TextMeasurement native_measure(GtkWidget* widget, const HostNode& node) {
-        if (!widget) return node.text_measurement;
-        std::string text = node.text;
-        PangoLayout* layout = gtk_widget_create_pango_layout(widget, nullptr);
-        PangoFontDescription* description = pango_font_description_new();
-        pango_font_description_set_family(description, node.font_token == 4 ? "monospace" : "Sans");
-        pango_font_description_set_size(
-            description, static_cast<int>(std::lround(node.font_size * PANGO_SCALE)));
-        if (node.font_token == 2 || node.font_token == 3) {
-            pango_font_description_set_weight(description, PANGO_WEIGHT_SEMIBOLD);
-        }
-        pango_layout_set_font_description(layout, description);
-        pango_layout_set_text(layout, text.data(), static_cast<int>(text.size()));
-        const float available = std::max(0.0f, node.bounds.w - 2 * node.border_width);
-        pango_layout_set_width(
-            layout, available > 0 ? static_cast<int>(std::lround(available * PANGO_SCALE)) : -1);
-        pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
-        int width = 0, height = 0;
-        pango_layout_get_pixel_size(layout, &width, &height);
-        const int lines = pango_layout_get_line_count(layout);
-        pango_font_description_free(description);
-        g_object_unref(layout);
-        return {static_cast<float>(width), static_cast<float>(height),
-                static_cast<uint32_t>(std::max(0, lines))};
+    void native_apply_prepared_text(NodeId id) {
+        auto* text = reinterpret_cast<KeelGtkText*>(native_nodes.at(id).widget);
+        const auto& prepared = require(id).prepared;
+        if (text->prepared && *text->prepared == prepared) return;
+        if (!text->prepared) text->prepared = new std::shared_ptr<const Gtk4PreparedText>;
+        *text->prepared = prepared;
+        g_clear_pointer(&text->glyph_node, gsk_render_node_unref);
+        gtk_widget_queue_draw(GTK_WIDGET(text));
     }
 
     static void native_set_repaint_layer(KeelGtkMount& mount, bool enabled) {
@@ -1220,8 +1403,9 @@ struct Gtk4NativeHost::Impl {
         GtkWidget* widget = native.widget;
 
         if (text_dirty.contains(id)) {
-            if (state.node.primitive == PrimitiveKind::Text) {
-                gtk_label_set_text(GTK_LABEL(widget), state.node.text.c_str());
+            if (state.node.primitive == PrimitiveKind::Text && state.node.name.empty()) {
+                gtk_accessible_update_property(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_PROPERTY_LABEL,
+                    state.node.text.empty() ? nullptr : state.node.text.c_str(), -1);
             } else if (state.node.primitive == PrimitiveKind::Input) {
                 gtk_editable_set_text(GTK_EDITABLE(widget), state.node.text.c_str());
             }
@@ -1237,11 +1421,9 @@ struct Gtk4NativeHost::Impl {
         }
         if (paint_dirty.contains(id)) native_apply_paint(native, state.node);
 
-        if (text_dirty.contains(id) || bounds_dirty.contains(id)) {
-            if (state.node.primitive == PrimitiveKind::Text ||
-                state.node.primitive == PrimitiveKind::Input) {
-                state.native_text_measurement = native_measure(widget, state.node);
-            }
+        if (state.node.primitive == PrimitiveKind::Text && state.prepared &&
+            (text_dirty.contains(id) || bounds_dirty.contains(id))) {
+            native_apply_prepared_text(id);
         }
         if (!composite_dirty.contains(id) && !bounds_dirty.contains(id)) return;
         const auto presented = state.presented_composite();
@@ -1310,7 +1492,7 @@ struct Gtk4NativeHost::Impl {
 
     bool native_initialize(std::string* error) {
         if (native_initialized) return true;
-        if (!gtk_init_check()) {
+        if (!gtk_init_check() || !gdk_display_get_default()) {
             if (error) *error = "gtk_init_check failed; no GTK display is available";
             return false;
         }
@@ -1391,11 +1573,22 @@ void Gtk4NativeHost::set_linux_props(NodeId id, const LinuxProps& props) {
         if (!sanitized) throw std::invalid_argument("invalid GTK4 CSS class");
         next = std::move(*sanitized);
     }
-    if (next == state.node.gtk_css_class) return;
-    state.node.gtk_css_class = std::move(next);
-    ++impl_->stats.css_updates;
+    if (next != state.node.gtk_css_class) {
+        state.node.gtk_css_class = std::move(next);
+        ++impl_->stats.css_updates;
 #if defined(KEEL_HAVE_GTK4)
-    impl_->native_apply_css(id);
+        impl_->native_apply_css(id);
+#endif
+    }
+    if (state.node.tabular_nums == props.tabular_nums) return;
+    state.node.tabular_nums = props.tabular_nums;
+    impl_->update_text_shape(state);
+    ++state.node.paint_revision;
+    impl_->invalidate_effective_layer(id);
+#if defined(KEEL_HAVE_GTK4)
+    if (impl_->native_initialized && state.node.primitive == PrimitiveKind::Text) {
+        impl_->native_apply_prepared_text(id);
+    }
 #endif
 }
 
@@ -1469,17 +1662,17 @@ std::string Gtk4NativeHost::accessibility_tree_json() const {
     return out.str();
 }
 
-TextMeasurement Gtk4NativeHost::measure_text(std::string_view text, uint32_t font_token,
-                                             float font_size, float width) const {
+std::shared_ptr<const Gtk4PreparedText> Gtk4NativeHost::prepare_text(
+    std::string_view text, uint32_t font_token, float font_size, float width, bool tabular_nums) const {
     if (!std::isfinite(font_size) || font_size <= 0 || !std::isfinite(width) || width < 0) {
         throw std::invalid_argument("invalid GTK4 text measurement");
     }
-    const auto shaped = impl_->text_cache->measure(text, font_token, font_size, width);
-    return {
-        shaped.w,
-        shaped.h,
-        static_cast<uint32_t>(std::min<size_t>(shaped.lines, std::numeric_limits<uint32_t>::max())),
-    };
+    return impl_->prepare_text(text, font_token, font_size, width, tabular_nums);
+}
+
+TextMeasurement Gtk4NativeHost::measure_text(std::string_view text, uint32_t font_token,
+                                             float font_size, float width, bool tabular_nums) const {
+    return prepare_text(text, font_token, font_size, width, tabular_nums)->measurement;
 }
 
 bool Gtk4NativeHost::present_confirmation(std::string prompt,
@@ -1573,6 +1766,7 @@ void Gtk4NativeHost::reset() noexcept {
     impl_->native_shutdown();
 #endif
     impl_->nodes.clear();
+    impl_->shape_dirty.clear();
     impl_->layers.clear();
     impl_->root_id = ui::kNoNode;
     impl_->stats = {};
@@ -1667,7 +1861,12 @@ unsigned Gtk4NativeHost::native_accessible_role(NodeId id) const noexcept {
 }
 
 TextMeasurement Gtk4NativeHost::native_text_measurement(NodeId id) const {
-    return impl_->require(id).native_text_measurement;
+    return text_measurement(id);
+}
+
+_GskRenderNode* gtk4_text_render_node(const Gtk4PreparedText& text, uint32_t rgba) {
+    const auto c = ui::rgba8_from_rrggbbaa(rgba);
+    return text_render_node(text, {c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f});
 }
 #endif
 

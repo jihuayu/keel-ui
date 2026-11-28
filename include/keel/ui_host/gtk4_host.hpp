@@ -35,6 +35,7 @@ using view_backend::PrimitiveKind;
 // been replayed. The MountBatch ABI intentionally has no platform string slot.
 struct LinuxProps {
     std::string gtk_css_class;
+    bool tabular_nums = false;
 };
 
 enum class AccessibleRole : uint8_t {
@@ -57,6 +58,28 @@ struct TextMeasurement {
     float height = 0;
     uint32_t lines = 0;
 };
+
+struct Gtk4PreparedText {
+    struct Glyph {
+        uint32_t index;
+        int advance, x_offset, y_offset; // Pango units
+        bool cluster_start, color;
+    };
+
+    struct Run {
+        std::string font; // Pango's in-process serialized font identity
+        float x, baseline;
+        std::vector<Glyph> glyphs;
+    };
+
+    TextMeasurement measurement;
+    std::vector<Run> runs;
+};
+
+#if defined(KEEL_HAVE_GTK4)
+// Returns an owned render node, or null for text with no visible glyphs.
+[[nodiscard]] _GskRenderNode* gtk4_text_render_node(const Gtk4PreparedText& text, uint32_t rgba);
+#endif
 
 // Portable mirror of the state materialized by the GTK backend. Bounds are
 // parent-local, exactly like RetainedNode::bounds in LayoutPipeline.
@@ -81,6 +104,7 @@ struct HostNode {
     uint64_t paint_revision = 0;
     uint64_t composite_revision = 0;
     std::string gtk_css_class;
+    bool tabular_nums = false;
     TextMeasurement text_measurement;
 };
 
@@ -197,8 +221,14 @@ public:
     [[nodiscard]] bool confirmation_visible() const noexcept;
     [[nodiscard]] std::string_view confirmation_prompt() const noexcept;
 
+    // Thread-safe pre-layout. The engine can warm the same cache consumed by
+    // apply_mount_batch before handing the batch to the GTK thread.
+    [[nodiscard]] std::shared_ptr<const Gtk4PreparedText> prepare_text(
+        std::string_view text, uint32_t font_token, float font_size, float width,
+        bool tabular_nums = false) const;
     [[nodiscard]] TextMeasurement measure_text(std::string_view text, uint32_t font_token,
-                                               float font_size, float width) const;
+                                               float font_size, float width,
+                                               bool tabular_nums = false) const;
     [[nodiscard]] TextMeasurement text_measurement(NodeId id) const;
 
     // Springs advance only through this explicit clock, in fixed 120 Hz steps.

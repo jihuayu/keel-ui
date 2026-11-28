@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <future>
 #include <iostream>
 #include <source_location>
 #include <span>
@@ -331,7 +332,8 @@ void test_all_primitives_and_parity() {
               "native window must contain a GtkBox");
         check(GTK_IS_FIXED(host.native_root()), "native root must be a GtkFixed");
         check(GTK_IS_FIXED(host.native_widget(view)), "View must map to GtkFixed");
-        check(GTK_IS_LABEL(host.native_widget(text)), "Text must map to GtkLabel");
+        check(std::string_view(gtk_widget_get_css_name(host.native_widget(text))) == "label",
+              "Text widget must support native label styling");
         check(GTK_IS_PICTURE(host.native_widget(image)), "Image must map to GtkPicture");
         check(GTK_IS_SCROLLED_WINDOW(host.native_widget(scroll)),
               "Scroll must map to GtkScrolledWindow");
@@ -353,6 +355,17 @@ void test_all_primitives_and_parity() {
               "GTK widget role-none parity");
         check(host.native_text_measurement(text).width > 0,
               "Pango native text measurement is empty");
+        host.present_native();
+        auto* text_widget = host.native_widget(text);
+        auto* text_mount = gtk_widget_get_parent(text_widget);
+        gtk_test_widget_wait_for_draw(text_mount);
+        auto* text_snapshot = gtk_snapshot_new();
+        gtk_widget_snapshot_child(text_mount, text_widget, text_snapshot);
+        auto* text_node = gtk_snapshot_free_to_node(text_snapshot);
+        check(render_tree_contains(text_node, [](auto* node) {
+            return gsk_render_node_get_node_type(node) == GSK_TEXT_NODE;
+        }), "native text widget did not submit GskTextNode");
+        gsk_render_node_unref(text_node);
         check(gtk_widget_has_css_class(host.native_widget(view), "order-toolbar"),
               "LinuxProps CSS class was not applied");
         host.set_linux_props(view, {"secondary-panel"});
@@ -767,6 +780,37 @@ void test_invalid_operations() {
     check(host.node_count() == 0 && host.root() == kNoNode, "empty batch mutated the host");
 }
 
+void test_prepared_text() {
+    Gtk4NativeHost host;
+    constexpr auto digits = "0123456789";
+    auto work = std::async(std::launch::async, [&] {
+        return host.prepare_text(digits, 0, 16, 200, true);
+    });
+    const auto prepared = work.get();
+    check(prepared->measurement.width > 0 && prepared->measurement.height > 0 &&
+          prepared->measurement.lines == 1);
+    const auto wrapped = host.measure_text("Wrapping text across several lines", 0, 16, 48);
+    check(wrapped.lines > 1 && wrapped.width <= 48);
+    check(host.measure_text("", 0, 16, 48).width == 0);
+#if defined(KEEL_HAVE_GTK4)
+    check(host.prepare_text(digits, 0, 16, 200, true) == prepared);
+    check(host.prepare_text(digits, 0, 16, 200, false) != prepared);
+    check(prepared->runs.size() == 1 && prepared->runs.front().glyphs.size() == 10);
+    const auto& glyphs = prepared->runs.front().glyphs;
+    check(std::ranges::all_of(glyphs, [&](const auto& glyph) {
+        return glyph.advance > 0 && glyph.advance == glyphs.front().advance;
+    }), "tabular digits had different advances");
+    const auto multilingual = host.prepare_text("A العربية\n世界", 0, 16, 0);
+    check(multilingual->measurement.lines == 2 && multilingual->runs.size() >= 3 &&
+          multilingual->runs.back().baseline > multilingual->runs.front().baseline);
+    auto* node = gtk4_text_render_node(*prepared, 0x123456ff);
+    check(node && gsk_render_node_get_node_type(node) == GSK_TEXT_NODE &&
+          gsk_text_node_get_num_glyphs(node) == glyphs.size());
+    gsk_render_node_unref(node);
+    check(gtk4_text_render_node({}, 0xffffffff) == nullptr);
+#endif
+}
+
 void test_agent_bridge() {
     using keel::common::JsonReader;
     const auto code = [](const std::string& reply) {
@@ -937,13 +981,14 @@ int main() {
     constexpr auto color = keel::ui::rgba8_from_rrggbbaa(0x1258b980);
     static_assert(color.r == 0x12 && color.g == 0x58 &&
                   color.b == 0xb9 && color.a == 0x80);
-    constexpr size_t test_count = 7;
+    constexpr size_t test_count = 8;
     test_all_primitives_and_parity();
     test_owned_batch_memory();
     test_dirty_tiers_and_repaint_isolation();
     test_keyed_hir_reorder_and_removal();
     test_spring_clock();
     test_invalid_operations();
+    test_prepared_text();
     test_agent_bridge();
     std::cout << "100% PASS (" << test_count << '/' << test_count << " tests)\n";
 }

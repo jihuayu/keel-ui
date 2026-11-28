@@ -158,7 +158,7 @@ add_library(keel_ui_host_gtk4 STATIC
 target_link_libraries(keel_ui_host_gtk4 PUBLIC keel_ui)
 if(KEEL_ENABLE_GTK4_NATIVE)
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(KEEL_GTK4 REQUIRED IMPORTED_TARGET gtk4)
+    pkg_check_modules(KEEL_GTK4 REQUIRED IMPORTED_TARGET gtk4 pangocairo>=1.50)
     target_link_libraries(keel_ui_host_gtk4 PUBLIC PkgConfig::KEEL_GTK4)
     target_compile_definitions(keel_ui_host_gtk4 PUBLIC KEEL_HAVE_GTK4=1)
 endif()
