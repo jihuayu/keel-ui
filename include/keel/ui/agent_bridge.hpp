@@ -1,5 +1,6 @@
 #pragma once
 
+#include "keel/ui/command_registry.hpp"
 #include "keel/ui/mount_batch.hpp"
 #include "keel/view_backend/agent_schema.hpp"
 
@@ -111,6 +112,11 @@ struct AgentVirtualPage {
     std::optional<size_t> from;
 };
 
+struct AgentCommandBinding {
+    std::string action;
+    CommandSpec command;
+};
+
 // Installed by the trusted renderer in view order, including logical instances
 // behind closed disclosures. The key is stable across remounts and must be
 // unique within this descriptor and parent. It is never used as a live ref.
@@ -137,6 +143,8 @@ struct AgentMount {
     std::string history_key = "value";
     std::optional<NodeId> preview_node;
     std::function<std::optional<Rect>()> preview_rect;
+    // Attach shortcuts and palette actions to declared semantic actions.
+    std::vector<AgentCommandBinding> commands;
 };
 
 struct AgentQuery {
@@ -177,6 +185,8 @@ public:
     [[nodiscard]] uint64_t next_generation() const;
     [[nodiscard]] std::optional<GhostPreviewOverlay> ghost_preview() const;
     bool cancel_ghost_preview();
+    [[nodiscard]] CommandRegistry& command_registry() noexcept;
+    [[nodiscard]] std::string commands(std::string_view text = {});
 
     // Call from committed host controller callbacks, including human input.
     // A removal is recorded before unmount and names its owning collection.

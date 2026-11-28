@@ -804,6 +804,8 @@ void reveal_and_snapshot_limits() {
 constexpr std::string_view keel_program = R"KEEL(
 import std.collections.{Vec}
 import x.ui.agent
+import x.ui.command_reg
+import x.ui.controller
 import x.ui.history
 import x.ui.observe
 
@@ -824,6 +826,7 @@ fn main() {
     assert_eq(bridge.snapshot(), "[]")
     assert_eq(bridge.query("{}"), "{}")
     assert_eq(bridge.act("{}"), "{}")
+    assert_eq(bridge.commands(""), "{\"commands\":[]}")
     assert_eq(bridge.observe(0).len, 0)
     let UndoResult { turn_id: turn, reverted_entry_ids: reverted, skipped: skipped, restored_keyed_items: restored } = bridge.history().undo_source(.Agent)
     assert_eq(turn, 0)
@@ -831,6 +834,26 @@ fn main() {
     reverted.destroy()
     skipped.destroy()
     restored.destroy()
+
+    let commands = CommandRegistry.create()
+    let enabled = Controller[bool].create(true, None, None)
+    assert(commands.add(Command {
+        id: "save", label: "Save editor", scope: 7, shortcut: "Cmd+S",
+        read: || CommandState { enabled: enabled.value() },
+        invoke: |_| true,
+    }))
+    let path: []u64 = [7]
+    assert(!commands.dispatch_shortcut("Cmd+S", []))
+    assert(commands.dispatch_shortcut("Cmd+S", path))
+    assert(commands.dispatch_shortcut("Cmd+K", path) && commands.palette_open())
+    let found = commands.search("EDITOR", path, true)
+    assert_eq(found.len(), 1)
+    found.destroy()
+    assert(commands.invoke_palette("save", path) && !commands.palette_open())
+    assert(enabled.apply_change(false, ChangeMeta.from_current(.Imperative, true)).is_ok())
+    assert(!commands.dispatch_shortcut("Cmd+S", path))
+    commands.destroy()
+    enabled.destroy()
 }
 )KEEL";
 
@@ -841,7 +864,7 @@ int run_keel(const std::filesystem::path& root, const std::filesystem::path& com
     const auto relative = fs::path("x") / "ui";
     const auto modules = fixture.path() / relative;
     fs::create_directories(modules);
-    for (const auto file : {"agent.keel", "controller.keel", "history.keel", "observe.keel"})
+    for (const auto file : {"agent.keel", "command_reg.keel", "controller.keel", "history.keel", "observe.keel"})
         fs::copy_file(root / relative / file, modules / file);
     write_file(fixture.path() / "main.keel", keel_program);
     const auto result = run_process(compiler, {"run", "main.keel"}, fixture.path());

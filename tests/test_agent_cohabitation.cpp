@@ -169,12 +169,83 @@ void ghost_preview() {
     check(human_focus == human_target && composition == "draft!");
 }
 
+void focus_scoped_commands() {
+    Fixture fixture;
+    const auto global = fixture.add("Button", "Save workspace");
+    const auto editor = fixture.add("Button", "Save editor");
+    fixture.action(global, "press");
+    fixture.action(editor, "press");
+    SimWindow sim({640, 480});
+    CommandState editor_state;
+    bool disable_on_approval = false;
+    size_t approvals = 0;
+    std::vector<std::pair<uint32_t, ChangeSource>> calls;
+    fixture.attach(sim, {.allow = [&](const AgentInvocation&, std::string_view prompt, auto, auto) {
+        ++approvals;
+        if (disable_on_approval) editor_state.enabled = false;
+        return prompt == "Save editor changes?" ? AgentDecision::Allow : AgentDecision::Deny;
+    }});
+    auto mount = [&](uint32_t slot, CommandSpec spec) {
+        spec.invoke = [&, slot](const ChangeMeta& change) {
+            calls.emplace_back(slot, change.source);
+            return true;
+        };
+        return sim.mount_agent({.template_id = 1, .structural_slot_id = slot,
+            .dispatch = [&, slot](const AgentInvocation& call, std::stop_token) {
+                calls.emplace_back(slot, call.change.source);
+                return AgentDispatch{.committed = true};
+            },
+            .commands = {{"press", std::move(spec)}}});
+    };
+    mount(global, {.id = "save.workspace", .label = "Save workspace", .shortcut = "Cmd+S"});
+    const auto editor_handle = mount(editor, {.id = "save.editor", .label = "Save editor", .shortcut = "Cmd+S",
+        .scope = 7, .read = [&] { return editor_state; }});
+    auto& bridge = sim.agent();
+    auto& registry = bridge.command_registry();
+    check(registry.dispatch_shortcut("CMD+S") && calls.back() == std::pair{global, ChangeSource::Shortcut});
+    check(registry.search("editor").empty());
+    const std::array<CommandScope, 2> path{3, 7};
+    registry.set_focus_path(path);
+    check(registry.dispatch_shortcut("Cmd+S") && calls.back() == std::pair{editor, ChangeSource::Shortcut});
+    check(registry.dispatch_shortcut("Cmd+K") && registry.palette_open());
+    const auto filtered = registry.search("EDITOR");
+    check(filtered.size() == 1 && filtered.front().id == "save.editor");
+    const auto registered_editor = filtered.front().registration;
+    check(registry.invoke_palette(registered_editor) && !registry.palette_open());
+    check(calls.back() == std::pair{editor, ChangeSource::Keyboard});
+
+    const auto act = [&] {
+        return Reply(sim.act(R"({"steps":[{"ref":"Save editor","action":"press","args":[]}]})"));
+    };
+    editor_state.enabled = false;
+    check(registry.search("editor").empty() && registry.dispatch_shortcut("Cmd+S"));
+    check(calls.back() == std::pair{global, ChangeSource::Shortcut});
+    check(act().json.at("failed_step").at("code").text() == "command_unavailable");
+    check(Reply(bridge.commands("editor")).json.at("commands").items().empty());
+    editor_state = {.policy = AgentPolicy::Hidden};
+    check(Reply(bridge.commands("editor")).json.at("commands").items().empty());
+    check(act().json.at("failed_step").at("code").text() == "target_not_found");
+    check(registry.search("editor").size() == 1);
+
+    editor_state = {.policy = AgentPolicy::Confirm, .confirmation_prompt = "Save editor changes?"};
+    const Reply discovered(bridge.commands("editor"));
+    const auto& matches = discovered.json.at("commands").items();
+    check(matches.size() == 1 && matches.front().at("action").text() == "press" &&
+          matches.front().at("policy_kind").text() == "Confirm");
+    check(act().json.at("ok").flag() && approvals == 1 && calls.back() == std::pair{editor, ChangeSource::Agent});
+    const auto previous_calls = calls.size();
+    disable_on_approval = true;
+    check(act().json.at("failed_step").at("code").text() == "command_unavailable" && calls.size() == previous_calls);
+    check(sim.unmount_agent(editor_handle) && !registry.active(registered_editor));
+}
+
 } // namespace
 
 int main() {
     try {
         surgical_undo();
         ghost_preview();
+        focus_scoped_commands();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

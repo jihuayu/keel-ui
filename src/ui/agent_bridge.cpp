@@ -182,6 +182,7 @@ struct Node {
         std::optional<Literal> initial;
     };
     std::optional<Gesture> gesture;
+    std::map<std::string, CommandRegistration, std::less<>> commands;
 
     const AgentNodeDescriptor& descriptor() const { return schema.descriptor; }
     std::optional<AgentState> try_read() const {
@@ -588,6 +589,7 @@ struct AgentBridge::Impl {
 
     const std::vector<AgentSchemaNode> schema;
     AgentHost host;
+    CommandRegistry command_registry;
     std::recursive_mutex mutex;
     std::condition_variable_any ready;
     std::thread::id turn_owner;
@@ -717,6 +719,25 @@ struct AgentBridge::Impl {
             });
     }
 
+    using CommandAccess = std::variant<CommandState, Failure>;
+
+    CommandAccess command_access(const Node& node, std::string_view action) const {
+        const auto binding = node.commands.find(action);
+        if (binding == node.commands.end()) return CommandState{};
+        const auto command = command_registry.active(binding->second);
+        if (!command) return failed("command_unavailable", node);
+        const auto policy = command->state.policy;
+        if (policy == Hidden) return failed("target_not_found", node);
+        // A live command can restrict a compiled capability. Masked
+        // commands need the corresponding data policy on the descriptor.
+        if (policy == Deny || ((policy == Secret || policy == Redact) && node.policy.mask != policy))
+            return failed("policy_denied", node);
+        auto access = command->state;
+        if (policy == Confirm && access.confirmation_prompt.empty())
+            access.confirmation_prompt = "Run " + command->label + '?';
+        return access;
+    }
+
     std::string row(const Node& node) const {
         const auto slot = node.descriptor().row_text_slot;
         if (!slot || node.policy.mask) return {};
@@ -754,7 +775,9 @@ struct AgentBridge::Impl {
         if (!node.policy.prompt.empty()) fields.emplace_back("confirmation_prompt", json_quote(node.policy.prompt));
         std::vector<std::string> actions;
         for (const auto& action : d.actions)
-            if (supports(node, action.name)) actions.push_back(action.name);
+            if (supports(node, action.name) &&
+                std::holds_alternative<CommandState>(command_access(node, action.name)))
+                actions.push_back(action.name);
         if (!actions.empty() || node.policy.denied) fields.emplace_back("actions", array_json(actions, json_quote));
         const auto& items = d.value_domain.items;
         if (!node.policy.mask && items.size() > 10) fields.emplace_back("more", std::to_string(items.size()));
@@ -878,6 +901,8 @@ struct AgentBridge::Impl {
         const auto node = resolved.matches.front();
         if (node->policy.denied || (node->policy.mask == Secret && !secret_action(action)))
             return failed("policy_denied", *node);
+        const auto access = command_access(*node, action);
+        if (const auto* failure = std::get_if<Failure>(&access)) return *failure;
 
         std::vector<CodecId> codecs;
         const auto codec = value_codec(*node);
@@ -942,9 +967,14 @@ struct AgentBridge::Impl {
     }
 
     std::optional<Failure> approve(Turn& turn, const NodePtr& node, const AgentInvocation& call,
-                                   std::stop_token cancel) {
+                                   std::stop_token cancel, std::string_view command_prompt = {}) {
         if (cancel.stop_requested()) return failed("cancelled", *node);
-        if (!call.reveal && !host.require_approval && node->policy.prompt.empty()) return {};
+        std::string prompt = node->policy.prompt;
+        if (!command_prompt.empty() && command_prompt != prompt) {
+            if (!prompt.empty()) prompt += "; ";
+            prompt += command_prompt;
+        }
+        if (!call.reveal && !host.require_approval && prompt.empty()) return {};
         if (!host.allow) return failed("approval_denied", *node);
 
         const auto before = stamp(node);
@@ -955,7 +985,7 @@ struct AgentBridge::Impl {
         std::stop_callback propagate(cancel, [&] { stop.request_stop(); });
         GhostPreviewOverlay overlay{.target = node->handle, .anchor_node = node->binding.preview_node,
             .target_label = node->descriptor().label, .action_label = std::string(call.action),
-            .prompt = node->policy.prompt, .redacted = node->policy.mask.has_value(),
+            .prompt = prompt, .redacted = node->policy.mask.has_value(),
             .cancel = stop.get_token()};
         if (node->binding.preview_rect) {
             try { overlay.anchor_rect = node->binding.preview_rect(); }
@@ -980,7 +1010,7 @@ struct AgentBridge::Impl {
         notify(preview);
         try {
             if (!stop.stop_requested())
-                decision = host.allow(call, node->policy.prompt, start + host.max_approval_age, overlay.cancel);
+                decision = host.allow(call, prompt, start + host.max_approval_age, overlay.cancel);
         }
         catch (...) { /* An absent or interrupted host decision denies the operation. */ }
         turn.lock.lock();
@@ -1056,6 +1086,8 @@ struct AgentBridge::Impl {
         if (!live(node.handle)) return {false, failed("stale_ref", node)};
         if (cancel.stop_requested()) return {false, failed("cancelled", node)};
         if (node.policy.denied) return {false, failed("policy_denied", node)};
+        auto access = command_access(node, step.action);
+        if (const auto* failure = std::get_if<Failure>(&access)) return {false, *failure};
 
         if (step.action == "expect") {
             if ((!node.policy.prompt.empty() || host.require_approval) &&
@@ -1076,7 +1108,18 @@ struct AgentBridge::Impl {
         if (!target_state) return {false, failed("validation_failed", node, std::string(state_read_failure))};
         if (!active(node, *target_state)) return {false, failed("target_not_found", node)};
         const auto call = invocation(step, turn, index, reason);
-        if (auto failure = approve(turn, step.node, call, cancel)) return {false, failure};
+        const auto binding = node.commands.find(step.action);
+        if (binding != node.commands.end()) access = command_access(node, step.action);
+        if (const auto* failure = std::get_if<Failure>(&access)) return {false, *failure};
+        const auto& command = std::get<CommandState>(access);
+        const auto prompt = command.policy == Confirm ? std::string_view(command.confirmation_prompt) : "";
+        if (auto failure = approve(turn, step.node, call, cancel, prompt)) return {false, failure};
+        if (binding != node.commands.end()) {
+            const auto current = command_access(node, step.action);
+            if (const auto* failure = std::get_if<Failure>(&current)) return {false, *failure};
+            if (std::get<CommandState>(current) != command)
+                return {false, failed("validation_failed", node, "command changed during approval")};
+        }
         if ((guard && !guard()) || !node.binding.dispatch)
             return {false, failed("validation_failed", node)};
 
@@ -1334,6 +1377,18 @@ AgentHandle AgentBridge::mount(AgentMount mount) {
     const AgentHandle handle{index, impl_->next_generation++};
     auto policy = attenuate(parent ? parent->policy : Policy{}, *schema);
     auto node = std::make_shared<Node>(Node{handle, *schema, std::move(mount), std::move(policy)});
+    try {
+        for (auto& binding : node->binding.commands) {
+            if (!declared_action(*node, binding.action)) throw std::invalid_argument("undeclared command action");
+            const auto [entry, inserted] = node->commands.emplace(binding.action, 0);
+            if (!inserted) throw std::invalid_argument("duplicate command action");
+            entry->second = impl_->command_registry.add(std::move(binding.command));
+        }
+    } catch (...) {
+        for (const auto& [action, registration] : node->commands) impl_->command_registry.remove(registration);
+        throw;
+    }
+    node->binding.commands.clear();
     if (index == impl_->slots.size()) impl_->slots.push_back(node);
     else {
         impl_->free_slots.pop_back();
@@ -1351,6 +1406,8 @@ bool AgentBridge::unmount(AgentHandle handle) {
     for (const auto& [generation, candidate] : impl_->view)
         if (impl_->within(*candidate, node)) retired.push_back(candidate->handle);
     for (const auto old : retired) {
+        for (const auto& [action, registration] : impl_->slots[old.idx]->commands)
+            impl_->command_registry.remove(registration);
         impl_->view.erase(old.generation);
         impl_->slots[old.idx].reset();
         impl_->free_slots.push_back(old.idx);
@@ -1377,6 +1434,33 @@ bool AgentBridge::cancel_ghost_preview() {
     }
     stop->request_stop();
     return true;
+}
+
+CommandRegistry& AgentBridge::command_registry() noexcept { return impl_->command_registry; }
+
+std::string AgentBridge::commands(std::string_view text) {
+    const Impl::Turn turn(*impl_);
+    if (!utf8(text)) return object_json({{"code", json_quote("invalid_structure")}});
+    struct Target { const Node& node; const std::string& action; };
+    std::map<CommandRegistration, Target> targets;
+    for (const auto& [generation, node] : impl_->view) {
+        if (!node->policy.hidden && !node->policy.mask && !node->policy.denied && !node->commands.empty() &&
+            node->binding.dispatch && impl_->include(*node, node->read())) {
+            for (const auto& [action, registration] : node->commands)
+                targets.emplace(registration, Target{*node, action});
+        }
+    }
+    std::vector<std::string> entries;
+    for (const auto& command : impl_->command_registry.search(text)) {
+        const auto target = targets.find(command.registration);
+        if (target == targets.end() || (command.state.policy != Allow && command.state.policy != Confirm)) continue;
+        const auto& [node, action] = target->second;
+        const bool confirm = command.state.policy == Confirm || !node.policy.prompt.empty() || impl_->host.require_approval;
+        entries.push_back(object_json({{"id", json_quote(command.id)}, {"label", json_quote(command.label)},
+            {"shortcut", json_quote(command.shortcut)}, {"ref", json_quote(ref(node.handle))},
+            {"action", json_quote(action)}, {"policy_kind", json_quote(confirm ? "Confirm" : "Allow")}}));
+    }
+    return object_json({{"commands", array_json(entries, std::identity{})}});
 }
 
 void AgentBridge::record_change(AgentHandle handle, std::optional<Literal> previous,
