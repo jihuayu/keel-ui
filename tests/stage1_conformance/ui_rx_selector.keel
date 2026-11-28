@@ -2,7 +2,7 @@ import std.collections.{Vec}
 import std.mem.{MutIsland}
 import x.ui.{
     BindingHandle, BindingSlot, BindingSource, DIRTY_COMPOSITE, DIRTY_LAYOUT, DIRTY_PAINT,
-    ReactiveGraph, Rx, SelectorHandle, WriteCtx,
+    ReactiveGraph, Rx, SelectorHandle, UiKey, WriteCtx,
 }
 
 @no_alloc @no_suspend
@@ -36,7 +36,7 @@ fn write_selection(slot: BindingSlot, selected: bool, ctx: i64) {
 }
 
 fn bind_row(
-    mut graph: WriteCtx, selector: SelectorHandle, key: u64, row: u32, tier: u8, ctx: i64,
+    mut graph: WriteCtx, selector: SelectorHandle, key: UiKey, row: u32, tier: u8, ctx: i64,
 ) -> BindingHandle {
     let rx = Rx[bool].selected(selector, key, false)
     let source = match rx.binding {
@@ -65,7 +65,7 @@ fn check_sparse_switch(mut graph: WriteCtx, ctx: i64) {
     unsafe { ptr_store[Writes](ctx, 0, Writes { first: first as u32, second: second as u32 }) }
     let mut row = 0
     while row < 10000 {
-        rows.push(bind_row(graph, selector, row_key(row) as u64, row as u32, DIRTY_PAINT, ctx))
+        rows.push(bind_row(graph, selector, UiKey.Signed(row_key(row)), row as u32, DIRTY_PAINT, ctx))
         row += 1
     }
     assert(graph.flush_frame())
@@ -114,10 +114,10 @@ fn check_shared_bucket(mut graph: WriteCtx, ctx: i64) {
     let same_key = -1
     unsafe { ptr_store[Writes](ctx, 0, Writes { first: 0, second: 1 }) }
     let first_owner = graph.push_owner()
-    let first = bind_row(graph, selector, same_key as u64, 0, DIRTY_PAINT, ctx)
+    let first = bind_row(graph, selector, UiKey.Signed(same_key), 0, DIRTY_PAINT, ctx)
     graph.pop_owner()
     assert(graph.flush_frame())
-    let second = bind_row(graph, selector, same_key as u64, 1, DIRTY_COMPOSITE, ctx)
+    let second = bind_row(graph, selector, UiKey.Signed(same_key), 1, DIRTY_COMPOSITE, ctx)
     assert(graph.set_i64(source, same_key))
     assert(graph.flush_frame())
     let selected = unsafe { ptr_load[Writes](ctx, 0) }
@@ -178,8 +178,8 @@ fn check_selector_lifetimes(mut graph: WriteCtx, ctx: i64) {
     let other_source = graph.create_i64(4)
     let other = graph.create_selector(other_source)
     unsafe { ptr_store[Writes](ctx, 0, Writes { first: 0, second: 1 }) }
-    let first = bind_row(graph, selector, 4, 0, DIRTY_PAINT, ctx)
-    let _ = bind_row(graph, other, 4, 1, DIRTY_PAINT, ctx)
+    let first = bind_row(graph, selector, UiKey.Signed(4), 0, DIRTY_PAINT, ctx)
+    let _ = bind_row(graph, other, UiKey.Signed(4), 1, DIRTY_PAINT, ctx)
     assert(graph.flush_frame())
 
     assert(graph.dispose_owner(source_owner))
@@ -195,7 +195,9 @@ fn check_selector_lifetimes(mut graph: WriteCtx, ctx: i64) {
     let replacement = graph.create_selector(other_source)
     assert(replacement.idx == selector.idx && replacement.generation != selector.generation)
     assert(graph.bind_bool(
-        BindingSource.Selected { selector: selector, key: 4 }, 0, 0, DIRTY_PAINT, write_selection, ctx,
+        BindingSource.Selected {
+            selector: selector, key: UiKey.Signed(4),
+        }, 0, 0, DIRTY_PAINT, write_selection, ctx,
     ).is_none())
     assert(graph.dispose_owner(root))
     assert_eq(graph.active_edges(), 0)

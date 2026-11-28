@@ -10,6 +10,29 @@ package x.ui
 
 import std.collections.{SlotKey, SlotMap, Vec}
 
+// libc returns the haystack for an empty needle, exposing the borrowed base
+// address without colliding with the stdlib FFI name.
+@no_suspend extern "c" fn strstr(text: String, needle: String) -> i64
+
+@no_suspend fn selector_key_hash(key: UiKey) -> u64 {
+    return match key {
+        .Signed(value) => (value as u64) ^ 0xa0761d6478bd642f,
+        .Unsigned(value) => value ^ 0xe7037ed1a0b428db,
+        .Text(value) => {
+            let mut hash: u64 = 14695981039346656037
+            let size = value.len
+            let address = unsafe { strstr(value, "") }
+            let mut index = 0
+            while index < size {
+                hash = (hash ^ (unsafe { ptr_load[u8](address, index) } as u64))
+                    .wrapping_mul(1099511628211)
+                index += 1
+            }
+            hash ^ 0x8ebc6af09c88c6e3
+        },
+    }
+}
+
 const NO_LINK: i32 = -1
 const NO_OWNER: u32 = 4294967295
 
@@ -70,7 +93,7 @@ struct Edge {
     alive: bool = true,
     seen_version: u64,
     prev_tracking: i32,
-    selector_key: Option[u64] = None,
+    selector_key: Option[UiKey] = None,
     prev_bucket: i32 = NO_LINK,
     next_bucket: i32 = NO_LINK,
 }
@@ -79,7 +102,7 @@ struct Edge {
 // links also let owner disposal visit every edge incident to the selector.
 struct SelectorBucket {
     selector: i32 = NO_LINK,
-    key: u64 = 0,
+    key: UiKey = UiKey.Signed(0),
     head: i32 = NO_LINK,
 }
 
@@ -93,7 +116,7 @@ struct Computation[T] {
 pub enum BindingSource {
     Signal(SignalHandle),
     Memo(MemoHandle),
-    Selected { selector: SelectorHandle, key: u64 },
+    Selected { selector: SelectorHandle, key: UiKey },
 }
 
 pub struct BindingSlot {
@@ -215,7 +238,7 @@ struct GraphStorage {
     dirty_selectors: NodeQueue,
     ready: Vec[SlotKey],
     bindings: SlotMap[BindingSlot],
-    selector_keys: SlotMap[Option[u64]],
+    selector_keys: SlotMap[Option[UiKey]],
     buckets: Vec[SelectorBucket],
     bucket_scratch: Vec[SelectorBucket],
     async_ready: NodeQueue,
@@ -245,7 +268,7 @@ impl GraphStorage {
             dirty_selectors: NodeQueue.create(),
             ready: Vec[SlotKey].create(),
             bindings: SlotMap[BindingSlot].create(),
-            selector_keys: SlotMap[Option[u64]].create(),
+            selector_keys: SlotMap[Option[UiKey]].create(),
             buckets: Vec[SelectorBucket].create(),
             bucket_scratch: Vec[SelectorBucket].create(),
             async_ready: NodeQueue.create(),
@@ -559,7 +582,7 @@ impl GraphStorage {
     }
 
     @no_suspend fn link_subscription(
-        self, src_index: i32, dst_index: i32, selector_key: Option[u64],
+        self, src_index: i32, dst_index: i32, selector_key: Option[UiKey],
     ) -> i32 {
         let mut src = self.node_at(src_index)
         let mut dst = self.node_at(dst_index)
@@ -908,15 +931,15 @@ impl NodeQueue {
 }
 
 impl GraphStorage {
-    @no_suspend fn bucket_home(self, selector: i32, key: u64) -> i64 {
-        let mut hash = key ^ (selector as u64).wrapping_mul(0x9e3779b97f4a7c15)
+    @no_suspend fn bucket_home(self, selector: i32, key: UiKey) -> i64 {
+        let mut hash = selector_key_hash(key) ^ (selector as u64).wrapping_mul(0x9e3779b97f4a7c15)
         // SplitMix64 finalizer, including high bits from sparse row keys.
         hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
         hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d049bb133111eb)
         return ((hash ^ (hash >> 31)) as i64) & (self.buckets.len() - 1)
     }
 
-    @no_suspend fn find_bucket(self, selector: i32, key: u64) -> i64 {
+    @no_suspend fn find_bucket(self, selector: i32, key: UiKey) -> i64 {
         let mask = self.buckets.len() - 1
         let mut index = self.bucket_home(selector, key)
         while true {
@@ -953,7 +976,7 @@ impl GraphStorage {
         self.bucket_scratch.clear()
     }
 
-    @no_suspend fn link_bucket(self, edge_index: i32, mut edge: Edge, key: u64) -> void {
+    @no_suspend fn link_bucket(self, edge_index: i32, mut edge: Edge, key: UiKey) -> void {
         if self.buckets.is_empty() { self.grow_buckets() }
         let mut index = self.find_bucket(edge.src_node, key)
         let head = self.buckets.index_get(index).head
@@ -976,7 +999,7 @@ impl GraphStorage {
         let _ = self.buckets.set(index, SelectorBucket { selector: edge.src_node, key: key, head: edge_index })
     }
 
-    @no_suspend fn unlink_bucket(self, edge: Edge, key: u64) -> void {
+    @no_suspend fn unlink_bucket(self, edge: Edge, key: UiKey) -> void {
         if edge.next_bucket != NO_LINK {
             let mut next = self.edge_at(edge.next_bucket)
             next.prev_bucket = edge.prev_bucket
@@ -1018,14 +1041,34 @@ impl GraphStorage {
         let _ = self.state.set(0, state)
     }
 
-    // Key signals use the i64 slab. Interpret their bits as u64 keys.
+    @no_suspend fn selector_key_for(self, node: NodeHeader) -> Option[UiKey] {
+        if node.value_type == ValueType.Int {
+            let value = self.i64_slab.get(node.value_key()) orelse { return None }
+            return Some(UiKey.Signed(value))
+        }
+        if node.value_type == ValueType.Str {
+            let value = self.str_slab.get(node.value_key()) orelse { return None }
+            return Some(UiKey.Text(value))
+        }
+        return None
+    }
+
+    // Key signals use either the i64 or String slab.
     @no_suspend fn create_selector(self, source: SignalHandle) -> SelectorHandle {
         assert_msg(!self.is_in_compute_phase(), "cannot create a selector during compute")
-        let initial = self.read_signal(source, self.i64_slab, ValueType.Int, false) orelse {
-            assert_msg(false, "a selector requires a live i64 signal")
+        let source_node = self.nodes.get(graph_slot(source.idx, source.generation)) orelse {
+            assert_msg(false, "a selector requires a live i64 or String signal")
             return SelectorHandle { idx: 0, generation: 0 }
         }
-        let slot = self.selector_keys.insert(Some(initial as u64))
+        if source_node.kind != NODE_SIGNAL {
+            assert_msg(false, "a selector requires a live i64 or String signal")
+            return SelectorHandle { idx: 0, generation: 0 }
+        }
+        let initial = self.selector_key_for(source_node) orelse {
+            assert_msg(false, "a selector requires a live i64 or String signal")
+            return SelectorHandle { idx: 0, generation: 0 }
+        }
+        let slot = self.selector_keys.insert(Some(initial))
         let key = self.insert_node(NodeHeader {
             kind: NODE_SELECTOR,
             value_type: ValueType.Bool,
@@ -1040,10 +1083,10 @@ impl GraphStorage {
 
     @no_suspend fn prepare_selector(self, index: i32, node: NodeHeader) -> void {
         let committed_key = self.selector_keys.get(node.value_key()) orelse { return }
-        let mut next: Option[u64] = None
+        let mut next: Option[UiKey] = None
         if node.first_dep_edge != NO_LINK {
             let source = self.node_at(self.edge_at(node.first_dep_edge).src_node)
-            if let Some(value) = self.i64_slab.get(source.value_key()) { next = Some(value as u64) }
+            next = self.selector_key_for(source)
         }
         if next == committed_key { return }
         self.wake_selector_bucket(index, committed_key)
@@ -1052,7 +1095,7 @@ impl GraphStorage {
         self.bump_version(index)
     }
 
-    @no_suspend fn wake_selector_bucket(self, selector: i32, key: Option[u64]) -> void {
+    @no_suspend fn wake_selector_bucket(self, selector: i32, key: Option[UiKey]) -> void {
         let selected = key orelse { return }
         if self.buckets.is_empty() { return }
         let mut edge_index = self.buckets.index_get(self.find_bucket(selector, selected)).head
@@ -1103,7 +1146,7 @@ impl GraphStorage {
         computations: SlotMap[Computation[T]], op: Computation[T],
     ) -> Option[BindingHandle] {
         if self.is_in_compute_phase() || dirty_tier > DIRTY_TREE { return None }
-        let sources: (SlotKey, u8, Option[u64]) = match source {
+        let sources: (SlotKey, u8, Option[UiKey]) = match source {
             .Signal(handle) => (graph_slot(handle.idx, handle.generation), NODE_SIGNAL, None),
             .Memo(handle) => (graph_slot(handle.idx, handle.generation), NODE_MEMO, None),
             .Selected(handle, key) => {
@@ -1666,7 +1709,7 @@ impl WriteCtx {
         )
     }
 
-    // The source is a live i64 signal whose bits represent the u64 key.
+    // The source is a live i64 or String signal.
     @no_suspend pub fn create_selector(mut self, source: SignalHandle) -> SelectorHandle {
         return self.graph.create_selector(source)
     }

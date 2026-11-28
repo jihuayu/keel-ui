@@ -54,7 +54,7 @@ pub enum RxBinding {
     Static,
     Signal(SignalHandle),
     Slot(u32),
-    Selected { selector: SelectorHandle, key: u64 },
+    Selected { selector: SelectorHandle, key: UiKey },
     LiveComposite(SignalHandle),
     LivePaint(SignalHandle),
 }
@@ -76,7 +76,7 @@ impl[T] Rx[T] {
     }
 
     @pure @no_alloc @no_suspend
-    pub fn selected(sel: SelectorHandle, key: u64, initial: T) -> Rx[T] {
+    pub fn selected(sel: SelectorHandle, key: UiKey, initial: T) -> Rx[T] {
         return Rx[T] { binding: RxBinding.Selected { selector: sel, key: key }, initial: initial }
     }
 
