@@ -1051,6 +1051,7 @@ void append_preview_html(std::string& page, const PreviewViews& views, uint64_t 
 
 constexpr std::string_view browser_hook = R"JS(
 <script type="module">
+import '/keel-ui-shader.mjs';
 import { dispose, resumeKeelRoot } from '/keel-ui-resume.mjs';
 const root = document.getElementById('keel-dev-root');
 const css = document.getElementById('keel-dev-css');
@@ -1152,6 +1153,7 @@ struct DevPreviewServer::Impl {
     std::shared_ptr<DevPatchEngine::Impl> engine;
     DevPreviewOptions options;
     std::string resume_module;
+    std::string shader_module;
     Socket listener;
     std::atomic<bool> stopping = false;
     std::jthread acceptor;
@@ -1217,6 +1219,10 @@ struct DevPreviewServer::Impl {
         }
         if (path == "/keel-ui-resume.mjs" && query.empty()) {
             respond(socket, "200 OK", "text/javascript; charset=utf-8", resume_module, stopping);
+            return;
+        }
+        if (path == "/keel-ui-shader.mjs" && query.empty()) {
+            respond(socket, "200 OK", "text/javascript; charset=utf-8", shader_module, stopping);
             return;
         }
         if (path == "/patch.kview") {
@@ -1317,6 +1323,7 @@ uint16_t DevPreviewServer::start(uint16_t port) {
     auto& server = *impl_;
     if (server.listener) throw std::logic_error("dev preview is already running");
     server.resume_module = read_file(server.options.resume_module, fs::file_size(server.options.resume_module));
+    server.shader_module = read_file(server.options.shader_module, fs::file_size(server.options.shader_module));
     Socket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     if (!listener || !set_nonblocking(listener.get())) throw_socket_error("open preview socket");
     sockaddr_in addr{};

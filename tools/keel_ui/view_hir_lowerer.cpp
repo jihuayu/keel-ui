@@ -2,6 +2,7 @@
 
 #include "state_snap.hpp"
 #include "ui_check.hpp"
+#include "keel/view_backend/wgsl.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -59,8 +60,10 @@ std::string term_key(const Json& term) {
 
 class Analysis {
 public:
-    explicit Analysis(const Json& json, std::span<const int64_t> legacy_bundled_sources)
-        : abi(target_abi(json)), bundled_sources_(legacy_bundled_sources.begin(), legacy_bundled_sources.end()) {
+    explicit Analysis(const Json& json, const LowerOptions& options)
+        : abi(target_abi(json)), bundled_sources_(options.verified_ui_sources.begin(), options.verified_ui_sources.end()) {
+        if (options.legacy_bundled_sources)
+            bundled_sources_.insert(options.legacy_bundled_sources->begin(), options.legacy_bundled_sources->end());
         for (auto table : {"symbols", "functions"}) {
             for (const auto& function : json.at(table).items())
                 functions_[function.at("link_name").text()] = &function;
@@ -157,7 +160,7 @@ struct ChildLayout {
 std::optional<PrimitiveKind> primitive(std::string_view builder) {
     using enum PrimitiveKind;
     if (builder == "Column" || builder == "Row" || builder == "Container"
-        || builder == "View" || builder == "When" || builder == "Each") return View;
+        || builder == "View" || builder == "ShaderView" || builder == "When" || builder == "Each") return View;
     if (builder == "Text") return Text;
     if (builder == "Image") return Image;
     if (builder == "Scroll") return Scroll;
@@ -749,12 +752,104 @@ private:
             node.children.push_back(invocation(call, callee, where));
         } else {
             node.primitive = *kind;
-            lower_primitive(node, nodes, call.at(2), builder, depth, parent);
+            const auto props = call.at(builder == "ShaderView" ? 3 : 2);
+            if (builder == "ShaderView") lower_shader(node, call.at(2), props);
+            lower_primitive(node, nodes, props, builder, depth, parent);
         }
         if (std::ranges::any_of(node.children, [](const auto& edge) { return edge.kind != ChildKind::Node; }))
             node.dirty_tier = DirtyTier::DIRTY_TREE;
         nodes[index] = std::move(node);
         return index;
+    }
+
+    template<typename T>
+    std::optional<T> shader_scalar(Term argument, CodecId codec) {
+        auto value = resolve(argument);
+        const bool negative = value.op() == "un" && value.at(1).text() == "-";
+        if (negative) value = resolve(value.at(2));
+        const auto literal = scalar(value, codec);
+        if (!literal || (negative && codec == CodecId::U32)) return {};
+        auto bits = static_cast<uint32_t>(literal->bits);
+        if (negative) bits = codec == CodecId::F32 ? bits ^ 0x80000000u : 0u - bits;
+        return std::bit_cast<T>(bits);
+    }
+
+    template<size_t N>
+    std::optional<ShaderUniformValue> shader_array(Term argument) {
+        const auto array = resolve(argument);
+        if (array.op() != "ARRAY_LIT" || array.size() != N + 2) return {};
+        std::array<float, N> values;
+        for (size_t i = 0; i < N; ++i) {
+            const auto value = shader_scalar<float>(array.at(i + 2), CodecId::F32);
+            if (!value) return {};
+            values[i] = *value;
+        }
+        return values;
+    }
+
+    std::optional<ShaderUniformValue> shader_value(Term value) {
+        if (value.op() != "enum" || value.at(1).text() != "ShaderUniformValue") return {};
+        const auto variant = value.at(2).text();
+        const auto argument = value.at(4);
+        if (variant == "Vec2f") return shader_array<2>(argument);
+        if (variant == "Vec3f") return shader_array<3>(argument);
+        if (variant == "Vec4f") return shader_array<4>(argument);
+        if (variant == "Mat4x4f") return shader_array<16>(argument);
+        if (variant == "F32") {
+            if (const auto v = shader_scalar<float>(argument, CodecId::F32)) return *v;
+        } else if (variant == "U32") {
+            if (const auto v = shader_scalar<uint32_t>(argument, CodecId::U32)) return *v;
+        } else if (variant == "I32") {
+            if (const auto v = shader_scalar<int32_t>(argument, CodecId::I32)) return *v;
+        }
+        return {};
+    }
+
+    void lower_shader(ViewNode& node, Term source, Term props) {
+        const auto report = [&](std::string_view code, std::string message) {
+            diagnostics_.push_back(diagnostic(std::string(code), std::move(message), node.source_span));
+        };
+        const auto literal = scalar(source, CodecId::GermanString24);
+        if (!literal) {
+            report("E_UI_WGSL_INVALID", "ShaderView requires a WGSL string literal as its first argument");
+            return;
+        }
+        const auto validation = validate_wgsl(literal->text);
+        if (!validation) {
+            report(validation.error->code, validation.error->message);
+            return;
+        }
+        const auto list = resolve(field(props, "uniforms"));
+        if (list.op() != "SLICE_LITERAL") {
+            report("E_UI_WGSL_INVALID", "ShaderView requires a literal list of initial uniforms");
+            return;
+        }
+        std::vector<std::byte> bytes(validation.uniform_size);
+        std::set<std::pair<std::string, uint32_t>> written;
+        for (size_t i = 2; i < list.size(); ++i) {
+            const auto uniform = list.at(i);
+            const auto name = scalar(resolve(field(uniform, "name")), CodecId::GermanString24);
+            const auto index = shader_scalar<uint32_t>(field(uniform, "index"), CodecId::U32);
+            const auto value = shader_value(resolve(field(uniform, "value")));
+            if (!name || !index || !value) {
+                report("E_UI_WGSL_INVALID", "ShaderView initial uniform name, index, and value must be constant");
+                return;
+            }
+            if (!written.emplace(name->text, *index).second) {
+                report("E_UI_WGSL_INVALID", "duplicate shader uniform `" + name->text + "`");
+                return;
+            }
+            try {
+                write_shader_uniform(validation.uniforms, bytes, name->text, *index, *value);
+            } catch (const std::invalid_argument& error) {
+                report("E_UI_WGSL_INVALID", "shader uniform `" + name->text + "`: " + error.what());
+                return;
+            }
+        }
+        node.props.push_back(write(PropertyId::ShaderSource, *literal));
+        if (!bytes.empty())
+            node.props.push_back(write(PropertyId::ShaderUniforms, {CodecId::GermanString24, 0,
+                                                                  encode_shader_uniforms(bytes)}));
     }
 
     void lower_primitive(ViewNode& node, std::vector<ViewNode>& nodes, Term props,
@@ -884,7 +979,7 @@ LowerResult lower_analysis_json(std::string_view analysis_json, const LowerOptio
                                   result.state_catalog.diagnostics.end());
         if (!result.ok()) return result;
 
-        const Analysis analysis(doc, opts.legacy_bundled_sources.value_or(std::span<const int64_t>{}));
+        const Analysis analysis(doc, opts);
         for (const auto& function : doc.at("functions").items()) {
             if (!is_view(function) || function.at("is_generic").flag()
                 || function.at("kir_body").items().empty()) continue;
@@ -924,6 +1019,33 @@ LowerResult lower_analysis_file(const std::filesystem::path& analysis_path, cons
     if (!input.read(bytes.data(), static_cast<std::streamsize>(bytes.size())))
         return invalid_analysis("could not read analysis file", analysis_path.string());
     return lower_analysis_json(bytes, opts);
+}
+
+std::vector<Diagnostic> check_ui_shader_uniforms(
+    std::string_view analysis_json, std::span<const int64_t> verified_ui_sources) {
+    const auto document = sema::JsonReader(analysis_json).read();
+    bool has_shader = false;
+    for (const auto& function : document.at("functions").items()) {
+        for (const auto& call : function.at("calls").items()) {
+            if (call.at("callee").text() == "x.ui.ShaderView") {
+                has_shader = true;
+                break;
+            }
+        }
+        if (has_shader) break;
+    }
+    if (!has_shader) return {};
+
+    auto lowered = lower_analysis_json(analysis_json, {
+        .emit_state_schemas = false,
+        .check_policy = false,
+        .emit_view_hir_jsonl = false,
+        .verified_ui_sources = verified_ui_sources,
+    });
+    std::erase_if(lowered.diagnostics, [](const auto& diagnostic) {
+        return diagnostic.code != "E_UI_WGSL_INVALID";
+    });
+    return std::move(lowered.diagnostics);
 }
 
 } // namespace keel::ui_tool

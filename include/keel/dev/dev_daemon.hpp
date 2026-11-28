@@ -180,6 +180,7 @@ struct DevPreviewOptions {
     std::optional<uint64_t> root_view_id;
     // Resolve this from the toolchain's std directory when running outside the repo.
     std::filesystem::path resume_module = "std/wasm/loader/keel-ui-resume.mjs";
+    std::filesystem::path shader_module = "std/wasm/loader/keel-ui-shader.mjs";
 };
 
 class DevPreviewServer {

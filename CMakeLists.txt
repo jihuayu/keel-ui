@@ -120,6 +120,7 @@ endforeach()
 add_library(keel_view_backend STATIC
     src/view_backend/agent_schema.cpp
     src/view_backend/view_hir.cpp
+    src/view_backend/wgsl.cpp
     src/view_backend/html_emitter.cpp
     src/view_backend/kview_wire.cpp
     src/view_backend/kview_verifier.cpp
@@ -147,7 +148,8 @@ if(APPLE AND NOT ICU_ROOT)
     endif()
 endif()
 find_package(ICU REQUIRED COMPONENTS uc i18n)
-add_library(keel_ui STATIC src/ui/gpu_view.cpp src/ui/hatch.cpp src/ui/agent_bridge.cpp src/ui/layout_pipeline.cpp src/ui/sim_window.cpp)
+add_library(keel_ui STATIC src/ui/gpu_view.cpp src/ui/hatch.cpp src/ui/agent_bridge.cpp
+    src/ui/layout_pipeline.cpp src/ui/shader_view.cpp src/ui/sim_window.cpp)
 target_link_libraries(keel_ui PUBLIC keel_view_backend PRIVATE keel_obs ICU::uc ICU::i18n Threads::Threads)
 
 add_library(keel_ui_host_gtk4 STATIC src/ui_host/gtk4/gtk4_host.cpp)
@@ -190,7 +192,7 @@ add_subdirectory(tools/keel_ui)
 
 install(FILES std/wasm/loader/keel-ui-resume.mjs std/wasm/loader/keel-ui-resume.src.mjs
     std/wasm/loader/keel-ui-agent.mjs std/wasm/loader/keel-ui-agent.src.mjs
-    std/wasm/loader/keel-ui-hatch.c
+    std/wasm/loader/keel-ui-shader.mjs std/wasm/loader/keel-ui-hatch.c
     DESTINATION std/wasm/loader)
 install(FILES std/ui/gpu_view.keel DESTINATION std/ui)
 install(DIRECTORY x/ui DESTINATION x)

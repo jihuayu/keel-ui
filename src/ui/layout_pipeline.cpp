@@ -503,11 +503,15 @@ void LayoutPipeline::set_style(NodeId id, Style style) {
         update_layers(id, n.parent == kNoNode ? id : get(n.parent).repaint_layer);
         queue(id, DIRTY_PAINT);
     }
-    if (old.paint != style.paint) mark_dirty(id, DIRTY_PAINT);
+    if (old.paint != style.paint) {
+        if (old.paint.radius != style.paint.radius) n.update_shader_geometry();
+        mark_dirty(id, DIRTY_PAINT);
+    }
     if (old.composite != style.composite) {
         const auto& a = old.composite;
         const auto& b = style.composite;
-        if (std::tie(a.a, a.b, a.c, a.d, a.tx, a.ty, a.scroll_x, a.scroll_y) !=
+        if ((a.opacity > 0) != (b.opacity > 0)
+            || std::tie(a.a, a.b, a.c, a.d, a.tx, a.ty, a.scroll_x, a.scroll_y) !=
             std::tie(b.a, b.b, b.c, b.d, b.tx, b.ty, b.scroll_x, b.scroll_y)) schedule_prepaint(id);
         queue(id, DIRTY_COMPOSITE);
     }
@@ -521,6 +525,25 @@ void LayoutPipeline::set_style(NodeId id, Style style) {
         // internal dirtiness still stops at the first rigid ancestor.
         mark_dirty(external && n.parent != kNoNode ? n.parent : id, DIRTY_LAYOUT);
     }
+}
+
+void LayoutPipeline::Node::update_shader_geometry() noexcept {
+    if (shader) shader->set_geometry({0, 0, bounds.w, bounds.h},
+                                    composite_visible ? hitbox.rect : Rect{}, style.paint.radius);
+}
+
+void LayoutPipeline::set_shader(NodeId id, std::unique_ptr<ShaderView> shader) {
+    auto& node = require_node(id);
+    node.shader = std::move(shader);
+    node.update_shader_geometry();
+    mark_dirty(id, DIRTY_PAINT);
+}
+
+ShaderView* LayoutPipeline::shader(NodeId id) { return require_node(id).shader.get(); }
+
+const ShaderView* LayoutPipeline::shader(NodeId id) const {
+    (void)node(id);
+    return get(id).shader.get();
 }
 
 void LayoutPipeline::set_text(NodeId id, std::string_view text) {
@@ -850,16 +873,16 @@ void LayoutPipeline::schedule_overlap(NodeId id) {
 void LayoutPipeline::prepaint(NodeId id) {
     const auto& n = get(id);
     if (n.parent == kNoNode) {
-        prepaint(id, identity, {0, 0, viewport_.w, viewport_.h});
+        prepaint(id, identity, {0, 0, viewport_.w, viewport_.h}, true);
     } else {
         const auto& p = get(n.parent);
         const auto& s = p.style.composite;
         const auto origin = multiply(p.world, {1, 0, 0, 1, -s.scroll_x, -s.scroll_y, 1, 0, 0});
-        prepaint(id, origin, p.clip);
+        prepaint(id, origin, p.clip, p.composite_visible);
     }
 }
 
-void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip) {
+void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip, bool parent_visible) {
     auto& n = get(id);
     auto local = n.style.composite;
     local.tx += n.bounds.x;
@@ -872,6 +895,8 @@ void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip) {
     const auto p = n.parent;
     if (p != kNoNode && visible != n.hitbox.rect) schedule_overlap(p);
     n.hitbox.rect = visible;
+    n.composite_visible = parent_visible && local.opacity > 0;
+    n.update_shader_geometry();
     const Rect container = p == kNoNode ? Rect{0, 0, viewport_.w, viewport_.h}
                                         : Rect{0, 0, get(p).bounds.w, get(p).bounds.h};
     const bool overflow = n.text_overflow ||
@@ -882,7 +907,7 @@ void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip) {
     if (n.layout_frame == frame_) schedule_overlap(id);
     const auto scrolled = multiply(n.world, {1, 0, 0, 1, -local.scroll_x, -local.scroll_y, 1, 0, 0});
     for (NodeId child = n.first_child; child != kNoNode; child = get(child).next_sibling) {
-        prepaint(child, scrolled, n.clip);
+        prepaint(child, scrolled, n.clip, n.composite_visible);
     }
 }
 
