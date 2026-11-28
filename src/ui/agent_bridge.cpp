@@ -29,8 +29,8 @@ using Fields = std::vector<std::pair<std::string, std::string>>;
 constexpr std::string_view redaction = "[redacted]";
 constexpr std::string_view state_read_failure = "state read failed";
 constexpr size_t snapshot_limit = 100;
-constexpr size_t virtual_limit = 50;
 constexpr size_t reveal_limit = 24;
+constexpr size_t probe_sample_limit = 3;
 
 std::string array_json(auto&& items, auto encode) {
     std::string out = "[";
@@ -756,10 +756,12 @@ struct AgentBridge::Impl {
         return node.policy.mask ? json_quote(redaction) : value_json(state.value);
     }
 
-    std::string entry(const Node& node, const AgentState& state) const {
+    std::string entry(const Node& node, const AgentState& state, bool has_live_ref = true) const {
         const auto& d = node.descriptor();
-        Fields fields{{"ref", json_quote(ref(node.handle))}, {"component", json_quote(d.component_kind)},
+        Fields fields{{"component", json_quote(d.component_kind)},
                       {"label", json_quote(d.label)}, {"policy_kind", json_quote(policy_name(node.policy))}};
+        if (has_live_ref) fields.insert(fields.begin(), {"ref", json_quote(ref(node.handle))});
+        else fields.emplace_back("off_page", "true");
         if (node.policy.denied && node.policy.mask)
             fields.emplace_back("output_mask", json_quote(*node.policy.mask == Secret ? "Secret" : "Redact"));
         if (!d.section_chain.empty())
@@ -774,7 +776,7 @@ struct AgentBridge::Impl {
         if (state.error) fields.emplace_back("error", json_quote(node.policy.mask ? redaction : *state.error));
         if (!node.policy.prompt.empty()) fields.emplace_back("confirmation_prompt", json_quote(node.policy.prompt));
         std::vector<std::string> actions;
-        for (const auto& action : d.actions)
+        if (has_live_ref) for (const auto& action : d.actions)
             if (supports(node, action.name) &&
                 std::holds_alternative<CommandState>(command_access(node, action.name)))
                 actions.push_back(action.name);
@@ -830,7 +832,7 @@ struct AgentBridge::Impl {
         const auto parts = address_parts(text);
         const WordMatch match(parts.back());
         std::vector<NodePtr> dialogs;
-        for (const auto& [generation, node] : view) {
+        if (!label_only) for (const auto& [generation, node] : view) {
             if (node->policy.hidden || !kind_is(*node, "Dialog")) continue;
             const auto state = node->read();
             if (state.is_open == true && active(*node, state)) dialogs.push_back(node);
@@ -1311,32 +1313,50 @@ struct AgentBridge::Impl {
             }));
     }
 
+    std::optional<std::string> virtual_entries(const AgentQuery& request, const NodePtr& root,
+                                               bool probed = false) const {
+        if (!root || !live(root->handle) || root->policy.mask ||
+            !(root->binding.virtual_source || root->binding.virtual_page) ||
+            !(root->descriptor().agent_flags & FLAG_VIRTUAL_SOURCE)) return {};
+        const auto root_state = root->read();
+        if (!active(*root, root_state) || root_state.is_open == false) return {};
+        const auto limit = probed ? probe_sample_limit : VirtualDataSource::page_size;
+        AgentVirtualPage page;
+        try {
+            page = root->binding.virtual_source ? root->binding.virtual_source->page(request.from, limit)
+                                                : root->binding.virtual_page(request.from, limit);
+        } catch (...) {
+            return object_json({{"code", json_quote("source_failed")}});
+        }
+        const WordMatch match(request.text);
+        std::vector<std::string> entries;
+        for (const auto& item : std::span(page.rows).first(std::min(limit, page.rows.size()))) {
+            const auto node = item.mounted ? live(*item.mounted) : nullptr;
+            if (node && node != root && within(*node, root) &&
+                node->descriptor().template_id == item.template_id &&
+                node->descriptor().structural_slot_id == item.structural_slot_id) {
+                const auto state = node->read();
+                if (matches_query(*node, state, request, match) ||
+                    (!node->policy.mask && include(*node, state) && match.in(item.label) &&
+                     (request.kind.empty() || kind_is(*node, request.kind))))
+                    entries.push_back(entry(*node, state, !probed));
+            } else if (!item.mounted && (request.text.empty() || match.in(item.label))) {
+                const auto* schema = descriptor(item.template_id, item.structural_slot_id);
+                if (!schema || !agent_value_is_public(*schema)) continue;
+                const auto& d = schema->descriptor;
+                if (!request.kind.empty() && fold(request.kind) != fold(d.component_kind)) continue;
+                entries.push_back(object_json({{"component", json_quote(d.component_kind)},
+                                               {"label", json_quote(item.label)}, {"off_page", "true"}}));
+            }
+        }
+        Fields fields{{"entries", array_json(entries, std::identity{})}};
+        if (page.from && *page.from > request.from) fields.emplace_back("from", std::to_string(*page.from));
+        return object_json(fields);
+    }
+
     std::string query_entries(const AgentQuery& request, const NodePtr& root) const {
         const WordMatch match(request.text);
         std::vector<std::string> entries;
-        if (root && !root->policy.mask && root->binding.virtual_page &&
-            (root->descriptor().agent_flags & FLAG_VIRTUAL_SOURCE) && active(*root, root->read())) {
-            const auto page = root->binding.virtual_page(request.from, virtual_limit);
-            for (const auto& item : std::span(page.rows).first(std::min(virtual_limit, page.rows.size()))) {
-                const auto node = item.mounted ? live(*item.mounted) : nullptr;
-                if (node && within(*node, root)) {
-                    const auto state = node->read();
-                    if (matches_query(*node, state, request, match) ||
-                        (!node->policy.mask && include(*node, state) && match.in(item.label) &&
-                         (request.kind.empty() || kind_is(*node, request.kind)))) entries.push_back(entry(*node, state));
-                } else if (!item.mounted && (request.text.empty() || match.in(item.label))) {
-                    const auto* schema = descriptor(item.template_id, item.structural_slot_id);
-                    if (!schema || !agent_value_is_public(*schema)) continue;
-                    const auto& d = schema->descriptor;
-                    if (!request.kind.empty() && fold(request.kind) != fold(d.component_kind)) continue;
-                    entries.push_back(object_json({{"component", json_quote(d.component_kind)},
-                                                   {"label", json_quote(item.label)}, {"off_page", "true"}}));
-                }
-            }
-            Fields fields{{"entries", array_json(entries, std::identity{})}};
-            if (page.from && *page.from > request.from) fields.emplace_back("from", std::to_string(*page.from));
-            return object_json(fields);
-        }
         for (const auto& [generation, node] : view) {
             if (node->policy.hidden || !within(*node, root)) continue;
             const auto state = node->read();
@@ -1346,6 +1366,18 @@ struct AgentBridge::Impl {
         return object_json({{"entries", array_json(entries, std::identity{})}});
     }
 };
+
+AgentVirtualPage VirtualDataSource::page(size_t from, size_t limit) const {
+    if (!row_count || !row_at) throw std::invalid_argument("incomplete virtual data source");
+    AgentVirtualPage page;
+    const auto count = row_count();
+    if (from >= count || limit == 0) return page;
+    const auto size = std::min({count - from, limit, page_size});
+    page.rows.reserve(size);
+    for (size_t offset = 0; offset < size; ++offset) page.rows.push_back(row_at(from + offset));
+    if (size < count - from) page.from = from + size;
+    return page;
+}
 
 AgentBridge::AgentBridge(std::string_view hir, std::string_view sidecar, AgentHost host,
                          uint64_t generation_base)
@@ -1524,7 +1556,7 @@ std::string AgentBridge::query(std::string_view request, std::stop_token cancel)
     AgentQuery query_request;
     try {
         const auto json = common::JsonReader(request).read();
-        if (!object_shape(json, {"text", "kind", "within", "from", "closed"}, false))
+        if (!object_shape(json, {"text", "kind", "within", "from", "closed", "probe_closed"}, false))
             throw std::invalid_argument("query shape");
         for (const auto& [key, value] : std::get<Json::Object>(json.value)) {
             if (key == "within") {
@@ -1534,10 +1566,10 @@ std::string AgentBridge::query(std::string_view request, std::stop_token cancel)
                 const auto from = value.number<size_t>();
                 if (!from) throw std::invalid_argument("query cursor");
                 query_request.from = *from;
-            } else if (key == "closed") {
+            } else if (key == "closed" || key == "probe_closed") {
                 const auto* closed = std::get_if<bool>(&value.value);
                 if (!closed) throw std::invalid_argument("query closed");
-                query_request.closed = *closed;
+                (key == "closed" ? query_request.closed : query_request.probe_closed) = *closed;
             } else {
                 const auto* text = std::get_if<std::string>(&value.value);
                 if (!text || !utf8(*text)) throw std::invalid_argument("query text");
@@ -1558,6 +1590,7 @@ std::string AgentBridge::query(const AgentQuery& request, std::stop_token cancel
 }
 
 std::string AgentBridge::Impl::query(Turn& turn, const AgentQuery& request, std::stop_token cancel) {
+    if (cancel.stop_requested()) return object_json({{"code", json_quote("cancelled")}});
     NodePtr root;
     if (request.within) {
         const auto resolved = resolve(*request.within, {}, true);
@@ -1568,52 +1601,59 @@ std::string AgentBridge::Impl::query(Turn& turn, const AgentQuery& request, std:
         }
         root = resolved.matches.front();
     }
-    if (!request.closed) return query_entries(request, root);
+    if (auto page = virtual_entries(request, root)) return std::move(*page);
+    if (!request.closed && !request.probe_closed) return query_entries(request, root);
 
     const WordMatch match(request.text);
     struct CollectedEntry {
         AgentHandle handle;
         std::string json;
+        std::string detached;
     };
     std::vector<CollectedEntry> entries;
-    std::vector<NodePtr> containers;
     for (const auto& [generation, node] : view) {
         if (node->policy.hidden) continue;
         const auto state = node->read();
-        if ((node->descriptor().agent_flags & FLAG_REVEALS_CHILDREN) && state.is_open == false &&
-            (within(*node, root) || (root && within(*root, node)))) containers.push_back(node);
         if (within(*node, root) && matches_query(*node, state, request, match))
             entries.push_back({node->handle, entry(*node, state)});
     }
     Disclosures temporary;
-    for (const auto& node : containers) {
+    // Parents mount before their children. Re-seek by generation after
+    // disclosure so containers mounted lazily by the host can also be probed.
+    uint64_t visited = 0;
+    while (temporary.opened.size() < reveal_limit) {
+        const auto next = view.upper_bound(visited);
+        if (next == view.end()) break;
+        const auto node = next->second;
+        visited = next->first;
         if (cancel.stop_requested()) return object_json({{"code", json_quote("cancelled")}});
-        if (temporary.opened.size() == reveal_limit) break;
-        if (!live(node->handle) || !active(*node, node->read())) continue;
+        if (node->policy.hidden || node->policy.denied || !node->binding.disclose ||
+            !(node->descriptor().agent_flags & FLAG_REVEALS_CHILDREN) ||
+            !(within(*node, root) || (root && within(*root, node)))) continue;
+        const auto state = node->read();
+        if (state.is_open != false || !active(*node, state)) continue;
         if (const auto failure = open(turn, temporary.opened.size(), node, temporary, cancel)) {
             auto details = failure->details;
             details.emplace_back("code", json_quote(failure->code));
             return object_json(details);
         }
+        if (auto page = virtual_entries(request, root, true)) return std::move(*page);
         size_t sampled = 0;
         for (const auto& [generation, child] : view) {
-            if (sampled == 3) break;
+            if (sampled == probe_sample_limit) break;
             if (child->policy.hidden || child == node || !within(*child, node) ||
                 !within(*child, root)) continue;
-            // A nested closed container is sampled when it is opened.
-            const auto path = ancestors(*child);
-            const auto nearest = std::ranges::find_if(path | std::views::reverse, [&](const auto& parent) {
-                return std::ranges::find(containers, parent) != containers.end();
-            });
-            if (nearest == (path | std::views::reverse).end() || *nearest != node) continue;
             const auto state = child->read();
-            if (!matches_query(*child, state, request, match)) continue;
-            entries.push_back({child->handle, entry(*child, state)});
+            if (!include(*child, state)) continue;
             ++sampled;
+            if (matches_query(*child, state, request, match))
+                entries.push_back({child->handle, entry(*child, state), entry(*child, state, false)});
         }
     }
     temporary.rollback();
-    std::erase_if(entries, [&](const auto& item) { return !live(item.handle); });
+    for (auto& item : entries)
+        if (!live(item.handle)) item.json = std::move(item.detached);
+    std::erase_if(entries, [](const auto& item) { return item.json.empty(); });
     return object_json({{"entries", array_json(entries, [](const auto& item) { return item.json; })}});
 }
 

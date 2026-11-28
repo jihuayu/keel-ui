@@ -432,6 +432,14 @@ fn check_form_and_options() {
     assert_eq(tail.at(0), 99998)
     assert_eq(tail.at(1), 99999)
     assert_eq(accessed.get(), 2)
+    let query = virtual.query_page(99949)
+    assert_eq(query.rows.len, 50)
+    assert_eq(query.from orelse -1, 99999)
+    assert_eq(accessed.get(), 2)
+    let last = virtual.query_page(query.from orelse -1)
+    assert(last.from.is_none())
+    assert_eq(last.rows.at(0), 99999)
+    assert_eq(accessed.get(), 3)
 }
 
 fn ignore_bool(_: BindingSlot, _: bool, _: i64) {}

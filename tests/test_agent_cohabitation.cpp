@@ -239,6 +239,115 @@ void focus_scoped_commands() {
     check(sim.unmount_agent(editor_handle) && !registry.active(registered_editor));
 }
 
+void offscreen_virtual_query() {
+    Fixture fixture;
+    const auto list_slot = fixture.add("VirtualList", "Directory");
+    fixture.hir.agent_descriptors[list_slot - 1].agent_flags = FLAG_VIRTUAL_SOURCE;
+    const auto row_slot = fixture.add("Text", "Directory row", list_slot);
+    SimWindow sim({640, 480});
+    fixture.attach(sim);
+    const auto list = sim.create_node(kNoNode, {.primitive = PrimitiveKind::VirtualList});
+    const auto editor = sim.create_node(list, {.primitive = PrimitiveKind::Input, .text = "Draft"});
+    NodeId human_focus = editor;
+    size_t scrolls = 0;
+    sim.on(list, EventKind::Scroll, [&](auto&, const auto&) { ++scrolls; });
+    sim.scroll_node(list, 0, 32);
+    const auto scroll_before = sim.layout().node(list).style.composite.scroll_y;
+    const auto mount_ops = sim.last_commit_mount_ops();
+    size_t rows_read = 0;
+    sim.mount_agent({.template_id = 1, .structural_slot_id = list_slot,
+        .virtual_source = VirtualDataSource{
+            .row_count = [] { return 100000; },
+            .row_at = [&](size_t index) {
+                check(index >= 99925 && index < 100000);
+                ++rows_read;
+                return AgentVirtualRow{1, row_slot, "Row " + std::to_string(index), {}};
+            }}});
+    const Reply first(sim.query(R"({"within":"Directory","from":99925,"text":"99969"})"));
+    const auto& entries = first.json.at("entries").items();
+    check(entries.size() == 1 && entries.front().at("label").text() == "Row 99969");
+    check(entries.front().at("off_page").flag() && entries.front().at("ref").source.empty());
+    check(first.json.at("from").number<size_t>() == 99975 && rows_read == 50);
+    const Reply last(sim.query(R"({"within":"Directory","from":99975})"));
+    check(last.json.at("entries").items().size() == 25 && last.json.at("from").source.empty());
+    check(rows_read == 75 && scrolls == 1 && sim.layout().node(list).style.composite.scroll_y == scroll_before);
+    check(human_focus == editor && sim.layout().node(editor).text == "Draft" &&
+          sim.last_commit_mount_ops() == mount_ops);
+}
+
+void closed_probes() {
+    Fixture fixture;
+    const auto disclosure = fixture.add("Disclosure", "Advanced");
+    const auto tabs = fixture.add("Tabs", "Account tabs", disclosure);
+    const auto select = fixture.add("Select", "Credential options", tabs);
+    for (const auto slot : {disclosure, tabs, select})
+        fixture.hir.agent_descriptors[slot - 1].agent_flags = FLAG_REVEALS_CHILDREN;
+    const auto secret = fixture.add("Input", "Credential", select);
+    fixture.hir.agent_descriptors[secret - 1].origin = AgentValueOrigin::Sensitive;
+    const auto hidden = fixture.add("Input", "Disabled secret", select);
+    fixture.hir.agent_descriptors[hidden - 1].policy_kind = AgentPolicy::Hidden;
+    const auto first = fixture.add("Text", "Recovery option", select);
+    const auto second = fixture.add("Text", "Replacement option", select);
+    const auto fourth = fixture.add("Text", "Beyond sample", select);
+
+    SimWindow sim({640, 480});
+    std::array<bool, 3> open{};
+    std::array<AgentHandle, 3> handles{};
+    size_t approvals = 0;
+    size_t hidden_reads = 0;
+    bool permit = false;
+    fixture.attach(sim, {.allow = [&](const AgentInvocation& call, auto, auto, auto) {
+        check(call.reveal && call.change.turn_id > 0);
+        ++approvals;
+        return permit ? AgentDecision::Allow : AgentDecision::Deny;
+    }});
+    const auto mount_panel = [&](uint32_t slot, size_t index, std::optional<AgentHandle> parent,
+                                 std::function<void()> on_open) {
+        handles[index] = sim.mount_agent({.template_id = 1, .structural_slot_id = slot, .parent = parent,
+            .read = [&, index] { return AgentState{.is_open = open[index]}; },
+            .disclose = [&, index, on_open = std::move(on_open)](const AgentInvocation&) {
+                open[index] = true;
+                if (on_open) on_open();
+                return [&, index] { open[index] = false; };
+            }});
+    };
+    mount_panel(disclosure, 0, {}, {});
+    mount_panel(tabs, 1, handles[0], {});
+    std::vector<AgentHandle> transient;
+    handles[2] = sim.mount_agent({.template_id = 1, .structural_slot_id = select, .parent = handles[1],
+        .read = [&] { return AgentState{.is_open = open[2]}; },
+        .disclose = [&](const AgentInvocation&) {
+            open[2] = true;
+            transient.push_back(sim.mount_agent({.template_id = 1, .structural_slot_id = secret, .parent = handles[2],
+                .read = [] { return AgentState{.value = Literal{CodecId::GermanString24, 0, "private-value"},
+                    .is_set = true, .error = "private-error"}; }}));
+            transient.push_back(sim.mount_agent({.template_id = 1, .structural_slot_id = hidden, .parent = handles[2],
+                .read = [&] { ++hidden_reads; return AgentState{}; }}));
+            for (const auto slot : {first, second, fourth})
+                transient.push_back(sim.mount_agent({.template_id = 1, .structural_slot_id = slot, .parent = handles[2]}));
+            return [&] {
+                for (const auto child : transient) (void)sim.unmount_agent(child);
+                transient.clear();
+                open[2] = false;
+            };
+        }});
+    constexpr auto probe = R"({"within":"Credential options","probe_closed":true})";
+    const Reply denied(sim.query(probe));
+    check(denied.json.at("code").text() == "approval_denied" && approvals == 1);
+    check(open == std::array<bool, 3>{});
+    permit = true;
+    const Reply result(sim.query(probe));
+    check(approvals == 4 && open == std::array<bool, 3>{} && transient.empty());
+    const auto& entries = result.json.at("entries").items();
+    check(entries.size() == 4 && entries[1].at("label").text() == "Credential");
+    check(entries[1].at("value").text() == "[redacted]" && entries[1].at("error").text() == "[redacted]");
+    check(entries[1].at("filled").flag() && entries[1].at("ref").source.empty() && entries[1].at("off_page").flag());
+    check(hidden_reads == 0 && result.wire.find("private-") == std::string::npos &&
+          result.wire.find("Beyond sample") == std::string::npos);
+    const Reply filtered(sim.query(R"({"within":"Credential options","probe_closed":true,"text":"Beyond sample"})"));
+    check(filtered.json.at("entries").items().empty() && open == std::array<bool, 3>{});
+}
+
 } // namespace
 
 int main() {
@@ -246,6 +355,8 @@ int main() {
         surgical_undo();
         ghost_preview();
         focus_scoped_commands();
+        offscreen_virtual_query();
+        closed_probes();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

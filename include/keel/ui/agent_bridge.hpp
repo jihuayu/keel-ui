@@ -112,6 +112,16 @@ struct AgentVirtualPage {
     std::optional<size_t> from;
 };
 
+// Indexed, read-only data independent of mounted rows and viewport state.
+// Hosts can also bind a backend that provides its own cursors via virtual_page.
+struct VirtualDataSource {
+    static constexpr size_t page_size = 50;
+    std::function<size_t()> row_count;
+    std::function<AgentVirtualRow(size_t)> row_at;
+
+    [[nodiscard]] AgentVirtualPage page(size_t from, size_t limit = page_size) const;
+};
+
 struct AgentCommandBinding {
     std::string action;
     CommandSpec command;
@@ -145,6 +155,7 @@ struct AgentMount {
     std::function<std::optional<Rect>()> preview_rect;
     // Attach shortcuts and palette actions to declared semantic actions.
     std::vector<AgentCommandBinding> commands;
+    std::optional<VirtualDataSource> virtual_source;
 };
 
 struct AgentQuery {
@@ -153,6 +164,7 @@ struct AgentQuery {
     std::optional<AgentAddress> within;
     size_t from = 0;
     bool closed = false;
+    bool probe_closed = false;
 };
 
 struct AgentToolHints {
