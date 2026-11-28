@@ -550,7 +550,7 @@ struct Win32NativeHost::Impl {
 #ifdef _WIN32
         close_native_window();
 #endif
-        surfaces.clear();
+        clear_surfaces();
     }
 
     Win32HostOptions options;
@@ -607,7 +607,35 @@ struct Win32NativeHost::Impl {
             if (gpu) gpu->shutdown();
         }
     };
-    std::unordered_map<NodeId, std::unique_ptr<ExternalSurface>> surfaces;
+    using SurfaceMap = std::unordered_map<NodeId, std::shared_ptr<ExternalSurface>>;
+    SurfaceMap surfaces;
+
+    SurfaceMap& edit_surfaces() {
+#ifdef _WIN32
+        // Keep both the layer plan and its surface bindings stable across
+        // callbacks from DirectComposition/WebView2 during paint.
+        if (painting) {
+            if (!pending_surfaces) pending_surfaces.emplace(surfaces);
+            return *pending_surfaces;
+        }
+#endif
+        return surfaces;
+    }
+
+    void replace_surface(NodeId id, std::shared_ptr<ExternalSurface> surface) {
+        auto& bindings = edit_surfaces();
+        if (surface) {
+            // A departing binding can call back into the host on detach.
+            const auto retired = std::exchange(bindings[id], std::move(surface));
+        } else {
+            const auto retired = bindings.extract(id);
+        }
+    }
+
+    void clear_surfaces() {
+        SurfaceMap retired;
+        retired.swap(edit_surfaces());
+    }
 
     std::vector<const Win32ContractNode*> preorder() const {
         std::vector<const Win32ContractNode*> order;
@@ -655,6 +683,11 @@ struct Win32NativeHost::Impl {
     IDWriteFactory* dwrite_factory = nullptr;
     std::unique_ptr<LayeredGraphics> layered;
     std::vector<Win32Layer> layers;
+    std::optional<SurfaceMap> pending_surfaces;
+    enum class DeferredClose { None, WindowMessage, Host };
+    DeferredClose deferred_close = DeferredClose::None;
+    bool painting = false;
+    bool composition_dirty = false;
     static constexpr UINT_PTR kGpuTimer = 1;
     bool gpu_timer = false;
     ui::HatchRegistry hatches;
@@ -806,7 +839,7 @@ struct Win32NativeHost::Impl {
             revoke_hatch(removed_id);
             editors.erase(removed_id);
 #endif
-            surfaces.erase(removed_id);
+            replace_surface(removed_id, nullptr);
             nodes.erase(removed_id);
         }
         std::erase_if(transitions, [&](const Win32Transition& transition) {
@@ -1047,10 +1080,31 @@ struct Win32NativeHost::Impl {
             if (confirmation) confirmation->pressed.reset();
             return DefWindowProcW(window, message, wparam, lparam);
         case WM_PAINT: {
+            if (painting) return 0;
+            painting = true;
             PAINTSTRUCT paint{};
             BeginPaint(window, &paint);
             paint_frame();
             EndPaint(window, &paint);
+            // Publish changes before retiring the old bindings. Detach
+            // callbacks can stage more changes, so drain those as well.
+            while (pending_surfaces) {
+                SurfaceMap next = std::move(*pending_surfaces);
+                pending_surfaces.reset();
+                surfaces.swap(next);
+            }
+            painting = false;
+            const auto close = std::exchange(deferred_close, DeferredClose::None);
+            if (close == DeferredClose::Host) close_native_window();
+            else if (hwnd && close == DeferredClose::WindowMessage) SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            if (!hwnd) {
+                layers.clear();
+                release_graphics();
+            }
+            if (std::exchange(composition_dirty, false) && hwnd) {
+                sync_composition();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
             return 0;
         }
         case WM_PRINTCLIENT:
@@ -1089,8 +1143,12 @@ struct Win32NativeHost::Impl {
         case WM_ERASEBKGND:
             return 1;
         case WM_CLOSE:
+            if (painting) {
+                if (deferred_close == DeferredClose::None) deferred_close = DeferredClose::WindowMessage;
+                return 0;
+            }
             clear_hatches();
-            surfaces.clear();
+            clear_surfaces();
             DestroyWindow(window);
             return 0;
         case WM_DESTROY:
@@ -1102,11 +1160,13 @@ struct Win32NativeHost::Impl {
             if (hwnd == window) hwnd = nullptr;
             native_window_created = false;
             clear_hatches();
-            surfaces.clear();
-            layers.clear();
+            clear_surfaces();
             gpu_timer = false;
             editors.clear();
-            release_graphics();
+            if (!painting) {
+                layers.clear();
+                release_graphics();
+            }
             return result;
         }
         default:
@@ -1270,11 +1330,15 @@ struct Win32NativeHost::Impl {
     }
 
     void close_native_window() noexcept {
+        if (painting) {
+            deferred_close = DeferredClose::Host;
+            return;
+        }
         const HWND window = hwnd;
         hwnd = nullptr;
         native_window_created = false;
         clear_hatches();
-        surfaces.clear();
+        clear_surfaces();
         layers.clear();
         gpu_timer = false;
         editors.clear();
@@ -1343,6 +1407,10 @@ struct Win32NativeHost::Impl {
 
     void sync_composition() {
         if (!hwnd) return;
+        if (painting) {
+            composition_dirty = true;
+            return;
+        }
         if (surfaces.empty()) {
             layers.clear();
             release_layered();
@@ -1587,8 +1655,9 @@ struct Win32NativeHost::Impl {
                 layered->d2d->SetTarget(nullptr);
                 if (FAILED(draw)) return false;
                 const HRESULT result = band.chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
-                if (result == DXGI_ERROR_WAS_STILL_DRAWING) InvalidateRect(hwnd, nullptr, FALSE);
-                else if (FAILED(result)) return false;
+                if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
+                    if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+                } else if (FAILED(result)) return false;
                 visual = band.visual.Get();
                 ++band_index;
             } else {
@@ -1801,7 +1870,7 @@ void Win32NativeHost::reset() {
     while (!impl_->agent_nodes.empty()) impl_->unmount_agent_node(impl_->agent_nodes.begin()->first);
     impl_->edit_states.clear();
     impl_->pending_text.clear();
-    impl_->surfaces.clear();
+    impl_->clear_surfaces();
 #ifdef _WIN32
     for (const auto& [id, editor] : impl_->editors) {
         (void)editor;
@@ -1878,16 +1947,17 @@ std::vector<Win32ContractNode> Win32NativeHost::nodes() const {
 void Win32NativeHost::set_gpu_view(NodeId id, std::shared_ptr<ui::GpuViewHost> view) {
     (void)impl_->require_node(id);
     if (view) {
-        auto current = impl_->surfaces.find(id);
-        if (current != impl_->surfaces.end() && current->second->gpu == view) return;
-        if (std::ranges::any_of(impl_->surfaces, [&](const auto& entry) {
+        const auto& bindings = impl_->edit_surfaces();
+        auto current = bindings.find(id);
+        if (current != bindings.end() && current->second->gpu == view) return;
+        if (std::ranges::any_of(bindings, [&](const auto& entry) {
             return entry.second->gpu == view;
         })) throw std::invalid_argument("GpuViewHost is already mounted");
-        auto surface = std::make_unique<Impl::ExternalSurface>();
+        auto surface = std::make_shared<Impl::ExternalSurface>();
         surface->gpu = std::move(view);
-        impl_->surfaces[id] = std::move(surface);
+        impl_->replace_surface(id, std::move(surface));
     } else {
-        impl_->surfaces.erase(id);
+        impl_->replace_surface(id, nullptr);
     }
     impl_->sync_native_frame();
 }
@@ -1895,11 +1965,11 @@ void Win32NativeHost::set_gpu_view(NodeId id, std::shared_ptr<ui::GpuViewHost> v
 void Win32NativeHost::set_webview2_visual(NodeId id, Win32WebView2Binding binding) {
     (void)impl_->require_node(id);
     if (binding) {
-        auto surface = std::make_unique<Impl::ExternalSurface>();
+        auto surface = std::make_shared<Impl::ExternalSurface>();
         surface->webview = std::move(binding);
-        impl_->surfaces[id] = std::move(surface);
+        impl_->replace_surface(id, std::move(surface));
     } else {
-        impl_->surfaces.erase(id);
+        impl_->replace_surface(id, nullptr);
     }
     impl_->sync_native_frame();
 }
