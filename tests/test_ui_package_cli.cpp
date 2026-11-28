@@ -58,6 +58,7 @@ int packager(const std::string& name, const Arguments& args) {
     if (name == "keelc") {
         if (args.front() == "build") {
             if (std::getenv("KEEL_UI_PACKAGE_TEST_SKIP_BUILD")) return 0;
+            check(fs::exists(args.at(1)), "compiler input path preserved");
             const auto output = after(args, "-o");
             check(fs::is_regular_file(property(args, "--link-lib=")), "compiler runtime archive");
             make_file(output, "native executable");
@@ -179,9 +180,9 @@ void package_cli(const fs::path& self, const fs::path& built_tool) {
     }
 
     // Spaces and shell metacharacters exercise argv passing without shell parsing.
-    const auto source = root / "demo package.keel";
+    const auto source = root / "input=@work" / "demo package.keel";
     const auto output = root / "dist & more";
-    write_file(source, "// mocked app\n");
+    make_file(source, "// mocked app\n");
 
     const auto package = [&](std::string_view target, Arguments extra = {}) {
         Arguments args{"package", "--target", std::string(target), "--input", source.string(),

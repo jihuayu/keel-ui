@@ -82,10 +82,18 @@ constexpr Target targets[] = {
 
 enum class Operation { Run, Write, Copy, Directory, Executable, Views, AppleResources };
 
+struct StepArgument {
+    std::string value;
+    bool staged = false;
+};
+
+StepArgument literal(std::string value) { return {std::move(value), false}; }
+StepArgument stage(std::string value) { return {std::move(value), true}; }
+
 struct Step {
     Operation operation;
-    std::string subject;
-    Arguments args;
+    StepArgument subject;
+    std::vector<StepArgument> args;
 };
 
 struct Build {
@@ -93,17 +101,30 @@ struct Build {
     std::string format;
     fs::path artifact;
     std::string staged;
-    bool directory;
+    bool directory_artifact;
     std::vector<Step> steps;
 
-    void run(std::string tool, Arguments args) {
-        steps.push_back({Operation::Run, std::move(tool), std::move(args)});
+    void run(std::string tool, std::vector<StepArgument> args) {
+        steps.push_back({Operation::Run, literal(std::move(tool)), std::move(args)});
     }
     void write(std::string path, std::string content) {
-        steps.push_back({Operation::Write, std::move(path), {std::move(content)}});
+        steps.push_back({Operation::Write, stage(std::move(path)), {literal(std::move(content))}});
     }
     void copy(std::string from, std::string to) {
-        steps.push_back({Operation::Copy, std::move(from), {std::move(to)}});
+        steps.push_back({Operation::Copy, stage(std::move(from)), {stage(std::move(to))}});
+    }
+    void directory(std::string path) {
+        steps.push_back({Operation::Directory, stage(std::move(path)), {}});
+    }
+    void executable(std::string path) {
+        steps.push_back({Operation::Executable, stage(std::move(path)), {}});
+    }
+    void views(std::string from, std::string to) {
+        steps.push_back({Operation::Views, stage(std::move(from)), {stage(std::move(to))}});
+    }
+    void apple_resources(std::string from, std::string work, std::string app) {
+        steps.push_back({Operation::AppleResources, stage(std::move(from)),
+                         {stage(std::move(work)), literal(std::move(app))}});
     }
 };
 
@@ -136,38 +157,42 @@ std::string gradle_tool() {
 }
 
 void ui_build(Build& build, const Options& options, std::string_view target, const std::string& out) {
-    build.run("keel-ui", {"build", options.input.string(), "--target=" + std::string(target), "-o", out});
+    build.run("keel-ui", {literal("build"), literal(options.input.string()),
+                          literal("--target=" + std::string(target)), literal("-o"), stage(out)});
 }
 
 void apple_library(Build& build, const Options& options, const std::string& work, const std::string& name) {
     const auto portable = work + "/portable";
     const auto library = "/libkeel_" + identifier(name) + ".a";
     ui_build(build, options, "web", portable);
-    build.steps.push_back({Operation::AppleResources, portable, {work, identifier(name)}});
-    Arguments framework{"-create-xcframework"};
+    build.apple_resources(portable, work, identifier(name));
+    std::vector<StepArgument> framework{literal("-create-xcframework")};
     const auto add_variant = [&](std::string_view sdk, std::string_view min_version,
                                  std::initializer_list<std::string_view> architectures) {
-        Arguments slices;
+        std::vector<StepArgument> slices;
         for (const auto arch : architectures) {
             const auto slice = work + '/' + std::string(sdk) + '-' + std::string(arch);
             const auto object = slice + "/app.o";
-            build.steps.push_back({Operation::Directory, slice, {}});
-            build.run("xcrun", {"--sdk", std::string(sdk), "clang", "-arch", std::string(arch),
-                std::string(min_version), "-O2", "-c", work + "/app.c", "-o", object});
-            build.run("xcrun", {"--sdk", std::string(sdk), "libtool", "-static", "-o", slice + library, object});
-            slices.push_back(slice + library);
+            build.directory(slice);
+            build.run("xcrun", {literal("--sdk"), literal(std::string(sdk)), literal("clang"),
+                literal("-arch"), literal(std::string(arch)), literal(std::string(min_version)),
+                literal("-O2"), literal("-c"), stage(work + "/app.c"), literal("-o"), stage(object)});
+            build.run("xcrun", {literal("--sdk"), literal(std::string(sdk)), literal("libtool"),
+                literal("-static"), literal("-o"), stage(slice + library), stage(object)});
+            slices.push_back(stage(slice + library));
         }
         auto combined = slices.front();
         if (slices.size() > 1) {
             const auto variant = work + '/' + std::string(sdk);
-            build.steps.push_back({Operation::Directory, variant, {}});
-            combined = variant + library;
-            Arguments lipo{"lipo", "-create"};
+            build.directory(variant);
+            combined = stage(variant + library);
+            std::vector<StepArgument> lipo{literal("lipo"), literal("-create")};
             lipo.insert(lipo.end(), slices.begin(), slices.end());
-            lipo.insert(lipo.end(), {"-output", combined});
+            lipo.insert(lipo.end(), {literal("-output"), combined});
             build.run("xcrun", std::move(lipo));
         }
-        framework.insert(framework.end(), {"-library", combined, "-headers", work + "/headers"});
+        framework.insert(framework.end(), {literal("-library"), combined,
+                                          literal("-headers"), stage(work + "/headers")});
     };
 
     if (build.target == "ios") {
@@ -176,7 +201,7 @@ void apple_library(Build& build, const Options& options, const std::string& work
     } else {
         add_variant("macosx", "-mmacosx-version-min=12.0", {"arm64", "x86_64"});
     }
-    framework.insert(framework.end(), {"-output", build.staged});
+    framework.insert(framework.end(), {literal("-output"), stage(build.staged)});
     build.run("xcodebuild", std::move(framework));
 }
 
@@ -196,21 +221,24 @@ Build make_build(const Target& target, const Options& options, const fs::path& t
     const auto work = "@work/" + std::string(target.name);
     Build build{std::string(target.name), format, options.out / target.name / artifact_name,
                 work + '/' + artifact_name, format == "web" || format == "app" || format == "xcframework", {}};
-    build.steps.push_back({Operation::Directory, work, {}});
+    build.directory(work);
     if (format == "web") {
         ui_build(build, options, "web", build.staged);
     } else if (format == "aar") {
         ui_build(build, options, "web", work + "/portable");
-        build.steps.push_back({Operation::Views, work + "/portable", {work + "/assets/keel"}});
-        build.run(gradle_tool(), {"-p", android_project(tool_directory), ":assembleRelease", "--console=plain",
-            "--project-cache-dir", work + "/gradle-cache", "-PkeelAssets=" + work + "/assets",
-            "-PkeelBuildDir=" + work + "/gradle", "-PkeelNativeDir=" + work + "/native"});
+        build.views(work + "/portable", work + "/assets/keel");
+        build.run(gradle_tool(), {literal("-p"), literal(android_project(tool_directory)),
+            literal(":assembleRelease"), literal("--console=plain"),
+            literal("--project-cache-dir"), stage(work + "/gradle-cache"),
+            stage("-PkeelAssets=" + work + "/assets"),
+            stage("-PkeelBuildDir=" + work + "/gradle"),
+            stage("-PkeelNativeDir=" + work + "/native")});
         build.copy(work + "/gradle/outputs/aar/keel-android-release.aar", build.staged);
     } else if (format == "xcframework") {
         apple_library(build, options, work, name);
     } else if (format == "app") {
         const auto contents = build.staged + "/Contents";
-        build.steps.push_back({Operation::Directory, contents + "/MacOS", {}});
+        build.directory(contents + "/MacOS");
         ui_build(build, options, "macos", contents + "/MacOS/" + name);
         std::string bundle_name = identifier(name);
         std::ranges::replace(bundle_name, '_', '-');
@@ -228,7 +256,7 @@ Build make_build(const Target& target, const Options& options, const fs::path& t
             "</dict></plist>\n");
     } else if (format == "appimage") {
         const auto app = work + "/AppDir";
-        build.steps.push_back({Operation::Directory, app + "/usr/bin", {}});
+        build.directory(app + "/usr/bin");
         ui_build(build, options, "linux", app + "/usr/bin/" + name);
         build.write(app + "/" + id + ".desktop", desktop_file(name, id));
         build.write(app + "/" + id + ".svg",
@@ -237,18 +265,20 @@ Build make_build(const Target& target, const Options& options, const fs::path& t
             "<path d=\"M16 23h32M16 32h18M16 41h26\" stroke=\"white\" stroke-width=\"3\"/></svg>\n");
         build.write(app + "/AppRun", "#!/bin/sh\n"
             "appdir=\"$(dirname -- \"$0\")\"\nexec \"$appdir/usr/bin/" + name + "\" \"$@\"\n");
-        build.steps.push_back({Operation::Executable, app + "/AppRun", {}});
-        build.run("appimagetool", {app, build.staged});
+        build.executable(app + "/AppRun");
+        build.run("appimagetool", {stage(app), stage(build.staged)});
     } else if (format == "flatpak") {
         const auto app = work + "/flatpak";
         const auto repo = work + "/repo";
-        build.run("flatpak", {"build-init", app, id, "org.freedesktop.Sdk", "org.freedesktop.Platform", "25.08"});
-        build.steps.push_back({Operation::Directory, app + "/files/bin", {}});
+        build.run("flatpak", {literal("build-init"), stage(app), literal(id),
+            literal("org.freedesktop.Sdk"), literal("org.freedesktop.Platform"), literal("25.08")});
+        build.directory(app + "/files/bin");
         ui_build(build, options, "linux", app + "/files/bin/" + name);
         build.write(app + "/files/share/applications/" + id + ".desktop", desktop_file(name, "application-x-executable"));
-        build.run("flatpak", {"build-finish", "--command=" + name, "--share=ipc", "--socket=x11", "--socket=wayland", app});
-        build.run("flatpak", {"build-export", repo, app});
-        build.run("flatpak", {"build-bundle", repo, build.staged, id});
+        build.run("flatpak", {literal("build-finish"), literal("--command=" + name),
+            literal("--share=ipc"), literal("--socket=x11"), literal("--socket=wayland"), stage(app)});
+        build.run("flatpak", {literal("build-export"), stage(repo), stage(app)});
+        build.run("flatpak", {literal("build-bundle"), stage(repo), stage(build.staged), literal(id)});
     } else {
         ui_build(build, options, "windows", build.staged);
     }
@@ -298,10 +328,10 @@ std::string manifest(const Options& options, const std::vector<Build>& builds) {
         JsonValue::Array steps;
         for (const auto& step : build.steps) {
             JsonValue::Array args;
-            for (const auto& arg : step.args) args.push_back(JsonValue::string(arg));
+            for (const auto& arg : step.args) args.push_back(JsonValue::string(arg.value));
             steps.push_back(JsonValue::object({
                 {"operation", JsonValue::string(operation_name(step.operation))},
-                {"subject", JsonValue::string(step.subject)},
+                {"subject", JsonValue::string(step.subject.value)},
                 {"args", JsonValue::array(std::move(args))},
             }));
         }
@@ -319,12 +349,14 @@ std::string manifest(const Options& options, const std::vector<Build>& builds) {
     }).serialize() + '\n';
 }
 
-std::string resolve(std::string_view argument, const fs::path& work) {
-    if (argument.starts_with("@work/")) return work.string() + std::string(argument.substr(5));
-    const auto equals = argument.find('=');
-    if (equals != argument.npos && argument.substr(equals + 1).starts_with("@work/"))
-        return std::string(argument.substr(0, equals + 1)) + work.string() + std::string(argument.substr(equals + 6));
-    return std::string(argument);
+std::string resolve(const StepArgument& argument, const fs::path& work) {
+    if (!argument.staged) return argument.value;
+    const auto text = std::string_view(argument.value);
+    if (text.starts_with("@work/")) return work.string() + std::string(text.substr(5));
+    const auto equals = text.find('=');
+    if (equals != text.npos && text.substr(equals + 1).starts_with("@work/"))
+        return std::string(text.substr(0, equals + 1)) + work.string() + std::string(text.substr(equals + 6));
+    throw std::logic_error("staged package argument lacks @work marker: " + argument.value);
 }
 
 std::vector<fs::path> view_resources(const fs::path& portable) {
@@ -390,7 +422,8 @@ int execute(const Step& step, const fs::path& work, const fs::path& executable) 
         const auto result = run_process(subject == "keel-ui" ? executable : fs::path(subject), args);
         std::cerr << result.out << result.err;
         if (result.status != 0)
-            std::cerr << "keel-ui: package step '" << step.subject << "' exited with status " << result.status << '\n';
+            std::cerr << "keel-ui: package step '" << step.subject.value << "' exited with status "
+                      << result.status << '\n';
         return result.status;
     }
     case Operation::Directory:
@@ -401,7 +434,7 @@ int execute(const Step& step, const fs::path& work, const fs::path& executable) 
         break;
     case Operation::Write:
         fs::create_directories(fs::path(subject).parent_path());
-        write_file(subject, step.args.front());
+        write_file(subject, step.args.front().value);
         break;
     case Operation::Executable:
         fs::permissions(subject, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec,
@@ -413,7 +446,7 @@ int execute(const Step& step, const fs::path& work, const fs::path& executable) 
             fs::copy_file(resource, path(0) / resource.filename());
         break;
     case Operation::AppleResources:
-        embed_apple_resources(subject, path(0), step.args.at(1));
+        embed_apple_resources(subject, path(0), step.args.at(1).value);
         break;
     }
     return 0;
@@ -491,9 +524,9 @@ void print_plan(const std::vector<Build>& builds, bool dry_run) {
         std::cout << build.target << " (" << build.format << ") -> " << build.artifact.string() << '\n';
         if (!dry_run) continue;
         for (const auto& step : build.steps) {
-            std::cout << "  " << operation_name(step.operation) << " " << obs::json_quote(step.subject);
+            std::cout << "  " << operation_name(step.operation) << " " << obs::json_quote(step.subject.value);
             if (step.operation != Operation::Write) {
-                for (const auto& arg : step.args) std::cout << " " << obs::json_quote(arg);
+                for (const auto& arg : step.args) std::cout << " " << obs::json_quote(arg.value);
             }
             std::cout << '\n';
         }
@@ -519,9 +552,9 @@ int run_package(const Arguments& args, const fs::path& executable) {
                 const int status = execute(step, staging.path(), executable);
                 if (status != 0) return status;
             }
-            const fs::path staged = resolve(build.staged, staging.path());
-            verify_bundle(build, staged);
-            publications.push_back({staged, build.artifact, build.directory});
+            const fs::path staged_path = resolve({build.staged, true}, staging.path());
+            verify_bundle(build, staged_path);
+            publications.push_back({staged_path, build.artifact, build.directory_artifact});
         }
         const auto staged_manifest = staging.path() / "package-manifest.json";
         write_file(staged_manifest, json);
