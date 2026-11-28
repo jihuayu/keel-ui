@@ -65,6 +65,9 @@ struct AgentHost {
     bool require_approval = false;
     // Pure check of existing authorization for a guarded, read-only assertion.
     std::function<bool(const AgentInvocation&)> authorize_expect;
+    // A host-owned temporary guard, checked after approval but before
+    // validation or controller dispatch.
+    std::function<bool(const AgentInvocation&)> allow_dispatch;
 };
 
 struct AgentState {

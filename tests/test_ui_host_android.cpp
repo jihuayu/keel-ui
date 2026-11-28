@@ -238,11 +238,59 @@ void agent_bridge() {
     check(!set());
 }
 
+void human_editing_blocks_secret_dispatch() {
+    AndroidNativeHost host({
+        .submit = [](auto) {},
+        .measure = [](auto, auto, auto, auto) { return ShapedText{}; },
+    });
+    ViewHirUnit hir;
+    auto& nodes = hir.templates.emplace_back(ViewTemplate{1, {}}).nodes;
+    nodes.resize(1);
+    nodes[0].structural_slot_id = 1;
+    hir.callback_imports.push_back({1, 101, CallbackRole::AgentActionEntry, true, "set_value"});
+    hir.agent_descriptors = {{
+        .template_id = 1, .structural_slot_id = 1, .component_kind = "PasswordInput",
+        .label = "Access token", .policy_kind = AgentPolicy::Secret,
+        .origin = AgentValueOrigin::Sensitive,
+        .actions = {{"set_value", 0, {CodecId::GermanString24}}},
+    }};
+    const auto view = serialize_view_hir_json(hir);
+    AndroidAgentBridge bridge(view, generate_view_hir_agent_sidecar(view), &host);
+    const auto literal = [](std::string value) {
+        return Literal{CodecId::GermanString24, 0, std::move(value)};
+    };
+    AgentState secret{.value = literal("old-secret"), .is_set = true};
+    size_t writes = 0;
+    bridge.mount({.template_id = 1, .structural_slot_id = 1,
+        .read = [&] { return secret; },
+        .dispatch = [&](const AgentInvocation& call, auto) {
+            ++writes;
+            secret.value = call.args.front();
+            ++secret.version;
+            return AgentDispatch{.committed = true};
+        }});
+
+    host.set_human_editing(true);
+    const auto blocked = JsonReader(bridge.act(
+        R"({"steps":[{"ref":"Access token","action":"set_value","args":["new-secret"]}]})")).read();
+    check(!blocked.at("ok").flag() && blocked.at("failed_step").at("code").text() == "host_denied");
+    check(blocked.at("steps").items().empty() && writes == 0);
+    check(bridge.snapshot().find("old-secret") == std::string::npos);
+
+    host.set_human_editing(false);
+    const auto allowed = JsonReader(bridge.act(
+        R"({"steps":[{"ref":"Access token","action":"set_value","args":["new-secret"]}]})")).read();
+    check(allowed.at("ok").flag() && writes == 1);
+    check(bridge.snapshot().find("new-secret") == std::string::npos &&
+          bridge.snapshot().find("[redacted]") != std::string::npos);
+}
+
 } // namespace
 
 int main() try {
     mount_frames();
     agent_bridge();
+    human_editing_blocks_secret_dispatch();
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

@@ -11,6 +11,12 @@ ui::AgentHost agent_options(AndroidNativeHost* host, ui::AgentHost options) {
         if (allow) return allow(call, prompt, deadline, cancel);
         return host ? host->confirm(prompt, deadline, cancel) : ui::AgentDecision::Deny;
     };
+    auto allow_dispatch = std::move(options.allow_dispatch);
+    options.allow_dispatch = [host, allow_dispatch = std::move(allow_dispatch)](
+                                 const ui::AgentInvocation& call) {
+        if (host && host->is_human_editing()) return false;
+        return !allow_dispatch || allow_dispatch(call);
+    };
     return options;
 }
 
@@ -28,13 +34,6 @@ AndroidAgentBridge::AndroidAgentBridge(std::span<const uint8_t> kview,
                           agent_options(host, std::move(options))) {}
 
 ui::AgentHandle AndroidAgentBridge::mount(ui::AgentMount mount) {
-    if (host_ && mount.dispatch) {
-        mount.dispatch = [host = host_, dispatch = std::move(mount.dispatch)](
-                             const ui::AgentInvocation& call, std::stop_token cancel) {
-            if (host->is_human_editing()) return ui::AgentDispatch{false, "human_editing"};
-            return dispatch(call, cancel);
-        };
-    }
     if (host_ && mount.disclose) {
         mount.disclose = [host = host_, disclose = std::move(mount.disclose)](
                              const ui::AgentInvocation& call) {
