@@ -569,6 +569,24 @@ class BidiTests(unittest.TestCase):
         self.assertEqual(alias_line.levels, (0, 1, 0))
         self.assertEqual(alias_line.visual_order, (0, 1, 2))
 
+    def test_l1_resets_whitespace_before_retained_boundary_neutral(self):
+        for classes, levels in (
+            (["L", "R", "WS", "BN"], [0, 1, 1, 1]),
+            (["L", "R", "WS", "BN", "S", "L"], [0, 1, 1, 1, 1, 0]),
+        ):
+            with self.subTest(classes=classes):
+                count = len(classes)
+                stops = [
+                    CaretStop(index, index, index * 10, Affinity.DOWNSTREAM)
+                    for index in range(count + 1)
+                ]
+                line = BidiLine(
+                    count, runs_from_levels(levels), 0, stops, bidi_classes=classes
+                )
+
+                self.assertEqual(line.levels, (0, 1) + (0,) * (count - 2))
+                self.assertEqual(line.visual_order, tuple(range(count)))
+
     def test_visual_selection_rectangles_are_contiguous(self):
         line = self.basic_line([0, 1, 1, 0])
         self.assertEqual(line.visual_order, (0, 2, 1, 3))

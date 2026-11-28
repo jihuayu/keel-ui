@@ -190,7 +190,8 @@ def runs_from_levels(levels: Sequence[int]) -> tuple[BidiRun, ...]:
 
 
 _ISOLATE_INITIATORS = frozenset({"FSI", "LRI", "RLI"})
-_L1_RESETTABLE_CLASSES = frozenset({"WS", "FSI", "LRI", "RLI", "PDI"})
+# UAX #9 §5.2 includes retained BN in the whitespace reset sequences.
+_L1_RESETTABLE_CLASSES = frozenset({"WS", "FSI", "LRI", "RLI", "PDI", "BN"})
 
 
 def _paragraph_base_level(text: str, fallback: str) -> int:
