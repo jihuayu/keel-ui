@@ -129,6 +129,8 @@ set_tests_properties(keelc_ui_fmt_lint_tests PROPERTIES WORKING_DIRECTORY "${PRO
     add_test(NAME keelc_stage1_state_snap COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/test_stage1_state_snap.py"
         "${KEEL_UI_KEELC}" "$<TARGET_FILE:keel_stage1_state_snap_migration>" "$<TARGET_FILE:keel-ui>")
+    set_tests_properties(keelc_stage1_ui_views keelc_stage1_state_snap PROPERTIES
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
     add_test(NAME keelc_kview_runtime_link COMMAND "${KEEL_UI_KEELC}" run
         "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/kview_runtime_link.keel"
         "--link-lib=$<TARGET_FILE:keel_kview_rt>")
