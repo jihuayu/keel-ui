@@ -1028,6 +1028,77 @@ test("WebMCP requires explicit authorization and rechecks editing after approval
   state.dispose()
 })
 
+test("Confirm leases time out or cancel, restore preparation, and release the queue", async () => {
+  const root = parseHTML(`<main><button data-keel-node="save">Save</button></main>`)
+  const state = resumeKeelRoot(root)
+  const request = {steps: [{ref: "save", action: "press", args: []}]}
+  let commits = 0, opened = false, restored = false, approvalSignal
+  const prepare = (_, {signal}) => {
+    signal.addEventListener("abort", () => { restored = true }, {once: true})
+    return {
+      steps: [{
+        ref: "save",
+        policy_kind: "Confirm",
+        confirmation_prompt: "Save changes?",
+        commit: () => ({value: ++commits}),
+      }],
+    }
+  }
+  const agent = await createAgent(state, {
+    snapshot: () => [],
+    query: () => [],
+    prepareAct: prepare,
+    approvalTimeoutMs: 0,
+    allow({reason, signal}) {
+      if (reason !== "confirm") return true
+      opened = true
+      approvalSignal = signal
+      signal.addEventListener("abort", () => { opened = false }, {once: true})
+      return new Promise(() => {})
+    },
+  })
+  const expired = await agent.act(request)
+  assert.deepEqual(expired.failed_step, {index: 0, code: "approval_expired"})
+  assert.equal(opened, false)
+  assert.equal(restored, true)
+  assert.equal(approvalSignal.aborted, true)
+  assert.equal(commits, 0)
+  assert.deepEqual(await agent.query({text: "next"}), [])
+
+  const tools = new Map()
+  root.ownerDocument.modelContext = {
+    async registerTool(tool, {signal}) {
+      tools.set(tool.name, tool)
+      signal.addEventListener("abort", () => tools.delete(tool.name))
+    },
+  }
+  let abortRestored = false
+  let startAbort
+  const abortStarted = new Promise(resolve => { startAbort = resolve })
+  const abortAllow = ({reason, signal}) => {
+    if (reason !== "confirm") return true
+    startAbort()
+    signal.addEventListener("abort", () => { abortRestored = true }, {once: true})
+    return new Promise(() => {})
+  }
+  const abortAgent = await createAgent(state, {
+    snapshot: () => [],
+    query: () => [],
+    prepareAct: prepare,
+    allow: abortAllow,
+  })
+  const unregister = await registerWebMcpTools(abortAgent, {allow: abortAllow})
+  const abort = new AbortController()
+  const pending = tools.get("keel_act").execute(request, {signal: abort.signal})
+  await abortStarted
+  abort.abort()
+  assert.deepEqual((await pending).failed_step, {index: 0, code: "cancelled"})
+  assert.equal(abortRestored, true)
+  assert.deepEqual(await abortAgent.query({text: "next"}), [])
+  unregister()
+  state.dispose()
+})
+
 test("gzip byte budgets for the resume module and on-demand agent", () => {
   for (const [name, budget] of [["keel-ui-resume", 5500], ["keel-ui-agent", 1800]]) {
     const source = readFileSync(new URL(`../../std/wasm/loader/${name}.mjs`, import.meta.url))
