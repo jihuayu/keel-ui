@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
+#include <cstring>
 #include <map>
 #include <set>
+#include <stdexcept>
 
 namespace keel::view_backend {
 namespace {
@@ -610,6 +613,24 @@ WgslValidation validate_wgsl(std::string_view source) {
 
 uint32_t shader_type_size(ShaderType type) noexcept {
     return type_sizes[static_cast<size_t>(type)];
+}
+
+bool write_shader_uniform(std::span<const ShaderUniform> layout, std::span<std::byte> bytes,
+                          std::string_view name, uint32_t index, const ShaderUniformValue& value) {
+    static_assert(std::endian::native == std::endian::little);
+    const auto field = std::ranges::find(layout, name, &ShaderUniform::name);
+    if (field == layout.end() || static_cast<size_t>(field->type) != value.index() || index >= field->count)
+        throw std::invalid_argument("unknown shader uniform, mismatched type, or out-of-range index");
+    const auto offset = static_cast<size_t>(field->offset) + static_cast<size_t>(index) * field->stride;
+    return std::visit([&](const auto& element) {
+        const auto size = sizeof(element);
+        if (offset > bytes.size() || size > bytes.size() - offset)
+            throw std::invalid_argument("shader uniform exceeds the buffer");
+        auto* destination = bytes.data() + offset;
+        if (std::memcmp(destination, &element, size) == 0) return false;
+        std::memcpy(destination, &element, size);
+        return true;
+    }, value);
 }
 
 SourceSpan map_wgsl_span(const WgslError& error, std::string file, std::string_view source,

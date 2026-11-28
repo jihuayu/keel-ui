@@ -37,6 +37,7 @@ set_tests_properties(keelc_dev_daemon_tests PROPERTIES WORKING_DIRECTORY "${PROJ
 keel_ui_test(keelc_view_wire_tests test_view_wire.cpp keel_view_backend)
 keel_ui_test(keelc_agent_schema_tests test_agent_schema.cpp keel_view_backend)
 keel_ui_test(keelc_view_ssr_html_tests test_view_ssr_html.cpp keel_view_backend)
+keel_ui_test(keel_ui_shader_tests test_ui_shader.cpp keel_ui)
 target_compile_definitions(keelc_view_ssr_html_tests PRIVATE $<$<CONFIG:Release>:KEEL_SSR_BENCHMARK>)
 keel_ui_test(keel_ui_web_publish_tests test_web_publish.cpp)
 target_include_directories(keel_ui_web_publish_tests PRIVATE "${PROJECT_SOURCE_DIR}/tools/keel_ui")

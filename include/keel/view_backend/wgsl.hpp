@@ -2,6 +2,7 @@
 
 #include "keel/view_backend/view_hir.hpp"
 
+#include <array>
 #include <cstddef>
 
 namespace keel::view_backend {
@@ -10,6 +11,9 @@ inline constexpr size_t kMaxShaderSourceBytes = 64 * 1024;
 inline constexpr uint32_t kMaxShaderUniformBytes = 4096;
 
 enum class ShaderType { F32, U32, I32, Vec2f, Vec3f, Vec4f, Mat4x4f };
+using ShaderUniformValue = std::variant<float, uint32_t, int32_t, std::array<float, 2>,
+                                        std::array<float, 3>, std::array<float, 4>,
+                                        std::array<float, 16>>;
 
 struct ShaderUniform {
     std::string name;
@@ -39,6 +43,9 @@ struct WgslValidation {
 // declared, the user's struct Uniforms as the global variable uniforms.
 [[nodiscard]] WgslValidation validate_wgsl(std::string_view source);
 [[nodiscard]] uint32_t shader_type_size(ShaderType type) noexcept;
+// Writes one element using the validated layout. Returns whether its bytes changed.
+bool write_shader_uniform(std::span<const ShaderUniform> layout, std::span<std::byte> bytes,
+                          std::string_view name, uint32_t index, const ShaderUniformValue& value);
 
 // Each entry maps a decoded WGSL byte to its original Keel spelling.
 // Include one final entry for the end of the decoded text.
