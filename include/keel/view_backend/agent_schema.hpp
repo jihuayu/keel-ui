@@ -1,0 +1,48 @@
+#pragma once
+
+#include "keel/view_backend/view_hir.hpp"
+
+#include <array>
+
+namespace keel::view_backend {
+
+inline constexpr std::string_view kAgentSchema = "keel.ui.agent.v1";
+
+struct AgentSchemaNode {
+    AgentNodeDescriptor descriptor; // policy_kind is resolved and always present.
+    std::optional<AgentPolicy> output_mask;
+    std::optional<SourceSpan> source_span;
+};
+
+struct AgentSchemaDigests {
+    std::array<uint8_t, 32> schema;
+    std::array<uint8_t, 32> policy;
+    bool operator==(const AgentSchemaDigests&) const = default;
+};
+
+struct AgentSidecar {
+    std::vector<AgentSchemaNode> nodes;
+    AgentSchemaDigests digests;
+};
+
+// Resolves declared policies through the HIR tree. Returns nodes in numeric
+// (template_id, structural_slot_id) order. Invalid input throws std::runtime_error.
+[[nodiscard]] std::vector<AgentSchemaNode> project_agent_schema(
+    const ViewHirUnit& unit, bool include_source_spans = false);
+
+// Takes the sorted projection from project_agent_schema.
+[[nodiscard]] AgentSchemaDigests compute_agent_schema_digests(
+    std::span<const AgentSchemaNode> nodes);
+[[nodiscard]] std::string serialize_agent_sidecar(
+    std::span<const AgentSchemaNode> nodes, std::string_view view_artifact);
+[[nodiscard]] std::string generate_view_hir_agent_sidecar(
+    std::string_view view_hir_json, bool include_source_spans = false);
+
+// Checks the JSON and its internal digests. Loaders must also compare the
+// returned digests to the projection committed by a trusted view artifact.
+[[nodiscard]] AgentSidecar read_agent_sidecar(
+    std::string_view view_artifact, std::string_view sidecar_json);
+[[nodiscard]] AgentSidecar verify_view_hir_agent_sidecar(
+    std::string_view trusted_view_hir_json, std::string_view sidecar_json);
+
+} // namespace keel::view_backend

@@ -2,9 +2,11 @@
 
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace keel::view_backend {
@@ -36,7 +38,10 @@ enum class CodecId : uint16_t {
     GermanString24 = 8, SignalHandle8 = 9, EnumTag32 = 10,
 };
 
-enum class CallbackRole : uint8_t { EventVoid = 0, PureMemoThunk = 1, PackageHostFn = 2 };
+enum class CallbackRole : uint8_t {
+    EventVoid = 0, PureMemoThunk = 1, PackageHostFn = 2,
+    PureChangeValidator = 3, AgentActionEntry = 4,
+};
 
 // Stable IDs shared by static props, reactive writes, and style constants.
 enum class PropertyId : uint16_t {
@@ -189,6 +194,57 @@ struct ViewTemplate {
     bool operator==(const ViewTemplate&) const = default;
 };
 
+enum class AgentPolicy : uint8_t {
+    Allow = 0, Confirm = 1, Secret = 2, Hidden = 3, Redact = 4, Deny = 5,
+};
+
+enum class AgentValueOrigin : uint8_t { Unknown, Public, Sensitive, ProvenDerived };
+enum class AgentDomainKind : uint8_t { None, Bool, Text, Number, ClosedItems };
+
+enum AgentFlags : uint8_t {
+    FLAG_CLOSED_DOMAIN = 1, FLAG_REVEALS_CHILDREN = 2,
+    FLAG_SHOWN_PREDICATE = 4, FLAG_VIRTUAL_SOURCE = 8,
+};
+
+struct AgentItem {
+    std::variant<std::string, int64_t, bool> value;
+    std::string label;
+    bool operator==(const AgentItem&) const = default;
+};
+
+struct AgentValueDomain {
+    AgentDomainKind kind = AgentDomainKind::None;
+    double min = 0;
+    double max = 0;
+    double step = 0;
+    std::vector<AgentItem> items;
+    bool operator==(const AgentValueDomain&) const = default;
+};
+
+struct AgentAction {
+    std::string name;
+    uint32_t callback_import = kNoIndex;
+    std::vector<CodecId> args;
+    bool operator==(const AgentAction&) const = default;
+};
+
+struct AgentNodeDescriptor {
+    uint32_t template_id = kNoIndex;
+    uint32_t structural_slot_id = kNoIndex;
+    std::string component_kind;
+    std::string label;
+    std::vector<std::string> section_chain;
+    std::optional<uint32_t> row_text_slot;
+    AgentValueDomain value_domain;
+    // Omitting a policy is distinct from explicitly allowing a sensitive field.
+    std::optional<AgentPolicy> policy_kind;
+    std::string confirmation_prompt;
+    AgentValueOrigin origin = AgentValueOrigin::Unknown;
+    uint8_t agent_flags = 0;
+    std::vector<AgentAction> actions;
+    bool operator==(const AgentNodeDescriptor&) const = default;
+};
+
 struct ViewHirUnit {
     std::string schema = std::string(kViewHirSchema);
     uint64_t view_id = 0;
@@ -201,6 +257,7 @@ struct ViewHirUnit {
     std::vector<ChildViewImport> child_imports;
     std::vector<StyleConstant> style_constants;
     std::vector<ViewTemplate> templates; // The first template is the entry point.
+    std::vector<AgentNodeDescriptor> agent_descriptors;
     bool operator==(const ViewHirUnit&) const = default;
 };
 
