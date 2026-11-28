@@ -11,6 +11,7 @@
 #include <iostream>
 #include <source_location>
 #include <stdexcept>
+#include <thread>
 
 using namespace keel::ui;
 using namespace keel::view_backend;
