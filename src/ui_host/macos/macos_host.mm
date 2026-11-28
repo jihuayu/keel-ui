@@ -357,8 +357,7 @@ struct Node {
     }
 };
 
-NSTextView* active_text_editor(NSView* root) {
-    NSWindow* window = root.window ?: [NSApp keyWindow];
+NSTextView* active_text_editor(NSWindow* window) {
     if (!window) return nil;
     NSResponder* responder = window.firstResponder;
     if ([responder isKindOfClass:NSTextView.class]) return (NSTextView*)responder;
@@ -399,6 +398,27 @@ struct MacOsNativeHost::State {
     std::string confirmation_text;
 
     Node& get(NodeId id) { return id == kNoNode ? root : nodes.at(id); }
+
+    NSWindow* human_window() const {
+        NSWindow* window = [NSApp keyWindow];
+        if (window && window != confirmation_panel) return window;
+        window = root.view.window;
+        if (window && window != panel && window != confirmation_panel) return window;
+        window = [NSApp mainWindow];
+        if (window && window != confirmation_panel) return window;
+        const auto has_text_responder = [](NSWindow* candidate) {
+            NSResponder* responder = candidate.firstResponder;
+            if ([responder isKindOfClass:NSTextView.class]) return true;
+            if (![responder isKindOfClass:NSTextField.class]) return false;
+            NSTextField* field = (NSTextField*)responder;
+            return field.editable || field.currentEditor != nil;
+        };
+        for (NSWindow* candidate in [NSApp windows]) {
+            if (candidate != panel && candidate != confirmation_panel &&
+                has_text_responder(candidate)) return candidate;
+        }
+        return root.view.window == confirmation_panel ? nil : root.view.window;
+    }
 
     bool is_editing(NodeId id) const {
         if (id == kNoNode) return false;
@@ -588,24 +608,26 @@ bool MacOsNativeHost::human_editing() const noexcept {
 bool MacOsNativeHost::is_human_editing() const {
     require_main_thread();
     if (state_->human_editing) return true;
-    NSWindow* window = state_->root.view.window ?: [NSApp keyWindow];
+    NSWindow* window = state_->human_window();
+    if (!window) return false;
     NSResponder* responder = window.firstResponder;
     if ([responder isKindOfClass:NSTextView.class]) return YES;
     if ([responder isKindOfClass:NSTextField.class]) {
         return ((NSTextField*)responder).editable;
     }
-    return active_text_editor(state_->root.view) != nil;
+    return active_text_editor(window) != nil;
 }
 
 bool MacOsNativeHost::has_marked_text() const {
     require_main_thread();
-    NSTextView* editor = active_text_editor(state_->root.view);
+    NSTextView* editor = active_text_editor(state_->human_window());
     return editor != nil && editor.hasMarkedText;
 }
 
 std::optional<ui::NodeId> MacOsNativeHost::focused_editing_node() const {
     require_main_thread();
-    NSWindow* window = state_->root.view.window ?: [NSApp keyWindow];
+    NSWindow* window = state_->human_window();
+    if (!window) return std::nullopt;
     NSResponder* responder = window.firstResponder;
     NSText* editor = nil;
     if ([responder isKindOfClass:NSTextView.class]) editor = (NSTextView*)responder;
@@ -641,6 +663,7 @@ size_t MacOsNativeHost::deferred_text_updates() const noexcept {
 void* MacOsNativeHost::create_panel() {
     require_main_thread();
     if (state_->panel) return (__bridge void*)state_->panel;
+    NSView* host_parent = state_->root.view.superview;
 
     NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                               NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable;
@@ -664,7 +687,7 @@ void* MacOsNativeHost::create_panel() {
     panel.initialFirstResponder = nil;
     state_->panel = panel;
     state_->panel_non_activating = state_->options.non_activating_panel;
-    attach_to_view((__bridge void*)panel.contentView);
+    if (!host_parent) attach_to_view((__bridge void*)panel.contentView);
     return (__bridge void*)panel;
 }
 
@@ -700,6 +723,9 @@ bool MacOsNativeHost::panel_can_become_key_window() const {
 void MacOsNativeHost::show_panel() {
     require_main_thread();
     create_panel();
+    if (!state_->root.view.superview) {
+        attach_to_view((__bridge void*)state_->panel.contentView);
+    }
     // orderFrontRegardless displays without activating the process or asking
     // the window server for key status.
     [state_->panel orderFrontRegardless];
@@ -722,16 +748,14 @@ void MacOsNativeHost::present_confirmation(std::string prompt,
         if (!state_->confirmation_panel) {
             constexpr CGFloat width = 440;
             constexpr CGFloat height = 168;
-            NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable;
-            if (state_->options.non_activating_panel) {
-                style |= NSWindowStyleMaskNonactivatingPanel;
-            }
+            NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                      NSWindowStyleMaskNonactivatingPanel;
             KeelPanel* panel = [[KeelPanel alloc]
                 initWithContentRect:NSMakeRect(0, 0, width, height)
                           styleMask:style
                             backing:NSBackingStoreBuffered
                               defer:NO];
-            panel.keelNonActivating = state_->options.non_activating_panel;
+            panel.keelNonActivating = YES;
             panel.title = @"Keel agent confirmation";
             panel.level = NSFloatingWindowLevel;
             panel.hidesOnDeactivate = NO;
@@ -769,8 +793,11 @@ void MacOsNativeHost::present_confirmation(std::string prompt,
             state_->confirmation_target = target;
         }
 
+        std::function<void(bool)> superseded;
         if (state_->confirmation_target.resolution) {
-            [state_->confirmation_target deny:nil];
+            superseded = std::move(state_->confirmation_resolution);
+            state_->confirmation_resolution = {};
+            state_->confirmation_target.resolution = nil;
         }
         state_->confirmation_text = std::move(prompt);
         NSTextField* label = (NSTextField*)state_->confirmation_panel.contentView.subviews.firstObject;
@@ -786,6 +813,7 @@ void MacOsNativeHost::present_confirmation(std::string prompt,
             if (completion) completion(approved == YES);
         };
         [state_->confirmation_panel orderFrontRegardless];
+        if (superseded) superseded(false);
     }
 }
 

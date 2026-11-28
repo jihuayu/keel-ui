@@ -73,7 +73,9 @@ public:
 
     // Creates the host in a titled NSPanel. The panel is non-activating by
     // default; show_panel() never calls activateIgnoringOtherApps or
-    // makeKeyAndOrderFront. Returns a borrowed NSPanel pointer.
+    // makeKeyAndOrderFront. An embedded root stays with its current parent;
+    // detach it first to transfer it into the panel. Returns a borrowed NSPanel
+    // pointer.
     void* create_panel();
     void destroy_panel();
     [[nodiscard]] void* native_panel() const;

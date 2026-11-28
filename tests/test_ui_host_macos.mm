@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <source_location>
 #include <sstream>
 #include <thread>
@@ -670,13 +671,23 @@ void test_non_activating_confirmation_preserves_focus() {
         check(![host_panel canBecomeKeyWindow]);
         check(!host.panel_can_become_key_window());
         check(human.firstResponder == responder);
+        check(host.is_human_editing(), "agent panel hid the human key-window editor");
+        check(host.has_marked_text(), "agent panel hid the human key-window composition");
 
         size_t resolutions = 0;
         bool approved = false;
+        size_t superseded_resolutions = 0;
+        bool superseded_approved = true;
+        host.present_confirmation("First prompt", [&](bool value) {
+            ++superseded_resolutions;
+            superseded_approved = value;
+        });
         host.present_confirmation("Delete this project member?", [&](bool value) {
             ++resolutions;
             approved = value;
         });
+        check(superseded_resolutions == 1 && !superseded_approved,
+              "replacing a confirmation must deny the prior prompt once");
         auto* panel = (__bridge NSWindow*)host.native_confirmation_panel();
         check([panel isKindOfClass:NSPanel.class]);
         check((panel.styleMask & NSWindowStyleMaskNonactivatingPanel) != 0);
@@ -698,6 +709,29 @@ void test_non_activating_confirmation_preserves_focus() {
         check([human makeFirstResponder:field]);
         [human close];
     }
+
+    @autoreleasepool {
+        MacOsNativeHost host(MacOsHostOptions{.non_activating_panel = false});
+        host.present_confirmation("Always non-activating", [](bool) {});
+        auto* panel = (__bridge NSWindow*)host.native_confirmation_panel();
+        check((panel.styleMask & NSWindowStyleMaskNonactivatingPanel) != 0);
+        check(![panel canBecomeKeyWindow]);
+        check(!host.confirmation_can_become_key_window());
+        host.dismiss_confirmation();
+    }
+
+    @autoreleasepool {
+        auto host = std::make_unique<MacOsNativeHost>();
+        size_t superseded = 0;
+        host->present_confirmation("First prompt", [&](bool approved) {
+            check(!approved);
+            ++superseded;
+            host.reset();
+        });
+        host->present_confirmation("Replacement prompt", [](bool) {});
+        check(host == nullptr && superseded == 1,
+              "confirmation replacement touched a destroyed host");
+    }
 }
 
 void test_ime_and_selection_survive_agent_updates() {
@@ -710,6 +744,11 @@ void test_ime_and_selection_survive_agent_updates() {
         NSWindow* human = make_human_window(NSMakeRect(0, 0, 420, 360), content);
         ws.host.attach_to_view((__bridge void*)content);
         auto* focused = (NSTextField*)native(ws.host, ws.input);
+        ws.host.show_panel();
+        auto* panel = (__bridge NSWindow*)ws.host.native_panel();
+        check(panel != nil);
+        check(((__bridge NSView*)ws.host.native_view()).superview == content,
+              "accessory panel reparented the embedded host root");
         [human makeFirstResponder:focused];
         NSTextView* editor = (NSTextView*)[focused currentEditor];
         check(editor != nil);
@@ -778,6 +817,12 @@ void test_ime_and_selection_survive_agent_updates() {
                   NSEqualRanges(standalone.selectedRange, standalone_selected));
         check(ws.host.is_human_editing() && ws.host.has_marked_text());
         [human close];
+
+        ws.host.attach_to_view(nullptr);
+        ws.host.show_panel();
+        check(((__bridge NSView*)ws.host.native_view()).superview == panel.contentView,
+              "explicit detach did not allow panel presentation");
+        ws.host.hide_panel();
     }
 }
 
