@@ -349,6 +349,71 @@ fn Group(props: GroupProps) -> UiNode {
           std::source_location::current());
 }
 
+void test_w1226_requires_literal_or_constant_label(const fs::path& tool,
+                                                   const TempDirectory& fixture) {
+    constexpr std::string_view source = R"(
+package fixture.static_labels
+
+import x.ui
+
+const ARCHIVE_LABEL: String = "Archive"
+
+struct ButtonProps {
+    label: String = "",
+    on_click: Option[fn() -> void] = None,
+}
+
+fn Button(props: ButtonProps) -> UiNode {
+    return Container(ContainerProps { children: [] })
+}
+
+fn delete_label(text: String) -> String {
+    return text
+}
+
+fn remove_label(text: String) -> String {
+    return text
+}
+
+@x.ui.view fn panel() -> UiNode {
+    return Column(ColumnProps {
+        children: [
+            Button(ButtonProps { label: delete_label("Delete"), on_click: None }),
+            Button(ButtonProps { label: remove_label("Delete"), on_click: None }),
+            Button(ButtonProps { label: ARCHIVE_LABEL, on_click: None }),
+            Button(ButtonProps { label: ARCHIVE_LABEL, on_click: None }),
+        ],
+    })
+}
+)";
+    const auto file = fixture.write("static_labels.keel", source);
+    const auto result = run_process(tool, {"lint", "--format=json", file.string()});
+    check(result.status == 0, std::source_location::current());
+    const auto report = JsonReader(result.out).read();
+    check(diagnostic_count(report, "warnings", "W1226") == 2,
+          std::source_location::current());
+
+    const auto text = std::string(source);
+    const auto view = position_of(text, "@x.ui.view");
+    const auto first = text.find("ARCHIVE_LABEL", view);
+    const auto second = text.find("ARCHIVE_LABEL", first + 1);
+    check(first != std::string::npos && second != std::string::npos,
+          std::source_location::current());
+    for (const auto expected : {first, second}) {
+        check(std::ranges::any_of(report.at("warnings").items(), [&](const auto& item) {
+            return item.at("code").text() == "W1226" &&
+                item.at("offset").template number<std::size_t>() == expected &&
+                item.at("length").template number<std::size_t>() ==
+                    std::string_view("ARCHIVE_LABEL").size();
+        }), std::source_location::current());
+    }
+    const auto helper_argument = position_of(text, "\"Delete\"");
+    check(std::ranges::none_of(report.at("warnings").items(), [&](const auto& item) {
+        return item.at("code").text() == "W1226" &&
+            item.at("offset").template number<std::size_t>() == helper_argument;
+    }), std::source_location::current());
+}
+
 std::size_t token_count(std::string_view text) {
     std::size_t count = 0;
     bool word = false;
@@ -603,6 +668,7 @@ int main(int argc, char** argv) {
     test_sensitive_error_is_non_waivable(tool, fixture);
     test_accessibility_name_satisfies_w1225(tool, fixture);
     test_hidden_controls_do_not_compete_for_w1226(tool, fixture);
+    test_w1226_requires_literal_or_constant_label(tool, fixture);
     test_vocab(tool);
     test_formatter_canonical_order(tool, fixture);
     test_formatter_nested_order(tool, fixture);

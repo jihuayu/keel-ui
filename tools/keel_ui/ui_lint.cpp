@@ -239,6 +239,10 @@ DecodedString decode_string(std::string_view token) {
     return result;
 }
 
+size_t statement_end(const Tokens& tokens, std::string_view source, size_t begin, size_t limit);
+size_t assignment_operator(const Tokens& tokens, std::string_view source, size_t begin,
+                           size_t limit);
+
 struct LabelValue {
     std::string text;
     size_t token = npos;
@@ -246,46 +250,105 @@ struct LabelValue {
     bool literal = false;
 };
 
-LabelValue static_label(const Tokens& tokens, const Field& field) {
+using ConstantLabels = std::map<std::string, LabelValue, std::less<>>;
+
+bool constant_path(const Tokens& tokens, size_t first, size_t end) {
+    bool word = false;
+    for (auto i = first; i < end; ++i) {
+        if (tokens[i].kind == SourceTokenKind::Word) word = true;
+        else if (tokens[i].text != "." && tokens[i].text != "::") return false;
+    }
+    return word;
+}
+
+std::string_view path_name(const Tokens& tokens, size_t first, size_t end) {
+    for (auto i = end; i > first; --i) {
+        if (tokens[i - 1].kind == SourceTokenKind::Word) return tokens[i - 1].text;
+    }
+    return {};
+}
+
+LabelValue static_label(const Tokens& tokens, const Field& field,
+                        const ConstantLabels* constants = nullptr) {
     LabelValue result;
-    std::optional<size_t> string_token;
-    for (auto i = field.first; i < field.end; ++i) {
+    auto first = field.first;
+    auto end = field.end;
+    while (first < end && tokens[first].text == "(" && tokens[first].match != npos &&
+           tokens[first].match + 1 == end) {
+        ++first;
+        --end;
+    }
+    result.present = first < end;
+    if (!result.present) return result;
+
+    if (end == first + 1 && tokens[first].kind == SourceTokenKind::Literal) {
+        const auto decoded = decode_string(tokens[first].text);
+        if (!decoded.text.empty() || tokens[first].text.starts_with("\"") ||
+            tokens[first].text.starts_with("f\"")) {
+            result.text = decoded.text;
+            result.token = first;
+            result.present = !trim_label(result.text).empty();
+            result.literal = !decoded.formatted;
+            return result;
+        }
+    }
+
+    if (constants && constant_path(tokens, first, end)) {
+        const auto found = constants->find(std::string(path_name(tokens, first, end)));
+        if (found != constants->end()) {
+            result.text = found->second.text;
+            result.token = first;
+            result.present = found->second.present;
+            result.literal = found->second.literal;
+            return result;
+        }
+    }
+
+    for (auto i = first; i < end; ++i) {
         if (tokens[i].kind != SourceTokenKind::Literal) continue;
         const auto decoded = decode_string(tokens[i].text);
         if (decoded.text.empty() && !tokens[i].text.starts_with("\"") &&
             !tokens[i].text.starts_with("f\""))
             continue;
-        if (string_token) {
-            result.present = true;
-            result.literal = false;
-            return result;
-        }
-        string_token = i;
         result.text = decoded.text;
         result.token = i;
-        result.present = !trim_label(result.text).empty();
-        result.literal = !decoded.formatted;
-    }
-    if (!string_token) {
-        result.present = field.first < field.end;
-        return result;
-    }
-    for (auto i = field.first; i < field.end; ++i) {
-        constexpr std::string_view dynamic[] = {"++", "if", "match", "for", "while", "||"};
-        if (std::ranges::find(dynamic, tokens[i].text) != std::end(dynamic)) result.literal = false;
+        break;
     }
     return result;
 }
 
+ConstantLabels collect_literal_constants(const Tokens& tokens, std::string_view source) {
+    ConstantLabels constants;
+    for (size_t pass = 0; pass < 2; ++pass) {
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            if (tokens[i].text != "const" || i + 1 >= tokens.size() ||
+                tokens[i + 1].kind != SourceTokenKind::Word)
+                continue;
+            const auto name = i + 1;
+            const auto assignment = assignment_operator(tokens, source, name + 1, tokens.size());
+            if (assignment == npos || assignment + 1 >= tokens.size()) continue;
+            const auto first = assignment + 1;
+            const auto last = statement_end(tokens, source, first, tokens.size());
+            const auto value = static_label(tokens, {name, first, last},
+                                            pass == 0 ? nullptr : &constants);
+            if (value.literal) constants[std::string(tokens[name].text)] = value;
+        }
+    }
+    return constants;
+}
+
 LabelValue named_label(const Tokens& tokens, const std::vector<Field>& fields,
-                       std::initializer_list<std::string_view> names) {
+                       std::initializer_list<std::string_view> names,
+                       const ConstantLabels* constants = nullptr) {
     for (const auto name : names) {
-        if (const auto* field = named_field(tokens, fields, name)) return static_label(tokens, *field);
+        if (const auto* field = named_field(tokens, fields, name))
+            return static_label(tokens, *field, constants);
     }
     return {};
 }
 
-bool accessibility_name(const Tokens& tokens, const PropsLiteral& literal) {
+bool accessibility_name(const Tokens& tokens, const PropsLiteral& literal,
+                        const ConstantLabels& constants) {
     constexpr std::string_view names[] = {
         "aria_label", "a11y_label", "accessibility_label", "accessible_name",
     };
@@ -293,7 +356,7 @@ bool accessibility_name(const Tokens& tokens, const PropsLiteral& literal) {
         const auto field_name = tokens[field.name].text;
         if (field_name == "children") continue;
         if (std::ranges::find(names, field_name) != std::end(names)) {
-            if (static_label(tokens, field).present) return true;
+            if (static_label(tokens, field, &constants).present) return true;
         }
         for (auto i = field.first; i < field.end; ++i) {
             if (std::ranges::find(names, tokens[i].text) == std::end(names)) continue;
@@ -301,7 +364,7 @@ bool accessibility_name(const Tokens& tokens, const PropsLiteral& literal) {
             if (colon == npos) continue;
             auto end = colon + 1;
             while (end < field.end && tokens[end].text != ",") ++end;
-            if (static_label(tokens, {i, colon + 1, end}).present) return true;
+            if (static_label(tokens, {i, colon + 1, end}, &constants).present) return true;
         }
     }
     return false;
@@ -652,7 +715,8 @@ void lint_props(const Tokens& tokens, const Literal& literal, std::vector<Warnin
     lint_handlers(tokens, fields, warnings);
 }
 
-LabelValue nested_collection_label(const Tokens& tokens, const PropsLiteral& literal) {
+LabelValue nested_collection_label(const Tokens& tokens, const PropsLiteral& literal,
+                                   const ConstantLabels& constants) {
     for (const auto& field : literal.fields) {
         const auto name = tokens[field.name].text;
         if (name != "items" && name != "columns" && name != "nodes" && name != "options") continue;
@@ -661,16 +725,17 @@ LabelValue nested_collection_label(const Tokens& tokens, const PropsLiteral& lit
             if (i + 1 >= field.end || tokens[i + 1].text != ":") continue;
             auto end = i + 2;
             while (end < field.end && tokens[end].text != ",") ++end;
-            auto label = static_label(tokens, {i, i + 2, end});
+            auto label = static_label(tokens, {i, i + 2, end}, &constants);
             if (label.present) return label;
         }
     }
     return {};
 }
 
-LabelValue control_label(const Tokens& tokens, const PropsLiteral& literal) {
-    auto label = named_label(tokens, literal.fields, {"label", "title"});
-    if (!label.present) label = nested_collection_label(tokens, literal);
+LabelValue control_label(const Tokens& tokens, const PropsLiteral& literal,
+                         const ConstantLabels& constants) {
+    auto label = named_label(tokens, literal.fields, {"label", "title"}, &constants);
+    if (!label.present) label = nested_collection_label(tokens, literal, constants);
     return label;
 }
 
@@ -847,6 +912,7 @@ struct LabelOccurrence {
 void lint_agent_surface(const Tokens& tokens, std::string_view source,
                         const UiDeclarations& declarations, std::vector<Warning>& warnings) {
     const auto sensitive = sensitive_facts(tokens);
+    const auto constants = collect_literal_constants(tokens, source);
     for (const auto& view : declarations.views) {
         const auto bindings = collect_local_bindings(tokens, source, view.open + 1, view.close);
         const auto literals = find_props_literals(tokens, view.open + 1, view.close);
@@ -888,19 +954,21 @@ void lint_agent_surface(const Tokens& tokens, std::string_view source,
                 if (keyed_row_owner(ancestor->owner_name, ancestor->type_name) && has_key(tokens, *ancestor))
                     in_keyed_rows = true;
                 if (field_owner(ancestor->owner_name, ancestor->type_name)) {
-                    const auto label = named_label(tokens, ancestor->fields, {"label", "title"});
+                    const auto label =
+                        named_label(tokens, ancestor->fields, {"label", "title"}, &constants);
                     if (label.present) field_label = label;
                 }
                 if (section_owner(ancestor->owner_name, ancestor->type_name)) {
-                    const auto label = named_label(tokens, ancestor->fields, {"label", "title"});
+                    const auto label =
+                        named_label(tokens, ancestor->fields, {"label", "title"}, &constants);
                     if (!section.empty()) section += '/';
                     section += label.present ? normalize_label(label.text) : std::string{"<section>"};
                 }
             }
 
-            auto label = control_label(tokens, *props);
+            auto label = control_label(tokens, *props, constants);
             if (!label.present) label = field_label;
-            if (!hidden && !label.present && !accessibility_name(tokens, *props)) {
+            if (!hidden && !label.present && !accessibility_name(tokens, *props, constants)) {
                 add_warning(warnings, "ui-agent-unnamed-control", "W1225",
                     "`" + std::string(name) +
                     "` has no visible label, accessibility name, or named `Field`; "
