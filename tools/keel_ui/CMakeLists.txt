@@ -18,4 +18,10 @@ target_link_libraries(keel-ui PRIVATE keel_ui_compiler_client keel_ui_lowerer ke
     keel_dev keel_ui keel_ui_runtime)
 set_target_properties(keel-ui PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 add_dependencies(keel-ui keel_kview_rt)
+add_custom_command(TARGET keel-ui POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+        "${PROJECT_SOURCE_DIR}/conformance/fixtures"
+        "${PROJECT_BINARY_DIR}/share/keel-ui/conformance/fixtures")
 install(TARGETS keel-ui RUNTIME DESTINATION bin)
+install(DIRECTORY "${PROJECT_SOURCE_DIR}/conformance/fixtures/"
+    DESTINATION share/keel-ui/conformance/fixtures)
