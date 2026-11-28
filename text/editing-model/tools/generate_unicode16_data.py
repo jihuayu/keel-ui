@@ -9,10 +9,17 @@ module is checked in so the test gate never needs network access.
 from __future__ import annotations
 
 import argparse
+from itertools import groupby
 from pathlib import Path
 
 
 UNICODE_VERSION = "16.0.0"
+_BIDI_CLASS_ALIASES = {
+    "Arabic_Letter": "AL",
+    "European_Terminator": "ET",
+    "Left_To_Right": "L",
+    "Right_To_Left": "R",
+}
 
 
 def _merge(ranges):
@@ -23,6 +30,11 @@ def _merge(ranges):
         else:
             merged.append((start, end))
     return merged
+
+
+def _parse_bounds(field):
+    start, _, end = field.partition("..")
+    return int(start, 16), int(end or start, 16)
 
 
 def _read_ranges(path, kind):
@@ -42,15 +54,41 @@ def _read_ranges(path, kind):
             if len(fields) < 3 or fields[1] != "InCB":
                 continue
             name = fields[2]
-        elif kind == "bidi":
-            name = fields[1]
         else:
             raise ValueError(f"unknown property kind {kind!r}")
-        bounds = fields[0].split("..")
-        start = int(bounds[0], 16)
-        end = int(bounds[1], 16) if len(bounds) == 2 else start
-        values.setdefault(name, []).append((start, end))
+        values.setdefault(name, []).append(_parse_bounds(fields[0]))
     return {name: tuple(_merge(items)) for name, items in sorted(values.items())}
+
+
+def _read_bidi_ranges(path):
+    defaults = []
+    explicit = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        raw = raw.lstrip()
+        if raw.startswith("# @missing:"):
+            records = defaults
+            raw = raw.removeprefix("# @missing:")
+        else:
+            records = explicit
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        bounds, name = (field.strip() for field in line.split(";"))
+        start, end = _parse_bounds(bounds)
+        records.append((start, end, _BIDI_CLASS_ALIASES.get(name, name)))
+
+    # Later @missing ranges override earlier defaults. Explicit values win last.
+    codepoints = ["L"] * 0x110000
+    for start, end, name in defaults + explicit:
+        codepoints[start : end + 1] = [name] * (end - start + 1)
+
+    values = {}
+    start = 0
+    for name, group in groupby(codepoints):
+        end = start + sum(1 for _ in group)
+        values.setdefault(name, []).append((start, end - 1))
+        start = end
+    return {name: tuple(items) for name, items in sorted(values.items())}
 
 
 def _format_mapping(name, ranges):
@@ -66,7 +104,7 @@ def generate(ucd_dir):
     grapheme = _read_ranges(ucd_dir / "auxiliary" / "GraphemeBreakProperty.txt", "grapheme")
     emoji = _read_ranges(ucd_dir / "emoji" / "emoji-data.txt", "emoji")
     incb = _read_ranges(ucd_dir / "DerivedCoreProperties.txt", "incb")
-    bidi = _read_ranges(ucd_dir / "extracted" / "DerivedBidiClass.txt", "bidi")
+    bidi = _read_bidi_ranges(ucd_dir / "extracted" / "DerivedBidiClass.txt")
     grapheme_table = _format_mapping("GRAPHEME_CLUSTER_BREAK", grapheme)
     incb_table = _format_mapping("INDIC_CONJUNCT_BREAK", incb)
     bidi_table = _format_mapping("BIDI_CLASS", bidi)

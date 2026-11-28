@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 import editing_model.graphemes as grapheme_module
+from editing_model.unicode_properties import bidi_class
 
 from editing_model import (
     Affinity,
@@ -539,6 +540,22 @@ class BidiTests(unittest.TestCase):
         self.assertEqual(resolve_paragraph_level("\u2067א", "ltr"), 0)
         with self.assertRaises(EditingModelError):
             resolve_strong_levels("A1")
+
+    def test_unicode_bidi_class_range_defaults(self):
+        for codepoint, expected in (
+            (0x0378, "L"),
+            (0x0590, "R"),
+            (0x0591, "NSM"),
+            (0x0600, "AN"),
+            (0x070E, "AL"),
+            (0x20C1, "ET"),
+            (0x10D90, "R"),
+        ):
+            with self.subTest(codepoint=f"U+{codepoint:04X}"):
+                self.assertEqual(bidi_class(codepoint), expected)
+
+        self.assertEqual(resolve_paragraph_level("\u0590A"), 1)
+        self.assertEqual(resolve_strong_levels("\u070EA"), (1, (1, 2)))
 
     def test_l1_classes_are_applied_before_reordering(self):
         stops = [
