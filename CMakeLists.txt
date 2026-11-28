@@ -151,7 +151,8 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(KEEL_CANVAS REQUIRED IMPORTED_TARGET pangocairo>=1.44)
 pkg_check_modules(KEEL_WEBP REQUIRED IMPORTED_TARGET libwebp)
 add_library(keel_ui STATIC
-    src/ui/agent_bridge.cpp src/ui/canvas.cpp src/ui/canvas_replay.cpp src/ui/offscreen_canvas.cpp
+    src/ui/gpu_view.cpp src/ui/hatch.cpp src/ui/agent_bridge.cpp src/ui/canvas.cpp
+    src/ui/canvas_replay.cpp src/ui/offscreen_canvas.cpp
     src/ui/layout_pipeline.cpp src/ui/sim_window.cpp)
 target_link_libraries(keel_ui PUBLIC keel_view_backend
     PRIVATE keel_obs ICU::uc ICU::i18n Threads::Threads PkgConfig::KEEL_CANVAS PkgConfig::KEEL_WEBP)
@@ -174,7 +175,7 @@ endif()
 add_library(keel_ui_host_win32 STATIC src/ui_host/win32/win32_host.cpp)
 target_link_libraries(keel_ui_host_win32 PUBLIC keel_ui)
 if(WIN32)
-    target_link_libraries(keel_ui_host_win32 PRIVATE d2d1 dwrite dcomp dwmapi ole32 imm32)
+    target_link_libraries(keel_ui_host_win32 PRIVATE d2d1 dwrite d3d11 dxgi dcomp dwmapi ole32 imm32)
 endif()
 
 if(APPLE)
@@ -185,7 +186,7 @@ if(APPLE)
     add_library(keel_ui_host_macos STATIC src/ui_host/macos/macos_host.mm)
     target_compile_options(keel_ui_host_macos PRIVATE -fobjc-arc)
     target_link_libraries(keel_ui_host_macos PUBLIC keel_ui
-        PRIVATE "-framework Cocoa" "-framework QuartzCore" "-framework CoreText")
+        PRIVATE "-framework Cocoa" "-framework QuartzCore" "-framework CoreText" "-framework IOSurface")
 endif()
 
 add_executable(keel_ui_sim src/ui/sim_main.cpp)
@@ -196,7 +197,9 @@ add_subdirectory(tools/keel_ui)
 
 install(FILES std/wasm/loader/keel-ui-resume.mjs std/wasm/loader/keel-ui-resume.src.mjs
     std/wasm/loader/keel-ui-agent.mjs std/wasm/loader/keel-ui-agent.src.mjs
+    std/wasm/loader/keel-ui-hatch.c
     DESTINATION std/wasm/loader)
+install(FILES std/ui/gpu_view.keel DESTINATION std/ui)
 install(DIRECTORY x/ui DESTINATION x)
 
 if(BUILD_TESTING)

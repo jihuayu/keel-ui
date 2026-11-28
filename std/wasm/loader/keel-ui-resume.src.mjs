@@ -91,13 +91,129 @@ function listen(state, type) {
   state.listeners.set(type, listener)
 }
 
+const resumedRoots = new WeakMap()
+const gpuOwners = new WeakMap()
+
 export function dispose(state) {
   if (!state || state.disposed) return
   state.disposed = true
   for (const [type, listener] of state.listeners) state.root.removeEventListener(type, listener, true)
   state.listeners.clear()
   state.loading.clear()
+  for (const gpu of state.gpuCanvases?.values() ?? []) gpu.dispose()
+  state.htmlHatches?.clear()
   state.stopTrackingComposition()
+}
+
+function inRoot(state, node) {
+  if (!state || state.disposed) return false
+  for (; node; node = node.parentNode) if (node === state.root) return true
+  return false
+}
+
+function containsForeignNode(state, node) {
+  const root = resumedRoots.get(node), gpu = gpuOwners.get(node)
+  if ((root && !root.disposed && root !== state) || (gpu && gpu !== state)) return true
+  for (const child of node.childNodes) if (containsForeignNode(state, child)) return true
+  return false
+}
+
+function crossesRoot(state, node) {
+  for (let parent = node.parentNode; parent; parent = parent.parentNode) {
+    const owner = resumedRoots.get(parent)
+    if (owner && !owner.disposed) {
+      if (owner !== state) return true
+      break
+    }
+  }
+  return containsForeignNode(state, node)
+}
+
+// The app owns the device and CSS layout. Resize the backing buffer with CSS
+// dimensions before drawing. The current texture is valid for one frame.
+export function attachWebGpuCanvas(state, canvas, configuration) {
+  if (canvas?.tagName !== "CANVAS" || !inRoot(state, canvas)) return null
+  const attached = state.gpuCanvases ??= new Map()
+  if (gpuOwners.has(canvas)) throw new Error("keel: canvas already has a WebGPU adapter")
+  const context = canvas.getContext?.("webgpu")
+  if (!context) return null
+  const limit = configuration.device.limits.maxTextureDimension2D
+  context.configure(configuration)
+  const adapter = {
+    context,
+    resize(width, height, scale = canvas.ownerDocument.defaultView?.devicePixelRatio ?? 1) {
+      if (attached.get(canvas) !== adapter || ![width, height, scale].every(Number.isFinite) ||
+          width < 0 || height < 0 || scale <= 0) return false
+      const pixels = size => Math.min(limit, Math.max(1, Math.ceil(size * scale)))
+      const w = pixels(width), h = pixels(height)
+      if (canvas.width !== w) canvas.width = w
+      if (canvas.height !== h) canvas.height = h
+      return true
+    },
+    dispose() {
+      if (attached.get(canvas) !== adapter) return
+      attached.delete(canvas)
+      gpuOwners.delete(canvas)
+      context.unconfigure()
+    },
+  }
+  attached.set(canvas, adapter)
+  gpuOwners.set(canvas, state)
+  return adapter
+}
+
+const htmlViewKind = 4
+let hatchGeneration = 0n
+
+// Supply imports to the app's Wasm FFI. A raw HtmlView word is a lease, which
+// native JS bindings resolve with view() during the synchronous callback.
+export function createHtmlHatches(state) {
+  if (state.htmlHatches) return state.htmlHatches
+  const nodes = new Map(), keys = new Map(), leases = new Map()
+  const view = lease => {
+    const node = nodes.get(leases.get(lease))
+    return inRoot(state, node) ? node : null
+  }
+  const acquire = (key, kind) => {
+    if (kind !== htmlViewKind || !inRoot(state, nodes.get(key))) return 0n
+    const lease = ++hatchGeneration
+    leases.set(lease, key)
+    return lease
+  }
+  const release = lease => { leases.delete(lease) }
+  const revoke = key => {
+    const node = nodes.get(key)
+    if (!node) return false
+    keys.delete(node)
+    return nodes.delete(key)
+  }
+  return state.htmlHatches = {
+    publish(node) {
+      const type = node?.ownerDocument?.defaultView?.HTMLElement
+      if (!type || !(node instanceof type) || !inRoot(state, node)) return 0n
+      const current = keys.get(node)
+      if (current) return current
+      const key = ++hatchGeneration
+      keys.set(node, key)
+      nodes.set(key, node)
+      return key
+    },
+    revoke,
+    view,
+    withView(key, visit) {
+      const lease = acquire(key, htmlViewKind)
+      if (!lease) return false
+      try { visit(() => view(lease)) } finally { release(lease) }
+      return true
+    },
+    imports: {
+      keel_ui_hatch_acquire: acquire,
+      keel_ui_hatch_resolve: (lease, kind) => kind === htmlViewKind && view(lease) ? lease : 0n,
+      keel_ui_hatch_release: release,
+    },
+    remove(node) { revoke(keys.get(node)) },
+    clear() { nodes.clear(); keys.clear(); leases.clear() },
+  }
 }
 
 const isEditor = node => node?.tagName === "INPUT" || node?.tagName === "TEXTAREA" || node?.isContentEditable
@@ -258,11 +374,15 @@ function indexSubtree(state, nodes, scope) {
   }
 }
 
-function unindexSubtree(state, node) {
+function unindexSubtree(state, node, removed = false) {
+  if (removed) {
+    state.gpuCanvases?.get(node)?.dispose()
+    state.htmlHatches?.remove(node)
+  }
   state.entries.get(node)?.()
   state.entries.delete(node)
   state.rows.delete(node)
-  for (const child of node.childNodes) unindexSubtree(state, child)
+  for (const child of node.childNodes) unindexSubtree(state, child, removed)
 }
 
 export function resumeKeelRoot(root, options = {}) {
@@ -275,6 +395,7 @@ export function resumeKeelRoot(root, options = {}) {
   state.dispose = () => dispose(state)
   trackComposition(state)
   indexSubtree(state, [root], [])
+  resumedRoots.set(root, state)
   return state
 }
 
@@ -375,7 +496,7 @@ function insertionPoint(units, index, end) {
 
 function removeNodes(state, parent, nodes) {
   for (const node of nodes) {
-    unindexSubtree(state, node)
+    unindexSubtree(state, node, true)
     parent.removeChild(node)
   }
 }
@@ -417,6 +538,9 @@ function changeTree(state, op) {
     const input = op.nodes ?? op.children ?? op.node ?? op.value
     const added = (Array.isArray(input) ? input : [input])
       .flatMap(node => node?.nodeType === 11 ? children(node) : node?.nodeType ? [node] : [])
+    // Validate every input before mutating the destination slot or its indexes.
+    if (added.some(node => crossesRoot(state, node)))
+      throw new Error("keel: node belongs to another Keel root")
     if (replacing) removeNodes(state, parent, nodes)
     else if (!added.length) return
     for (const node of added) {

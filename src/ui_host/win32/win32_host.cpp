@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <iterator>
 #include <locale>
 #include <mutex>
+#include <ranges>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
@@ -24,12 +26,15 @@
 
 #include <objbase.h>
 
-#include <d2d1.h>
+#include <d2d1_1.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
 #include <dcomp.h>
 #include <dwmapi.h>
 #include <dwrite.h>
 #include <imm.h>
 #include <msctf.h>
+#include <wrl/client.h>
 
 #ifndef DWMWA_SYSTEMBACKDROP_TYPE
 #define DWMWA_SYSTEMBACKDROP_TYPE 38
@@ -287,6 +292,286 @@ bool step_win32_spring(Win32Spring& spring, float seconds) noexcept {
     return false;
 }
 
+namespace {
+
+using Affine = std::array<float, 6>;
+
+Affine concatenate(const Affine& local, const Affine& parent) noexcept {
+    const auto [a, b, c, d, x, y] = local;
+    const auto [p, q, r, s, u, v] = parent;
+    return {a*p + b*r, a*q + b*s, c*p + d*r, c*q + d*s, x*p + y*r + u, x*q + y*s + v};
+}
+
+Rect axis_aligned_bounds(const Affine& matrix, float w, float h) noexcept {
+    const auto [a, b, c, d, x, y] = matrix;
+    const float left = std::min({0.0f, a*w, c*h, a*w + c*h});
+    const float top = std::min({0.0f, b*w, d*h, b*w + d*h});
+    return {x + left, y + top, std::max({0.0f, a*w, c*h, a*w + c*h}) - left,
+            std::max({0.0f, b*w, d*h, b*w + d*h}) - top};
+}
+
+Rect intersect(Rect a, Rect b) noexcept {
+    const float left = std::max(a.x, b.x);
+    const float top = std::max(a.y, b.y);
+    return {left, top, std::max(0.0f, std::min(a.x + a.w, b.x + b.w) - left),
+            std::max(0.0f, std::min(a.y + a.h, b.y + b.h) - top)};
+}
+
+bool scroll_surface(Win32Surface surface) noexcept {
+    return surface == Win32Surface::Scroll || surface == Win32Surface::VirtualList;
+}
+
+template <typename Nodes>
+std::vector<Win32Layer> plan_layers(Nodes&& nodes,
+                                    std::span<const Win32SurfaceBinding> surfaces,
+                                    float scale) {
+    struct Geometry {
+        Affine transform{1, 0, 0, 1, 0, 0};
+        std::optional<Rect> clip;
+        NodeId group = kNoNode;
+        bool overlay = false;
+    };
+    std::vector<Win32Layer> layers(1);
+    if (surfaces.empty()) {
+        for (const auto& node : nodes) layers.back().paint_nodes.push_back(node.id);
+        return layers;
+    }
+
+    std::unordered_map<NodeId, Win32LayerKind> external;
+    std::unordered_set<NodeId> external_subtrees;
+    for (const auto& surface : surfaces) {
+        if (surface.kind == Win32LayerKind::GpuView || surface.kind == Win32LayerKind::WebView2) {
+            external[surface.node_id] = surface.kind;
+            external_subtrees.insert(surface.node_id);
+        }
+    }
+    for (const auto& node : nodes | std::views::reverse) {
+        if (node.parent != kNoNode && external_subtrees.contains(node.id)) external_subtrees.insert(node.parent);
+    }
+    std::unordered_map<NodeId, Geometry> child_geometry;
+    child_geometry.reserve(nodes.size());
+    std::vector<Win32Layer> overlays;
+    for (const auto& node : nodes) {
+        auto geometry = node.parent == kNoNode ? Geometry{} : child_geometry.at(node.parent);
+        const auto& bounds = node.bounds;
+        const auto& composite = node.composite;
+        geometry.transform = concatenate(
+            {composite.a, composite.b, composite.c, composite.d,
+             (bounds.x + composite.tx) * scale, (bounds.y + composite.ty) * scale},
+            geometry.transform);
+        const float opacity = bounds.w > 0 && bounds.h > 0
+            ? std::clamp(composite.opacity, 0.0f, 1.0f) : 0.0f;
+        geometry.overlay |= node.surface == Win32Surface::Overlay;
+        auto& order = geometry.overlay ? overlays : layers;
+        // An effect on a common parent blends the already-composited subtree.
+        // Pure Direct2D subtrees can keep their existing render-target layers.
+        if (opacity < 1 && external_subtrees.contains(node.id)) {
+            auto& group = order.emplace_back();
+            group.kind = Win32LayerKind::OpacityGroup;
+            group.node_id = node.id;
+            group.parent_group = geometry.group;
+            group.opacity = opacity;
+            geometry.group = node.id;
+        }
+        if (order.empty() || order.back().kind != Win32LayerKind::Direct2D ||
+            order.back().parent_group != geometry.group) {
+            order.emplace_back().parent_group = geometry.group;
+        }
+        auto& band = order.back();
+        (geometry.overlay ? band.overlay_nodes : band.paint_nodes).push_back(node.id);
+        const float width = bounds.w * scale;
+        const float height = bounds.h * scale;
+
+        if (const auto surface = external.find(node.id); surface != external.end()) {
+            auto& layer = order.emplace_back();
+            layer.kind = surface->second;
+            layer.node_id = node.id;
+            layer.parent_group = geometry.group;
+            layer.transform = geometry.transform;
+            layer.scroll_clip = geometry.clip;
+            layer.local_clip = {0, 0, width, height};
+            layer.radius = std::clamp(node.paint.radius * scale, 0.0f,
+                                      std::max(0.0f, std::min(width, height) / 2));
+            layer.viewport = ui::GpuViewport::from_logical(bounds.w, bounds.h, scale);
+        }
+
+        if (scroll_surface(node.surface)) {
+            const Rect clip = axis_aligned_bounds(geometry.transform, width, height);
+            geometry.clip = geometry.clip ? intersect(*geometry.clip, clip) : clip;
+            geometry.transform = concatenate(
+                {1, 0, 0, 1, -composite.scroll_x * scale, -composite.scroll_y * scale},
+                geometry.transform);
+        }
+        child_geometry.emplace(node.id, geometry);
+    }
+    auto first_overlay = overlays.begin();
+    if (first_overlay != overlays.end() && first_overlay->kind == Win32LayerKind::Direct2D &&
+        layers.back().kind == Win32LayerKind::Direct2D &&
+        first_overlay->parent_group == layers.back().parent_group) {
+        layers.back().overlay_nodes = std::move(first_overlay->overlay_nodes);
+        ++first_overlay;
+    }
+    layers.insert(layers.end(), std::make_move_iterator(first_overlay),
+                  std::make_move_iterator(overlays.end()));
+    return layers;
+}
+
+#ifdef _WIN32
+using Microsoft::WRL::ComPtr;
+
+struct WinGpuSurface final : ui::GpuSurface {
+    explicit WinGpuSurface(IDXGISwapChain1* chain) : chain(chain) {}
+    ComPtr<IDXGISwapChain1> chain;
+};
+
+D2D_RECT_F dcomp_rect(Rect rect) noexcept {
+    return {rect.x, rect.y, rect.x + rect.w, rect.y + rect.h};
+}
+
+struct NativeExternalVisual {
+    ComPtr<IDCompositionVisual> parent;
+    ComPtr<IDCompositionVisual> anchor;
+    ComPtr<IDCompositionRectangleClip> clip;
+
+    bool create(IDCompositionDevice& device) noexcept {
+        return SUCCEEDED(device.CreateVisual(parent.GetAddressOf())) &&
+               SUCCEEDED(device.CreateVisual(anchor.GetAddressOf())) &&
+               SUCCEEDED(device.CreateRectangleClip(clip.GetAddressOf())) &&
+               SUCCEEDED(parent->AddVisual(anchor.Get(), TRUE, nullptr)) &&
+               SUCCEEDED(anchor->SetClip(clip.Get()));
+    }
+
+    bool place(const Win32Layer& layer) noexcept {
+        const auto& [a, b, c, d, x, y] = layer.transform;
+        const D2D_MATRIX_3X2_F matrix = D2D1::Matrix3x2F(a, b, c, d, x, y);
+        const auto local = dcomp_rect(layer.local_clip);
+        const float radius = layer.radius;
+        const HRESULT parent_clip = layer.scroll_clip
+            ? parent->SetClip(dcomp_rect(*layer.scroll_clip))
+            : parent->SetClip(static_cast<IDCompositionClip*>(nullptr));
+        return SUCCEEDED(parent_clip) &&
+               SUCCEEDED(anchor->SetTransform(matrix)) &&
+               SUCCEEDED(clip->SetLeft(local.left)) && SUCCEEDED(clip->SetTop(local.top)) &&
+               SUCCEEDED(clip->SetRight(local.right)) && SUCCEEDED(clip->SetBottom(local.bottom)) &&
+               SUCCEEDED(clip->SetTopLeftRadiusX(radius)) && SUCCEEDED(clip->SetTopLeftRadiusY(radius)) &&
+               SUCCEEDED(clip->SetTopRightRadiusX(radius)) && SUCCEEDED(clip->SetTopRightRadiusY(radius)) &&
+               SUCCEEDED(clip->SetBottomLeftRadiusX(radius)) && SUCCEEDED(clip->SetBottomLeftRadiusY(radius)) &&
+               SUCCEEDED(clip->SetBottomRightRadiusX(radius)) && SUCCEEDED(clip->SetBottomRightRadiusY(radius));
+    }
+};
+
+struct LayeredGraphics {
+    struct Band {
+        ComPtr<IDXGISwapChain1> chain;
+        ComPtr<ID2D1Bitmap1> bitmap;
+        ComPtr<IDCompositionVisual> visual;
+    };
+
+    struct OpacityGroup {
+        ComPtr<IDCompositionVisual> visual;
+        ComPtr<IDCompositionEffectGroup> effect;
+
+        bool create(IDCompositionDevice& device) noexcept {
+            return SUCCEEDED(device.CreateVisual(visual.GetAddressOf())) &&
+                   SUCCEEDED(device.CreateEffectGroup(effect.GetAddressOf())) &&
+                   SUCCEEDED(visual->SetEffect(effect.Get()));
+        }
+    };
+
+    ComPtr<ID3D11Device> d3d;
+    ComPtr<IDXGIFactory2> factory;
+    ComPtr<ID2D1DeviceContext> d2d;
+    ComPtr<IDCompositionDevice> composition;
+    ComPtr<IDCompositionTarget> target;
+    ComPtr<IDCompositionVisual> root;
+    std::vector<Band> bands;
+    std::unordered_map<NodeId, OpacityGroup> groups;
+    D2D1_SIZE_U size{};
+
+    bool initialize(HWND hwnd) noexcept {
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+                d3d.GetAddressOf(), nullptr, nullptr)) &&
+            FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+                d3d.ReleaseAndGetAddressOf(), nullptr, nullptr))) return false;
+
+        ComPtr<IDXGIDevice> dxgi;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<ID2D1Factory1> d2d_factory;
+        ComPtr<ID2D1Device> device;
+        return SUCCEEDED(d3d.As(&dxgi)) &&
+               SUCCEEDED(dxgi->GetAdapter(adapter.GetAddressOf())) &&
+               SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(factory.GetAddressOf()))) &&
+               SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_factory.GetAddressOf())) &&
+               SUCCEEDED(d2d_factory->CreateDevice(dxgi.Get(), device.GetAddressOf())) &&
+               SUCCEEDED(device->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, d2d.GetAddressOf())) &&
+               SUCCEEDED(DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(composition.GetAddressOf()))) &&
+               SUCCEEDED(composition->CreateTargetForHwnd(hwnd, FALSE, target.GetAddressOf())) &&
+               SUCCEEDED(composition->CreateVisual(root.GetAddressOf())) &&
+               SUCCEEDED(target->SetRoot(root.Get()));
+    }
+
+    bool create_band(Band& band) noexcept {
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        desc.Width = size.width;
+        desc.Height = size.height;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount = 2;
+        desc.Scaling = DXGI_SCALING_STRETCH;
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+
+        const auto properties = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            D2D1::PixelFormat(desc.Format, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        ComPtr<IDXGISurface> buffer;
+        return SUCCEEDED(factory->CreateSwapChainForComposition(
+                   d3d.Get(), &desc, nullptr, band.chain.GetAddressOf())) &&
+               SUCCEEDED(band.chain->GetBuffer(0, IID_PPV_ARGS(buffer.GetAddressOf()))) &&
+               SUCCEEDED(d2d->CreateBitmapFromDxgiSurface(buffer.Get(), properties, band.bitmap.GetAddressOf())) &&
+               SUCCEEDED(composition->CreateVisual(band.visual.GetAddressOf())) &&
+               SUCCEEDED(band.visual->SetContent(band.chain.Get()));
+    }
+
+    bool prepare_bands(D2D1_SIZE_U pixel_size, size_t count) {
+        if (pixel_size.width != size.width || pixel_size.height != size.height) bands.clear();
+        size = pixel_size;
+        if (bands.size() > count) bands.resize(count);
+        while (bands.size() < count) {
+            Band band;
+            if (!create_band(band)) return false;
+            bands.push_back(std::move(band));
+        }
+        return true;
+    }
+
+    bool prepare_groups(const std::unordered_set<NodeId>& group_ids) noexcept {
+        for (const auto& entry : groups) {
+            if (FAILED(entry.second.visual->RemoveAllVisuals())) return false;
+        }
+        std::erase_if(groups, [&](const auto& entry) { return !group_ids.contains(entry.first); });
+        return true;
+    }
+};
+#endif
+
+} // namespace
+
+std::vector<Win32Layer> plan_win32_layers(std::span<const Win32ContractNode> nodes,
+                                        std::span<const Win32SurfaceBinding> surfaces,
+                                        float scale) {
+    return plan_layers(nodes, surfaces, scale);
+}
+
+#ifdef _WIN32
+std::shared_ptr<const ui::GpuSurface> win32_gpu_surface(IDXGISwapChain1* chain) {
+    return chain ? std::make_shared<WinGpuSurface>(chain) : nullptr;
+}
+#endif
+
 struct Win32NativeHost::Impl {
     explicit Impl(Win32HostOptions value)
         : options(std::move(value)),
@@ -300,6 +585,7 @@ struct Win32NativeHost::Impl {
 #ifdef _WIN32
         close_native_window();
 #endif
+        clear_surfaces();
     }
 
     Win32HostOptions options;
@@ -325,6 +611,91 @@ struct Win32NativeHost::Impl {
     uint64_t operations = 0;
     uint32_t next_visual_id = 1;
 
+    struct ExternalSurface {
+        std::shared_ptr<ui::GpuViewHost> gpu;
+        Win32WebView2Binding webview;
+#ifdef _WIN32
+        std::unique_ptr<NativeExternalVisual> visual;
+        ui::GpuViewport web_size;
+        ComPtr<IDXGISwapChain1> presented;
+        bool web_bound = false;
+
+        bool bind_webview(IDCompositionVisual* anchor, ui::GpuViewport viewport) noexcept {
+            try {
+                return webview(anchor, viewport);
+            } catch (...) {
+                return false;
+            }
+        }
+
+        void release_visual() noexcept {
+            if (web_bound) bind_webview(nullptr, {});
+            web_bound = false;
+            presented.Reset();
+            visual.reset();
+        }
+#endif
+        ~ExternalSurface() {
+#ifdef _WIN32
+            release_visual();
+#endif
+            if (gpu) gpu->shutdown();
+        }
+    };
+    using SurfaceMap = std::unordered_map<NodeId, std::shared_ptr<ExternalSurface>>;
+    SurfaceMap surfaces;
+
+    SurfaceMap& edit_surfaces() {
+#ifdef _WIN32
+        // Keep both the layer plan and its surface bindings stable across
+        // callbacks from DirectComposition/WebView2 during paint.
+        if (painting) {
+            if (!pending_surfaces) pending_surfaces.emplace(surfaces);
+            return *pending_surfaces;
+        }
+#endif
+        return surfaces;
+    }
+
+    void replace_surface(NodeId id, std::shared_ptr<ExternalSurface> surface) {
+        auto& bindings = edit_surfaces();
+        if (surface) {
+            // A departing binding can call back into the host on detach.
+            const auto retired = std::exchange(bindings[id], std::move(surface));
+        } else {
+            const auto retired = bindings.extract(id);
+        }
+    }
+
+    void clear_surfaces() {
+        SurfaceMap retired;
+        retired.swap(edit_surfaces());
+    }
+
+    std::vector<const Win32ContractNode*> preorder() const {
+        std::vector<const Win32ContractNode*> order;
+        order.reserve(nodes.size());
+        const auto visit = [&](const auto& self, NodeId id) -> void {
+            const auto& node = require_node(id);
+            order.push_back(&node);
+            for (const NodeId child : node.children) self(self, child);
+        };
+        for (const NodeId root : roots) visit(visit, root);
+        return order;
+    }
+
+    std::vector<Win32Layer> composition_layers() const {
+        auto order = preorder();
+        std::vector<Win32SurfaceBinding> bindings;
+        bindings.reserve(surfaces.size());
+        for (const auto& [id, surface] : surfaces) {
+            bindings.push_back({id, surface->gpu ? Win32LayerKind::GpuView : Win32LayerKind::WebView2});
+        }
+        return plan_layers(order | std::views::transform([](const auto* node) -> const auto& {
+            return *node;
+        }), bindings, scale());
+    }
+
 #ifdef _WIN32
     struct NativeEditor {
         HWND window;
@@ -345,19 +716,29 @@ struct Win32NativeHost::Impl {
     ID2D1Factory* d2d_factory = nullptr;
     ID2D1HwndRenderTarget* render_target = nullptr;
     IDWriteFactory* dwrite_factory = nullptr;
-    IDCompositionDevice* composition_device = nullptr;
-    IDCompositionTarget* composition_target = nullptr;
-    IDCompositionVisual* composition_root = nullptr;
-    struct NativeVisual {
-        IDCompositionVisual* visual = nullptr;
-        IDCompositionEffectGroup* effects = nullptr;
+    std::unique_ptr<LayeredGraphics> layered;
+    std::vector<Win32Layer> layers;
+    std::optional<SurfaceMap> pending_surfaces;
+    enum class DeferredClose { None, WindowMessage, Host };
+    DeferredClose deferred_close = DeferredClose::None;
+    bool painting = false;
+    bool composition_dirty = false;
+    static constexpr UINT_PTR kGpuTimer = 1;
+    bool gpu_timer = false;
+    ui::HatchRegistry hatches;
+    std::unordered_map<NodeId, ui::Hatch<ui::Win32View>> hatch_keys;
 
-        void release() noexcept {
-            release_com(effects);
-            release_com(visual);
-        }
-    };
-    std::unordered_map<uint32_t, NativeVisual> native_visuals;
+    void revoke_hatch(NodeId id) noexcept {
+        const auto found = hatch_keys.find(id);
+        if (found == hatch_keys.end()) return;
+        hatches.revoke(found->second);
+        hatch_keys.erase(found);
+    }
+
+    void clear_hatches() noexcept {
+        hatches.clear();
+        hatch_keys.clear();
+    }
 #endif
 
     Win32ContractNode& require_node(NodeId id) {
@@ -490,8 +871,10 @@ struct Win32NativeHost::Impl {
             edit_states.erase(removed_id);
             pending_text.erase(removed_id);
 #ifdef _WIN32
+            revoke_hatch(removed_id);
             editors.erase(removed_id);
 #endif
+            replace_surface(removed_id, nullptr);
             nodes.erase(removed_id);
         }
         std::erase_if(transitions, [&](const Win32Transition& transition) {
@@ -732,15 +1115,42 @@ struct Win32NativeHost::Impl {
             if (confirmation) confirmation->pressed.reset();
             return DefWindowProcW(window, message, wparam, lparam);
         case WM_PAINT: {
+            if (painting) return 0;
+            painting = true;
             PAINTSTRUCT paint{};
             BeginPaint(window, &paint);
             paint_frame();
             EndPaint(window, &paint);
+            // Publish changes before retiring the old bindings. Detach
+            // callbacks can stage more changes, so drain those as well.
+            while (pending_surfaces) {
+                SurfaceMap next = std::move(*pending_surfaces);
+                pending_surfaces.reset();
+                surfaces.swap(next);
+            }
+            painting = false;
+            const auto close = std::exchange(deferred_close, DeferredClose::None);
+            if (close == DeferredClose::Host) close_native_window();
+            else if (hwnd && close == DeferredClose::WindowMessage) SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            if (!hwnd) {
+                layers.clear();
+                release_graphics();
+            }
+            if (std::exchange(composition_dirty, false) && hwnd) {
+                sync_composition();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
             return 0;
         }
         case WM_PRINTCLIENT:
             paint_client(reinterpret_cast<HDC>(wparam));
             return 0;
+        case WM_TIMER:
+            if (wparam == kGpuTimer) {
+                if (layered && present_gpu_frames()) (void)layered->composition->Commit();
+                return 0;
+            }
+            return DefWindowProcW(window, message, wparam, lparam);
         case WM_SIZE:
             release_render_target();
             InvalidateRect(window, nullptr, FALSE);
@@ -761,12 +1171,19 @@ struct Win32NativeHost::Impl {
                 }
                 apply_backdrop();
                 sync_composition();
+                InvalidateRect(window, nullptr, FALSE);
             }
             return 0;
         }
         case WM_ERASEBKGND:
             return 1;
         case WM_CLOSE:
+            if (painting) {
+                if (deferred_close == DeferredClose::None) deferred_close = DeferredClose::WindowMessage;
+                return 0;
+            }
+            clear_hatches();
+            clear_surfaces();
             DestroyWindow(window);
             return 0;
         case WM_DESTROY:
@@ -777,8 +1194,14 @@ struct Win32NativeHost::Impl {
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
             if (hwnd == window) hwnd = nullptr;
             native_window_created = false;
+            clear_hatches();
+            clear_surfaces();
+            gpu_timer = false;
             editors.clear();
-            release_graphics();
+            if (!painting) {
+                layers.clear();
+                release_graphics();
+            }
             return result;
         }
         default:
@@ -942,9 +1365,17 @@ struct Win32NativeHost::Impl {
     }
 
     void close_native_window() noexcept {
+        if (painting) {
+            deferred_close = DeferredClose::Host;
+            return;
+        }
         const HWND window = hwnd;
         hwnd = nullptr;
         native_window_created = false;
+        clear_hatches();
+        clear_surfaces();
+        layers.clear();
+        gpu_timer = false;
         editors.clear();
         if (window != nullptr) {
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
@@ -966,40 +1397,27 @@ struct Win32NativeHost::Impl {
                 DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                 reinterpret_cast<IUnknown**>(&dwrite_factory));
         }
-        if (composition_device == nullptr) {
-            (void)DCompositionCreateDevice3(
-                nullptr, __uuidof(IDCompositionDevice),
-                reinterpret_cast<void**>(&composition_device));
-        }
-        if (composition_device != nullptr && hwnd != nullptr) {
-            if (composition_target == nullptr) {
-                (void)composition_device->CreateTargetForHwnd(
-                    hwnd, TRUE, &composition_target);
-            }
-            if (composition_root == nullptr) {
-                (void)composition_device->CreateVisual(&composition_root);
-            }
-            if (composition_target != nullptr && composition_root != nullptr) {
-                (void)composition_target->SetRoot(composition_root);
-                (void)composition_device->Commit();
-            }
-        }
     }
 
     void release_render_target() noexcept {
         release_com(render_target);
     }
 
+    void release_layered() noexcept {
+        if (!layered) return;
+        for (auto& [id, surface] : surfaces) {
+            (void)id;
+            surface->release_visual();
+            if (surface->gpu) surface->gpu->request_frame();
+        }
+        (void)layered->target->SetRoot(nullptr);
+        (void)layered->composition->Commit();
+        layered.reset();
+    }
+
     void release_graphics() noexcept {
         release_render_target();
-        for (auto& [id, visual] : native_visuals) {
-            (void)id;
-            visual.release();
-        }
-        native_visuals.clear();
-        release_com(composition_root);
-        release_com(composition_target);
-        release_com(composition_device);
+        release_layered();
         release_com(dwrite_factory);
         release_com(d2d_factory);
         backdrop_applied = false;
@@ -1022,59 +1440,61 @@ struct Win32NativeHost::Impl {
         backdrop_applied = SUCCEEDED(result);
     }
 
-    void sync_composition() noexcept {
-        if (composition_device == nullptr || composition_root == nullptr) return;
-
-        std::unordered_set<uint32_t> desired;
-        desired.reserve(visuals.size());
-        for (const auto& visual : visuals) desired.insert(visual.id);
-        for (auto it = native_visuals.begin(); it != native_visuals.end();) {
-            if (desired.contains(it->first)) {
-                ++it;
-                continue;
-            }
-            it->second.release();
-            it = native_visuals.erase(it);
+    void sync_composition() {
+        if (!hwnd) return;
+        if (painting) {
+            composition_dirty = true;
+            return;
         }
-
-        for (const auto& visual : visuals) {
-            const auto [entry, inserted] = native_visuals.try_emplace(visual.id);
-            auto& native = entry->second;
-            if (inserted) {
-                if (FAILED(composition_device->CreateVisual(&native.visual)) ||
-                    FAILED(composition_device->CreateEffectGroup(&native.effects)) ||
-                    FAILED(native.visual->SetEffect(native.effects))) {
-                    native.release();
-                    native_visuals.erase(entry);
-                    continue;
-                }
+        if (surfaces.empty()) {
+            layers.clear();
+            release_layered();
+        } else {
+            layers = composition_layers();
+            for (const auto& layer : layers) {
+                if (layer.kind == Win32LayerKind::GpuView) surfaces.at(layer.node_id)->gpu->resize(layer.viewport);
             }
-            (void)native.visual->SetOffsetX(visual.local_bounds.x);
-            (void)native.visual->SetOffsetY(visual.local_bounds.y);
-            (void)native.effects->SetOpacity(std::clamp(visual.opacity, 0.0f, 1.0f));
-            const D2D_RECT_F clip{0, 0, std::max(0.0f, visual.local_bounds.w),
-                                  std::max(0.0f, visual.local_bounds.h)};
-            (void)native.visual->SetClip(clip);
         }
+        const bool has_gpu = std::ranges::any_of(surfaces, [](const auto& entry) {
+            return entry.second->gpu != nullptr;
+        });
+        if (has_gpu && !gpu_timer) gpu_timer = SetTimer(hwnd, kGpuTimer, 8, nullptr) != 0;
+        else if (!has_gpu && gpu_timer) {
+            KillTimer(hwnd, kGpuTimer);
+            gpu_timer = false;
+        }
+    }
 
-        (void)composition_root->RemoveAllVisuals();
-        for (auto& [id, native] : native_visuals) {
+    bool present_gpu_frames() noexcept {
+        bool changed = false;
+        for (auto& [id, surface] : surfaces) {
             (void)id;
-            (void)native.visual->RemoveAllVisuals();
-        }
-        for (const auto& visual : visuals) {
-            const auto found = native_visuals.find(visual.id);
-            if (found == native_visuals.end()) continue;
-            IDCompositionVisual* parent = composition_root;
-            if (visual.parent_visual_id != 0) {
-                const auto parent_visual = native_visuals.find(visual.parent_visual_id);
-                if (parent_visual != native_visuals.end()) {
-                    parent = parent_visual->second.visual;
-                }
+            if (!surface->gpu || !surface->visual) continue;
+            const auto frame = surface->gpu->take_frame();
+            if (!frame) continue;
+            const auto* native = dynamic_cast<const WinGpuSurface*>(frame->surface.get());
+            if (!native || native->chain.Get() == surface->presented.Get()) continue;
+            if (SUCCEEDED(surface->visual->anchor->SetContent(native->chain.Get()))) {
+                surface->presented = native->chain;
+                changed = true;
             }
-            (void)parent->AddVisual(found->second.visual, TRUE, nullptr);
         }
-        (void)composition_device->Commit();
+        return changed;
+    }
+
+    bool prepare_external(const Win32Layer& layer, ExternalSurface& surface) {
+        if (!surface.visual) {
+            auto visual = std::make_unique<NativeExternalVisual>();
+            if (!visual->create(*layered->composition.Get())) return false;
+            surface.visual = std::move(visual);
+        }
+        if (!surface.visual->place(layer)) return false;
+        if (surface.webview && (!surface.web_bound || surface.web_size != layer.viewport)) {
+            surface.web_bound = surface.bind_webview(surface.visual->anchor.Get(), layer.viewport);
+            surface.web_size = layer.viewport;
+            if (!surface.web_bound) surface.bind_webview(nullptr, {});
+        }
+        return true;
     }
 
     static D2D1_COLOR_F d2d_color(uint32_t bits) noexcept {
@@ -1145,7 +1565,9 @@ struct Win32NativeHost::Impl {
 
     void draw_node(ID2D1RenderTarget& target, ID2D1SolidColorBrush& brush,
                    const Win32ContractNode& node,
-                   const D2D1::Matrix3x2F& parent_transform) noexcept {
+                   const D2D1::Matrix3x2F& parent_transform,
+                   const std::unordered_set<NodeId>* paint_nodes,
+                   const std::unordered_set<NodeId>* composition_groups) noexcept {
         const auto& bounds = node.bounds;
         const auto& composite = node.composite;
         const float opacity = std::clamp(composite.opacity, 0.0f, 1.0f);
@@ -1160,7 +1582,7 @@ struct Win32NativeHost::Impl {
         // Composite the whole subtree together so overlapping children blend
         // before group opacity is applied.
         ID2D1Layer* layer = nullptr;
-        if (opacity < 1) {
+        if (opacity < 1 && (!composition_groups || !composition_groups->contains(node.id))) {
             if (FAILED(target.CreateLayer(nullptr, &layer))) return;
             auto params = D2D1::LayerParameters();
             params.opacity = opacity;
@@ -1168,32 +1590,33 @@ struct Win32NativeHost::Impl {
         }
 
         const D2D1_RECT_F rect{0, 0, bounds.w, bounds.h};
-        const float maximum_radius = std::min(bounds.w, bounds.h) / 2;
-        const float radius = std::clamp(node.paint.radius, 0.0f, maximum_radius);
-        if (ui::rgba8_from_rrggbbaa(node.paint.bg).a != 0) {
-            brush.SetColor(d2d_color(node.paint.bg));
-            if (radius > 0) {
-                const D2D1_ROUNDED_RECT rounded{rect, radius, radius};
-                target.FillRoundedRectangle(rounded, &brush);
-            } else {
-                target.FillRectangle(rect, &brush);
+        if (!paint_nodes || paint_nodes->contains(node.id)) {
+            const float maximum_radius = std::min(bounds.w, bounds.h) / 2;
+            const float radius = std::clamp(node.paint.radius, 0.0f, maximum_radius);
+            if (ui::rgba8_from_rrggbbaa(node.paint.bg).a != 0) {
+                brush.SetColor(d2d_color(node.paint.bg));
+                if (radius > 0) {
+                    const D2D1_ROUNDED_RECT rounded{rect, radius, radius};
+                    target.FillRoundedRectangle(rounded, &brush);
+                } else {
+                    target.FillRectangle(rect, &brush);
+                }
+            }
+            if (node.border_width > 0 && ui::rgba8_from_rrggbbaa(node.paint.border_color).a != 0) {
+                brush.SetColor(d2d_color(node.paint.border_color));
+                if (radius > 0) {
+                    const D2D1_ROUNDED_RECT rounded{rect, radius, radius};
+                    target.DrawRoundedRectangle(rounded, &brush, node.border_width);
+                } else {
+                    target.DrawRectangle(rect, &brush, node.border_width);
+                }
+            }
+            if (node.surface == Win32Surface::Text ||
+                (node.surface == Win32Surface::Input && !editors.contains(node.id))) {
+                draw_text(target, brush, node);
             }
         }
-        if (node.border_width > 0 && ui::rgba8_from_rrggbbaa(node.paint.border_color).a != 0) {
-            brush.SetColor(d2d_color(node.paint.border_color));
-            if (radius > 0) {
-                const D2D1_ROUNDED_RECT rounded{rect, radius, radius};
-                target.DrawRoundedRectangle(rounded, &brush, node.border_width);
-            } else {
-                target.DrawRectangle(rect, &brush, node.border_width);
-            }
-        }
-        if (node.surface == Win32Surface::Text ||
-            (node.surface == Win32Surface::Input && !editors.contains(node.id))) {
-            draw_text(target, brush, node);
-        }
-        const bool scrolls = node.surface == Win32Surface::Scroll ||
-                             node.surface == Win32Surface::VirtualList;
+        const bool scrolls = scroll_surface(node.surface);
         auto child_transform = transform;
         if (scrolls) {
             target.PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_ALIASED);
@@ -1202,7 +1625,9 @@ struct Win32NativeHost::Impl {
         }
         for (const auto child : node.children) {
             const auto found = nodes.find(child);
-            if (found != nodes.end()) draw_node(target, brush, found->second, child_transform);
+            if (found != nodes.end()) {
+                draw_node(target, brush, found->second, child_transform, paint_nodes, composition_groups);
+            }
         }
         if (scrolls) target.PopAxisAlignedClip();
         if (layer != nullptr) {
@@ -1212,34 +1637,103 @@ struct Win32NativeHost::Impl {
         }
     }
 
-    HRESULT draw_frame(ID2D1RenderTarget& target) noexcept {
-        ID2D1SolidColorBrush* brush = nullptr;
-        const HRESULT result = target.CreateSolidColorBrush(D2D1_COLOR_F{1, 1, 1, 1}, &brush);
+    HRESULT draw_frame(ID2D1RenderTarget& target, const Win32Layer* band = nullptr,
+                       bool clear_background = true,
+                       const std::unordered_set<NodeId>* composition_groups = nullptr) {
+        ComPtr<ID2D1SolidColorBrush> brush;
+        const HRESULT result = target.CreateSolidColorBrush(D2D1_COLOR_F{1, 1, 1, 1}, brush.GetAddressOf());
         if (FAILED(result)) return result;
 
+        const auto draw_roots = [&](const std::unordered_set<NodeId>* paint_nodes) {
+            for (const auto root_id : roots) {
+                draw_node(target, *brush.Get(), require_node(root_id), D2D1::Matrix3x2F::Identity(),
+                          paint_nodes, composition_groups);
+            }
+        };
+        std::unordered_set<NodeId> nodes_in_band;
+        std::unordered_set<NodeId> overlays_in_band;
+        if (band) {
+            nodes_in_band.insert(band->paint_nodes.begin(), band->paint_nodes.end());
+            overlays_in_band.insert(band->overlay_nodes.begin(), band->overlay_nodes.end());
+        }
         target.BeginDraw();
-        const bool transparent = backdrop != WinBackdrop::None &&
-                                 backdrop != WinBackdrop::Automatic;
+        const bool transparent = !clear_background ||
+                                 (backdrop != WinBackdrop::None && backdrop != WinBackdrop::Automatic);
         target.Clear(transparent ? D2D1_COLOR_F{0, 0, 0, 0}
                                  : D2D1_COLOR_F{0.08f, 0.08f, 0.09f, 1});
-        for (const auto root_id : roots) {
-            const auto found = nodes.find(root_id);
-            if (found != nodes.end()) {
-                draw_node(target, *brush, found->second, D2D1::Matrix3x2F::Identity());
-            }
-        }
-        const HRESULT end_result = target.EndDraw();
-        brush->Release();
-        return end_result;
+        if (!band || !nodes_in_band.empty()) draw_roots(band ? &nodes_in_band : nullptr);
+        if (!overlays_in_band.empty()) draw_roots(&overlays_in_band);
+        return target.EndDraw();
     }
 
-    void paint_frame() noexcept {
-        if (ensure_render_target() && draw_frame(*render_target) == D2DERR_RECREATE_TARGET) {
+    bool paint_layered() {
+        RECT client{};
+        if (!GetClientRect(hwnd, &client)) return false;
+        const D2D1_SIZE_U pixel_size{static_cast<UINT32>(client.right), static_cast<UINT32>(client.bottom)};
+        if (!pixel_size.width || !pixel_size.height) return true;
+        if (!layered) {
+            auto graphics = std::make_unique<LayeredGraphics>();
+            if (!graphics->initialize(hwnd)) return false;
+            layered = std::move(graphics);
+            release_render_target();
+        }
+        size_t band_count = 0;
+        std::unordered_set<NodeId> group_ids;
+        for (const auto& layer : layers) {
+            if (layer.kind == Win32LayerKind::Direct2D) ++band_count;
+            else if (layer.kind == Win32LayerKind::OpacityGroup) group_ids.insert(layer.node_id);
+        }
+        if (FAILED(layered->root->RemoveAllVisuals()) || !layered->prepare_groups(group_ids) ||
+            !layered->prepare_bands(pixel_size, band_count)) {
+            return false;
+        }
+
+        size_t band_index = 0;
+        for (const auto& layer : layers) {
+            IDCompositionVisual* visual = nullptr;
+            if (layer.kind == Win32LayerKind::Direct2D) {
+                auto& band = layered->bands[band_index];
+                layered->d2d->SetTarget(band.bitmap.Get());
+                layered->d2d->SetDpi(static_cast<float>(dpi), static_cast<float>(dpi));
+                const HRESULT draw = draw_frame(*layered->d2d.Get(), &layer, band_index == 0, &group_ids);
+                layered->d2d->SetTarget(nullptr);
+                if (FAILED(draw)) return false;
+                const HRESULT result = band.chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+                if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
+                    if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+                } else if (FAILED(result)) return false;
+                visual = band.visual.Get();
+                ++band_index;
+            } else if (layer.kind == Win32LayerKind::OpacityGroup) {
+                auto& group = layered->groups[layer.node_id];
+                if (!group.visual && !group.create(*layered->composition.Get())) return false;
+                if (FAILED(group.effect->SetOpacity(layer.opacity))) return false;
+                visual = group.visual.Get();
+            } else {
+                auto& surface = *surfaces.at(layer.node_id);
+                if (!prepare_external(layer, surface)) return false;
+                visual = surface.visual->parent.Get();
+            }
+            // Appending each child above its predecessors preserves paint order.
+            auto* parent = layer.parent_group == kNoNode ? layered->root.Get()
+                : layered->groups.at(layer.parent_group).visual.Get();
+            if (FAILED(parent->AddVisual(visual, TRUE, nullptr))) return false;
+        }
+        (void)present_gpu_frames();
+        return SUCCEEDED(layered->composition->Commit());
+    }
+
+    void paint_frame() {
+        if (!layers.empty()) {
+            if (paint_layered()) return;
+            release_layered();
+        }
+        if (ensure_render_target() && draw_frame(*render_target) == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
             release_render_target();
         }
     }
 
-    void paint_client(HDC dc) noexcept {
+    void paint_client(HDC dc) {
         RECT bounds{};
         if (dc == nullptr || d2d_factory == nullptr || !GetClientRect(hwnd, &bounds)) return;
         const auto properties = D2D1::RenderTargetProperties(
@@ -1427,7 +1921,12 @@ void Win32NativeHost::reset() {
     while (!impl_->agent_nodes.empty()) impl_->unmount_agent_node(impl_->agent_nodes.begin()->first);
     impl_->edit_states.clear();
     impl_->pending_text.clear();
+    impl_->clear_surfaces();
 #ifdef _WIN32
+    for (const auto& [id, editor] : impl_->editors) {
+        (void)editor;
+        impl_->revoke_hatch(id);
+    }
     impl_->editors.clear();
 #endif
     impl_->nodes.clear();
@@ -1489,16 +1988,64 @@ const Win32ContractNode* Win32NativeHost::node(NodeId id) const noexcept {
 }
 
 std::vector<Win32ContractNode> Win32NativeHost::nodes() const {
+    auto order = impl_->preorder();
     std::vector<Win32ContractNode> result;
-    result.reserve(impl_->nodes.size());
-    std::function<void(NodeId)> visit = [&](NodeId id) {
-        const auto found = impl_->nodes.find(id);
-        if (found == impl_->nodes.end()) return;
-        result.push_back(found->second);
-        for (const auto child : found->second.children) visit(child);
-    };
-    for (const auto root_id : impl_->roots) visit(root_id);
+    result.reserve(order.size());
+    for (const auto* node : order) result.push_back(*node);
     return result;
+}
+
+void Win32NativeHost::set_gpu_view(NodeId id, std::shared_ptr<ui::GpuViewHost> view) {
+    (void)impl_->require_node(id);
+    if (view) {
+        const auto& bindings = impl_->edit_surfaces();
+        auto current = bindings.find(id);
+        if (current != bindings.end() && current->second->gpu == view) return;
+        if (std::ranges::any_of(bindings, [&](const auto& entry) {
+            return entry.second->gpu == view;
+        })) throw std::invalid_argument("GpuViewHost is already mounted");
+        auto surface = std::make_shared<Impl::ExternalSurface>();
+        surface->gpu = std::move(view);
+        impl_->replace_surface(id, std::move(surface));
+    } else {
+        impl_->replace_surface(id, nullptr);
+    }
+    impl_->sync_native_frame();
+}
+
+void Win32NativeHost::set_webview2_visual(NodeId id, Win32WebView2Binding binding) {
+    (void)impl_->require_node(id);
+    if (binding) {
+        auto surface = std::make_shared<Impl::ExternalSurface>();
+        surface->webview = std::move(binding);
+        impl_->replace_surface(id, std::move(surface));
+    } else {
+        impl_->replace_surface(id, nullptr);
+    }
+    impl_->sync_native_frame();
+}
+
+std::vector<Win32Layer> Win32NativeHost::composition_layers() const {
+    return impl_->composition_layers();
+}
+
+ui::Hatch<ui::Win32View> Win32NativeHost::hatch(NodeId id) {
+#ifdef _WIN32
+    HWND window = impl_->hwnd;
+    if (id != kNoNode) {
+        const auto editor = impl_->editors.find(id);
+        window = editor == impl_->editors.end() ? nullptr : editor->second.window;
+    }
+    if (window && IsWindow(window)) {
+        auto& key = impl_->hatch_keys[id];
+        if (!key.key()) key = impl_->hatches.publish<ui::Win32View>(reinterpret_cast<uintptr_t>(window));
+        return key;
+    }
+    impl_->revoke_hatch(id);
+#else
+    (void)id;
+#endif
+    return {};
 }
 
 std::span<const Win32CompositionVisual> Win32NativeHost::visuals() const noexcept {
@@ -1554,6 +2101,7 @@ bool Win32NativeHost::bind_native_editor(NodeId id, void* editor, void* tsf_cont
 #ifdef _WIN32
     if (editor == nullptr) {
         if (impl_->editors.erase(id) == 0) return false;
+        impl_->revoke_hatch(id);
         invalidate();
         return true;
     }
@@ -1568,6 +2116,8 @@ bool Win32NativeHost::bind_native_editor(NodeId id, void* editor, void* tsf_cont
         context->AddRef();
         retained.reset(context, [](ITfContext* value) { value->Release(); });
     }
+    const auto previous = impl_->editors.find(id);
+    if (previous != impl_->editors.end() && previous->second.window != window) impl_->revoke_hatch(id);
     impl_->editors.insert_or_assign(id, Impl::NativeEditor{window, std::move(retained)});
     invalidate();
     return true;

@@ -60,6 +60,9 @@ std::string term_key(const Json& term) {
 class Analysis {
 public:
     explicit Analysis(const Json& json, const LowerOptions& options) : abi(target_abi(json)) {
+        if (options.legacy_bundled_sources)
+            bundled_sources_.insert(options.legacy_bundled_sources->begin(),
+                                    options.legacy_bundled_sources->end());
         for (auto table : {"symbols", "functions"}) {
             for (const auto& function : json.at(table).items())
                 functions_[function.at("link_name").text()] = &function;
@@ -88,10 +91,12 @@ public:
     const Json& type(std::string_view ref) const { return find(types_, ref); }
 
     std::string ui_builder(const Json& function) const {
-        if (function.at("package").text() != "x.ui") return {};
         const auto source = function.at("span").at("source_id").number<int64_t>();
         if (!source || !bundled_sources_.contains(*source)) return {};
-        return function.at("name").text();
+        const auto package = function.at("package").text();
+        auto name = function.at("name").text();
+        if (package == "std.ui.gpu_view" && name == "GpuView") return "Canvas";
+        return package == "x.ui" ? name : std::string{};
     }
 
     uint64_t contract(std::string_view package) const {
@@ -875,7 +880,8 @@ LowerResult lower_analysis_json(std::string_view analysis_json, const LowerOptio
             return invalid_analysis("expected keel.analysis.v1");
         const auto width = doc.at("pointer_bytes").number<uint32_t>();
         if (width != 4 && width != 8) return invalid_analysis("invalid analysis pointer width");
-        if (opts.legacy_bare_view_annotations) normalize_legacy_annotations(doc);
+        if (opts.legacy_bare_view_annotations || opts.legacy_bundled_sources)
+            normalize_legacy_annotations(doc);
         LowerResult result;
         if (opts.emit_state_schemas) result.state_catalog = build_state_catalog(doc);
         if (opts.check_policy) result.diagnostics = check_ui_policy(doc);

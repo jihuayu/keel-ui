@@ -177,6 +177,8 @@ void check_legacy_view() {
         },
         .legacy_bare_view_annotations = true,
     }));
+    const int64_t bundled[] = {1};
+    check_controls(lower_analysis_json(legacy, {.legacy_bundled_sources = std::span(bundled)}));
 }
 
 void check_diagnostics() {
