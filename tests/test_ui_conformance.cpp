@@ -318,8 +318,8 @@ int main() {
     check(suite.cases.size() == 7);
     check(suite.cases.front().id == "settings_page.snapshot");
     check(suite.cases.back().id == "settings_page.switch_trace");
-    check(suite.cases.back().max_mount_ops == 2);
-    check(suite.cases.back().max_relayout_nodes == 0);
+    check(suite.cases.back().max_mounts == 2);
+    check(suite.cases.back().max_relayouts == 0);
     check(std::ranges::any_of(suite.cases, [](const auto& item) {
         return item.id == "settings_page.approve_and_undo" &&
             item.requires_human_approval && item.expected_approval == "approved";

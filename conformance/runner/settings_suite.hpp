@@ -12,8 +12,8 @@ struct SettingsCase {
     std::string id;
     bool requires_human_approval = false;
     std::string expected_approval = "not_required";
-    std::optional<size_t> max_mount_ops;
-    std::optional<size_t> max_relayout_nodes;
+    std::optional<size_t> max_mounts;
+    std::optional<size_t> max_relayouts;
 };
 
 // Verified, digest-addressable identity of the cross-platform Settings suite.

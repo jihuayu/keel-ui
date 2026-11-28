@@ -4,6 +4,9 @@ function(keel_ui_test target source)
     add_test(NAME ${target} COMMAND ${target})
 endfunction()
 
+set(KEEL_UI_SIM_CASE_RESULTS "${PROJECT_BINARY_DIR}/.keel-cache/sim-case-results.json")
+set(KEEL_UI_SIM_EVIDENCE "${PROJECT_BINARY_DIR}/.keel-cache/ui-evidence.jsonl")
+
 keel_ui_test(keel_ui_conformance_tests test_ui_conformance.cpp keel_ui_conformance)
 target_compile_definitions(keel_ui_conformance_tests PRIVATE
     KEEL_UI_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
@@ -12,16 +15,19 @@ add_executable(test_ui_verify_cli test_ui_verify_cli.cpp)
 target_compile_definitions(test_ui_verify_cli PRIVATE
     KEEL_UI_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 target_include_directories(test_ui_verify_cli PRIVATE "${PROJECT_SOURCE_DIR}/include")
-target_link_libraries(test_ui_verify_cli PRIVATE keel_ui_compiler_client)
+target_link_libraries(test_ui_verify_cli PRIVATE keel_ui_compiler_client keel_ui_conformance)
 add_dependencies(test_ui_verify_cli keel-ui)
 add_test(NAME keel_ui_verify_cli COMMAND test_ui_verify_cli "$<TARGET_FILE:keel-ui>")
 
 add_test(NAME keel_ui_verify_settings COMMAND "$<TARGET_FILE:keel-ui>" verify
     --fixtures "${PROJECT_SOURCE_DIR}/conformance/fixtures"
-    --evidence "${PROJECT_BINARY_DIR}/.keel-cache/ui-evidence.jsonl"
-    --record-host sim --require-hosts sim --format=json)
+    --evidence "${KEEL_UI_SIM_EVIDENCE}"
+    --host-binary "sim=$<TARGET_FILE:keel_ui_sim_pipeline_tests>"
+    --require-hosts sim --format=json)
 set_tests_properties(keel_ui_verify_settings PROPERTIES
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    FIXTURES_REQUIRED keel_ui_sim_case_results
+    DEPENDS keel_ui_record_sim_evidence)
 
 foreach(suite IN ITEMS dev_redbox_stream dev_fast_refresh dev_daemon)
     keel_ui_test(keelc_${suite}_tests test_${suite}.cpp keel_dev Threads::Threads)
@@ -37,9 +43,24 @@ target_include_directories(keel_ui_web_publish_tests PRIVATE "${PROJECT_SOURCE_D
 keel_ui_test(keelc_rt_kview_vm_tests test_rt_kview_vm.cpp keel_kview_rt keel_view_backend Threads::Threads)
 keel_ui_test(keelc_ed25519_sandbox_tests test_ed25519_sandbox.cpp keel_kview_rt)
 keel_ui_test(test_keel_ui_lowerer test_keel_ui_lowerer.cpp keel_ui_lowerer keel_ui keel_kview_rt)
-keel_ui_test(keel_ui_sim_pipeline_tests test_ui_sim_pipeline.cpp keel_ui)
+add_executable(keel_ui_sim_pipeline_tests test_ui_sim_pipeline.cpp)
+target_link_libraries(keel_ui_sim_pipeline_tests PRIVATE keel_ui keel_ui_conformance)
 target_compile_definitions(keel_ui_sim_pipeline_tests PRIVATE
     KEEL_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+add_test(NAME keel_ui_sim_pipeline_tests
+    COMMAND keel_ui_sim_pipeline_tests --case-results "${KEEL_UI_SIM_CASE_RESULTS}")
+set_tests_properties(keel_ui_sim_pipeline_tests PROPERTIES
+    FIXTURES_SETUP keel_ui_sim_case_results)
+add_test(NAME keel_ui_record_sim_evidence COMMAND "$<TARGET_FILE:keel-ui>" verify
+    --fixtures "${PROJECT_SOURCE_DIR}/conformance/fixtures"
+    --evidence "${KEEL_UI_SIM_EVIDENCE}"
+    --case-results "sim=${KEEL_UI_SIM_CASE_RESULTS}"
+    --record-host sim
+    --host-binary "sim=$<TARGET_FILE:keel_ui_sim_pipeline_tests>"
+    --format=json)
+set_tests_properties(keel_ui_record_sim_evidence PROPERTIES
+    FIXTURES_REQUIRED keel_ui_sim_case_results
+    DEPENDS keel_ui_sim_pipeline_tests)
 add_executable(keel_ui_sim_agent_cli_tests
     test_ui_sim_agent_cli.cpp "${PROJECT_SOURCE_DIR}/tools/keel_ui/ui_sim.cpp")
 target_compile_definitions(keel_ui_sim_agent_cli_tests PRIVATE KEEL_HAS_UI_SIM=1)

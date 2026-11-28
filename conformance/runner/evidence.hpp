@@ -24,6 +24,22 @@ struct EvidenceRecord {
     uint64_t relayout_nodes = 0;
 };
 
+struct CaseResult {
+    std::string case_id;
+    std::string status;
+    std::string approval;
+    uint64_t mount_ops = 0;
+    uint64_t relayout_nodes = 0;
+};
+
+struct CaseResults {
+    std::string host;
+    std::string input_digest;
+    std::string view_digest;
+    std::string policy_digest;
+    std::vector<CaseResult> cases;
+};
+
 struct EvidenceValidation {
     std::vector<std::string> errors;
     size_t records = 0;
@@ -53,6 +69,16 @@ struct EvidenceValidation {
     std::string_view contents);
 [[nodiscard]] std::vector<EvidenceRecord> read_evidence_file(
     const std::filesystem::path& path);
+
+[[nodiscard]] CaseResults read_case_results_json(std::string_view contents);
+[[nodiscard]] CaseResults read_case_results_file(
+    const std::filesystem::path& path);
+[[nodiscard]] std::string serialize_case_results(const CaseResults& results);
+
+// The result file must be a complete, digest-current execution inventory for
+// the suite. Recording may select a subset, but execution may not omit cases.
+[[nodiscard]] std::vector<std::string> validate_case_results(
+    const CaseResults& results, const SettingsConformance& suite);
 
 // build_digests is keyed by host. A required host without an expected build
 // digest fails the publication check rather than trusting a record's claim.

@@ -2033,13 +2033,13 @@ void verify_parity(const Json& parity, const std::string& snapshot_case,
                                   {"weekly_digest", "mount_ops", "relayout_nodes"});
     require(flag(expected.at("weekly_digest"), "parity trace weekly digest expected"),
             "trace case does not assert the digest state");
-    trace_case->max_mount_ops = number<size_t>(expected.at("mount_ops").at("maximum"),
-                                               "parity trace mount ops");
-    require(*trace_case->max_mount_ops <= 2,
+    trace_case->max_mounts = number<size_t>(expected.at("mount_ops").at("maximum"),
+                                            "parity trace mount ops");
+    require(*trace_case->max_mounts <= 2,
             "trace mount budget exceeds two operations");
-    trace_case->max_relayout_nodes = number<size_t>(
+    trace_case->max_relayouts = number<size_t>(
         expected.at("relayout_nodes").at("exact"), "parity trace relayout nodes");
-    require(*trace_case->max_relayout_nodes == 0,
+    require(*trace_case->max_relayouts == 0,
             "trace relayout budget is not zero");
     const auto& target = text(steps.front().at("ref"), "parity trace ref");
     const auto separator = target.rfind(" > ");

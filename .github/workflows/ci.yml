@@ -26,6 +26,6 @@ jobs:
           ./build/keel-ui verify
           --fixtures conformance/fixtures
           --evidence build/.keel-cache/ui-evidence.jsonl
-          --record-host sim
+          --host-binary sim=build/tests/keel_ui_sim_pipeline_tests
           --require-hosts sim
           --format=json

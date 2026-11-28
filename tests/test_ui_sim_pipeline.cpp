@@ -1,11 +1,15 @@
 #include "keel/ui/sim_window.hpp"
 
+#include "evidence.hpp"
+#include "settings_suite.hpp"
+
 #include "keel/common/json.hpp"
 #include "keel/view_backend/agent_schema.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -76,6 +80,19 @@ using keel::common::JsonReader;
 using enum CodecId;
 using enum DirtyTier;
 using enum MountOpcode;
+
+std::vector<keel::conformance::CaseResult> case_results;
+
+void record_case(std::string_view id, std::string approval,
+                 size_t mount_ops = 0, size_t relayout_nodes = 0) {
+    case_results.push_back({
+        .case_id = std::string(id),
+        .status = "pass",
+        .approval = std::move(approval),
+        .mount_ops = mount_ops,
+        .relayout_nodes = relayout_nodes,
+    });
+}
 
 void check(bool condition, std::string_view message = "check failed",
            std::source_location at = std::source_location::current()) {
@@ -1416,6 +1433,7 @@ void test_settings_agent_full_loop() {
 
     Reply snapshot(page.sim.snapshot());
     check_snapshot_fixture(snapshot, snapshot_fixture);
+    record_case("settings_page.snapshot", "not_required");
     const auto* project_entry = entry_with_label(snapshot, "Project name");
     const auto* token_entry = entry_with_label(snapshot, "API token");
     const auto* billing_entry = entry_with_label(snapshot, "Billing email");
@@ -1522,6 +1540,7 @@ void test_settings_agent_full_loop() {
         check(transcript.find("billing@example.invalid") == std::string::npos);
         check(transcript.find("fixture-recovery-code") == std::string::npos);
     }
+    record_case("settings_page.approve_and_undo", "approved");
 }
 
 void test_settings_agent_denied_and_expired() {
@@ -1555,6 +1574,41 @@ void test_settings_agent_denied_and_expired() {
         check(page.approvals == 1 && page.monotonic > AgentHost::Time{});
         check(page.sim.history() == "[]");
     }
+}
+
+void test_settings_reject_after_commit() {
+    SettingsPage page(ApprovalMode::Deny);
+    Reply result(page.sim.act(R"({"steps":[
+        {"ref":"General > Project name","action":"set_value","args":["Agent project"]},
+        {"ref":"Mateo Cruz","action":"press","args":[]}
+    ]})"));
+    check(result.code() == "approval_denied");
+    check(result.at("failed_step").at("index").number<size_t>() == 1);
+    const auto& steps = result.at("steps").items();
+    check(steps.size() == 1 && steps[0].at("committed").flag());
+    check(result.at("values").at(steps[0].at("ref").text()).text() == "Agent project");
+    check(page.project.value == word("Agent project"));
+    check(page.mateo_present && page.member_count == 24);
+    check(page.approvals == 1 && !page.human_confirmed);
+    Reply history(page.sim.history());
+    check(history.items().size() == 1);
+    check(history.items()[0].at("label").text() == "Project name");
+    record_case("settings_page.reject_after_commit", "denied");
+}
+
+void test_settings_invalid_batch() {
+    SettingsPage page(ApprovalMode::Allow);
+    Reply result(page.sim.act(R"({"steps":[
+        {"ref":"General > Project name","action":"set_value","args":["Would otherwise apply"]},
+        {"ref":"Priya Shah","action":"set_value","args":["superuser"]}
+    ]})"));
+    check(result.code() == "invalid_structure");
+    check(result.at("failed_step").at("index").number<size_t>() == 1);
+    check(result.at("steps").items().empty());
+    check(page.project.value == word("Keel UI"));
+    check(page.priya_role.value == word("member"));
+    check(page.sim.history() == "[]");
+    record_case("settings_page.invalid_batch", "not_required");
 }
 
 void test_settings_agent_secret_and_policy() {
@@ -1604,6 +1658,8 @@ void test_settings_agent_secret_and_policy() {
         check(transcript.find("billing@example.invalid") == std::string::npos);
         check(transcript.find("different-guess") == std::string::npos);
     }
+    record_case("settings_page.policy_projection", "not_required");
+    record_case("settings_page.secret_blind_write", "not_required");
 }
 
 void test_settings_agent_trace_budget() {
@@ -1636,6 +1692,8 @@ void test_settings_agent_trace_budget() {
     check(parsed.at("repaint_layers").number<size_t>() == trace.repaint_layers);
     check(parsed.at("composite_ops").number<size_t>() == 0);
     check(parsed.at("heap_allocs").number<size_t>() == 0);
+    record_case("settings_page.switch_trace", "not_required",
+                trace.mount_ops, trace.relayout_nodes);
 }
 
 ViewNode hir_node(uint32_t slot, PrimitiveKind kind = PrimitiveKind::View) {
@@ -1886,9 +1944,38 @@ void test_release_gate() {
 #endif
 }
 
+void write_case_results(const std::filesystem::path& path) {
+    using keel::conformance::CaseResults;
+    const auto suite = keel::conformance::verify_settings_suite(
+        std::filesystem::path(KEEL_SOURCE_DIR) / "conformance/fixtures");
+    CaseResults results{
+        .host = "sim",
+        .input_digest = suite.input_digest,
+        .view_digest = suite.view_digest,
+        .policy_digest = suite.policy_digest,
+        .cases = case_results,
+    };
+    const auto errors = keel::conformance::validate_case_results(results, suite);
+    if (!errors.empty()) {
+        for (const auto& error : errors) std::cerr << error << '\n';
+        check(false, "executed Settings case results are incomplete");
+    }
+    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    output << keel::conformance::serialize_case_results(results) << '\n';
+    output.close();
+    check(output.good(), "write executed Settings case results");
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    std::optional<std::filesystem::path> result_path;
+    if (argc == 3 && std::string_view(argv[1]) == "--case-results")
+        result_path = argv[2];
+    else
+        check(argc == 1, "usage: keel_ui_sim_pipeline_tests [--case-results <file>]");
+
     test_mount_abi();
     test_dirty_tiers();
     test_flex_layout();
@@ -1903,9 +1990,12 @@ int main() {
     test_sim_agent_generation_across_attachments();
     test_settings_agent_full_loop();
     test_settings_agent_denied_and_expired();
+    test_settings_reject_after_commit();
+    test_settings_invalid_batch();
     test_settings_agent_secret_and_policy();
     test_settings_agent_trace_budget();
     test_view_hir_and_trace();
     test_signal_retries_failed_each_plan();
     test_release_gate();
+    if (result_path) write_case_results(*result_path);
 }

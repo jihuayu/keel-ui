@@ -42,6 +42,12 @@ const Json::Object& object(const Json& value, std::string_view context,
     return *fields;
 }
 
+const Json::Array& array(const Json& value, std::string_view context) {
+    const auto* values = std::get_if<Json::Array>(&value.value);
+    require(values != nullptr, std::string(context) + " is not an array");
+    return *values;
+}
+
 std::string text(const Json& value, std::string_view context) {
     const auto* result = std::get_if<std::string>(&value.value);
     require(result != nullptr, std::string(context) + " is not a string");
@@ -243,6 +249,118 @@ std::vector<EvidenceRecord> read_evidence_file(const fs::path& path) {
     return read_evidence_jsonl(contents);
 }
 
+CaseResults read_case_results_json(std::string_view contents) {
+    const auto json = JsonReader(contents).read();
+    object(json, "case result file", {
+        "schema", "host", "input_digest", "view_digest", "policy_digest", "cases",
+    });
+    require(text(json.at("schema"), "case result schema") ==
+                "keel.ui.case_results.v1",
+            "unsupported case result schema");
+    CaseResults result;
+    result.host = text(json.at("host"), "case result host");
+    require(valid_host(result.host), "case result file has an unknown host");
+    result.input_digest = text(json.at("input_digest"), "case result input_digest");
+    result.view_digest = text(json.at("view_digest"), "case result view_digest");
+    result.policy_digest = text(json.at("policy_digest"), "case result policy_digest");
+    require(valid_digest(result.input_digest) && valid_digest(result.view_digest) &&
+                valid_digest(result.policy_digest),
+            "case result file has an invalid digest");
+    std::set<std::string> seen;
+    for (const auto& source : array(json.at("cases"), "case results")) {
+        object(source, "case result", {
+            "case_id", "status", "approval", "trace",
+        });
+        CaseResult item;
+        item.case_id = text(source.at("case_id"), "case result case_id");
+        require(!item.case_id.empty(), "case result has an empty case_id");
+        require(seen.insert(item.case_id).second,
+                "case result file has duplicate case " + item.case_id);
+        item.status = text(source.at("status"), "case result status");
+        require(item.status == "pass" || item.status == "fail",
+                "case result status must be pass or fail");
+        item.approval = text(source.at("approval"), "case result approval");
+        require(valid_approval(item.approval),
+                "case result has an invalid approval outcome");
+        const auto& trace = object(source.at("trace"), "case result trace", {
+            "mount_ops", "relayout_nodes",
+        });
+        (void)trace;
+        item.mount_ops = nonnegative(source.at("trace").at("mount_ops"),
+                                     "case result trace.mount_ops");
+        item.relayout_nodes = nonnegative(source.at("trace").at("relayout_nodes"),
+                                          "case result trace.relayout_nodes");
+        result.cases.push_back(std::move(item));
+    }
+    require(!result.cases.empty(), "case result file contains no cases");
+    return result;
+}
+
+CaseResults read_case_results_file(const fs::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) fail("cannot read " + path.string());
+    const std::string contents{
+        std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    return read_case_results_json(contents);
+}
+
+std::string serialize_case_results(const CaseResults& results) {
+    std::vector<const CaseResult*> cases;
+    cases.reserve(results.cases.size());
+    for (const auto& item : results.cases) cases.push_back(&item);
+    std::ranges::sort(cases, {}, &CaseResult::case_id);
+    std::string result =
+        "{\"schema\":\"keel.ui.case_results.v1\",\"host\":" + quote(results.host) +
+        ",\"input_digest\":" + quote(results.input_digest) +
+        ",\"view_digest\":" + quote(results.view_digest) +
+        ",\"policy_digest\":" + quote(results.policy_digest) + ",\"cases\":[";
+    for (size_t i = 0; i < cases.size(); ++i) {
+        if (i != 0) result += ',';
+        const auto& item = *cases[i];
+        result += "{\"case_id\":" + quote(item.case_id) + ",\"status\":" +
+            quote(item.status) + ",\"approval\":" + quote(item.approval) +
+            ",\"trace\":{\"mount_ops\":" + std::to_string(item.mount_ops) +
+            ",\"relayout_nodes\":" + std::to_string(item.relayout_nodes) + "}}";
+    }
+    result += "]}";
+    return result;
+}
+
+std::vector<std::string> validate_case_results(
+    const CaseResults& results, const SettingsConformance& suite) {
+    std::vector<std::string> errors;
+    if (results.host.empty() || !valid_host(results.host))
+        errors.push_back("case results have an unknown host");
+    if (results.input_digest != suite.input_digest)
+        errors.push_back("case results are for stale Settings inputs");
+    if (results.view_digest != suite.view_digest)
+        errors.push_back("case results are for a stale Settings view");
+    if (results.policy_digest != suite.policy_digest)
+        errors.push_back("case results are for a stale Settings policy");
+    std::map<std::string_view, const CaseResult*> actual;
+    for (const auto& item : results.cases) {
+        if (!actual.emplace(item.case_id, &item).second)
+            errors.push_back("duplicate case result: " + item.case_id);
+        const auto found = std::ranges::find(suite.cases, item.case_id,
+                                             &SettingsCase::id);
+        if (found == suite.cases.end()) {
+            errors.push_back("unknown case result: " + item.case_id);
+            continue;
+        }
+        if (item.status == "pass" && item.approval != found->expected_approval)
+            errors.push_back("case result approval outcome differs: " + item.case_id);
+        if (found->max_mounts && item.mount_ops > *found->max_mounts)
+            errors.push_back("case result exceeds the mount budget: " + item.case_id);
+        if (found->max_relayouts &&
+            item.relayout_nodes > *found->max_relayouts)
+            errors.push_back("case result exceeds the relayout budget: " + item.case_id);
+    }
+    for (const auto& expected : suite.cases)
+        if (!actual.contains(expected.id))
+            errors.push_back("case results are missing: " + expected.id);
+    return errors;
+}
+
 EvidenceValidation validate_evidence(
     std::span<const EvidenceRecord> records, const SettingsConformance& suite,
     const std::map<std::string, std::string, std::less<>>& build_digests,
@@ -269,12 +387,12 @@ EvidenceValidation validate_evidence(
                 record.approval != expected.expected_approval)
                 result.errors.push_back(
                     "approval outcome differs from the verified case: " + name);
-            if (expected.max_mount_ops &&
-                record.mount_ops > *expected.max_mount_ops)
+            if (expected.max_mounts &&
+                record.mount_ops > *expected.max_mounts)
                 result.errors.push_back(
                     "mount trace exceeds the verified case limit: " + name);
-            if (expected.max_relayout_nodes &&
-                record.relayout_nodes > *expected.max_relayout_nodes)
+            if (expected.max_relayouts &&
+                record.relayout_nodes > *expected.max_relayouts)
                 result.errors.push_back(
                     "relayout trace exceeds the verified case limit: " + name);
         }

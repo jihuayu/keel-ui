@@ -25,10 +25,19 @@ keel_ui="$build_dir/keel-ui"
 if [ ! -x "$keel_ui" ]; then
     keel_ui="$build_dir/Debug/keel-ui"
 fi
+sim_test="$build_dir/tests/keel_ui_sim_pipeline_tests"
+if [ ! -x "$sim_test" ]; then
+    sim_test="$build_dir/Debug/tests/keel_ui_sim_pipeline_tests"
+fi
+if [ ! -x "$sim_test" ]; then
+    printf 'Cannot find the simulator evidence test executable.\n' >&2
+    exit 1
+fi
 verify_status=0
 "$keel_ui" verify --fixtures "$repo_dir/conformance/fixtures" \
     --evidence "$build_dir/.keel-cache/ui-evidence.jsonl" \
-    --record-host sim --require-hosts sim --format=json || verify_status=$?
+    --host-binary "sim=$sim_test" \
+    --require-hosts sim --format=json || verify_status=$?
 help=$("$keel_ui" --help)
 printf '%s\n' "$help" | grep -F 'usage: keel-ui <command>'
 printf '%s\n' "$help" | grep -F 'verify  Verify RFC-0010/0011'
