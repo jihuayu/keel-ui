@@ -1449,6 +1449,92 @@ void test_agent_expect_authorization_and_disclosures() {
     }
 }
 
+void test_agent_human_editing_rechecks() {
+    @autoreleasepool {
+        MacOsNativeHost host;
+        MacOsAgentBridge bridge(&host);
+        bool open = false;
+        size_t openings = 0;
+        size_t restores = 0;
+        size_t writes = 0;
+        std::function<void()> after_target_read;
+
+        AgentNodeDescriptor section;
+        section.template_id = 200;
+        section.structural_slot_id = 1;
+        section.component_kind = "Accordion";
+        section.label = "Advanced";
+        section.policy_kind = AgentPolicy::Allow;
+        section.agent_flags = FLAG_REVEALS_CHILDREN;
+        const auto disclosure = bridge.mount({
+            .descriptor = section,
+            .read = [&] {
+                return MacOsAgentState{.is_open = open};
+            },
+            .disclose = [&](const MacOsAgentInvocation& step) -> std::function<void()> {
+                check(step.reveal && step.action == "reveal");
+                open = true;
+                ++openings;
+                return [&] {
+                    open = false;
+                    ++restores;
+                };
+            },
+        });
+
+        AgentNodeDescriptor control;
+        control.template_id = 201;
+        control.structural_slot_id = 2;
+        control.component_kind = "input";
+        control.label = "Agent value";
+        control.section_chain = {"Advanced"};
+        control.policy_kind = AgentPolicy::Allow;
+        control.value_domain.kind = AgentDomainKind::Text;
+        control.actions.push_back({"set_value", kNoIndex, {CodecId::GermanString24}});
+        const auto target = bridge.mount({
+            .descriptor = control,
+            .parent = disclosure,
+            .read = [&] {
+                if (after_target_read) {
+                    auto callback = std::move(after_target_read);
+                    after_target_read = {};
+                    callback();
+                }
+                return MacOsAgentState{.value = text_value("initial")};
+            },
+            .dispatch = [&](const MacOsAgentInvocation&) {
+                ++writes;
+                return MacOsAgentDispatch{true, {}};
+            },
+        });
+        const std::string set =
+            "{\"steps\":[{\"ref\":\"c" + std::to_string(target.generation) +
+            "\",\"action\":\"set_value\",\"args\":[\"next\"]}]}";
+
+        bridge.set_options({
+            .confirm = [&](std::string_view, const MacOsAgentInvocation& step) {
+                check(step.reveal);
+                host.set_human_editing(true);
+                return MacOsAgentDecision::Allow;
+            },
+        });
+        check(JsonReply(bridge.act(set)).code() == "human_editing");
+        check(!open && openings == 0 && restores == 0 && writes == 0);
+        host.end_human_editing();
+
+        bridge.set_options({
+            .confirm = [](std::string_view, const MacOsAgentInvocation& step) {
+                check(step.reveal);
+                return MacOsAgentDecision::Allow;
+            },
+        });
+        after_target_read = [&] { host.set_human_editing(true); };
+        check(JsonReply(bridge.act(set)).code() == "human_editing");
+        check(!open && openings == 1 && restores == 1 && writes == 0);
+        host.end_human_editing();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1473,6 +1559,8 @@ int main() {
         std::cout << "PASS agent policies, confirmations, and generations\n";
         test_agent_expect_authorization_and_disclosures();
         std::cout << "PASS agent assertion authorization and disclosures\n";
-        std::cout << "10/10 macOS native host contracts passed\n";
+        test_agent_human_editing_rechecks();
+        std::cout << "PASS agent human-editing rechecks\n";
+        std::cout << "11/11 macOS native host contracts passed\n";
     }
 }

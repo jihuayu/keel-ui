@@ -807,6 +807,9 @@ struct AgentBridge {
             if (!is_live(parent->handle)) {
                 return AgentFailure{"stale_ref", index, {}};
             }
+            if (host && host->is_human_editing()) {
+                return AgentFailure{"human_editing", index, {}};
+            }
 
             if (!actions_available()) return AgentFailure{"unavailable", index, {}};
             std::function<void()> restore;
@@ -1225,6 +1228,7 @@ struct AgentBridge {
             Invocation invocation{
                 step.node->handle, index, step.action, step.args, turn, false};
             if (!actions_available()) return fail(index, "unavailable");
+            if (host && host->is_human_editing()) return fail(index, "human_editing");
             Dispatch outcome;
             try {
                 outcome = step.node->mount.dispatch(invocation);

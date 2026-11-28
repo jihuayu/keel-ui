@@ -384,6 +384,79 @@ void test_agent_disclosure_and_numeric_codec(IosNativeHost& host) {
     check(Reply(bridge.act(request(target, "set_value", "1e-500"))).code() == "invalid_structure");
 }
 
+void test_agent_human_editing_rechecks(IosNativeHost& host) {
+    IosAgentBridge bridge(&host);
+    bool open = false;
+    size_t openings = 0;
+    size_t restores = 0;
+    size_t writes = 0;
+    std::function<void()> after_target_read;
+
+    AgentNodeDescriptor section;
+    section.template_id = 200;
+    section.structural_slot_id = 1;
+    section.component_kind = "Accordion";
+    section.label = "Advanced";
+    section.policy_kind = AgentPolicy::Allow;
+    section.agent_flags = FLAG_REVEALS_CHILDREN;
+    const auto disclosure = bridge.mount({
+        .descriptor = section,
+        .read = [&] { return IosAgentState{.is_open = open}; },
+        .disclose = [&](const IosAgentInvocation& step) -> std::function<void()> {
+            check(step.reveal && step.action == "reveal");
+            open = true;
+            ++openings;
+            return [&] {
+                open = false;
+                ++restores;
+            };
+        },
+    });
+
+    auto control = descriptor(2, "Agent value", AgentPolicy::Allow);
+    control.section_chain = {"Advanced"};
+    const auto target = bridge.mount({
+        .descriptor = control,
+        .parent = disclosure,
+        .read = [&] {
+            if (after_target_read) {
+                auto callback = std::move(after_target_read);
+                after_target_read = {};
+                callback();
+            }
+            return IosAgentState{
+                .value = Literal{CodecId::GermanString24, 0, "initial"}};
+        },
+        .dispatch = [&](const IosAgentInvocation&) {
+            ++writes;
+            return IosAgentDispatch{true, {}};
+        },
+    });
+    const auto set = request(target, "set_value", R"("next")");
+
+    bridge.set_options({
+        .confirm = [&](std::string_view, const IosAgentInvocation& step) {
+            check(step.reveal);
+            host.set_human_editing(true);
+            return IosAgentDecision::Allow;
+        },
+    });
+    check(Reply(bridge.act(set)).code() == "human_editing");
+    check(!open && openings == 0 && restores == 0 && writes == 0);
+    host.end_human_editing();
+
+    bridge.set_options({
+        .confirm = [](std::string_view, const IosAgentInvocation& step) {
+            check(step.reveal);
+            return IosAgentDecision::Allow;
+        },
+    });
+    after_target_read = [&] { host.set_human_editing(true); };
+    check(Reply(bridge.act(set)).code() == "human_editing");
+    check(!open && openings == 1 && restores == 1 && writes == 0);
+    host.end_human_editing();
+}
+
 void run_tests(UIWindow* window) {
     const std::string report = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/result"].UTF8String;
     std::ofstream out(report, std::ios::trunc);
@@ -394,6 +467,7 @@ void run_tests(UIWindow* window) {
         {"native editing, marked text, and deferred updates", test_editing},
         {"agent masking, confirmation, and authorize_expect", test_agent_policy_and_confirmation},
         {"agent disclosure rollback and numeric codecs", test_agent_disclosure_and_numeric_codec},
+        {"agent human-editing rechecks", test_agent_human_editing_rechecks},
     };
     size_t passed = 0;
     for (const auto& [name, test] : tests) {
