@@ -1257,9 +1257,8 @@ struct Gtk4NativeHost::Impl {
         Impl* host = nullptr;
         NodeId id = ui::kNoNode;
         GtkEventController* focus_controller = nullptr;
-        bool setting_scroll = false;
-        bool pending_scroll[2]{};
-        double clamped_scroll[2]{};
+        bool setting_scroll[2]{};
+        double effective_scroll[2]{};
     };
 
     GtkWidget* native_window_widget = nullptr;
@@ -1328,12 +1327,11 @@ struct Gtk4NativeHost::Impl {
 
     void native_apply_scroll(NativeNode& native, size_t axis) {
         auto* adjustment = scroll_adjustment(native.widget, axis);
-        const auto& spring = require(native.id).springs[7 + axis];
-        native.setting_scroll = true;
-        gtk_adjustment_set_value(adjustment, spring.value);
-        native.clamped_scroll[axis] = gtk_adjustment_get_value(adjustment);
-        native.pending_scroll[axis] = native.clamped_scroll[axis] != spring.value;
-        native.setting_scroll = false;
+        const auto requested = require(native.id).springs[7 + axis].value;
+        native.setting_scroll[axis] = true;
+        gtk_adjustment_set_value(adjustment, requested);
+        native.effective_scroll[axis] = gtk_adjustment_get_value(adjustment);
+        native.setting_scroll[axis] = false;
     }
 
     void native_connect_scroll(NativeNode& native) {
@@ -1343,16 +1341,17 @@ struct Gtk4NativeHost::Impl {
                                                                    gpointer data) {
                 auto& native = *static_cast<NativeNode*>(data);
                 const size_t axis = adjustment != scroll_adjustment(native.widget, 0);
-                if (native.pending_scroll[axis]) native.host->native_apply_scroll(native, axis);
+                // GTK emits changed before value-changed when layout configures
+                // the range. Reapply the requested offset and record the clamp.
+                native.host->native_apply_scroll(native, axis);
             }), &native);
             g_signal_connect(adjustment, "value-changed", G_CALLBACK(+[](GtkAdjustment* adjustment,
                                                                          gpointer data) {
                 auto& native = *static_cast<NativeNode*>(data);
                 const size_t axis = adjustment != scroll_adjustment(native.widget, 0);
                 const auto value = gtk_adjustment_get_value(adjustment);
-                if (native.setting_scroll ||
-                    (native.pending_scroll[axis] && value == native.clamped_scroll[axis])) return;
-                native.pending_scroll[axis] = false;
+                if (native.setting_scroll[axis] || value == native.effective_scroll[axis]) return;
+                native.effective_scroll[axis] = value;
                 auto& state = native.host->require(native.id);
                 const auto offset = static_cast<float>(value);
                 auto& spring = state.springs[7 + axis];

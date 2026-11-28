@@ -946,6 +946,27 @@ void test_scroll_offsets() {
               "GTK offset did not update synchronously");
         gtk_adjustment_set_value(y, 110);
         check(host.presented_composite(scroll).scroll_y == 110);
+
+        const auto resize_range = [](GtkAdjustment* adjustment, double max_offset) {
+            const auto page = gtk_adjustment_get_page_size(adjustment);
+            gtk_adjustment_configure(adjustment, gtk_adjustment_get_value(adjustment),
+                                     0, page + max_offset, 1, page, page);
+        };
+        resize_range(x, 10);
+        resize_range(y, 40);
+        check(gtk_adjustment_get_value(x) == 10 && gtk_adjustment_get_value(y) == 40);
+        const auto requested = host.presented_composite(scroll);
+        check(requested.scroll_x == 32 && requested.scroll_y == 110 &&
+              host.node(scroll).composite.scroll_y == 110,
+              "layout clamping replaced a requested offset");
+        resize_range(y, 70);
+        check(gtk_adjustment_get_value(y) == 70 && host.presented_composite(scroll).scroll_y == 110);
+        gtk_adjustment_set_value(x, 7);
+        resize_range(x, 200);
+        resize_range(y, 200);
+        check(gtk_adjustment_get_value(x) == 7 && host.presented_composite(scroll).scroll_x == 7 &&
+              gtk_adjustment_get_value(y) == 110,
+              "range growth did not restore the latest requested offsets");
     }
 #endif
 }
