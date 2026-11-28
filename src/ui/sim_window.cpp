@@ -905,6 +905,8 @@ void SimWindow::set_property(NodeId id, PropertyId property, const Literal& valu
     }
 }
 
+ShaderView* SimWindow::shader(NodeId id) { return state_->layout.shader(id); }
+
 void SimWindow::resize(Viewport viewport) { state_->layout.resize(viewport); }
 
 SignalId SimWindow::create_signal(Literal value) {

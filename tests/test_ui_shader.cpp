@@ -241,8 +241,15 @@ void cli(const std::filesystem::path& tool) {
     window.mount_view_hir(units.front());
     const auto root = window.layout().root();
     require(window.layout().node(root).first_child != kNoNode, "native child mounted");
-    const auto* mounted = window.layout().shader(root);
+    auto* mounted = window.shader(root);
     require(mounted && mounted->is_static() && mounted->clip().corner_radius == 18, "shader layer mounted");
+    Recorder recorder;
+    mounted->composite(root, recorder, 0, 1);
+    std::array<float, 4> color;
+    require(recorder.uniform_bytes.size() == sizeof(color), "uniform bytes reach the compositor");
+    std::memcpy(color.data(), recorder.uniform_bytes.data(), sizeof(color));
+    require(color == std::array{0.25f, 0.4f, 0.75f, 1.0f} && recorder.calls == "BRSC",
+            "Keel uniform values and layer order reach the compositor");
     const auto web = files.path() / "web";
     const auto built = run_process(tool, {"build", source.string(), "--target=web", "-o", web.string()});
     require(built.status == 0, built.err);

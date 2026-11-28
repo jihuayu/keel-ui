@@ -104,6 +104,7 @@ public:
     void set_style(NodeId id, Style style);
     void set_text(NodeId id, std::string_view text);
     void set_property(NodeId id, PropertyId property, const Literal& value);
+    [[nodiscard]] ShaderView* shader(NodeId id);
     void resize(Viewport viewport);
 
     SignalId create_signal(Literal value);
