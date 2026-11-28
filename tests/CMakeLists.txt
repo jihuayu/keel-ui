@@ -8,6 +8,14 @@ keel_ui_test(keel_ui_conformance_tests test_ui_conformance.cpp keel_ui_conforman
 target_compile_definitions(keel_ui_conformance_tests PRIVATE
     KEEL_UI_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
+add_executable(test_ui_verify_cli test_ui_verify_cli.cpp)
+target_compile_definitions(test_ui_verify_cli PRIVATE
+    KEEL_UI_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_include_directories(test_ui_verify_cli PRIVATE "${PROJECT_SOURCE_DIR}/include")
+target_link_libraries(test_ui_verify_cli PRIVATE keel_ui_compiler_client)
+add_dependencies(test_ui_verify_cli keel-ui)
+add_test(NAME keel_ui_verify_cli COMMAND test_ui_verify_cli "$<TARGET_FILE:keel-ui>")
+
 foreach(suite IN ITEMS dev_redbox_stream dev_fast_refresh dev_daemon)
     keel_ui_test(keelc_${suite}_tests test_${suite}.cpp keel_dev Threads::Threads)
 endforeach()
