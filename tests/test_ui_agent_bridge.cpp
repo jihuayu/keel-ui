@@ -726,7 +726,10 @@ void undo_drift_and_keyed_removal() {
     check(journal.items()[1].at("label").text() == "People" && journal.items()[1].at("ref_id").text() == restored.at("ref_id").text());
     check(journal.items()[1].at("key").text() == "key.present" && journal.items()[1].at("previous").flag() &&
           !journal.items()[1].at("value").flag());
-    check(journal.items()[2].at("reason").text() == "Restore" && journal.items()[2].at("value").flag());
+    const auto restoration = std::ranges::find_if(journal.items(), [](const auto& entry) {
+        return entry.at("reason").text() == "Restore" && entry.at("key").text() == "key.present";
+    });
+    check(restoration != journal.items().end() && restoration->at("value").flag());
     const Reply next(bridge->act(R"({"steps":[]})"));
     check(next.at("turn_id").number<uint64_t>() == 2);
 }

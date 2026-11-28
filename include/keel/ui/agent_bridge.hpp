@@ -138,10 +138,12 @@ public:
     static constexpr AgentToolHints query_hints{};
     static constexpr AgentToolHints act_hints{.consequentialHint = true};
 
-    AgentBridge(std::string_view trusted_view_hir, std::string_view sidecar, AgentHost host = {});
+    AgentBridge(std::string_view trusted_view_hir, std::string_view sidecar, AgentHost host = {},
+                uint64_t generation_base = 1);
     AgentBridge(std::span<const uint8_t> trusted_kview,
                 const view_backend::ViewHostRegistry& registry,
-                bool sandbox_mode, std::string_view sidecar, AgentHost host = {});
+                bool sandbox_mode, std::string_view sidecar, AgentHost host = {},
+                uint64_t generation_base = 1);
     ~AgentBridge();
 
     AgentBridge(const AgentBridge&) = delete;
@@ -149,6 +151,9 @@ public:
 
     AgentHandle mount(AgentMount mount);
     bool unmount(AgentHandle handle);
+    // The first generation the next mount will allocate. Hosts carrying the
+    // allocation across bridge lifetimes use this as the next base.
+    [[nodiscard]] uint64_t next_generation() const;
 
     // Call from committed host controller callbacks, including human input.
     // A removal is recorded before unmount and names its owning collection.

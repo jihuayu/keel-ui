@@ -1,10 +1,15 @@
 #include "keel/ui/sim_window.hpp"
 
+#include "keel/common/json.hpp"
+#include "keel/view_backend/agent_schema.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <new>
 #include <source_location>
 #include <sstream>
@@ -66,6 +71,8 @@ namespace {
 
 using namespace keel::ui;
 using namespace keel::view_backend;
+using keel::common::Json;
+using keel::common::JsonReader;
 using enum CodecId;
 using enum DirtyTier;
 using enum MountOpcode;
@@ -75,6 +82,83 @@ void check(bool condition, std::string_view message = "check failed",
     if (condition) return;
     std::cerr << at.file_name() << ':' << at.line() << ": " << message << '\n';
     std::exit(EXIT_FAILURE);
+}
+
+struct Fixture {
+    std::shared_ptr<std::string> bytes;
+    Json json;
+};
+
+Fixture load_fixture(std::string_view name) {
+    Fixture fixture;
+    fixture.bytes = std::make_shared<std::string>();
+    std::ifstream input(std::string(KEEL_SOURCE_DIR) + "/conformance/fixtures/" + std::string(name));
+    fixture.bytes->assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    check(!fixture.bytes->empty(), "fixture is missing");
+    fixture.json = JsonReader(*fixture.bytes).read();
+    return fixture;
+}
+
+std::string quote_json(std::string_view text) {
+    constexpr char hex[] = "0123456789abcdef";
+    std::string out = "\"";
+    for (const unsigned char ch : text) {
+        switch (ch) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (ch < 0x20) {
+                    out += "\\u00";
+                    out += hex[ch >> 4];
+                    out += hex[ch & 15];
+                } else {
+                    out += static_cast<char>(ch);
+                }
+        }
+    }
+    return out + '"';
+}
+
+bool omitted(std::string_view key, std::initializer_list<std::string_view> keys) {
+    return std::ranges::find(keys, key) != keys.end();
+}
+
+std::string normalized_json(const Json& value, std::initializer_list<std::string_view> omit = {}) {
+    if (const auto* flag = std::get_if<bool>(&value.value)) return *flag ? "true" : "false";
+    if (const auto* number = std::get_if<Json::Number>(&value.value)) return std::string(number->text);
+    if (const auto* text = std::get_if<std::string>(&value.value)) return quote_json(*text);
+    if (const auto* array = std::get_if<Json::Array>(&value.value)) {
+        std::string out = "[";
+        for (const auto& item : *array) {
+            if (out.size() > 1) out += ',';
+            out += normalized_json(item);
+        }
+        return out + ']';
+    }
+    if (const auto* object = std::get_if<Json::Object>(&value.value)) {
+        std::string out = "{";
+        for (const auto& [key, member] : *object) {
+            if (omitted(key, omit)) continue;
+            if (out.size() > 1) out += ',';
+            out += quote_json(key) + ':' + normalized_json(member);
+        }
+        return out + '}';
+    }
+    return "null";
+}
+
+void check_semantic(const Json& actual, const Json& expected,
+                    std::initializer_list<std::string_view> omit = {}) {
+    const auto actual_text = normalized_json(actual, omit);
+    const auto expected_text = normalized_json(expected, omit);
+    if (actual_text == expected_text) return;
+    std::cerr << "expected " << expected_text << "\nactual   " << actual_text << '\n';
+    check(false, "semantic fixture mismatch");
 }
 
 size_t count_ops(const MountBatch& batch, MountOpcode opcode) {
@@ -108,8 +192,727 @@ NodeSpec text(std::string name) {
 }
 
 Literal f32(float f) { return {F32, std::bit_cast<uint32_t>(f), {}}; }
+Literal word(std::string_view text) { return {GermanString24, 0, std::string(text)}; }
+Literal flag(bool value) { return {Bool, value, {}}; }
+Literal integer(uint32_t value) { return {U32, value, {}}; }
 
 ExprInstruction constant(CodecId codec, uint64_t bits) { return {ExprOp::Literal, {codec, bits, {}}, 0}; }
+
+struct Reply {
+    explicit Reply(std::string message) : wire(std::move(message)), json(JsonReader(wire).read()) {}
+    Reply(const Reply&) = delete;
+    Reply& operator=(const Reply&) = delete;
+
+    [[nodiscard]] const Json& at(std::string_view key) const { return json.at(key); }
+    [[nodiscard]] const Json::Array& items() const { return json.items(); }
+    [[nodiscard]] std::string code() const {
+        return json.at("failed_step").at("code").text();
+    }
+
+    std::string wire;
+    Json json;
+};
+
+const Json* entry_with_label(const Reply& reply, std::string_view label) {
+    for (const auto& entry : reply.items()) {
+        if (entry.at("label").text() == label) return &entry;
+    }
+    return nullptr;
+}
+
+const Json::Array& query_entries(const Reply& reply) { return reply.at("entries").items(); }
+
+void check_snapshot_fixture(const Reply& actual, const Fixture& expected) {
+    const auto& expected_entries = expected.json.at("entries").items();
+    const auto& actual_entries = actual.items();
+    check(actual_entries.size() == expected_entries.size(), "snapshot entry count differs from fixture");
+    for (size_t i = 0; i < expected_entries.size(); ++i)
+        check_semantic(actual_entries[i], expected_entries[i], {"ref"});
+}
+
+std::string agent_ref(AgentHandle handle) { return "c" + std::to_string(handle.generation); }
+
+ViewNode descriptor_node(uint32_t slot, PrimitiveKind primitive = PrimitiveKind::View) {
+    ViewNode node;
+    node.structural_slot_id = slot;
+    node.primitive = primitive;
+    return node;
+}
+
+enum class ApprovalMode { Allow, Deny, Expire };
+
+struct SimValue {
+    SimWindow* sim = nullptr;
+    NodeId node = kNoNode;
+    CodecId codec = GermanString24;
+    std::optional<Literal> value;
+    std::optional<bool> is_set;
+    std::optional<bool> is_open;
+    bool shown = true;
+    bool masked_visual = false;
+    bool paint_boolean = false;
+    std::optional<bool> default_boolean;
+    std::string history_key = "value";
+    uint64_t version = 0;
+    size_t writes = 0;
+    std::function<void()> after_write;
+
+    [[nodiscard]] AgentState read() const {
+        return {.value = value, .is_set = is_set, .is_open = is_open, .shown = shown, .version = version};
+    }
+
+    void refresh() const {
+        if (!sim || node == kNoNode) return;
+        if (paint_boolean) {
+            auto style = sim->layout().node(node).style;
+            style.paint.bg = value && value->bits ? 0xff3f8f6b : 0xff30353b;
+            sim->set_style(node, style);
+        } else if (masked_visual) {
+            sim->set_text(node, "••••••••");
+        } else if (value && value->codec_id == GermanString24) {
+            sim->set_text(node, value->text);
+        }
+    }
+
+    AgentDispatch dispatch(const AgentInvocation& call) {
+        check(call.change.source == ChangeSource::Agent && call.change.committed);
+        check(call.expected_version == version);
+        ++writes;
+        ++version;
+        if (call.action == "clear") {
+            value.reset();
+            if (is_set) *is_set = false;
+        } else {
+            check(call.args.size() == 1 && call.args.front().codec_id == codec);
+            value = call.args.front();
+            if (is_set) *is_set = true;
+        }
+        if (after_write && call.change.reason != ChangeReason::Restore) after_write();
+        refresh();
+        if (sim && node != kNoNode) (void)sim->commit();
+        return {.committed = true};
+    }
+
+    AgentMount mount(uint32_t template_id, uint32_t slot, std::optional<AgentHandle> parent = {},
+                     std::string key = {}) {
+        return {
+            .template_id = template_id,
+            .structural_slot_id = slot,
+            .parent = parent,
+            .key = std::move(key),
+            .read = [this] { return read(); },
+            .default_boolean = default_boolean,
+            .value_codec = codec,
+            .dispatch = [this](const AgentInvocation& call, std::stop_token) { return dispatch(call); },
+            .history_key = history_key,
+        };
+    }
+};
+
+struct SimButton {
+    SimWindow* sim = nullptr;
+    uint64_t version = 0;
+    bool shown = true;
+    std::string text;
+    std::function<void(const AgentInvocation&)> press;
+
+    [[nodiscard]] AgentState read() const {
+        return {.button_text = text, .shown = shown, .version = version};
+    }
+
+    AgentDispatch dispatch(const AgentInvocation& call) {
+        check(call.change.source == ChangeSource::Agent && call.change.committed);
+        check(call.expected_version == version);
+        ++version;
+        if (press) press(call);
+        if (sim) (void)sim->commit();
+        return {.committed = true};
+    }
+
+    AgentMount mount(uint32_t template_id, uint32_t slot, std::optional<AgentHandle> parent = {},
+                     std::string key = {}) {
+        return {
+            .template_id = template_id,
+            .structural_slot_id = slot,
+            .parent = parent,
+            .key = std::move(key),
+            .read = [this] { return read(); },
+            .dispatch = [this](const AgentInvocation& call, std::stop_token) { return dispatch(call); },
+        };
+    }
+};
+
+struct SimDisclosure {
+    bool open = false;
+    bool shown = true;
+    uint64_t version = 0;
+    size_t openings = 0;
+
+    [[nodiscard]] AgentState read() const {
+        return {.is_open = open, .shown = shown, .version = version};
+    }
+
+    void set_open(bool value) {
+        if (open == value) return;
+        open = value;
+        ++version;
+    }
+
+    AgentMount mount(uint32_t template_id, uint32_t slot, std::optional<AgentHandle> parent = {},
+                     std::string key = {}) {
+        return {
+            .template_id = template_id,
+            .structural_slot_id = slot,
+            .parent = parent,
+            .key = std::move(key),
+            .read = [this] { return read(); },
+            .disclose = [this](const AgentInvocation& call) {
+                check(call.reveal && call.change.source == ChangeSource::Agent);
+                check(call.expected_version == version && !open);
+                open = true;
+                ++version;
+                ++openings;
+                const auto opened_at = version;
+                return [this, opened_at] {
+                    if (!open || version != opened_at) return;
+                    open = false;
+                    ++version;
+                };
+            },
+        };
+    }
+};
+
+struct AgentLifecycleFixture {
+    explicit AgentLifecycleFixture(bool confirm = false) {
+        ViewNode node;
+        node.structural_slot_id = 1;
+        unit.view_id = 91;
+        unit.templates = {{0, {node}}};
+        agent_descriptor.template_id = 0;
+        agent_descriptor.structural_slot_id = 1;
+        agent_descriptor.component_kind = "button";
+        agent_descriptor.label = "Lifecycle action";
+        agent_descriptor.policy_kind = confirm ? AgentPolicy::Confirm : AgentPolicy::Allow;
+        agent_descriptor.confirmation_prompt = confirm ? "Run the lifecycle action?" : "";
+        agent_descriptor.origin = AgentValueOrigin::Public;
+        unit.agent_descriptors.push_back(agent_descriptor);
+        unit.callback_imports.push_back({1, 1, CallbackRole::AgentActionEntry, true, "press"});
+        unit.agent_descriptors.back().actions.push_back({"press", 0, {}});
+        sidecar = generate_view_hir_agent_sidecar(serialize_view_hir_json(unit));
+    }
+
+    void attach() {
+        AgentHost host;
+        host.allow = [this](const AgentInvocation&, std::string_view, AgentHost::Time, std::stop_token) {
+            if (during_approval) during_approval();
+            return AgentDecision::Allow;
+        };
+        sim.attach_agent(unit, sidecar, std::move(host));
+    }
+
+    AgentHandle mount() {
+        return sim.mount_agent({
+            .template_id = 0,
+            .structural_slot_id = 1,
+            .read = [this] {
+                return AgentState{.button_text = "Run", .shown = true, .version = state_version};
+            },
+            .dispatch = [this](const AgentInvocation&, std::stop_token) {
+                ++dispatches;
+                ++state_version;
+                if (during_dispatch) during_dispatch();
+                return AgentDispatch{.committed = true};
+            },
+        });
+    }
+
+    SimWindow sim{{320, 200}};
+    ViewHirUnit unit;
+    AgentNodeDescriptor agent_descriptor;
+    std::string sidecar;
+    uint64_t state_version = 0;
+    size_t dispatches = 0;
+    std::function<void()> during_approval;
+    std::function<void()> during_dispatch;
+};
+
+class SettingsPage {
+public:
+    static constexpr uint32_t main_template = 1;
+    static constexpr uint32_t row_template = 2;
+    static constexpr uint32_t tabs_slot = 1;
+    static constexpr uint32_t project_slot = 2;
+    static constexpr uint32_t token_slot = 3;
+    static constexpr uint32_t billing_slot = 4;
+    static constexpr uint32_t reset_slot = 5;
+    static constexpr uint32_t list_slot = 6;
+    static constexpr uint32_t delivery_slot = 7;
+    static constexpr uint32_t save_slot = 8;
+    static constexpr uint32_t email_slot = 9;
+    static constexpr uint32_t digest_slot = 10;
+    static constexpr uint32_t inapp_slot = 11;
+    static constexpr uint32_t weekly_slot = 12;
+    static constexpr uint32_t hidden_slot = 13;
+    static constexpr uint32_t recovery_slot = 14;
+    static constexpr uint32_t general_panel_slot = 15;
+    static constexpr uint32_t members_panel_slot = 16;
+    static constexpr uint32_t notifications_panel_slot = 17;
+    static constexpr uint32_t email_panel_slot = 18;
+    static constexpr uint32_t row_name_slot = 1;
+    static constexpr uint32_t row_role_slot = 2;
+    static constexpr uint32_t row_menu_slot = 3;
+    static constexpr uint32_t row_delete_slot = 4;
+    static constexpr uint32_t row_each_slot = 100;
+
+    explicit SettingsPage(ApprovalMode mode) : approval_mode(mode) {
+        build_hir();
+        build_visual();
+        bind_state();
+    }
+
+    SimWindow sim{{900, 700}};
+    ApprovalMode approval_mode = ApprovalMode::Allow;
+    AgentHost::Time monotonic{};
+    std::string last_prompt;
+    size_t approvals = 0;
+    size_t reveal_approvals = 0;
+    bool human_confirmed = false;
+    std::function<void()> during_approval;
+
+    SimValue tabs;
+    SimValue project;
+    SimValue token;
+    SimValue billing;
+    SimButton reset;
+    SimButton save;
+    SimValue email_switch;
+    SimValue inapp_switch;
+    SimValue weekly_digest;
+    SimDisclosure delivery;
+    SimDisclosure digest;
+    SimDisclosure mateo_menu;
+    SimDisclosure general_panel;
+    SimDisclosure members_panel;
+    SimDisclosure notifications_panel;
+    SimDisclosure email_panel;
+    SimValue priya_name;
+    SimValue priya_role;
+    SimValue mateo_name;
+    SimButton mateo_delete;
+
+    AgentHandle tabs_handle{}, project_handle{}, token_handle{}, billing_handle{}, reset_handle{},
+        list_handle{}, delivery_handle{}, save_handle{}, email_handle{}, digest_handle{},
+        inapp_handle{}, weekly_handle{}, priya_name_handle{}, priya_role_handle{},
+        mateo_name_handle{}, mateo_menu_handle{}, mateo_delete_handle{},
+        general_panel_handle{}, members_panel_handle{}, notifications_panel_handle{},
+        email_panel_handle{};
+
+    size_t member_count = 24;
+    bool mateo_present = true;
+    bool saved = false;
+    uint64_t list_version = 0;
+    std::string active_tab = "general";
+
+    void edit_project_human(std::string_view value) {
+        const auto previous = project.value;
+        project.value = word(value);
+        ++project.version;
+        project.refresh();
+        (void)sim.commit();
+        sim.record_agent_change(project_handle, previous, project.value,
+                                {ChangeSource::Keyboard, ChangeReason::InputChange, true});
+    }
+
+    void activate(std::string_view tab) {
+        if (active_tab == tab) return;
+        active_tab = std::string(tab);
+        tabs.value = word(tab);
+        ++tabs.version;
+        general_panel.set_open(active_tab == "general");
+        members_panel.set_open(active_tab == "members");
+        notifications_panel.set_open(active_tab == "notifications");
+        if (active_tab != "notifications") email_panel.set_open(false);
+    }
+
+    void settle_removed_rows() {
+        if (!mateo_present) unmount_mateo_row();
+    }
+
+    AgentMount project_mount() {
+        return project.mount(main_template, project_slot, tabs_handle);
+    }
+
+private:
+    ViewHirUnit hir;
+    std::string sidecar;
+    NodeId root_node = kNoNode;
+    NodeId project_node = kNoNode;
+    NodeId token_node = kNoNode;
+    NodeId billing_node = kNoNode;
+    NodeId weekly_node = kNoNode;
+    NodeId priya_node = kNoNode;
+    NodeId mateo_node = kNoNode;
+
+    static constexpr std::array<std::string_view, 24> member_names{{
+        "Ada Li", "Rafael Kim", "Leila Chen", "Omar Ali", "Mia Tan", "Noah Singh",
+        "Elena Park", "Jules Martin", "Inez Wu", "Dario Costa", "Priya Shah", "Nia Jones",
+        "Arun Mehta", "Sofia Reed", "Amir Khan", "Luz Vega", "Zoe Lin", "Tess Novak",
+        "Ken Ito", "Hana Mori", "Idris Cole", "Sam Rivera", "Lena Silva", "Mateo Cruz",
+    }};
+
+    static AgentValueDomain text_domain() {
+        return {.kind = AgentDomainKind::Text};
+    }
+
+    static AgentValueDomain bool_domain() {
+        return {.kind = AgentDomainKind::Bool};
+    }
+
+    void build_hir() {
+        ViewTemplate main;
+        main.template_id = main_template;
+        main.nodes.reserve(email_panel_slot);
+        for (uint32_t slot = 1; slot <= email_panel_slot; ++slot)
+            main.nodes.push_back(descriptor_node(slot));
+        main.nodes[list_slot - 1].children.push_back({
+            .kind = ChildKind::Each,
+            .index = row_template,
+            .else_template = kNoIndex,
+            .structural_slot_id = row_each_slot,
+            .expression = {constant(U32, member_names.size())},
+        });
+        main.nodes[hidden_slot - 1].children.push_back({
+            .kind = ChildKind::Node,
+            .index = recovery_slot - 1,
+            .structural_slot_id = recovery_slot,
+        });
+
+        ViewTemplate row;
+        row.template_id = row_template;
+        row.nodes = {
+            descriptor_node(row_name_slot, PrimitiveKind::Text),
+            descriptor_node(row_role_slot, PrimitiveKind::Input),
+            descriptor_node(row_menu_slot),
+            descriptor_node(row_delete_slot),
+        };
+        row.nodes[row_menu_slot - 1].children.push_back({
+            .kind = ChildKind::Node,
+            .index = row_delete_slot - 1,
+            .structural_slot_id = row_delete_slot,
+        });
+        hir.view_id = 77;
+        hir.templates = {std::move(main), std::move(row)};
+
+        const auto add = [&](uint32_t template_id, uint32_t slot, std::string kind, std::string label,
+                             AgentPolicy policy, std::vector<std::string> chain = {},
+                             AgentValueDomain domain = {}, AgentValueOrigin origin = AgentValueOrigin::Public,
+                             uint8_t flags = 0, std::string prompt = {}) -> AgentNodeDescriptor& {
+            auto& descriptor = hir.agent_descriptors.emplace_back();
+            descriptor.template_id = template_id;
+            descriptor.structural_slot_id = slot;
+            descriptor.component_kind = std::move(kind);
+            descriptor.label = std::move(label);
+            descriptor.section_chain = std::move(chain);
+            descriptor.value_domain = std::move(domain);
+            descriptor.policy_kind = policy;
+            descriptor.confirmation_prompt = std::move(prompt);
+            descriptor.origin = origin;
+            descriptor.agent_flags = flags;
+            return descriptor;
+        };
+        const auto action = [&](AgentNodeDescriptor& descriptor, std::string name,
+                                std::vector<CodecId> args = {}) {
+            const auto index = static_cast<uint32_t>(hir.callback_imports.size());
+            hir.callback_imports.push_back({uint64_t(index) + 1, uint64_t(index) + 1001,
+                                            CallbackRole::AgentActionEntry, true, name});
+            descriptor.actions.push_back({std::move(name), index, std::move(args)});
+        };
+
+        auto tabs_domain = AgentValueDomain{
+            .kind = AgentDomainKind::ClosedItems,
+            .items = {{std::string("general"), "General"},
+                      {std::string("members"), "Members"},
+                      {std::string("notifications"), "Notifications"}},
+        };
+        auto& tabs_descriptor = add(main_template, tabs_slot, "tabs", "Settings", AgentPolicy::Allow, {},
+                                    std::move(tabs_domain), AgentValueOrigin::Public, FLAG_CLOSED_DOMAIN);
+        action(tabs_descriptor, "set_value", {GermanString24});
+
+        auto& project_descriptor = add(main_template, project_slot, "input", "Project name",
+                                       AgentPolicy::Allow, {"General"}, text_domain());
+        action(project_descriptor, "set_value", {GermanString24});
+
+        auto& token_descriptor = add(main_template, token_slot, "input", "API token",
+                                     AgentPolicy::Secret, {"General"}, text_domain(),
+                                     AgentValueOrigin::Sensitive);
+        action(token_descriptor, "set_value", {GermanString24});
+        action(token_descriptor, "clear");
+
+        auto& billing_descriptor = add(main_template, billing_slot, "input", "Billing email",
+                                       AgentPolicy::Redact, {"General"}, text_domain());
+        action(billing_descriptor, "set_value", {GermanString24});
+
+        (void)add(main_template, reset_slot, "button", "Reset project", AgentPolicy::Deny, {"General"});
+
+        auto& list_descriptor = add(main_template, list_slot, "list", "Member list", AgentPolicy::Allow,
+                                    {"Members"}, {}, AgentValueOrigin::Public, FLAG_VIRTUAL_SOURCE);
+        action(list_descriptor, "restore", {GermanString24});
+
+        auto& delivery_descriptor = add(main_template, delivery_slot, "accordion", "Delivery",
+                                        AgentPolicy::Allow, {"Notifications"}, {},
+                                        AgentValueOrigin::Public, FLAG_REVEALS_CHILDREN);
+        action(delivery_descriptor, "open");
+
+        auto& save_descriptor = add(main_template, save_slot, "button", "Save settings",
+                                    AgentPolicy::Allow, {"Notifications"});
+        action(save_descriptor, "press");
+
+        auto& email_descriptor = add(main_template, email_slot, "switch", "Deployment alerts",
+                                     AgentPolicy::Allow, {"Notifications", "Delivery", "Email"},
+                                     bool_domain());
+        action(email_descriptor, "set_value", {Bool});
+
+        auto& digest_descriptor = add(main_template, digest_slot, "collapsible", "Digest",
+                                      AgentPolicy::Allow, {"Notifications", "Delivery", "Email"},
+                                      {}, AgentValueOrigin::Public, FLAG_REVEALS_CHILDREN);
+        action(digest_descriptor, "open");
+
+        auto& inapp_descriptor = add(main_template, inapp_slot, "switch", "Deployment alerts",
+                                     AgentPolicy::Allow, {"Notifications", "Delivery", "In-app"},
+                                     bool_domain());
+        action(inapp_descriptor, "set_value", {Bool});
+
+        auto& weekly_descriptor = add(main_template, weekly_slot, "switch", "Weekly digest",
+                                      AgentPolicy::Allow,
+                                      {"Notifications", "Delivery", "Email", "Digest"}, bool_domain());
+        action(weekly_descriptor, "set_value", {Bool});
+
+        (void)add(main_template, hidden_slot, "section", "Recovery codes", AgentPolicy::Hidden,
+                  {"General"});
+        (void)add(main_template, recovery_slot, "text", "Recovery code", AgentPolicy::Allow,
+                  {"General"}, text_domain());
+
+        (void)add(main_template, general_panel_slot, "Field", "General", AgentPolicy::Allow, {},
+                  {}, AgentValueOrigin::Public, FLAG_REVEALS_CHILDREN);
+        (void)add(main_template, members_panel_slot, "Field", "Members", AgentPolicy::Allow, {},
+                  {}, AgentValueOrigin::Public, FLAG_REVEALS_CHILDREN);
+        (void)add(main_template, notifications_panel_slot, "Field", "Notifications", AgentPolicy::Allow, {},
+                  {}, AgentValueOrigin::Public, FLAG_REVEALS_CHILDREN);
+        (void)add(main_template, email_panel_slot, "Field", "Email", AgentPolicy::Allow,
+                  {"Notifications", "Delivery"}, {}, AgentValueOrigin::Public, FLAG_REVEALS_CHILDREN);
+
+        (void)add(row_template, row_name_slot, "text", "Member name",
+                  AgentPolicy::Allow, {"Members"}, text_domain());
+
+        auto role_domain = AgentValueDomain{
+            .kind = AgentDomainKind::ClosedItems,
+            .items = {{std::string("owner"), "Owner"},
+                      {std::string("admin"), "Admin"},
+                      {std::string("member"), "Member"}},
+        };
+        auto& role_descriptor = add(row_template, row_role_slot, "select", "Member role",
+                                    AgentPolicy::Allow, {"Members"}, std::move(role_domain),
+                                    AgentValueOrigin::Public, FLAG_CLOSED_DOMAIN);
+        role_descriptor.row_text_slot = row_name_slot;
+        action(role_descriptor, "set_value", {GermanString24});
+
+        auto& menu_descriptor = add(row_template, row_menu_slot, "menu", "Member actions",
+                                    AgentPolicy::Allow, {"Members", "Member actions"}, {},
+                                    AgentValueOrigin::Public, FLAG_REVEALS_CHILDREN);
+        menu_descriptor.row_text_slot = row_name_slot;
+        action(menu_descriptor, "open");
+
+        auto& delete_descriptor = add(row_template, row_delete_slot, "button", "Delete member",
+                                      AgentPolicy::Confirm, {"Members", "Member actions"}, {},
+                                      AgentValueOrigin::Public, 0, "Delete this project member?");
+        delete_descriptor.row_text_slot = row_name_slot;
+        action(delete_descriptor, "press");
+
+        sidecar = generate_view_hir_agent_sidecar(serialize_view_hir_json(hir));
+    }
+
+    void build_visual() {
+        root_node = sim.create_node(kNoNode, box(880, 680));
+        project_node = sim.create_node(root_node, text_node("Project name", "Keel UI"));
+        token_node = sim.create_node(root_node, text_node("API token", "••••••••"));
+        billing_node = sim.create_node(root_node, text_node("Billing email", "••••••••"));
+
+        NodeSpec reset_spec = box(320, 28);
+        reset_spec.role = Role::Button;
+        reset_spec.name = "Reset project";
+        (void)sim.create_node(root_node, reset_spec);
+
+        priya_node = sim.create_node(root_node, text_node("Priya Shah", "Priya Shah"));
+        mateo_node = sim.create_node(root_node, text_node("Mateo Cruz", "Mateo Cruz"));
+        weekly_node = sim.create_node(root_node, switch_node("Weekly digest", false));
+        (void)sim.create_node(root_node, switch_node("Deployment alerts", true));
+        (void)sim.create_node(root_node, switch_node("Deployment alerts", false));
+        NodeSpec save_spec = box(320, 28);
+        save_spec.role = Role::Button;
+        save_spec.name = "Save settings";
+        (void)sim.create_node(root_node, save_spec);
+        (void)sim.commit();
+    }
+
+    static NodeSpec text_node(std::string name, std::string value) {
+        NodeSpec spec = box(320, 28);
+        spec.primitive = PrimitiveKind::Input;
+        spec.role = Role::TextBox;
+        spec.name = std::move(name);
+        spec.text = std::move(value);
+        return spec;
+    }
+
+    static NodeSpec switch_node(std::string name, bool on) {
+        NodeSpec spec = box(320, 28);
+        spec.role = Role::Button;
+        spec.name = std::move(name);
+        spec.style.repaint_boundary = true;
+        spec.style.paint.bg = on ? 0xff3f8f6b : 0xff30353b;
+        return spec;
+    }
+
+    void bind_state() {
+        tabs = {.sim = &sim, .codec = GermanString24, .value = word("general"),
+                .after_write = [this] { activate(tabs.value->text); }};
+        project = {.sim = &sim, .node = project_node, .value = word("Keel UI")};
+        token = {.sim = &sim, .node = token_node, .value = word("fixture-token-initial"),
+                 .is_set = true, .masked_visual = true};
+        billing = {.sim = &sim, .node = billing_node, .value = word("billing@example.invalid"),
+                   .is_set = true, .masked_visual = true};
+        email_switch = {.sim = &sim, .codec = Bool, .value = flag(true), .paint_boolean = true,
+                        .default_boolean = true, .history_key = "checked"};
+        inapp_switch = {.sim = &sim, .codec = Bool, .value = flag(false), .paint_boolean = true,
+                        .default_boolean = false, .history_key = "checked"};
+        weekly_digest = {.sim = &sim, .node = weekly_node, .codec = Bool, .value = flag(false),
+                         .paint_boolean = true, .default_boolean = false, .history_key = "checked",
+                         .after_write = [this] { activate("notifications"); }};
+        general_panel.open = true;
+        delivery.open = true;
+        mateo_delete.press = [this](const AgentInvocation& call) {
+            if (!mateo_present) return;
+            mateo_present = false;
+            --member_count;
+            ++list_version;
+            mateo_name.shown = false;
+            mateo_menu.shown = false;
+            mateo_delete.shown = false;
+            sim.record_agent_removal(mateo_name_handle, list_handle, call.change);
+        };
+        save.press = [this](const AgentInvocation&) { saved = true; };
+        project.after_write = [this] { activate("general"); };
+        token.after_write = [this] { activate("general"); };
+        billing.after_write = [this] { activate("general"); };
+
+        AgentHost host;
+        host.allow = [this](const AgentInvocation& call, std::string_view prompt,
+                            AgentHost::Time deadline, std::stop_token) {
+            check(deadline > monotonic);
+            if (call.reveal) {
+                ++reveal_approvals;
+                return AgentDecision::Allow;
+            }
+            ++approvals;
+            last_prompt = std::string(prompt);
+            if (during_approval) during_approval();
+            if (approval_mode == ApprovalMode::Deny) return AgentDecision::Deny;
+            if (approval_mode == ApprovalMode::Expire) {
+                monotonic = deadline;
+                return AgentDecision::Allow;
+            }
+            human_confirmed = true;
+            return AgentDecision::Allow;
+        };
+        host.monotonic_now = [this] { return monotonic; };
+        sim.attach_agent(hir, sidecar, std::move(host));
+
+        tabs_handle = sim.mount_agent(tabs.mount(main_template, tabs_slot));
+        general_panel_handle = sim.mount_agent(
+            general_panel.mount(main_template, general_panel_slot));
+        project_handle = sim.mount_agent(project.mount(main_template, project_slot, general_panel_handle));
+        token_handle = sim.mount_agent(token.mount(main_template, token_slot, general_panel_handle));
+        billing_handle = sim.mount_agent(billing.mount(main_template, billing_slot, general_panel_handle));
+        reset.sim = &sim;
+        reset.text = "Reset project";
+        reset_handle = sim.mount_agent(reset.mount(main_template, reset_slot, general_panel_handle));
+
+        members_panel_handle = sim.mount_agent(
+            members_panel.mount(main_template, members_panel_slot));
+        list_handle = sim.mount_agent({
+            .template_id = main_template,
+            .structural_slot_id = list_slot,
+            .parent = members_panel_handle,
+            .read = [this] { return AgentState{.shown = true, .version = list_version}; },
+            .virtual_page = [this](size_t from, size_t limit) {
+                AgentVirtualPage page;
+                const auto end = std::min(member_names.size(), from + limit);
+                for (size_t i = from; i < end; ++i) {
+                    if (member_names[i] == "Mateo Cruz" && !mateo_present) continue;
+                    AgentVirtualRow row{row_template, row_name_slot, std::string(member_names[i]), {}};
+                    if (i == 10) row.mounted = priya_name_handle;
+                    if (i == 23) row.mounted = mateo_name_handle;
+                    page.rows.push_back(std::move(row));
+                }
+                if (end < member_names.size()) page.from = end;
+                return page;
+            },
+            .dispatch = [this](const AgentInvocation& call, std::stop_token) {
+                if (call.action != "restore" || mateo_present || call.args.size() != 1 ||
+                    call.args[0].text != "m24")
+                    return AgentDispatch{.committed = false, .error = "unsupported restore"};
+                unmount_mateo_row();
+                mateo_present = true;
+                ++member_count;
+                ++list_version;
+                mateo_name.shown = true;
+                mateo_menu.shown = true;
+                mateo_delete.shown = true;
+                mateo_menu.set_open(false);
+                mount_mateo_row();
+                return AgentDispatch{.committed = true, .restored = mateo_name_handle};
+            },
+        });
+
+        priya_name = {.sim = &sim, .node = priya_node, .value = word("Priya Shah")};
+        priya_role = {.sim = &sim, .value = word("member"),
+                      .after_write = [this] { activate("members"); }};
+        mateo_name = {.sim = &sim, .node = mateo_node, .value = word("Mateo Cruz")};
+        priya_name_handle = sim.mount_agent(priya_name.mount(row_template, row_name_slot, list_handle, "m11"));
+        priya_role_handle = sim.mount_agent(priya_role.mount(row_template, row_role_slot, list_handle, "m11"));
+        mateo_delete.sim = &sim;
+        mateo_delete.text = "Delete member";
+        mount_mateo_row();
+
+        notifications_panel_handle = sim.mount_agent(
+            notifications_panel.mount(main_template, notifications_panel_slot));
+        delivery_handle = sim.mount_agent(
+            delivery.mount(main_template, delivery_slot, notifications_panel_handle));
+        email_panel_handle = sim.mount_agent(email_panel.mount(main_template, email_panel_slot, delivery_handle));
+        email_handle = sim.mount_agent(email_switch.mount(main_template, email_slot, email_panel_handle));
+        digest_handle = sim.mount_agent(digest.mount(main_template, digest_slot, email_panel_handle));
+        weekly_handle = sim.mount_agent(weekly_digest.mount(main_template, weekly_slot, digest_handle));
+        inapp_handle = sim.mount_agent(inapp_switch.mount(main_template, inapp_slot, delivery_handle));
+        save.sim = &sim;
+        save.text = "Save settings";
+        save_handle = sim.mount_agent(save.mount(main_template, save_slot, notifications_panel_handle));
+    }
+
+    void unmount_mateo_row() {
+        if (mateo_name_handle.generation != 0) (void)sim.unmount_agent(mateo_name_handle);
+        if (mateo_menu_handle.generation != 0) (void)sim.unmount_agent(mateo_menu_handle);
+        if (mateo_delete_handle.generation != 0) (void)sim.unmount_agent(mateo_delete_handle);
+    }
+
+    void mount_mateo_row() {
+        mateo_name_handle = sim.mount_agent(
+            mateo_name.mount(row_template, row_name_slot, list_handle, "m24"));
+        mateo_menu_handle = sim.mount_agent(
+            mateo_menu.mount(row_template, row_menu_slot, list_handle, "m24"));
+        mateo_delete_handle = sim.mount_agent(
+            mateo_delete.mount(row_template, row_delete_slot, list_handle, "m24"));
+    }
+};
 
 void test_mount_abi() {
     FrameArena arena(256);
@@ -437,6 +1240,404 @@ void test_sim_events_and_invariants() {
     check(batch.string(batch.op(0).payload.text.text) == received);
 }
 
+void test_sim_clock() {
+    SimClock clock(100);
+    std::vector<int> fired;
+    (void)clock.schedule(20, [&] {
+        check(clock.now_ms() == 120);
+        fired.push_back(1);
+    });
+    (void)clock.schedule(10, [&] {
+        check(clock.now_ms() == 110);
+        fired.push_back(2);
+    });
+    (void)clock.schedule(10, [&] {
+        check(clock.now_ms() == 110);
+        fired.push_back(3);
+    });
+    (void)clock.schedule(500, [&] {
+        check(clock.now_ms() == 600);
+        fired.push_back(4);
+    });
+    check(clock.now_ms() == 100);
+    check(clock.settle(100) == 100);
+    check(clock.now_ms() == 200 && !clock.is_quiescent());
+    check((fired == std::vector<int>{2, 3, 1}));
+    check(clock.settle(500) == 400);
+    check(clock.now_ms() == 600 && clock.is_quiescent());
+    check((fired == std::vector<int>{2, 3, 1, 4}));
+
+    const auto canceled = clock.schedule(10, [&] { check(false, "canceled timer fired"); });
+    check(clock.cancel(canceled));
+    check(!clock.cancel(canceled));
+    check(clock.settle(10) == 0 && clock.now_ms() == 600);
+
+    SimClock film_clock(0);
+    std::vector<uint64_t> samples, callbacks;
+    (void)film_clock.schedule(30, [&] { callbacks.push_back(film_clock.now_ms()); });
+    (void)film_clock.schedule(100, [&] { callbacks.push_back(film_clock.now_ms()); });
+    film_clock.film(100, 30, [&](uint64_t elapsed) { samples.push_back(elapsed); });
+    check((samples == std::vector<uint64_t>{0, 30, 60, 90, 100}));
+    check((callbacks == std::vector<uint64_t>{30, 100}) && film_clock.is_quiescent());
+
+    bool reentrant_rejected = false;
+    (void)clock.schedule(0, [&] {
+        try {
+            (void)clock.settle(1);
+        } catch (const std::invalid_argument&) {
+            reentrant_rejected = true;
+        }
+    });
+    check(clock.settle(1) == 0 && reentrant_rejected);
+}
+
+void test_sim_clock_callback_cap() {
+    for (const bool use_advance : {false, true}) {
+        SimClock clock;
+        size_t fired = 0;
+        std::vector<uint64_t> observed;
+        for (size_t i = 0; i < 513; ++i) {
+            (void)clock.schedule(1, [&] {
+                ++fired;
+                if (fired == 513) observed.push_back(clock.now_ms());
+            });
+        }
+        if (use_advance) {
+            clock.advance(10);
+            check(clock.settle(10) == 0);
+        } else {
+            check(clock.settle(10) == 1);
+            (void)clock.settle(0);
+        }
+        check(fired == 513 && observed == std::vector<uint64_t>{1});
+        check(clock.now_ms() == 1);
+        check(clock.is_quiescent() && !clock.callback_limit_reached());
+    }
+
+    SimClock capped;
+    size_t fired = 0;
+    for (size_t i = 0; i < 513; ++i) (void)capped.schedule(1, [&] { ++fired; });
+    check(capped.settle(10) == 1);
+    check(fired == 512 && capped.now_ms() == 1);
+    check(capped.callback_limit_reached() && !capped.is_quiescent());
+}
+
+void test_sim_agent_generation_scope() {
+    SettingsPage page(ApprovalMode::Allow);
+    check(page.sim.has_agent());
+    Reply lookup(page.sim.query(R"({"text":"Project name"})"));
+    check(query_entries(lookup).size() == 1);
+    const auto old_ref = query_entries(lookup)[0].at("ref").text();
+    check(page.sim.unmount_agent(page.project_handle));
+    page.project_handle = page.sim.mount_agent(page.project_mount());
+
+    const auto writes = page.project.writes;
+    Reply stale(page.sim.act(R"({"steps":[{"ref":")" + old_ref +
+                                R"(","action":"set_value","args":["Stale write"]}]})"));
+    check(stale.code() == "stale_ref" && page.project.writes == writes);
+    check(page.project.value == word("Keel UI"));
+
+    Reply fresh(page.sim.query(R"({"text":"Project name"})"));
+    check(query_entries(fresh).size() == 1 && query_entries(fresh)[0].at("ref").text() != old_ref);
+    const auto fresh_ref = query_entries(fresh)[0].at("ref").text();
+    Reply write(page.sim.act(R"({"steps":[{"ref":")" + fresh_ref +
+                                R"(","action":"set_value","args":["Fresh write"]}]})"));
+    check(write.at("ok").flag() && page.project.value == word("Fresh write"));
+
+    page.sim.detach_agent();
+    check(!page.sim.has_agent());
+    try {
+        (void)page.sim.snapshot();
+        check(false, "snapshot without AgentBridge was accepted");
+    } catch (const std::invalid_argument&) {
+    }
+}
+
+void test_sim_agent_detach_during_callbacks() {
+    {
+        AgentLifecycleFixture fixture(true);
+        fixture.attach();
+        fixture.during_approval = [&] { fixture.sim.detach_agent(); };
+        (void)fixture.mount();
+        Reply result(fixture.sim.act(R"({"steps":[{"ref":"Lifecycle action","action":"press","args":[]}]})"));
+        check(result.at("ok").flag() && fixture.dispatches == 1);
+        check(!fixture.sim.has_agent());
+    }
+    {
+        AgentLifecycleFixture fixture;
+        fixture.attach();
+        fixture.during_dispatch = [&] { fixture.sim.detach_agent(); };
+        (void)fixture.mount();
+        Reply result(fixture.sim.act(R"({"steps":[{"ref":"Lifecycle action","action":"press","args":[]}]})"));
+        check(result.at("ok").flag() && fixture.dispatches == 1);
+        check(!fixture.sim.has_agent());
+    }
+}
+
+void test_sim_agent_generation_across_attachments() {
+    AgentLifecycleFixture fixture;
+    fixture.attach();
+    const auto first = fixture.mount();
+    const auto stale_ref = agent_ref(first);
+
+    fixture.sim.detach_agent();
+    fixture.attach();
+    const auto second = fixture.mount();
+    check(second.generation > first.generation);
+    check(agent_ref(second) != stale_ref);
+
+    Reply stale(fixture.sim.act(R"({"steps":[{"ref":")" + stale_ref +
+                                  R"(","action":"press","args":[]}]})"));
+    check(stale.code() == "stale_ref" && fixture.dispatches == 0);
+
+    Reply fresh(fixture.sim.act(R"({"steps":[{"ref":")" + agent_ref(second) +
+                                  R"(","action":"press","args":[]}]})"));
+    check(fresh.at("ok").flag() && fixture.dispatches == 1);
+}
+
+void test_settings_agent_full_loop() {
+    SettingsPage page(ApprovalMode::Allow);
+    const auto snapshot_fixture = load_fixture("settings_snapshot.expected.json");
+    const auto trajectory_fixture = load_fixture("settings_trajectory.expected.json");
+    const auto& approve_case = trajectory_fixture.json.at("cases").items().front();
+    const Json* act_request = nullptr;
+    const Json* act_receipt = nullptr;
+    const Json* undo_expectation = nullptr;
+    for (const auto& event : approve_case.at("events").items()) {
+        if (!act_request && event.at("op").text() == "act") act_request = &event.at("request");
+        if (event.at("expect").text() == "act_result") act_receipt = &event.at("receipt");
+        if (event.at("op").text() == "undo_source") undo_expectation = &event.at("expect");
+    }
+    check(act_request && act_receipt && undo_expectation);
+    page.during_approval = [&] {
+        page.edit_project_human("Keel UI workspace");
+        page.sim.clock().advance(300001);
+    };
+
+    Reply snapshot(page.sim.snapshot());
+    check_snapshot_fixture(snapshot, snapshot_fixture);
+    const auto* project_entry = entry_with_label(snapshot, "Project name");
+    const auto* token_entry = entry_with_label(snapshot, "API token");
+    const auto* billing_entry = entry_with_label(snapshot, "Billing email");
+    const auto* reset_entry = entry_with_label(snapshot, "Reset project");
+    check(project_entry && project_entry->at("policy_kind").text() == "Allow");
+    check(project_entry->at("value").text() == "Keel UI");
+    check(token_entry && token_entry->at("policy_kind").text() == "Secret");
+    check(token_entry->at("value").text() == "[redacted]" && token_entry->at("filled").flag());
+    check(billing_entry && billing_entry->at("policy_kind").text() == "Redact");
+    check(billing_entry->at("value").text() == "[redacted]" && billing_entry->at("is_set").flag());
+    check(reset_entry && reset_entry->at("policy_kind").text() == "Deny");
+    check(entry_with_label(snapshot, "Recovery codes") == nullptr);
+
+    Reply project_query(page.sim.query(R"({"text":"Project name"})"));
+    check(query_entries(project_query).size() == 1);
+    const auto project_ref = query_entries(project_query)[0].at("ref").text();
+    const auto priya_ref = agent_ref(page.priya_role_handle);
+    const auto weekly_ref = agent_ref(page.weekly_handle);
+
+    Reply result(page.sim.act(normalized_json(*act_request)));
+    check(result.at("ok").flag() && result.at("turn_id").number<uint64_t>() == 1);
+    page.settle_removed_rows();
+    const auto& steps = result.at("steps").items();
+    const auto& expected_steps = act_receipt->at("steps").items();
+    check(steps.size() == expected_steps.size());
+    std::map<std::string, std::string> refs;
+    for (size_t i = 0; i < steps.size(); ++i) {
+        check(steps[i].at("index").number<size_t>() ==
+              expected_steps[i].at("index").number<size_t>());
+        check(steps[i].at("action").text() == expected_steps[i].at("action").text());
+        check(steps[i].at("committed").flag() == expected_steps[i].at("committed").flag());
+        refs.emplace(expected_steps[i].at("ref").text(), steps[i].at("ref").text());
+    }
+    const auto& expected_reveals = act_receipt->at("reveals").items();
+    const auto& actual_reveals = result.at("reveals").items();
+    check(actual_reveals.size() == expected_reveals.size());
+    for (size_t i = 0; i < expected_reveals.size(); ++i)
+        check_semantic(actual_reveals[i], expected_reveals[i]);
+    if (const auto* expected_values = std::get_if<Json::Object>(&act_receipt->at("values").value)) {
+        for (const auto& [expected_ref, expected_value] : *expected_values) {
+            const auto mapped = refs.find(expected_ref);
+            check(mapped != refs.end());
+            check_semantic(result.at("values").at(mapped->second), expected_value);
+        }
+    }
+    check(result.at("values").at(project_ref).text() == "Keel UI workspace");
+    check(result.at("values").at(priya_ref).text() == "admin");
+    check(result.at("values").at(weekly_ref).flag());
+    check(page.approvals == 1 && page.human_confirmed);
+    check(page.last_prompt == "Delete this project member?");
+    check(page.reveal_approvals == 4);
+    check(page.sim.clock().now_ms() == 300001);
+    check(page.monotonic == AgentHost::Time{});
+    check(page.saved && !page.mateo_present && page.member_count == 23);
+    check(page.active_tab == "notifications" && page.weekly_digest.value == flag(true));
+
+    check(page.project.value == word("Keel UI workspace"));
+    Reply mateo(page.sim.query(R"({"text":"Mateo Cruz"})"));
+    check(query_entries(mateo).empty());
+    Reply after_snapshot(page.sim.snapshot());
+    check(entry_with_label(after_snapshot, "Recovery codes") == nullptr);
+    check(entry_with_label(after_snapshot, "Mateo Cruz") == nullptr);
+    const auto* weekly_entry = entry_with_label(after_snapshot, "Weekly digest");
+    check(weekly_entry && weekly_entry->at("value").flag());
+
+    Reply history(page.sim.history());
+    check(history.items().size() == 5);
+    check(history.items()[0].at("label").text() == "Project name");
+    check(history.items()[2].at("source").text() == "Keyboard");
+    check(history.items()[3].at("label").text() == "Member list");
+    check(history.items()[3].at("key").text() == "m24.present");
+    for (const auto& transcript : {snapshot.wire, project_query.wire, result.wire, after_snapshot.wire, history.wire}) {
+        check(transcript.find("fixture-token-initial") == std::string::npos);
+        check(transcript.find("billing@example.invalid") == std::string::npos);
+        check(transcript.find("fixture-recovery-code") == std::string::npos);
+    }
+
+    const auto old_delete_ref = agent_ref(page.mateo_delete_handle);
+    const auto old_delete_generation = page.mateo_delete_handle.generation;
+    Reply undone(page.sim.undo_source(UndoSource::Agent));
+    check_semantic(undone.at("reverted_entry_ids"), undo_expectation->at("reverted_entry_ids"));
+    check_semantic(undone.at("skipped"), undo_expectation->at("skipped"));
+    const auto& restored = undone.at("restored_keyed_items").items();
+    check(restored.size() == 1);
+    check(restored[0].at("key").text() == "m24" && restored[0].at("action").text() == "restore");
+    check(restored[0].at("generation").number<uint64_t>().value_or(0) > old_delete_generation);
+    check(page.active_tab == "notifications" && page.project.value == word("Keel UI workspace"));
+    check(page.mateo_present && page.member_count == 24 && page.priya_role.value == word("member"));
+    check(page.weekly_digest.value == flag(false));
+    check(page.mateo_name_handle.generation > old_delete_generation);
+
+    Reply final_history(page.sim.history());
+    const auto& expected_history = approve_case.at("history_after_undo").items();
+    const auto& final_history_entries = final_history.items();
+    check(final_history_entries.size() == expected_history.size());
+    for (size_t i = 0; i < expected_history.size(); ++i)
+        check_semantic(final_history_entries[i], expected_history[i], {"ref_id"});
+
+    Reply stale(page.sim.act(R"({"steps":[{"ref":")" + old_delete_ref +
+                                R"(","action":"press","args":[]}]})"));
+    check(stale.code() == "stale_ref" && stale.at("steps").items().empty());
+    for (const auto& transcript : {undone.wire, final_history.wire, stale.wire}) {
+        check(transcript.find("fixture-token-initial") == std::string::npos);
+        check(transcript.find("billing@example.invalid") == std::string::npos);
+        check(transcript.find("fixture-recovery-code") == std::string::npos);
+    }
+}
+
+void test_settings_agent_denied_and_expired() {
+    {
+        SettingsPage page(ApprovalMode::Deny);
+        page.sim.clock().advance(300001);
+        check(page.monotonic == AgentHost::Time{});
+        Reply result(page.sim.act(R"({"steps":[
+            {"ref":"General > Project name","action":"set_value","args":["Partial"]},
+            {"ref":"Mateo Cruz","action":"press","args":[]}
+        ]})"));
+        check(result.code() == "approval_denied");
+        check(result.at("failed_step").at("index").number<size_t>() == 1);
+        const auto& steps = result.at("steps").items();
+        check(steps.size() == 1 && steps[0].at("committed").flag());
+        check(page.project.value == word("Partial"));
+        check(page.mateo_present && !page.mateo_menu.open && page.member_count == 24);
+        check(page.approvals == 1 && !page.human_confirmed);
+        Reply history(page.sim.history());
+        check(history.items().size() == 1);
+    }
+    {
+        SettingsPage page(ApprovalMode::Expire);
+        Reply result(page.sim.act(R"({"steps":[
+            {"ref":"Mateo Cruz","action":"press","args":[]}
+        ]})"));
+        check(result.code() == "approval_expired");
+        check(result.at("failed_step").at("index").number<size_t>() == 0);
+        check(result.at("steps").items().empty());
+        check(page.mateo_present && !page.mateo_menu.open && page.member_count == 24);
+        check(page.approvals == 1 && page.monotonic > AgentHost::Time{});
+        check(page.sim.history() == "[]");
+    }
+}
+
+void test_settings_agent_secret_and_policy() {
+    SettingsPage page(ApprovalMode::Allow);
+    Reply snapshot(page.sim.snapshot());
+    check(entry_with_label(snapshot, "Recovery codes") == nullptr);
+    Reply hidden(page.sim.query(R"({"text":"Recovery code"})"));
+    check(query_entries(hidden).empty());
+
+    Reply reset(page.sim.act(R"({"steps":[
+        {"ref":"Reset project","action":"press","args":[]}
+    ]})"));
+    check(reset.code() == "policy_denied");
+
+    Reply token_guess(page.sim.act(R"({"steps":[
+        {"ref":"API token","action":"expect","args":["fixture-token-initial"]}
+    ]})"));
+    check(token_guess.code() == "policy_denied");
+
+    Reply billing_expect(page.sim.act(R"({"steps":[
+        {"ref":"Billing email","action":"expect","args":["is_set"]}
+    ]})"));
+    check(billing_expect.at("ok").flag());
+    check(!billing_expect.at("steps").items()[0].at("committed").flag());
+
+    Reply secret_write(page.sim.act(R"({"steps":[
+        {"ref":"API token","action":"set_value","args":["different-guess"]}
+    ]})"));
+    check(secret_write.at("ok").flag());
+    const auto token_ref = secret_write.at("steps").items()[0].at("ref").text();
+    check(secret_write.at("values").at(token_ref).text() == "[redacted]");
+    Reply secret_clear(page.sim.act(R"({"steps":[
+        {"ref":"API token","action":"clear","args":[]}
+    ]})"));
+    check(secret_clear.at("ok").flag() && page.token.is_set == false);
+    check(secret_clear.at("values").at(token_ref).text() == "[redacted]");
+
+    Reply history(page.sim.history());
+    check(history.items().size() == 2);
+    for (const auto& record : history.items()) {
+        check(record.at("redacted").flag());
+        check(record.at("previous").text() == "[redacted]" && record.at("value").text() == "[redacted]");
+    }
+    for (const auto& transcript : {snapshot.wire, hidden.wire, reset.wire, token_guess.wire,
+                                   billing_expect.wire, secret_write.wire, secret_clear.wire, history.wire}) {
+        check(transcript.find("fixture-token-initial") == std::string::npos);
+        check(transcript.find("billing@example.invalid") == std::string::npos);
+        check(transcript.find("different-guess") == std::string::npos);
+    }
+}
+
+void test_settings_agent_trace_budget() {
+    SettingsPage page(ApprovalMode::Allow);
+    page.notifications_panel.set_open(true);
+    page.email_panel.set_open(true);
+    page.delivery.set_open(true);
+    page.digest.set_open(true);
+    page.sim.clear_trace();
+    Reply result(page.sim.act(R"({"steps":[
+        {"ref":"Notifications > Delivery > Email > Digest > Weekly digest",
+         "action":"set_value","args":[true]}
+    ]})"));
+    check(result.at("ok").flag() && page.weekly_digest.value == flag(true));
+    const auto& trace = page.sim.trace();
+    check(trace.mount_ops <= 2 && trace.mount_ops == page.sim.last_batch().size());
+    check(trace.relayout_nodes == 0);
+    check(trace.repaint_layers == 1 && trace.composite_ops == 0);
+    check(trace.heap_allocs == 0);
+    check(page.sim.last_commit_mount_ops() == trace.mount_ops);
+    check(page.sim.last_commit_relayout_nodes() == 0);
+    check(page.reveal_approvals == 0);
+
+    const auto first = page.sim.trace_json();
+    const auto second = page.sim.trace_json();
+    check(first == second);
+    const auto parsed = JsonReader(first).read();
+    check(parsed.at("mount_ops").number<size_t>() == trace.mount_ops);
+    check(parsed.at("relayout_nodes").number<size_t>() == 0);
+    check(parsed.at("repaint_layers").number<size_t>() == trace.repaint_layers);
+    check(parsed.at("composite_ops").number<size_t>() == 0);
+    check(parsed.at("heap_allocs").number<size_t>() == 0);
+}
+
 ViewNode hir_node(uint32_t slot, PrimitiveKind kind = PrimitiveKind::View) {
     ViewNode n;
     n.structural_slot_id = slot;
@@ -695,6 +1896,15 @@ int main() {
     test_text_cache();
     test_text_run();
     test_sim_events_and_invariants();
+    test_sim_clock();
+    test_sim_clock_callback_cap();
+    test_sim_agent_generation_scope();
+    test_sim_agent_detach_during_callbacks();
+    test_sim_agent_generation_across_attachments();
+    test_settings_agent_full_loop();
+    test_settings_agent_denied_and_expired();
+    test_settings_agent_secret_and_policy();
+    test_settings_agent_trace_budget();
     test_view_hir_and_trace();
     test_signal_retries_failed_each_plan();
     test_release_gate();

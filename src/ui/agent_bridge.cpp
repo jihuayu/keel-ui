@@ -505,7 +505,14 @@ std::string_view reason_name(ChangeReason reason) {
     return names[static_cast<size_t>(reason)];
 }
 
-ChangeReason reason_for(std::string_view action) {
+ChangeReason reason_for(std::string_view action, const Node& node) {
+    if (action == "set_value") {
+        if (node.descriptor().value_domain.kind == AgentDomainKind::ClosedItems)
+            return ChangeReason::ItemPress;
+        if (node.descriptor().value_domain.kind == AgentDomainKind::Bool)
+            return ChangeReason::Press;
+        return ChangeReason::InputChange;
+    }
     if (action.starts_with("set_")) return ChangeReason::InputChange;
     if (action == "clear") return ChangeReason::ClearPress;
     if (action == "press") return ChangeReason::Press;
@@ -570,8 +577,9 @@ AgentSidecar load_hir(std::string_view hir, std::string_view sidecar) {
 } // namespace
 
 struct AgentBridge::Impl {
-    Impl(AgentSidecar sidecar, AgentHost callbacks)
-        : schema(std::move(sidecar.nodes)), host(std::move(callbacks)) {
+    Impl(AgentSidecar sidecar, AgentHost callbacks, uint64_t generation_base)
+        : schema(std::move(sidecar.nodes)), host(std::move(callbacks)), next_generation(generation_base) {
+        if (next_generation == 0) throw std::invalid_argument("agent generation space exhausted");
         if (!host.monotonic_now) host.monotonic_now = std::chrono::steady_clock::now;
         host.max_approval_age = std::clamp(host.max_approval_age, std::chrono::milliseconds(0),
                                           std::chrono::milliseconds(std::chrono::minutes(5)));
@@ -611,7 +619,7 @@ struct AgentBridge::Impl {
     std::vector<NodePtr> slots;
     std::vector<uint32_t> free_slots;
     std::map<uint64_t, NodePtr> view;
-    uint64_t next_generation = 1;
+    uint64_t next_generation;
     std::vector<Change> journal;
     std::map<Field, uint64_t> revisions;
 
@@ -732,8 +740,7 @@ struct AgentBridge::Impl {
         if (node.policy.mask || (state.value && !is_default)) fields.emplace_back("value", public_value(node, state));
         if (state.is_set) fields.emplace_back(node.policy.mask == Secret ? "filled" : "is_set", boolean(*state.is_set));
         if (state.is_open) fields.emplace_back("is_open", boolean(*state.is_open));
-        if (node.policy.mask == Secret) fields.emplace_back("error", json_quote(redaction));
-        else if (state.error) fields.emplace_back("error", json_quote(node.policy.mask ? redaction : *state.error));
+        if (state.error) fields.emplace_back("error", json_quote(node.policy.mask ? redaction : *state.error));
         if (!node.policy.prompt.empty()) fields.emplace_back("confirmation_prompt", json_quote(node.policy.prompt));
         std::vector<std::string> actions;
         for (const auto& action : d.actions)
@@ -1092,7 +1099,7 @@ struct AgentBridge::Impl {
     std::vector<std::vector<size_t>> undo_groups() const {
         std::vector<std::vector<size_t>> groups;
         std::map<Field, size_t> by_field;
-        for (size_t i = journal.size(); i-- > 0;) {
+        for (size_t i = 0; i < journal.size(); ++i) {
             const auto& change = journal[i];
             if (change.reverted || change.meta.source != ChangeSource::Agent) continue;
             const auto [it, inserted] = by_field.emplace(change.field, groups.size());
@@ -1171,8 +1178,8 @@ struct AgentBridge::Impl {
         const auto groups = undo_groups();
         for (size_t index = 0; index < groups.size(); ++index) {
             const auto& entries = groups[index];
-            const auto latest = journal[entries.front()];
-            const auto first = journal[entries.back()];
+            const auto latest = journal[entries.back()];
+            const auto first = journal[entries.front()];
             std::optional<Failure> failure;
             if (cancel.stop_requested()) failure = Failure{"cancelled", {}};
             else if (std::ranges::any_of(entries, [&](size_t entry) { return journal[entry].redacted; }))
@@ -1250,12 +1257,15 @@ struct AgentBridge::Impl {
     }
 };
 
-AgentBridge::AgentBridge(std::string_view hir, std::string_view sidecar, AgentHost host)
-    : impl_(std::make_unique<Impl>(load_hir(hir, sidecar), std::move(host))) {}
+AgentBridge::AgentBridge(std::string_view hir, std::string_view sidecar, AgentHost host,
+                         uint64_t generation_base)
+    : impl_(std::make_unique<Impl>(load_hir(hir, sidecar), std::move(host), generation_base)) {}
 
 AgentBridge::AgentBridge(std::span<const uint8_t> kview, const ViewHostRegistry& registry,
-                         bool sandbox_mode, std::string_view sidecar, AgentHost host)
-    : impl_(std::make_unique<Impl>(load_kview(kview, registry, sandbox_mode, sidecar), std::move(host))) {}
+                         bool sandbox_mode, std::string_view sidecar, AgentHost host,
+                         uint64_t generation_base)
+    : impl_(std::make_unique<Impl>(load_kview(kview, registry, sandbox_mode, sidecar),
+                                   std::move(host), generation_base)) {}
 
 AgentBridge::~AgentBridge() = default;
 
@@ -1299,6 +1309,11 @@ bool AgentBridge::unmount(AgentHandle handle) {
         impl_->free_slots.push_back(old.idx);
     }
     return true;
+}
+
+uint64_t AgentBridge::next_generation() const {
+    const std::lock_guard lock(impl_->mutex);
+    return impl_->next_generation;
 }
 
 void AgentBridge::record_change(AgentHandle handle, std::optional<Literal> previous,
@@ -1475,7 +1490,8 @@ std::string AgentBridge::act(std::string_view request, std::stop_token cancel) {
     for (size_t index = 0; index < preflight.size(); ++index) {
         const auto& step = preflight[index];
         Disclosures temporary;
-        const auto executed = impl_->execute(turn, index, step, temporary, cancel, reason_for(step.action));
+        const auto executed = impl_->execute(
+            turn, index, step, temporary, cancel, reason_for(step.action, *step.node));
         if (executed.failure) {
             temporary.rollback();
             if (executed.committed) result.step(index, step, true, false);
