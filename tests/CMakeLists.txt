@@ -1,4 +1,18 @@
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    if(CMAKE_OSX_SYSROOT MATCHES "[Ii][Pp]hone[Ss]imulator")
+        set(KEEL_IOS_SIMULATOR "" CACHE STRING "Booted simulator UDID for executing UIKit tests")
+        add_executable(keel_ui_host_ios_tests MACOSX_BUNDLE test_ui_host_ios.mm)
+        target_compile_options(keel_ui_host_ios_tests PRIVATE -fobjc-arc)
+        target_link_libraries(keel_ui_host_ios_tests PRIVATE keel_ui_host_ios)
+        set_target_properties(keel_ui_host_ios_tests PROPERTIES MACOSX_BUNDLE_INFO_PLIST
+            "${PROJECT_SOURCE_DIR}/packaging/apple/HostTests-Info.plist")
+        if(KEEL_IOS_SIMULATOR)
+            add_test(NAME keel_ui_host_ios_tests
+                COMMAND bash "${PROJECT_SOURCE_DIR}/scripts/test_ios_host.sh"
+                    "${KEEL_IOS_SIMULATOR}" "$<TARGET_BUNDLE_DIR:keel_ui_host_ios_tests>")
+            set_tests_properties(keel_ui_host_ios_tests PROPERTIES TIMEOUT 90)
+        endif()
+    endif()
     return()
 endif()
 

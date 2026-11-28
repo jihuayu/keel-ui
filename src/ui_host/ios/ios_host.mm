@@ -219,7 +219,11 @@ struct IosNativeHost::State {
     NSLayoutConstraint* content_bottom = nil;
     __weak UIViewController* attached_parent = nil;
     __weak UIViewController* sheet = nil;
+    bool sheet_presenting = false;
+    std::optional<bool> sheet_dismissal;
     UIAlertController* confirmation = nil;
+    bool confirmation_presenting = false;
+    bool confirmation_dismiss_requested = false;
     std::function<void(bool)> confirmation_resolution;
     std::string confirmation_text;
     Node root;
@@ -235,12 +239,37 @@ struct IosNativeHost::State {
         return navigation.topViewController;
     }
 
-    void finish_confirmation(bool approved, bool dismiss) {
+    void dismiss_sheet(bool animated) {
+        if (sheet_presenting) {
+            sheet_dismissal = animated;
+            return;
+        }
+        auto content = sheet;
+        sheet = nil;
+        sheet_dismissal.reset();
+        if (content.presentingViewController) {
+            [content dismissViewControllerAnimated:animated completion:nil];
+        }
+    }
+
+    void dismiss_alert() {
         auto alert = confirmation;
         confirmation = nil;
+        confirmation_dismiss_requested = false;
+        [alert.presentingViewController dismissViewControllerAnimated:NO completion:nil];
+    }
+
+    void finish_confirmation(bool approved, bool dismiss) {
+        if (!confirmation || confirmation_dismiss_requested) return;
         confirmation_text.clear();
         auto callback = std::exchange(confirmation_resolution, {});
-        if (dismiss) [alert dismissViewControllerAnimated:NO completion:nil];
+        if (!dismiss) {
+            confirmation = nil;  // UIKit dismisses the alert after an action.
+        } else if (confirmation_presenting) {
+            confirmation_dismiss_requested = true;
+        } else {
+            dismiss_alert();
+        }
         if (callback) callback(approved);
     }
 
@@ -563,21 +592,28 @@ bool IosNativeHost::present_sheet(UIViewController* content, IosSheetOptions opt
     ] : @[UISheetPresentationControllerDetent.largeDetent];
     sheet.prefersGrabberVisible = options.shows_grabber;
     state_->sheet = content;
-    [presenter presentViewController:content animated:animated completion:nil];
+    state_->sheet_presenting = true;
+    const std::weak_ptr<State> weak = state_;
+    [presenter presentViewController:content animated:animated completion:^{
+        if (auto state = weak.lock()) {
+            state->sheet_presenting = false;
+            if (state->sheet_dismissal) state->dismiss_sheet(*state->sheet_dismissal);
+        } else if (content.presentingViewController) {
+            [content dismissViewControllerAnimated:NO completion:nil];
+        }
+    }];
     return true;
 }
 
 void IosNativeHost::dismiss_sheet(bool animated) {
     require_main_thread();
-    auto sheet = state_->sheet;
-    state_->sheet = nil;
-    if (sheet.presentingViewController) [sheet dismissViewControllerAnimated:animated completion:nil];
+    state_->dismiss_sheet(animated);
 }
 
 UISheetPresentationController* IosNativeHost::native_sheet() const {
     require_main_thread();
     auto sheet = state_->sheet;
-    return sheet.presentingViewController ? sheet.sheetPresentationController : nil;
+    return !state_->sheet_dismissal && sheet.presentingViewController ? sheet.sheetPresentationController : nil;
 }
 
 void IosNativeHost::haptic(IosHaptic feedback) const {
@@ -678,7 +714,15 @@ bool IosNativeHost::present_confirmation(std::string prompt, std::function<void(
     state_->confirmation = alert;
     state_->confirmation_text = std::move(prompt);
     state_->confirmation_resolution = std::move(resolution);
-    [presenter presentViewController:alert animated:NO completion:nil];
+    state_->confirmation_presenting = true;
+    [presenter presentViewController:alert animated:NO completion:^{
+        if (auto state = weak.lock()) {
+            state->confirmation_presenting = false;
+            if (state->confirmation_dismiss_requested) state->dismiss_alert();
+        } else {
+            [alert.presentingViewController dismissViewControllerAnimated:NO completion:nil];
+        }
+    }];
     return true;
 }
 
@@ -693,7 +737,8 @@ void IosNativeHost::dismiss_confirmation() {
 
 bool IosNativeHost::confirmation_visible() const {
     require_main_thread();
-    return state_->confirmation.presentingViewController != nil;
+    return !state_->confirmation_dismiss_requested &&
+           state_->confirmation.presentingViewController != nil;
 }
 
 std::string IosNativeHost::confirmation_prompt() const {
