@@ -13,6 +13,7 @@ pub enum ChangeSource {
     Virtual,
     Programmatic,
     Agent { turn_id: u64 },
+    Human,
 }
 
 pub enum ChangeReason {

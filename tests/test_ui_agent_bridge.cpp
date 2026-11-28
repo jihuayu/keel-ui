@@ -731,7 +731,7 @@ void undo_drift_and_keyed_removal() {
     });
     check(restoration != journal.items().end() && restoration->at("value").flag());
     const Reply next(bridge->act(R"({"steps":[]})"));
-    check(next.at("turn_id").number<uint64_t>() == 2);
+    check(undo.at("turn_id").number<uint64_t>() == 2 && next.at("turn_id").number<uint64_t>() == 3);
 }
 
 void failed_undo_retries_original_baseline() {
@@ -825,7 +825,8 @@ fn main() {
     assert_eq(bridge.query("{}"), "{}")
     assert_eq(bridge.act("{}"), "{}")
     assert_eq(bridge.observe(0).len, 0)
-    let UndoResult { reverted_entry_ids: reverted, skipped: skipped, restored_keyed_items: restored } = bridge.history().undo_source(.Agent)
+    let UndoResult { turn_id: turn, reverted_entry_ids: reverted, skipped: skipped, restored_keyed_items: restored } = bridge.history().undo_source(.Agent)
+    assert_eq(turn, 0)
     assert_eq(reverted.len(), 0)
     reverted.destroy()
     skipped.destroy()

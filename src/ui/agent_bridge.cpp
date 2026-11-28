@@ -490,7 +490,7 @@ struct Field {
 
 std::string source_json(ChangeMeta meta) {
     constexpr std::string_view names[]{"Mouse", "Touch", "Pen", "Keyboard", "Shortcut",
-                                       "Virtual", "Programmatic", "Agent"};
+                                       "Virtual", "Programmatic", "Agent", "Human"};
     if (meta.source == ChangeSource::Agent)
         return object_json({{"kind", json_quote("Agent")}, {"turn_id", std::to_string(meta.turn_id)}});
     return json_quote(names[static_cast<size_t>(meta.source)]);
@@ -533,7 +533,6 @@ struct Change {
     ChangeMeta meta;
     bool redacted;
     bool reverted = false;
-    bool restoration_attempt = false;
 
     std::string json() const {
         return object_json({{"id", std::to_string(id)}, {"ref_id", json_quote(ref_id)},
@@ -546,6 +545,7 @@ struct Change {
 };
 
 struct UndoReceipt {
+    uint64_t turn_id;
     std::vector<uint64_t> reverted;
     std::vector<std::string> skipped;
     std::vector<std::string> restored;
@@ -555,7 +555,8 @@ struct UndoReceipt {
     }
 
     std::string json() const {
-        return object_json({{"reverted_entry_ids", array_json(reverted, [](uint64_t id) { return std::to_string(id); })},
+        return object_json({{"turn_id", std::to_string(turn_id)},
+                            {"reverted_entry_ids", array_json(reverted, [](uint64_t id) { return std::to_string(id); })},
                             {"skipped", array_json(skipped, std::identity{})},
                             {"restored_keyed_items", array_json(restored, std::identity{})}});
     }
@@ -592,17 +593,21 @@ struct AgentBridge::Impl {
     std::thread::id turn_owner;
     uint64_t issued = 1;
     uint64_t serving = 1;
-    uint64_t next_act_turn = 1;
+    uint64_t next_mutation_turn = 1;
 
     struct Turn {
-        explicit Turn(Impl& state, bool is_act = false)
+        explicit Turn(Impl& state, bool may_mutate = false)
             : state(state), lock(state.mutex) {
             if (state.turn_owner == std::this_thread::get_id())
                 throw std::logic_error("agent tools cannot reenter an active turn");
             const auto ticket = state.issued++;
             state.ready.wait(lock, [&] { return ticket == state.serving; });
             state.turn_owner = std::this_thread::get_id();
-            id = is_act ? state.next_act_turn++ : (uint64_t{1} << 63) | ticket;
+            if (may_mutate) begin_mutation();
+        }
+
+        void begin_mutation() {
+            if (id == 0) id = state.next_mutation_turn++;
         }
 
         ~Turn() {
@@ -614,7 +619,7 @@ struct AgentBridge::Impl {
 
         Impl& state;
         std::unique_lock<std::recursive_mutex> lock;
-        uint64_t id;
+        uint64_t id = 0;
     };
     std::vector<NodePtr> slots;
     std::vector<uint32_t> free_slots;
@@ -622,6 +627,7 @@ struct AgentBridge::Impl {
     uint64_t next_generation;
     std::vector<Change> journal;
     std::map<Field, uint64_t> revisions;
+    std::map<Field, size_t> surviving_writes;
 
     const AgentSchemaNode* descriptor(uint32_t tid, uint32_t slot) const {
         const auto found = std::ranges::lower_bound(schema, std::pair{tid, slot}, {}, [](const auto& node) {
@@ -687,11 +693,12 @@ struct AgentBridge::Impl {
         const auto& display = owner ? *owner : node;
         const auto key = owner ? (masked ? std::string(redaction) : node.binding.key + ".present")
                                : masked ? "value" : node.binding.history_key;
+        if (meta.source != ChangeSource::Agent && !restoration_attempt)
+            surviving_writes[identity] = journal.size();
         revisions[identity] = id;
         journal.push_back({id, std::move(identity), owner ? std::optional(field(*owner)) : std::nullopt,
             node.handle.generation, ref(display.handle), display.descriptor().label, key,
             masked ? std::nullopt : std::move(previous), masked ? std::nullopt : std::move(value), meta, masked});
-        journal.back().restoration_attempt = restoration_attempt;
     }
 
     bool within(const Node& node, const NodePtr& root) const {
@@ -961,6 +968,7 @@ struct AgentBridge::Impl {
         if (node->policy.denied) return failed("policy_denied", *node);
         if (changes.opened.size() == reveal_limit) return failed("reveal_limit", *node);
         const auto before = node->read();
+        turn.begin_mutation();
         const AgentInvocation call{node->handle, index, "reveal", {},
             {ChangeSource::Agent, ChangeReason::Imperative, true, turn.id}, before.version, true};
         if (auto failure = approve(turn, node, call, cancel)) return failure;
@@ -1096,12 +1104,12 @@ struct AgentBridge::Impl {
         }), &Change::json);
     }
 
-    std::vector<std::vector<size_t>> undo_groups() const {
+    std::vector<std::vector<size_t>> undo_groups(ChangeSource source) const {
         std::vector<std::vector<size_t>> groups;
         std::map<Field, size_t> by_field;
         for (size_t i = 0; i < journal.size(); ++i) {
             const auto& change = journal[i];
-            if (change.reverted || change.meta.source != ChangeSource::Agent) continue;
+            if (change.reverted || change.meta.source != source) continue;
             const auto [it, inserted] = by_field.emplace(change.field, groups.size());
             if (inserted) groups.emplace_back();
             groups[it->second].push_back(i);
@@ -1109,19 +1117,10 @@ struct AgentBridge::Impl {
         return groups;
     }
 
-    std::optional<Literal> surviving_value(const Change& initial) const {
-        for (const auto& change : journal | std::views::reverse) {
-            if (change.field == initial.field && !change.reverted && change.meta.source != ChangeSource::Agent &&
-                !change.restoration_attempt)
-                return change.value;
-        }
-        return initial.previous;
-    }
-
-    std::optional<Failure> restore_field(Turn& turn, size_t index, const Change& first, const Change& latest,
-                                         UndoReceipt& receipt, std::stop_token cancel) {
+    std::optional<Failure> restore_field(Turn& turn, size_t index, const Change& latest,
+                                        const std::optional<Literal>& wanted, UndoReceipt& receipt,
+                                        std::stop_token cancel) {
         const auto current = find_field(latest.field);
-        const auto wanted = surviving_value(first);
         const bool removed = latest.collection.has_value();
         const auto expected_revision = revision(latest.field);
         auto guard = [&] {
@@ -1173,9 +1172,9 @@ struct AgentBridge::Impl {
         return {};
     }
 
-    UndoReceipt undo(Turn& turn, std::stop_token cancel) {
-        UndoReceipt result;
-        const auto groups = undo_groups();
+    UndoReceipt undo(Turn& turn, ChangeSource source, std::stop_token cancel) {
+        UndoReceipt result{turn.id};
+        const auto groups = undo_groups(source);
         for (size_t index = 0; index < groups.size(); ++index) {
             const auto& entries = groups[index];
             const auto latest = journal[entries.back()];
@@ -1184,7 +1183,14 @@ struct AgentBridge::Impl {
             if (cancel.stop_requested()) failure = Failure{"cancelled", {}};
             else if (std::ranges::any_of(entries, [&](size_t entry) { return journal[entry].redacted; }))
                 failure = Failure{"redacted", {}};
-            else failure = restore_field(turn, index, first, latest, result, cancel);
+            else {
+                // Read the surviving write immediately before restoring this field.
+                // Earlier dispatches can release the lock for human input.
+                const auto surviving = surviving_writes.find(first.field);
+                const auto wanted = surviving == surviving_writes.end() ? first.previous
+                                                                        : journal[surviving->second].value;
+                failure = restore_field(turn, index, latest, wanted, result, cancel);
+            }
             for (const auto entry : entries | std::views::reverse) {
                 auto& change = journal[entry];
                 if (failure) result.skip(change.id, failure->code);
@@ -1518,9 +1524,14 @@ std::string AgentBridge::history() {
     return impl_->changes_json(0, false);
 }
 
-std::string AgentBridge::undo_source(UndoSource, std::stop_token cancel) {
-    Impl::Turn turn(*impl_);
-    return impl_->undo(turn, cancel).json();
+std::string AgentBridge::undo_source(UndoSource source, std::stop_token cancel) {
+    switch (source) {
+        case UndoSource::Agent: {
+            Impl::Turn turn(*impl_, true);
+            return impl_->undo(turn, ChangeSource::Agent, cancel).json();
+        }
+    }
+    throw std::invalid_argument("unknown undo source");
 }
 
 } // namespace keel::ui

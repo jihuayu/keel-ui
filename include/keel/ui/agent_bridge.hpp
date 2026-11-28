@@ -17,7 +17,7 @@ struct AgentHandle {
 
 using AgentAddress = std::variant<std::string, AgentHandle>;
 
-enum class ChangeSource { Mouse, Touch, Pen, Keyboard, Shortcut, Virtual, Programmatic, Agent };
+enum class ChangeSource { Mouse, Touch, Pen, Keyboard, Shortcut, Virtual, Programmatic, Agent, Human };
 
 enum class ChangeReason {
     TriggerPress, TriggerHover, TriggerFocus, ItemPress, Press, ClosePress, ClearPress,

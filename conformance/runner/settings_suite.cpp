@@ -2022,7 +2022,11 @@ private:
         require(text(event.at("source"), "undo source") == "Agent",
                 "trajectory undo source differs");
         require(!pending_ && !approval_, "trajectory undo occurred during an act");
+        ++turns_;
         const auto& expected = event.at("expect");
+        if (expected.at("turn_id").source.size())
+            require(number<uint64_t>(expected.at("turn_id"), "undo turn_id") == turns_,
+                    "undo turn_id differs from request order");
         const auto before = state_;
         std::set<size_t> reverted;
         for (const auto& id : vector_of<size_t>(expected.at("reverted_entry_ids"),
