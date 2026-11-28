@@ -1702,6 +1702,71 @@ void test_agent_closed_query_authorization() {
     }
 }
 
+void test_agent_closed_integer_domain() {
+    @autoreleasepool {
+        MacOsNativeHost host;
+        MacOsAgentBridge bridge(&host);
+        struct Field {
+            CodecId codec = CodecId::I64;
+            uint64_t bits = 0;
+            size_t writes = 0;
+        };
+        const auto mount_field = [&](Field& field, CodecId codec, int64_t option,
+                                     uint64_t initial, std::string label) {
+            AgentNodeDescriptor control;
+            control.template_id = 500;
+            control.structural_slot_id = 5;
+            control.component_kind = "input";
+            control.label = std::move(label);
+            control.policy_kind = AgentPolicy::Allow;
+            control.value_domain.kind = AgentDomainKind::ClosedItems;
+            control.value_domain.items.push_back(AgentItem{option, "Only"});
+            control.actions.push_back({"set_value", kNoIndex, {codec}});
+            field.codec = codec;
+            field.bits = initial;
+            return bridge.mount({
+                .descriptor = std::move(control),
+                .read = [&field] {
+                    return MacOsAgentState{.value = Literal{field.codec, field.bits, {}}};
+                },
+                .dispatch = [&field](const MacOsAgentInvocation& step) {
+                    field.bits = step.args.front().bits;
+                    ++field.writes;
+                    return MacOsAgentDispatch{true, {}};
+                },
+            });
+        };
+        const auto set_request = [](MacOsAgentHandle handle, std::string_view value) {
+            return "{\"steps\":[{\"ref\":\"c" + std::to_string(handle.generation) +
+                "\",\"action\":\"set_value\",\"args\":[\"" + std::string(value) + "\"]}]}";
+        };
+
+        Field signed_field;
+        constexpr uint64_t signed_option = uint64_t{9007199254740993ULL};
+        const auto signed_handle = mount_field(
+            signed_field, CodecId::I64, int64_t{9007199254740993LL},
+            signed_option, "Signed integer");
+        check(JsonReply(bridge.act(set_request(signed_handle, "9007199254740992"))).code() ==
+                  "invalid_structure" &&
+              signed_field.writes == 0);
+        check(JsonReply(bridge.act(set_request(signed_handle, "9007199254740993")))
+                  .at("ok").flag());
+        check(signed_field.writes == 1 && signed_field.bits == signed_option);
+
+        Field unsigned_field;
+        constexpr uint64_t unsigned_option = 9223372036854775807ULL;
+        const auto unsigned_handle = mount_field(
+            unsigned_field, CodecId::U64, std::numeric_limits<int64_t>::max(),
+            unsigned_option, "Unsigned integer");
+        check(JsonReply(bridge.act(set_request(unsigned_handle, "9223372036854775806"))).code() ==
+                  "invalid_structure" &&
+              unsigned_field.writes == 0);
+        check(JsonReply(bridge.act(set_request(unsigned_handle, "9223372036854775807")))
+                  .at("ok").flag());
+        check(unsigned_field.writes == 1 && unsigned_field.bits == unsigned_option);
+    }
+}
+
 void test_agent_dispatch_generation_recheck() {
     @autoreleasepool {
         MacOsNativeHost host;
@@ -1801,8 +1866,10 @@ int main() {
         std::cout << "PASS agent human-editing rechecks\n";
         test_agent_closed_query_authorization();
         std::cout << "PASS agent closed-query authorization and limits\n";
+        test_agent_closed_integer_domain();
+        std::cout << "PASS agent exact closed integer domains\n";
         test_agent_dispatch_generation_recheck();
         std::cout << "PASS agent dispatch generation recheck\n";
-        std::cout << "12/12 macOS native host contracts passed\n";
+        std::cout << "13/13 macOS native host contracts passed\n";
     }
 }

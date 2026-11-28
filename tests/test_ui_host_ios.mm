@@ -419,6 +419,57 @@ void test_agent_disclosure_and_numeric_codec(IosNativeHost& host) {
     check(Reply(bridge.act(request(target, "set_value", "1e-500"))).code() == "invalid_structure");
 }
 
+void test_agent_closed_integer_domain(IosNativeHost& host) {
+    IosAgentBridge bridge(&host);
+    struct Field {
+        CodecId codec = CodecId::I64;
+        uint64_t bits = 0;
+        size_t writes = 0;
+    };
+    const auto mount_field = [&](Field& field, CodecId codec, int64_t option,
+                                 uint64_t initial, std::string label) {
+        auto control = descriptor(5, std::move(label), AgentPolicy::Allow);
+        control.value_domain.kind = AgentDomainKind::ClosedItems;
+        control.value_domain.items.push_back(AgentItem{option, "Only"});
+        control.actions.front().args = {codec};
+        field.codec = codec;
+        field.bits = initial;
+        return bridge.mount({
+            .descriptor = std::move(control),
+            .read = [&field] {
+                return IosAgentState{.value = Literal{field.codec, field.bits, {}}};
+            },
+            .dispatch = [&field](const IosAgentInvocation& step) {
+                field.bits = step.args.front().bits;
+                ++field.writes;
+                return IosAgentDispatch{true, {}};
+            },
+        });
+    };
+
+    Field signed_field;
+    constexpr uint64_t signed_option = uint64_t{9007199254740993ULL};
+    const auto signed_handle = mount_field(
+        signed_field, CodecId::I64, int64_t{9007199254740993LL},
+        signed_option, "Signed integer");
+    check(Reply(bridge.act(request(signed_handle, "set_value", R"("9007199254740992")")))
+              .code() == "invalid_structure" && signed_field.writes == 0);
+    check(Reply(bridge.act(request(signed_handle, "set_value", R"("9007199254740993")")))
+              .json.at("ok").flag());
+    check(signed_field.writes == 1 && signed_field.bits == signed_option);
+
+    Field unsigned_field;
+    constexpr uint64_t unsigned_option = 9223372036854775807ULL;
+    const auto unsigned_handle = mount_field(
+        unsigned_field, CodecId::U64, std::numeric_limits<int64_t>::max(),
+        unsigned_option, "Unsigned integer");
+    check(Reply(bridge.act(request(unsigned_handle, "set_value", R"("9223372036854775806")")))
+              .code() == "invalid_structure" && unsigned_field.writes == 0);
+    check(Reply(bridge.act(request(unsigned_handle, "set_value", R"("9223372036854775807")")))
+              .json.at("ok").flag());
+    check(unsigned_field.writes == 1 && unsigned_field.bits == unsigned_option);
+}
+
 void test_agent_closed_query_authorization(IosNativeHost& host) {
     struct Panel {
         bool open = false;
@@ -690,6 +741,7 @@ void run_tests(UIWindow* window) {
         {"native editing, marked text, and deferred updates", test_editing},
         {"agent masking, confirmation, and authorize_expect", test_agent_policy_and_confirmation},
         {"agent disclosure rollback and numeric codecs", test_agent_disclosure_and_numeric_codec},
+        {"agent exact closed integer domains", test_agent_closed_integer_domain},
         {"agent closed-query authorization and limits", test_agent_closed_query_authorization},
         {"agent human-editing rechecks", test_agent_human_editing_rechecks},
         {"agent dispatch generation recheck", test_agent_dispatch_generation_recheck},

@@ -303,6 +303,34 @@ inline std::optional<long double> numeric_value(const Literal& value) {
     }
 }
 
+inline bool floating_matches_integer(double value, int64_t option) {
+    constexpr double lowest = -0x1p63;
+    constexpr double limit = 0x1p63;
+    return std::isfinite(value) && value >= lowest && value < limit &&
+        std::trunc(value) == value && static_cast<int64_t>(value) == option;
+}
+
+inline bool integer_matches(int64_t option, const Literal& value) {
+    switch (value.codec_id) {
+    case CodecId::I32:
+        return std::bit_cast<int32_t>(uint32_t(value.bits)) == option;
+    case CodecId::I64:
+        return std::bit_cast<int64_t>(value.bits) == option;
+    case CodecId::U32:
+    case CodecId::EnumTag32:
+        return option >= 0 && uint64_t(option) == uint32_t(value.bits);
+    case CodecId::U64:
+        return option >= 0 && uint64_t(option) == value.bits;
+    case CodecId::F32:
+        return floating_matches_integer(
+            std::bit_cast<float>(uint32_t(value.bits)), option);
+    case CodecId::F64:
+        return floating_matches_integer(std::bit_cast<double>(value.bits), option);
+    default:
+        return false;
+    }
+}
+
 inline bool item_matches(const AgentItem& item, const Literal& value) {
     return std::visit([&](const auto& option) {
         using T = std::decay_t<decltype(option)>;
@@ -311,8 +339,7 @@ inline bool item_matches(const AgentItem& item, const Literal& value) {
         } else if constexpr (std::is_same_v<T, bool>) {
             return value.codec_id == CodecId::Bool && (value.bits != 0) == option;
         } else {
-            const auto numeric = numeric_value(value);
-            return numeric && *numeric == static_cast<long double>(option);
+            return integer_matches(option, value);
         }
     }, item.value);
 }
