@@ -1743,6 +1743,9 @@ void test_settings_agent_trace_budget() {
     check(first == second);
     const auto parsed = JsonReader(first).read();
     check(parsed.at("mount_ops").number<size_t>() == trace.mount_ops);
+    check(parsed.at("frame_ms").number<double>().value_or(-1) >= 0);
+    check(parsed.at("frame_budget_ms").number<double>() == SimWindow::frame_budget_ms);
+    check(parsed.at("frame_within_budget").flag() == page.sim.frame_within_budget());
     check(parsed.at("relayout_nodes").number<size_t>() == 0);
     check(parsed.at("repaint_layers").number<size_t>() == trace.repaint_layers);
     check(parsed.at("composite_ops").number<size_t>() == 0);

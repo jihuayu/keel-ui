@@ -25,6 +25,7 @@ PRIVATE_C_API = re.compile(r"(?<!\w)(?:_?(?:CGS|SLS)|__CTFont)[A-Z][A-Za-z0-9_]*
 PRIVATE_SELECTOR = re.compile(
     r'\b(?:NSSelectorFromString|sel_registerName|sel_getUid)\s*\(\s*@?"(_[A-Za-z][^"]*)"'
 )
+IDENTIFIER = re.compile(r"[A-Za-z_]\w*", re.ASCII)
 DYNAMIC_FRAMEWORK = re.compile(r'\bdlopen\s*\(\s*"[^"]*?([A-Za-z0-9_]+)\.framework/')
 SOURCE_TOKEN = re.compile(r'''//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*' ''',
                           re.DOTALL | re.VERBOSE)
@@ -53,7 +54,7 @@ def reported_matches(text, pattern, reason):
         yield match.start(), reason, match[1] if match.lastindex else match[0]
 
 
-def scan(text, public_font_keys, public_frameworks, mode):
+def scan(text, public_font_keys, public_frameworks, public_types, mode):
     yield from reported_matches(text, OBJC_CLASS, "private Objective-C class symbol")
     yield from reported_matches(text, PRIVATE_FRAMEWORK, "private framework")
     yield from reported_matches(text, RAW_FONT_KEY, "private CoreText font descriptor key")
@@ -71,28 +72,32 @@ def scan(text, public_font_keys, public_frameworks, mode):
     if mode == "strings":
         # Dynamic lookups can leave a class name in cstring with no nm import.
         for match in SOURCE_CLASS.finditer(text):
+            if match[1] in public_types:
+                continue
             start = text.rfind("\n", 0, match.start()) + 1
             end = text.find("\n", match.end())
             if text[start:end if end != -1 else len(text)].strip() == match[1]:
                 yield match.start(), "private Objective-C class string", match[1]
 
 
-def inspect_sources(paths, keys, frameworks):
+def inspect_sources(paths, keys, frameworks, public_types):
     for root in paths:
         if not root.exists():
             raise RuntimeError(f"missing source path {root}")
         files = sorted(path for path in root.rglob("*") if path.suffix in SOURCE_EXTENSIONS) if root.is_dir() else [root]
         for path in files:
             source = without_comments(path.read_text(encoding="utf-8"))
-            for pos, reason, name in sorted(set(scan(source, keys, frameworks, "source"))):
+            for pos, reason, name in sorted(set(
+                    scan(source, keys, frameworks, public_types, "source"))):
                 yield f"{path}:{source.count(chr(10), 0, pos) + 1}: {reason}: {name}"
 
 
-def inspect_binary(path, keys, frameworks):
+def inspect_binary(path, keys, frameworks, public_types):
     reports = set()
     for mode, tool, flag in (("symbols", "nm", "-u"), ("links", "otool", "-L"), ("strings", "strings", "-a")):
         text = run("xcrun", tool, flag, str(path))
-        reports.update((reason, name) for _, reason, name in scan(text, keys, frameworks, mode))
+        reports.update((reason, name) for _, reason, name in scan(
+            text, keys, frameworks, public_types, mode))
     for reason, name in sorted(reports):
         yield f"{path}: {reason}: {name}"
 
@@ -112,10 +117,16 @@ def main():
     keys = {match[1] for header in headers
             for match in FONT_KEY.finditer(without_comments(header.read_text(encoding="utf-8")))}
     public_frameworks = {path.stem for path in frameworks.glob("*.framework")}
+    public_types = {
+        name
+        for framework in ("Foundation", "CoreText")
+        for header in (frameworks / f"{framework}.framework/Headers").rglob("*.h")
+        for name in IDENTIFIER.findall(without_comments(header.read_text(encoding="utf-8")))
+    }
     sources = args.source or [ROOT / "src/ui_host/macos", ROOT / "src/ui/prepared_text_coretext.mm"]
-    issues = set(inspect_sources(sources, keys, public_frameworks))
+    issues = set(inspect_sources(sources, keys, public_frameworks, public_types))
     for artifact in args.artifacts:
-        issues.update(inspect_binary(artifact, keys, public_frameworks))
+        issues.update(inspect_binary(artifact, keys, public_frameworks, public_types))
     if issues:
         print("\n".join(sorted(issues)), file=sys.stderr)
         return 1

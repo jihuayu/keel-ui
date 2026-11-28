@@ -89,6 +89,7 @@ private:
 
 class SimWindow {
 public:
+    static constexpr double frame_budget_ms = 8.33;
     explicit SimWindow(Viewport viewport, TextMeasure measure = nullptr,
                        TextBackend backend = TextBackend::Deterministic,
                        Viewport quantum = {});
@@ -106,6 +107,7 @@ public:
     void reorder_children(NodeId parent, std::span<const NodeId> order);
     void set_style(NodeId id, Style style);
     void set_text(NodeId id, std::string_view text);
+    void set_name(NodeId id, std::string_view name);
     void set_property(NodeId id, PropertyId property, const Literal& value);
     [[nodiscard]] ShaderView* shader(NodeId id);
     void resize(Viewport viewport);
@@ -116,9 +118,12 @@ public:
     void set_signal(SignalId signal, Literal value);
 
     void on(NodeId id, EventKind event, EventHandler handler);
+    void set_subtree_inactive(NodeId id, bool inactive);
+    [[nodiscard]] bool is_interactive(NodeId id) const;
     // Events dispatch synchronously and commit once after their handlers.
     // A missing or ambiguous role/name match returns false without a commit.
     bool click_by_role(Role role, std::string_view name);
+    void click_node(NodeId id);
     void input_text(NodeId id, std::string_view text);
     void scroll_node(NodeId id, float dx, float dy);
 
@@ -153,6 +158,10 @@ public:
     [[nodiscard]] std::string undo_source(UndoSource source, std::stop_token cancel = {});
 
     [[nodiscard]] MountBatch commit();
+    // Measure component updates and the resulting layout/mount commit together.
+    [[nodiscard]] MountBatch frame(const std::function<void()>& update);
+    [[nodiscard]] double frame_ms() const noexcept;
+    [[nodiscard]] bool frame_within_budget() const noexcept;
     [[nodiscard]] MountBatch last_batch() const;
     void clear_trace() noexcept;
     [[nodiscard]] const FrameTrace& trace() const noexcept;
@@ -166,13 +175,15 @@ public:
     [[nodiscard]] bool has_overlapping_hitboxes() const noexcept;
     [[nodiscard]] std::string accessibility_tree_json() const;
     [[nodiscard]] const LayoutPipeline& layout() const noexcept;
+    [[nodiscard]] ShapedText measure_text(std::string_view text, FontToken font,
+                                          float size, float width);
 
 private:
     struct State;
     std::unique_ptr<State> state_;
 };
 
-// Writes one deterministic JSON trace record for the last commit.
+// Writes one JSON trace record for the last commit, including elapsed wall time.
 void write_trace(std::ostream& out, const SimWindow& sim);
 
 } // namespace keel::ui

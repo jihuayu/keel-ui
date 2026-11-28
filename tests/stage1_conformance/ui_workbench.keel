@@ -1,0 +1,83 @@
+package conformance.ui_workbench
+
+import x.ui.{FontToken, ListItems, UiNode}
+
+import x.ui.workbench.dock_area.{DockArea, DockGroup, DockGroupProps, DockSplitProps, DockTab}
+
+import x.ui.workbench.code_editor.{CodeEditor, CodeEditorProps, EditorLine}
+
+import x.ui.workbench.diff_view.{DiffMode, DiffRow, DiffView, DiffViewProps}
+
+fn main() -> void {
+    dock_area()
+    diff_view()
+    code_editor()
+}
+
+fn dock_area() -> void {
+    let tab = DockTab { id: 5, title: "Console", content: || UiNode { kind: .View } }
+    let group = DockGroup(DockGroupProps {
+        tabs: ListItems[DockTab] { len: 1, at: |_| tab },
+        active: Some(tab), on_activate: |_| {}, on_close: |_| {},
+    })
+    let split = DockArea(DockSplitProps {
+        first: group, second: group, sash: UiNode { kind: .View }, fraction: 0.25,
+    })
+    assert(split.children.len() == 3)
+    let first = split.children.get(0) orelse { assert(false); return }
+    assert(first.style.flex == (0.25 as f32))
+}
+
+fn code_editor() -> void {
+    let editor = CodeEditor(CodeEditorProps {
+        lines: ListItems[EditorLine] { len: 100000, at: |i| {
+            assert(i >= 99980 && i < 100000)
+            EditorLine { index: i, text: "let x = 0" }
+        } },
+        first_line: 99980,
+    })
+    match editor.control {
+        .Keyed(window) => {
+            assert(window.len == 20)
+            assert(window.key_at(0) == UiKey.Signed(99980))
+            let row = window.row_at(19)
+            let gutter = row.children.get(0) orelse { assert(false); return }
+            assert(gutter.font == FontToken.TabularNums)
+            let text = gutter.text orelse { assert(false); return }
+            assert(text.initial == "100000")
+        },
+        _ => assert(false),
+    }
+}
+
+fn diff_view() -> void {
+    let unified = ListItems[DiffRow] { len: 100000, at: |i| {
+        assert(i >= 0 && i < 64)
+        DiffRow { index: i, heading: Some("@@") }
+    } }
+    let side_by_side = ListItems[DiffRow] { len: 90000, at: |i| {
+        assert(i >= 80000 && i < 80032)
+        DiffRow { index: i }
+    } }
+    let diff = DiffView(DiffViewProps {
+        unified: unified, side_by_side: side_by_side, mode: DiffMode.SideBySide,
+        first_row: 80000, row_count: 32,
+    })
+    match diff.control {
+        .Keyed(window) => {
+            assert(window.len == 32)
+            assert(window.key_at(31) == UiKey.Signed(80031))
+            let row = window.row_at(0)
+            assert(row.children.len() == 2)
+        },
+        _ => assert(false),
+    }
+    let default_diff = DiffView(DiffViewProps { unified: unified, side_by_side: side_by_side })
+    match default_diff.control {
+        .Keyed(window) => {
+            assert(window.len == 64)
+            assert(window.row_at(63).role == Role.Heading)
+        },
+        _ => assert(false),
+    }
+}

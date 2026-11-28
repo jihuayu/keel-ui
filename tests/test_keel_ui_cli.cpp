@@ -682,7 +682,21 @@ void test_sim_and_dev(const fs::path& tool, const fs::path& simulator, const fs:
         status(trace, 0);
         const auto reference = run_process(simulator, {"--trace", hir.string()});
         status(reference, 0);
-        require(!trace.out.empty() && trace.out == reference.out, "simulator trace differs");
+        const auto actual = JsonReader(trace.out).read();
+        const auto expected = JsonReader(reference.out).read();
+        for (const auto* record : {&actual, &expected}) {
+            const auto elapsed = record->at("frame_ms").number<double>();
+            const auto budget = record->at("frame_budget_ms").number<double>();
+            require(elapsed && *elapsed >= 0 && budget == 8.33, "invalid simulator frame timing");
+            require(record->at("frame_within_budget").flag() == (*elapsed <= *budget),
+                    "incorrect simulator frame budget result");
+        }
+        const auto& fields = std::get<Json::Object>(actual.value);
+        require(fields.size() == std::get<Json::Object>(expected.value).size(), "simulator trace shape differs");
+        for (const auto& [key, value] : fields) {
+            if (key == "frame_ms" || key == "frame_within_budget") continue;
+            require(value.source == expected.at(key).source, "simulator trace differs for " + key);
+        }
     }
 
     const auto dev = run_process(tool, {"dev", directory.string(), "--port", "0", "--agent-stream", "--once"});

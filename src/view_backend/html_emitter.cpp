@@ -269,7 +269,7 @@ HoleContext attribute_context(SsrWebAttribute attribute) noexcept {
 struct CssProperty {
     std::string_view name;
     enum Format {
-        Unused, Pixels, Scalar, Rgba, Keyword, CssTransform, PixelsOrAuto,
+        Unused, Pixels, Scalar, FlexFactor, Rgba, Keyword, CssTransform, PixelsOrAuto,
         GapOrNormal, ShrinkOrDefault, Integer, GridTracks, GridPosition,
     } format = Unused;
     std::span<const std::string_view> keywords = {};
@@ -287,7 +287,11 @@ constexpr std::array justifications{"flex-start"sv, "center"sv, "flex-end"sv,
                                     "space-between"sv, "space-around"sv, "space-evenly"sv};
 constexpr std::array shadows{"none"sv, "0 1px 2px #0003"sv, "0 2px 8px #0003"sv,
                              "0 4px 16px #0003"sv};
-constexpr std::array fonts{"system-ui"sv, "sans-serif"sv, "serif"sv, "monospace"sv};
+constexpr std::array fonts{
+    "system-ui"sv, "system-ui"sv, "system-ui"sv, "system-ui"sv, "monospace"sv, "system-ui"sv,
+};
+constexpr std::array font_sizes{"14px"sv, "12px"sv, "20px"sv, "28px"sv, "14px"sv, "14px"sv};
+constexpr uint64_t tabular_nums_font_token = 5; // x.ui.FontToken.TabularNums
 
 constexpr CssProperty css_property(PropertyId id) {
     using enum PropertyId;
@@ -309,7 +313,7 @@ constexpr CssProperty css_property(PropertyId id) {
         case Padding: return {"padding", Pixels};
         case Margin: return {"margin", Pixels};
         case Gap: return {"gap", Pixels};
-        case Flex: return {"flex", Scalar};
+        case Flex: return {"flex", FlexFactor};
         case Direction: return {"flex-direction", Keyword, directions};
         case Align: return {"align-items", Keyword, alignments};
         case Justify: return {"justify-content", Keyword, justifications};
@@ -368,10 +372,12 @@ bool safe_transform(std::string_view value) noexcept {
 template<class Write>
 bool write_css_value(CssProperty property, uint64_t bits, std::string_view text, Write write) {
     switch (property.format) {
-        case CssProperty::Pixels: case CssProperty::Scalar: case CssProperty::PixelsOrAuto:
+        case CssProperty::Pixels: case CssProperty::Scalar: case CssProperty::FlexFactor:
+        case CssProperty::PixelsOrAuto:
         case CssProperty::GapOrNormal: case CssProperty::ShrinkOrDefault: {
             float value = std::bit_cast<float>(static_cast<uint32_t>(bits));
             if (!std::isfinite(value)) return false;
+            if (property.format == CssProperty::FlexFactor && value == 0) return write("0 0 auto");
             if (value < 0 && property.format == CssProperty::PixelsOrAuto) return write("auto");
             if (value < 0 && property.format == CssProperty::GapOrNormal) return write("normal");
             if (value < 0 && property.format == CssProperty::ShrinkOrDefault) return write("1");
@@ -734,6 +740,14 @@ private:
             require(write_css_value(css, value->bits, value->text, append_to(declaration)),
                     "invalid SSR CSS value");
             add_class(classes, std::move(declaration), variant);
+            if (id == PropertyId::Font) {
+                if (!props.contains(PropertyId::FontSize))
+                    add_class(classes, "font-size:" + std::string(font_sizes[value->bits]), variant);
+                add_class(classes, value->bits == 2 || value->bits == 3
+                    ? "font-weight:600" : "font-weight:400", variant);
+                if (value->bits == tabular_nums_font_token)
+                    add_class(classes, "font-variant-numeric:tabular-nums", variant);
+            }
         }
     }
 
@@ -1404,7 +1418,13 @@ private:
             return write(part);
         });
         // Unrepresentable CSS values leave the base atomic declaration active.
-        return !began || (valid_or_written && write(";"));
+        if (!began) return true;
+        if (!valid_or_written || !write(";")) return false;
+        if (instruction.property == PropertyId::Font) {
+            return write(value.bits == tabular_nums_font_token
+                ? "font-variant-numeric:tabular-nums;" : "font-variant-numeric:normal;");
+        }
+        return true;
     }
 
     static constexpr auto row_prefix = "<!--keel-row:"sv;

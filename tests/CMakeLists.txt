@@ -1,3 +1,21 @@
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    if(CMAKE_OSX_SYSROOT MATCHES "[Ii][Pp]hone[Ss]imulator")
+        set(KEEL_IOS_SIMULATOR "" CACHE STRING "Booted simulator UDID for executing UIKit tests")
+        add_executable(keel_ui_host_ios_tests MACOSX_BUNDLE test_ui_host_ios.mm)
+        target_compile_options(keel_ui_host_ios_tests PRIVATE -fobjc-arc)
+        target_link_libraries(keel_ui_host_ios_tests PRIVATE keel_ui_host_ios)
+        set_target_properties(keel_ui_host_ios_tests PROPERTIES MACOSX_BUNDLE_INFO_PLIST
+            "${PROJECT_SOURCE_DIR}/packaging/apple/HostTests-Info.plist")
+        if(KEEL_IOS_SIMULATOR)
+            add_test(NAME keel_ui_host_ios_tests
+                COMMAND bash "${PROJECT_SOURCE_DIR}/scripts/test_ios_host.sh"
+                    "${KEEL_IOS_SIMULATOR}" "$<TARGET_BUNDLE_DIR:keel_ui_host_ios_tests>")
+            set_tests_properties(keel_ui_host_ios_tests PROPERTIES TIMEOUT 90)
+        endif()
+    endif()
+    return()
+endif()
+
 function(keel_ui_test target source)
     add_executable(${target} ${source})
     target_link_libraries(${target} PRIVATE ${ARGN})
@@ -8,11 +26,18 @@ set(KEEL_UI_SIM_CASE_RESULTS "${PROJECT_BINARY_DIR}/.keel-cache/sim-case-results
 set(KEEL_UI_SIM_EVIDENCE "${PROJECT_BINARY_DIR}/.keel-cache/ui-evidence.jsonl")
 
 keel_ui_test(keel_ui_layout_parity_tests test_layout_parity.cpp keel_ui)
+keel_ui_test(test_ui_host_android test_ui_host_android.cpp keel_ui_host_android)
 
 keel_ui_test(keel_ui_conformance_tests test_ui_conformance.cpp keel_ui_conformance)
 keel_ui_test(keel_ui_canvas_tests test_ui_canvas.cpp keel_ui PkgConfig::KEEL_CANVAS PkgConfig::KEEL_WEBP)
 target_compile_definitions(keel_ui_conformance_tests PRIVATE
     KEEL_UI_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+
+add_executable(test_ui_package_cli test_ui_package_cli.cpp)
+target_include_directories(test_ui_package_cli PRIVATE "${PROJECT_SOURCE_DIR}/include")
+target_link_libraries(test_ui_package_cli PRIVATE keel_ui_compiler_client)
+add_dependencies(test_ui_package_cli keel-ui)
+add_test(NAME test_ui_package_cli COMMAND test_ui_package_cli "$<TARGET_FILE:keel-ui>")
 
 add_executable(test_ui_verify_cli test_ui_verify_cli.cpp)
 target_compile_definitions(test_ui_verify_cli PRIVATE
@@ -40,6 +65,10 @@ set_tests_properties(keelc_dev_daemon_tests PROPERTIES WORKING_DIRECTORY "${PROJ
 keel_ui_test(keelc_view_wire_tests test_view_wire.cpp keel_view_backend)
 keel_ui_test(keelc_agent_schema_tests test_agent_schema.cpp keel_view_backend)
 keel_ui_test(keelc_view_ssr_html_tests test_view_ssr_html.cpp keel_view_backend)
+add_executable(keel_ui_evidence_tests test_ui_evidence.cpp)
+target_link_libraries(keel_ui_evidence_tests PRIVATE keel_ui)
+add_dependencies(keel_ui_evidence_tests keel-ui)
+add_test(NAME keel_ui_evidence_tests COMMAND keel_ui_evidence_tests "$<TARGET_FILE:keel-ui>")
 keel_ui_test(keel_ui_shader_tests test_ui_shader.cpp keel_ui keel_ui_compiler_client)
 target_compile_definitions(keelc_view_ssr_html_tests PRIVATE $<$<CONFIG:Release>:KEEL_SSR_BENCHMARK>)
 keel_ui_test(keel_ui_web_publish_tests test_web_publish.cpp)
@@ -66,11 +95,12 @@ set_tests_properties(keel_ui_record_sim_evidence PROPERTIES
     FIXTURES_REQUIRED keel_ui_sim_case_results
     DEPENDS keel_ui_sim_pipeline_tests)
 add_executable(keel_ui_sim_agent_cli_tests
-    test_ui_sim_agent_cli.cpp "${PROJECT_SOURCE_DIR}/tools/keel_ui/ui_sim.cpp")
+    test_ui_sim_agent_cli.cpp "${PROJECT_SOURCE_DIR}/tools/keel_ui/ui_sim.cpp"
+    "${PROJECT_SOURCE_DIR}/tools/keel_ui/ui_workbench_trace.cpp")
 target_compile_definitions(keel_ui_sim_agent_cli_tests PRIVATE KEEL_HAS_UI_SIM=1)
 target_include_directories(keel_ui_sim_agent_cli_tests PRIVATE
     "${PROJECT_SOURCE_DIR}/tools/keel_ui")
-target_link_libraries(keel_ui_sim_agent_cli_tests PRIVATE keel_ui_compiler_client keel_ui)
+target_link_libraries(keel_ui_sim_agent_cli_tests PRIVATE keel_ui_compiler_client keel_ui_workbench)
 add_test(NAME keel_ui_sim_agent_cli_tests COMMAND keel_ui_sim_agent_cli_tests)
 keel_ui_test(keel_ui_agent_bridge_tests test_ui_agent_bridge.cpp keel_ui keel_ui_compiler_client Threads::Threads)
 keel_ui_test(keel_ui_agent_cohabitation_tests test_agent_cohabitation.cpp keel_ui)
@@ -82,6 +112,11 @@ add_test(NAME keel_ui_clock_controller_tests COMMAND keel_ui_clock_controller_te
 set_tests_properties(keel_ui_clock_controller_tests PROPERTIES
     TIMEOUT 60 ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
 keel_ui_test(keel_ui_gpu_view_tests test_ui_gpu_view.cpp keel_ui_host_win32 Threads::Threads)
+keel_ui_test(keel_ui_workbench_tests test_ui_workbench.cpp keel_ui_workbench)
+foreach(scenario IN ITEMS data-table diff-view)
+    add_test(NAME keel_ui_trace_${scenario}
+        COMMAND "$<TARGET_FILE:keel-ui>" sim --trace --workbench ${scenario})
+endforeach()
 set_tests_properties(keel_ui_gpu_view_tests PROPERTIES TIMEOUT 20)
 if(KEEL_ENABLE_GTK4_NATIVE)
     target_link_libraries(keel_ui_gpu_view_tests PRIVATE keel_ui_host_gtk4)
@@ -113,7 +148,7 @@ if(APPLE)
     target_compile_options(keel_ui_gpu_view_tests PRIVATE -fobjc-arc)
     target_link_libraries(keel_ui_gpu_view_tests PRIVATE keel_ui_host_macos)
     keel_ui_test(keel_ui_host_macos_tests test_ui_host_macos.mm keel_ui_host_macos)
-    add_test(NAME inspect-public-api COMMAND "${Python3_EXECUTABLE}"
+    add_test(NAME inspect-public-api-hosts COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/scripts/inspect-public-api"
         "$<TARGET_FILE:keel_ui_host_macos>" "$<TARGET_FILE:keel_ui>" "$<TARGET_FILE:keel_ui_host_macos_tests>")
     target_compile_options(keel_ui_host_macos_tests PRIVATE -fobjc-arc)
@@ -161,9 +196,6 @@ if(KEEL_UI_KEELC)
         "${PROJECT_SOURCE_DIR}" "${KEEL_UI_KEELC}")
     set_tests_properties(keel_ui_agent_keel_tests PROPERTIES
         TIMEOUT 60 ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
-    if(NOT APPLE)
-        find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    endif()
     add_test(NAME test_keel_ui_cli COMMAND test_keel_ui_cli
         "$<TARGET_FILE:keel-ui>" "${KEEL_UI_KEELC}" "$<TARGET_FILE:keel_ui_sim>")
     set_tests_properties(test_keel_ui_cli PROPERTIES TIMEOUT 120)
@@ -195,11 +227,26 @@ set_tests_properties(keelc_ui_fmt_lint_tests PROPERTIES WORKING_DIRECTORY "${PRO
         "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_hatch.keel")
     set_tests_properties(keelc_ui_hatch_check PROPERTIES
         ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
+    add_test(NAME keelc_ui_workbench COMMAND "${KEEL_UI_KEELC}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_workbench.keel")
+    set_tests_properties(keelc_ui_workbench PROPERTIES
+        ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
+    add_test(NAME keelc_ui_workbench_table COMMAND "${KEEL_UI_KEELC}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_workbench_table.keel")
+    set_tests_properties(keelc_ui_workbench_table PROPERTIES
+        ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
     add_test(NAME keelc_stage1_ui_rx_selector COMMAND "${CMAKE_COMMAND}" -E env "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache" "${KEEL_UI_KEELC}" run "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_rx_selector.keel")
     add_test(NAME keelc_stage1_ui_behaviors_base COMMAND "${KEEL_UI_KEELC}" run
         "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_behaviors_base.keel")
     set_tests_properties(keelc_stage1_ui_behaviors_base PROPERTIES
         TIMEOUT 60 ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
+    add_test(NAME keelc_showcase_app COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/test_showcase.py" "$<TARGET_FILE:keel-ui>"
+        "${PROJECT_SOURCE_DIR}/examples/showcase" "${KEEL_UI_KEELC}")
+    set_tests_properties(keelc_showcase_app PROPERTIES
+        TIMEOUT 120
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+        ENVIRONMENT "KEELC_BIN=${KEEL_UI_KEELC};KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
 endif()
 
 find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)

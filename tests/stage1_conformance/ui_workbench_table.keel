@@ -1,0 +1,40 @@
+package conformance.ui_workbench_table
+
+import x.ui.{ListItems, PrimitiveKind, Role, UiKey}
+import x.ui.base.{TableColumn, TableRow}
+import x.ui.behaviors.listbox.{VirtualDataSource}
+import x.ui.workbench.data_table.{VirtualDataTable, VirtualTableProps}
+
+fn main() -> void {
+    let cells = ListItems[String] { len: 3, at: |_| "cell" }
+    let source = VirtualDataSource[TableRow, i64] {
+        items: ListItems[TableRow] { len: 100000, at: |i| {
+            assert(i >= 99998 && i < 100000)
+            TableRow { id: i, cells: cells }
+        } },
+        key: |row| row.id,
+    }
+    let columns = ListItems[TableColumn] { len: 3, at: |_| TableColumn { title: "Column", width: 80 } }
+    let table = VirtualDataTable(VirtualTableProps {
+        source: source, columns: columns, first_column: 1, column_count: 2,
+        first_row: 99998, row_count: 8,
+    })
+    assert(table.role == Role.Table)
+    let header = table.children.get(0) orelse { assert(false); return }
+    let items = header.children.get(0) orelse { assert(false); return }
+    match items.control {
+        .Keyed(window) => assert(window.len == 2),
+        _ => assert(false),
+    }
+    let body = table.children.get(1) orelse { assert(false); return }
+    assert(body.kind == PrimitiveKind.VirtualList)
+    match body.control {
+        .Keyed(window) => {
+            assert(window.len == 2)
+            assert(window.key_at(0) == UiKey.Signed(99998))
+            assert(window.key_at(1) == UiKey.Signed(99999))
+            assert(window.row_at(1).role == Role.Row)
+        },
+        _ => assert(false),
+    }
+}

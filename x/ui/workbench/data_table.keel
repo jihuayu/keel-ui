@@ -1,0 +1,83 @@
+//! Virtual table with a sticky header and a caller-controlled column window.
+
+package x.ui.workbench.data_table
+
+import x.ui.{Container, ContainerProps, Each, EachProps, ListItems, Role, Row, RowProps, Rx, Style, Text, TextProps, UiNode, VirtualList, VirtualListProps}
+import x.ui.base.{TableColumn, TableRow}
+import x.ui.behaviors.listbox.{VirtualDataSource}
+
+pub struct VirtualTableProps {
+    pub source: VirtualDataSource[TableRow, i64],
+    pub columns: ListItems[TableColumn],
+    pub first_column: i64 = 0,
+    // Negative shows the remaining columns. Pass the visible count when scrolling horizontally.
+    pub column_count: i64 = -1,
+    // Set the row window from the body's scroll position and viewport height.
+    pub first_row: i64 = 0,
+    pub row_count: i64 = 64,
+    pub row_height: i32 = 24,
+    pub header_height: i32 = 24,
+    pub style: Style = Style {},
+    pub selected: Option[fn(i64) -> bool] = None,
+    pub on_select: Option[fn(i64) -> void] = None,
+    pub on_sort: Option[fn(i64) -> void] = None,
+}
+
+fn header(props: VirtualTableProps, index: i64) -> UiNode {
+    let column = props.columns.at(index)
+    let click: Option[fn() -> void] = match props.on_sort {
+        Some(sort) => if column.sortable { Some(|| sort(index)) } else { None },
+        None => None,
+    }
+    return Text(TextProps {
+        text: Rx.const (column.title), role: Role.Cell,
+        style: Style { width: column.width, ..column.style }, on_click: click,
+    })
+}
+
+fn row(props: VirtualTableProps, indices: ListItems[i64], item: TableRow) -> UiNode {
+    let key = props.source.key(item)
+    let active = match props.selected { Some(selected) => selected(key), None => false }
+    let click: Option[fn() -> void] = match props.on_select {
+        Some(notify) => Some(|| notify(key)),
+        None => None,
+    }
+    return Row(RowProps {
+        role: Role.Row, on_click: click,
+        style: Style { bg: if active { .Accent } else { .Transparent } },
+        children: [Each(EachProps[i64, i64] {
+            items: Rx.const (indices), key: |index| index,
+            render: |index| {
+                let column = props.columns.at(index)
+                let text = if index < item.cells.len { item.cells.at(index) } else { "" }
+                Text(TextProps {
+                    text: Rx.const (text), role: Role.Cell,
+                    style: Style { width: column.width, ..column.style },
+                })
+            },
+        })],
+    })
+}
+
+pub fn VirtualDataTable(props: VirtualTableProps) -> UiNode {
+    let start = if props.first_column < 0 { 0 } else if props.first_column > props.columns.len { props.columns.len } else { props.first_column }
+    let remaining = props.columns.len - start
+    let count = if props.column_count < 0 || props.column_count > remaining { remaining } else { props.column_count }
+    let indices = ListItems[i64] { len: count, at: |i| start + i }
+    return Container(ContainerProps {
+        role: Role.Table, style: Style { sized_by_parent: true, ..props.style },
+        children: [
+            Row(RowProps {
+                role: Role.Row, style: Style { height: props.header_height },
+                children: [Each(EachProps[i64, i64] {
+                    items: Rx.const (indices), key: |index| index, render: |index| header(props, index),
+                })],
+            }),
+            VirtualList(VirtualListProps[TableRow, i64] {
+                items: Rx.const (props.source.page(props.first_row, props.row_count)), key: props.source.key,
+                row_height: props.row_height, style: Style { flex: 1.0 },
+                render_row: |item| row(props, indices, item),
+            }),
+        ],
+    })
+}

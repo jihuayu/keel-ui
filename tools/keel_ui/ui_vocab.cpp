@@ -76,8 +76,8 @@ ActionResolved, Timeout, Unmount, Imperative.
 UiClock: now_ms(), schedule(delay_ms, callback), cancel(handle).
 SystemFrameClock.create(start_ms), on_frame(timestamp_ms); SeekableClock.create(start_ms),
 advance(delta_ms), settle(max_budget_ms), is_quiescent(), film(duration_ms, step_ms, sample).
-ApprovalLease.start()/with_max_age(max_age_ms); is_expired(). Tests use virtual time, not physical
-sleeps; approval binds generation, action, arguments, policy.
+ApprovalLease.start()/with_max_age(max_age_ms); is_expired(). Tests use virtual time; approval
+binds generation, action, arguments, policy.
 
 ## Style
 Style fields: width, height, min_width, min_height, max_width, max_height, flex, gap,
@@ -91,7 +91,7 @@ FontVariantNumeric: Normal, TabularNums.
 Justify: Start, Center, End, SpaceBetween, SpaceAround, SpaceEvenly.
 Overflow: Visible, Hidden, Scroll. Edges.all(n), symmetric(vertical, horizontal), zero().
 ColorToken: Transparent, FgPrimary, FgSecondary, Surface, SurfaceCard, BorderSubtle, Accent.
-FontToken: Body, Caption, TitleMd, TitleLg, Mono.
+FontToken: Body, Caption, TitleMd, TitleLg, Mono, TabularNums.
 ShadowToken: None, Sm, Md, Lg.
 Role: None, Group, Heading, Text, Button, Link, Image, List, ListItem, Option, TextBox,
 Dialog, Status, Menu, MenuItem, TabList, Tab, TabPanel, Tree, TreeItem, Table, Row, Cell.

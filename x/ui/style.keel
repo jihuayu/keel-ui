@@ -58,6 +58,7 @@ pub enum FontToken {
     TitleMd,
     TitleLg,
     Mono,
+    TabularNums,
 }
 
 pub enum ShadowToken {

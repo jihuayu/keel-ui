@@ -45,7 +45,8 @@ struct LinuxProps {
 
 enum class AccessibleRole : uint8_t {
     None, Group, Heading, Text, Button, Link, Image, List, ListItem, Option,
-    TextBox, Dialog, Status,
+    TextBox, Dialog, Status, Menu, MenuItem, TabList, Tab, TabPanel, Tree, TreeItem,
+    Table, Row, Cell, ColumnHeader, Separator,
 };
 
 [[nodiscard]] AccessibleRole accessible_role_for(Role role) noexcept;
