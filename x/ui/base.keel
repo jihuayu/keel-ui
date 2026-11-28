@@ -387,7 +387,9 @@ fn menu_item_node(
     props: MenuProps,
     role: Role,
     selected: bool,
+    blocked: bool,
 ) -> UiNode {
+    let disabled = entry.item.disabled || blocked
     let style = if selected { Style { bg: ColorToken.Accent } } else { Style {} }
     let label = if entry.item.shortcut.len > 0 {
         f"{entry.item.label}  {entry.item.shortcut}"
@@ -397,8 +399,8 @@ fn menu_item_node(
     return Container(ContainerProps {
         style: style,
         role: role,
-        desktop: focusable(None, !entry.item.disabled),
-        on_click: selection_click(entry.item.disabled, entry.index, props.controller, entry.item.on_select, props.on_select),
+        desktop: focusable(None, !disabled),
+        on_click: selection_click(disabled, entry.index, props.controller, entry.item.on_select, props.on_select),
         children: [
             Text(TextProps { text: Rx.const (label) }),
         ],
@@ -406,7 +408,7 @@ fn menu_item_node(
 }
 
 @pure
-fn menu_content(props: MenuProps, options: bool) -> UiNode {
+fn menu_content(props: MenuProps, options: bool, blocked: bool) -> UiNode {
     let item_role = if options { Role.Option } else { Role.MenuItem }
     return Column(ColumnProps {
         role: if options { Role.List } else { Role.Menu },
@@ -421,9 +423,13 @@ fn menu_content(props: MenuProps, options: bool) -> UiNode {
                 items: Rx.const (menu_entries(props.items)),
                 key: |entry| entry.index,
                 render: |entry| {
-                    if entry.item.disabled { return menu_item_node(entry, props, item_role, false) }
+                    if entry.item.disabled { return menu_item_node(entry, props, item_role, false, blocked) }
                     let selected = index_selected(props.selected_index, props.selector, entry.index)
-                    return choose_view(selected, || menu_item_node(entry, props, item_role, true), || menu_item_node(entry, props, item_role, false))
+                    return choose_view(
+                        selected,
+                        || menu_item_node(entry, props, item_role, true, blocked),
+                        || menu_item_node(entry, props, item_role, false, blocked),
+                    )
                 },
             }),
         ],
@@ -432,7 +438,7 @@ fn menu_content(props: MenuProps, options: bool) -> UiNode {
 
 @pure
 pub fn Menu(props: MenuProps) -> UiNode {
-    return choose_view(props.open orelse Rx.const (true), || menu_content(props, false), empty_view)
+    return choose_view(props.open orelse Rx.const (true), || menu_content(props, false, false), empty_view)
 }
 
 pub struct SelectProps {
@@ -457,9 +463,18 @@ pub fn Select(props: SelectProps) -> UiNode {
         role: Role.Group,
         children: [
             choose_view(props.open, || select_trigger(props, disabled, true), || select_trigger(props, disabled, false)),
-            choose_view(props.open, || RadioList(props.options), empty_view),
+            choose_view(props.open, || select_options(props, disabled), empty_view),
         ],
     })
+}
+
+@pure
+fn select_options(props: SelectProps, disabled: Rx[bool]) -> UiNode {
+    return choose_view(
+        disabled,
+        || menu_content(props.options, true, true),
+        || menu_content(props.options, true, false),
+    )
 }
 
 @pure
@@ -475,7 +490,7 @@ fn select_trigger(props: SelectProps, disabled: Rx[bool], open: bool) -> UiNode 
 
 @pure
 pub fn RadioList(props: MenuProps) -> UiNode {
-    return menu_content(props, true)
+    return menu_content(props, true, false)
 }
 
 pub struct TabItem {

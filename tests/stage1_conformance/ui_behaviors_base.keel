@@ -500,6 +500,69 @@ fn check_control_signal_liveness(mut graph: WriteCtx) {
     controller.destroy()
 }
 
+fn check_select_disabled(mut graph: WriteCtx) {
+    let owner = graph.push_owner()
+    let open = Controller[bool].create(false, None, None)
+    let open_slot = ControlSignal[bool].create(graph, open)
+    let selection = Controller[i64].create(0, None, None)
+    let selected = ControlSignal[i64].create(graph, selection)
+    let blocked = Controller[bool].create(false, None, None)
+    let blocked_slot = ControlSignal[bool].create(graph, blocked)
+    let options = MenuProps {
+        items: ListItems[MenuItem].from_array[3]([
+            MenuItem { label: "Member" },
+            MenuItem { label: "Admin" },
+            MenuItem { label: "Owner", disabled: true },
+        ]),
+        selected_index: selected.rx(), open: Some(open_slot.rx()), controller: Some(selection),
+    }.bind(graph)
+    let node = Select(SelectProps {
+        label: Rx.const ("Member role"), open: open_slot.rx(), disabled: Some(blocked_slot.rx()),
+        options: options, open_controller: Some(open),
+    })
+    let trigger = mount_branch(graph, child(node, 0), DIRTY_TREE)
+    let options_branch = mount_branch(graph, child(node, 1), DIRTY_TREE)
+    assert(graph.flush_frame())
+
+    click(trigger.current())
+    assert(open_slot.publish(graph))
+    assert(graph.flush_frame())
+    let gate = mount_branch(graph, options_branch.current(), DIRTY_TREE)
+    assert(graph.flush_frame())
+    let enabled_list = child(gate.current(), 0)
+    let admin = mount_branch(graph, row(enabled_list, 1), DIRTY_PAINT)
+    assert(graph.flush_frame())
+    click(admin.current())
+    assert(selected.publish(graph))
+    assert(graph.flush_frame())
+    assert_eq(selection.value(), 1)
+
+    assert(blocked_slot.apply_change(graph, true, press()).is_ok())
+    assert(graph.flush_frame())
+    assert(gate.last().value)
+    let locked_list = child(gate.current(), 0)
+    assert(row(locked_list, 0).on_click.is_none())
+    assert(row(locked_list, 1).on_click.is_none())
+    assert_eq(selection.value(), 1)
+
+    assert(blocked_slot.apply_change(graph, false, press()).is_ok())
+    assert(graph.flush_frame())
+    assert(!gate.last().value)
+    let reopened = child(gate.current(), 0)
+    let member = mount_branch(graph, row(reopened, 0), DIRTY_PAINT)
+    assert(graph.flush_frame())
+    click(member.current())
+    assert(selected.publish(graph))
+    assert(graph.flush_frame())
+    assert_eq(selection.value(), 0)
+    assert(row(reopened, 2).on_click.is_none())
+
+    assert(graph.dispose_owner(owner))
+    blocked.destroy()
+    selection.destroy()
+    open.destroy()
+}
+
 fn check_tabs_mount_teardown(mut graph: WriteCtx) {
     let mount = graph.push_owner()
     let controller = Controller[i64].create(0, None, None)
@@ -617,6 +680,7 @@ fn run(mut graph: WriteCtx) {
     check_form_and_options()
     check_tab_activation(graph)
     check_control_signal_liveness(graph)
+    check_select_disabled(graph)
     check_tabs_mount_teardown(graph)
     check_lifetimes(graph)
     assert_eq(graph.active_nodes(), 0)
