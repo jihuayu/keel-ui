@@ -3,6 +3,7 @@
 #include "ui_fmt.hpp"
 #include "ui_lint.hpp"
 #include "ui_run.hpp"
+#include "ui_package.hpp"
 #include "ui_sim.hpp"
 #include "ui_verify.hpp"
 #include "ui_vocab.hpp"
@@ -23,6 +24,7 @@ int main(int argc, char** argv) {
         "  sim     Trace a ViewHIR unit in the headless simulator\n"
         "  verify  Verify RFC-0010/0011 Settings conformance and host evidence\n"
         "  build   Build a native UI executable or web assets\n"
+        "  package Package a Keel UI application for distribution\n"
         "  vocab   Print the deterministic UI component and agent vocabulary\n";
     const std::string_view command = argc > 1 ? argv[1] : "";
     if (command == "--help" || command == "-h") {
@@ -44,6 +46,8 @@ int main(int argc, char** argv) {
             return run_verify(args, executable_directory(argv[0]) /
                                       std::filesystem::path(argv[0]).filename());
         if (command == "build") return run_build(client, args, directory);
+        if (command == "package")
+            return run_package(args, directory / std::filesystem::path(argv[0]).filename());
         if (command == "vocab") return run_vocab(args);
         if (!command.empty()) std::cerr << "keel-ui: unknown command '" << command << "'\n";
         std::cerr << usage;
