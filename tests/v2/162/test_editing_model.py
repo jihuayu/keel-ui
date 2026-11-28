@@ -779,6 +779,34 @@ class ImeAndUndoTests(unittest.TestCase):
         project.ime_commit("日本語")
         self.assertEqual(project.text, "設定日本語")
 
+    def test_agent_write_preserves_focused_selection(self):
+        selected = Selection(2, 0)
+        field = TextField("field", "old", selected)
+        model = EditingModel({"field": field})
+        model.focus("field")
+
+        change = model.agent_set_value("field", "new value")
+
+        self.assertEqual(field.text, "new value")
+        self.assertEqual(field.selection, selected)
+        self.assertEqual(change.selection, selected)
+        self.assertEqual(model.focused, "field")
+
+    def test_agent_write_rejects_invalid_focused_selection(self):
+        field = TextField("field", "old", Selection(0, 2))
+        model = EditingModel({"field": field})
+        model.focus("field")
+        snapshot = field.state_json()
+
+        with self.assertRaises(SelectionError):
+            model.agent_set_value("field", "a\u0301")
+
+        self.assertEqual(field.state_json(), snapshot)
+        self.assertEqual(field.revision, 0)
+        self.assertEqual(field.changes, ())
+        self.assertFalse(field.can_undo)
+        self.assertEqual(model.focused, "field")
+
     def test_cancel_restores_captured_selection_without_change(self):
         field = TextField("field", "設定", Selection(0, 2))
         field.ime_start(

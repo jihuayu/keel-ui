@@ -433,7 +433,8 @@ class EditingModel:
 
     def agent_set_value(self, name: str, value: str) -> TextChange:
         target = self.field(name)
-        return target.set_value(value, kind="agent_set_value")
+        selection = target.selection if self.focused == name else None
+        return target.set_value(value, selection=selection, kind="agent_set_value")
 
     def focus(self, name: str | None) -> Composition | None:
         """Move focus without cancelling an IME composition.
