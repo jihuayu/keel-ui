@@ -179,6 +179,27 @@ void dock_mount_reentrancy() {
     check(dock.close(tab));
 }
 
+void dock_move_focus() {
+    SimWindow window({400, 300});
+    NodeId focused = kNoNode;
+    DockArea dock(window, kNoNode, {400, 300},
+                  {[&] { return focused; }, [&](NodeId id) { focused = id; }});
+    const auto source = dock.root_group();
+    const auto split = dock.split(source, Direction::Row);
+    check(split.has_value());
+    const auto foreground = dock.add_tab(source, "Foreground");
+    const auto background = dock.add_tab(source, "Background");
+    const auto destination = dock.add_tab(split->group, "Destination", [](SimWindow& win, NodeId panel) {
+        win.create_node(panel, {.primitive = PrimitiveKind::Input, .role = Role::TextBox});
+    });
+    const auto input = window.layout().node(dock.tab_panel(destination)).first_child;
+    focused = input;
+    check(dock.move(background, split->group));
+    check(dock.active_tab(source) == foreground && dock.active_tab(split->group) == background);
+    check(focused == dock.tab_panel(background) && window.is_interactive(focused));
+    check(dock.activate(destination) && focused == input);
+}
+
 void dock_area() {
     SimWindow window({900, 600});
     NodeId focused = kNoNode;
@@ -397,6 +418,7 @@ int main() {
         data_table();
         data_table_failed_resize();
         dock_mount_reentrancy();
+        dock_move_focus();
         dock_area();
         code_editor();
         diff_view();

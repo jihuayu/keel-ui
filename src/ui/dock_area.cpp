@@ -445,7 +445,9 @@ bool DockArea::move(DockTabId id, DockPaneId target, std::optional<DockTabId> be
     const auto replacement = d.mount_tab(id, *destination, tab,
                                          before ? d.tabs.at(*before).mount.button : kNoNode);
     const auto old = tab.mount;
-    const bool held_focus = d.holds_focus(tab, d.current_focus());
+    const auto current = d.current_focus();
+    const bool restore_focus = d.holds_focus(tab, current) ||
+        (destination->active && d.in_scope(current, d.tabs.at(*destination->active).mount.panel));
     if (source.active == id) {
         source.active = d.next(source, tab);
         if (source.active) d.set_active(d.tabs.at(*source.active), true);
@@ -457,7 +459,7 @@ bool DockArea::move(DockTabId id, DockPaneId target, std::optional<DockTabId> be
     unmount(d.window, old.panel);
     if (source.tabs.empty()) d.prune(source_id);
     d.layout();
-    activate(id, held_focus);
+    activate(id, restore_focus);
     return true;
 }
 
