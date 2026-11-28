@@ -278,7 +278,8 @@ int run_check(const KeelcClient& client, const Arguments& args) {
         print_diagnostics(shaders, opts.json);
         return 1;
     }
-    const auto lowered = lower_analysis_json(document);
+    const auto verified = client.verified_ui_sources(opts.input, document);
+    const auto lowered = lower_analysis_json(document, {.verified_ui_sources = verified});
     if (!lowered.ok()) {
         print_diagnostics(lowered.diagnostics, opts.json);
         return 1;
@@ -311,7 +312,8 @@ int run_build(const KeelcClient& client, const Arguments& args, const fs::path& 
         return 1;
     }
     if (web || !opts.view_hir.empty()) {
-        const auto lowered = lower_analysis_json(document);
+        const auto verified = client.verified_ui_sources(opts.input, document);
+        const auto lowered = lower_analysis_json(document, {.verified_ui_sources = verified});
         if (!lowered.ok()) {
             print_diagnostics(lowered.diagnostics, false);
             return 1;

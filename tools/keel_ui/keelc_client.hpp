@@ -48,6 +48,8 @@ public:
     ProcessOutput check(const std::filesystem::path& entry, const std::filesystem::path& output,
                         std::string_view target = {}, std::string_view filter = {},
                         bool json = false) const;
+    std::vector<int64_t> verified_ui_sources(const std::filesystem::path& entry,
+                                             std::string_view analysis) const;
     const std::filesystem::path& executable() const { return executable_; }
 
 private:

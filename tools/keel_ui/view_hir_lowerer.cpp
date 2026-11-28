@@ -59,8 +59,10 @@ std::string term_key(const Json& term) {
 
 class Analysis {
 public:
-    explicit Analysis(const Json& json, std::span<const int64_t> legacy_bundled_sources)
-        : abi(target_abi(json)), bundled_sources_(legacy_bundled_sources.begin(), legacy_bundled_sources.end()) {
+    explicit Analysis(const Json& json, const LowerOptions& options)
+        : abi(target_abi(json)), bundled_sources_(options.verified_ui_sources.begin(), options.verified_ui_sources.end()) {
+        if (options.legacy_bundled_sources)
+            bundled_sources_.insert(options.legacy_bundled_sources->begin(), options.legacy_bundled_sources->end());
         for (auto table : {"symbols", "functions"}) {
             for (const auto& function : json.at(table).items())
                 functions_[function.at("link_name").text()] = &function;
@@ -882,7 +884,7 @@ LowerResult lower_analysis_json(std::string_view analysis_json, const LowerOptio
                                   result.state_catalog.diagnostics.end());
         if (!result.ok()) return result;
 
-        const Analysis analysis(doc, opts.legacy_bundled_sources.value_or(std::span<const int64_t>{}));
+        const Analysis analysis(doc, opts);
         for (const auto& function : doc.at("functions").items()) {
             if (!is_view(function) || function.at("is_generic").flag()
                 || function.at("kir_body").items().empty()) continue;
