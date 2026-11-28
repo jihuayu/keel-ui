@@ -1049,6 +1049,21 @@ void test_agent_actions_policies_and_generations() {
             R"({"within":{"idx":999,"generation":999999}})"));
         check(hidden_object_within.wire == missing_object_within.wire);
         check(hidden_object_within.at("code").text() == "stale_ref");
+        JsonReply hidden_exact(bridge.act(
+            "{\"steps\":[{\"ref\":\"" + hidden_ref +
+            "\",\"action\":\"set_value\",\"args\":[\"x\"]}]}"));
+        JsonReply missing_exact(bridge.act(
+            R"({"steps":[{"ref":"c999999","action":"set_value","args":["x"]}]})"));
+        check(hidden_exact.code() == "stale_ref" && missing_exact.code() == "stale_ref");
+        JsonReply hidden_object_exact(bridge.act(
+            "{\"steps\":[{\"ref\":{\"idx\":" + std::to_string(hidden_handle.idx) +
+            ",\"generation\":" + std::to_string(hidden_handle.generation) +
+            "},\"action\":\"set_value\",\"args\":[\"x\"]}]}"));
+        JsonReply missing_object_exact(bridge.act(
+            R"({"steps":[{"ref":{"idx":999,"generation":999999},"action":"set_value","args":["x"]}]})"));
+        check(hidden_object_exact.code() == "stale_ref" &&
+              missing_object_exact.code() == "stale_ref" &&
+              hidden_field.writes == 0);
 
         JsonReply invalid(bridge.act(R"({"steps":[
             {"ref":"General > Project name","action":"set_value","args":["Would apply"]},

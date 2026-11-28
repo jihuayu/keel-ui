@@ -702,7 +702,7 @@ struct AgentBridge {
                 const auto found = live_generations.find(*generation);
                 if (found == live_generations.end()) return {.code = "stale_ref"};
                 const auto node = live_node({found->second, *generation});
-                if (!node) return {.code = "stale_ref"};
+                if (!node || node->policy.hidden) return {.code = "stale_ref"};
                 return {.node = node};
             }
             if (address->starts_with("d:")) return {.code = "stale_ref"};
@@ -715,7 +715,7 @@ struct AgentBridge {
             const auto generation = reference.at("generation").number<uint64_t>();
             if (!idx || !generation || *generation == 0) return {.code = "stale_ref"};
             const auto node = live_node({*idx, *generation});
-            if (!node) return {.code = "stale_ref"};
+            if (!node || node->policy.hidden) return {.code = "stale_ref"};
             return {.node = node};
         }
         return {.code = "stale_ref"};
