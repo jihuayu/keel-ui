@@ -3,6 +3,7 @@
 #include "keel/sema/json.hpp"
 #include "keel/view_backend/view_hir.hpp"
 
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <span>
@@ -30,10 +31,12 @@ struct LowerOptions {
     bool check_policy = true;
     bool emit_view_hir_jsonl = true;
     std::function<bool(const sema::Json&)> verify_bundled_source = {};
-    bool legacy_bare_view_annotations = false;
+    bool legacy_bare_views = false;
     std::span<const int64_t> verified_ui_sources = {};
     std::optional<std::span<const int64_t>> legacy_bundled_sources = {};
     std::span<const int64_t> trusted_ui_sources = {};
+    std::filesystem::path entry = {};
+    std::span<const std::filesystem::path> ui_library_roots = {};
 };
 
 struct InitialViewValues {

@@ -42,6 +42,12 @@ struct KviewAgentArtifact {
     std::span<const uint8_t> bytes, const ViewHostRegistry& registry, bool sandbox_mode,
     std::string_view sidecar_json);
 
+// On success, verified_agents receives the complete trusted projection, including
+// the non-public slot identities from AGNT that are absent from the sidecar.
+[[nodiscard]] KviewVerificationResult verify_kview_module(
+    std::span<const uint8_t> bytes, const ViewHostRegistry& registry, bool sandbox_mode,
+    std::string_view sidecar_json, AgentSidecar& verified_agents);
+
 // Resolves declared policies through the HIR tree. Returns nodes in numeric
 // (template_id, structural_slot_id) order. Invalid input throws std::runtime_error.
 [[nodiscard]] std::vector<AgentSchemaNode> project_agent_schema(

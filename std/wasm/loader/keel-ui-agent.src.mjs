@@ -3,13 +3,15 @@
 import {
   WEB_MCP_DESCRIPTIONS as descriptions,
   WEB_MCP_SCHEMAS as schemas,
+  validWebMcpSearch,
 } from "./keel-ui-resume.mjs"
 
 const bridges = new WeakMap()
 const failure = code => ({ok: false, code})
 
 // The trusted host adapter works from authenticated, policy-filtered semantic
-// state. snapshot(), query(request), and prepareAct(request) are DOM-neutral.
+// state. snapshot(), query(request), commands(request), and prepareAct(request)
+// are DOM-neutral. The host filters commands through its live registry.
 // Closed queries inspect the semantic state without disclosing panels in the DOM.
 // prepareAct preflights the whole turn and returns either {failed_step}, or
 // {steps: [{ref, policy_kind, confirmation_prompt, commit}]}.
@@ -19,9 +21,10 @@ const failure = code => ({ok: false, code})
 // An expect step only reads through commit. The allow callback is focus-neutral.
 // Confirmation leases default to five minutes and abort temporary preparation.
 export function createAgent(state, {
-  snapshot, query, prepareAct, allow, isLive, approvalTimeoutMs = 300000,
+  snapshot, query, prepareAct, commands = () => ({commands: []}),
+  allow, isLive, approvalTimeoutMs = 300000,
 } = {}) {
-  if (![snapshot, query, prepareAct, state?.isHumanEditing].every(fn => typeof fn === "function"))
+  if (![snapshot, query, prepareAct, commands, state?.isHumanEditing].every(fn => typeof fn === "function"))
     throw new TypeError("keel: resumed root and semantic agent adapter required")
   let tail = Promise.resolve(), nextTurn = 0
   const guard = action => state.guardHumanFocus ? state.guardHumanFocus(action) : action()
@@ -121,12 +124,12 @@ export function createAgent(state, {
       if (stopped()) return failure("cancelled")
       if (operation === "snapshot") return guard(snapshot)
       if (operation === "act") return act(request, authorize, stopped, signal)
-      if (!request || typeof request !== "object" || Array.isArray(request) ||
-          (request.closed !== undefined && typeof request.closed !== "boolean"))
-        return failure("invalid_structure")
-      if (request.closed) {
+      if (!validWebMcpSearch(operation, request)) return failure("invalid_structure")
+      if (operation === "commands") return guard(() => commands(request))
+      if (request.closed || request.probe_closed) {
         const approval = await authorize("closed")
         if (approval !== true) return failure(approval)
+        request.closed = true
       }
       return stopped() ? failure("cancelled") : guard(() => query(request))
     })
@@ -138,6 +141,7 @@ export function createAgent(state, {
     snapshot: () => invoke("snapshot"),
     query: (request = {}) => invoke("query", request),
     act: request => invoke("act", request),
+    commands: (request = {}) => invoke("commands", request),
   }
   bridges.set(agent, {invoke, document: state.root.ownerDocument})
   return agent
@@ -158,7 +162,7 @@ export async function registerWebMcpTools(agent, {allow, modelContext} = {}) {
         inputSchema,
         annotations: {
           untrustedContentHint: true,
-          readOnlyHint: operation !== "act",
+          readOnlyHint: operation === "snapshot" || operation === "commands",
           consequentialHint: operation === "act",
         },
         execute(request, {signal} = {}) {

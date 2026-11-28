@@ -5,10 +5,13 @@
 #include "ui_check.hpp"
 #include "keel/view_backend/wgsl.hpp"
 
+#include "keel/common/sha256.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <set>
 
 namespace keel::ui_tool {
@@ -16,6 +19,7 @@ namespace {
 
 using namespace detail;
 using namespace view_backend;
+namespace fs = std::filesystem;
 
 bool is_view(const Json& function) {
     return annotation(function, "x.ui.view");
@@ -59,6 +63,35 @@ std::string term_key(const Json& term) {
     return '[' + list + ']';
 }
 
+void add_local_ui_sources(const Json& analysis, const LowerOptions& options, std::set<int64_t>& trusted) {
+    if (options.entry.empty() || options.ui_library_roots.empty()) return;
+    // A split-repo compiler may report the UI library as ordinary source.
+    // Verify the canonical location and the analyzed contents in that case.
+    std::error_code error;
+    const auto directory = fs::is_directory(options.entry, error) ? options.entry : options.entry.parent_path();
+    std::vector<fs::path> libraries;
+    for (const auto& root : options.ui_library_roots) {
+        auto canonical = fs::canonical(root, error);
+        if (!error) libraries.push_back(std::move(canonical));
+    }
+    for (const auto& source : analysis.at("sources").items()) {
+        const auto id = source.at("id").number<int64_t>();
+        if (!id || trusted.contains(*id) || source.at("package").text() != "x.ui" ||
+            source.at("from_dependency").flag()) continue;
+        const auto path = fs::canonical(directory / source.at("path").text(), error);
+        if (error || !fs::is_regular_file(path, error)) continue;
+        const bool in_library = std::ranges::any_of(libraries, [&](const auto& library) {
+            const auto relative = path.lexically_relative(library);
+            return !relative.empty() && *relative.begin() != "..";
+        });
+        if (!in_library) continue;
+        std::ifstream input(path, std::ios::binary);
+        if (!input) continue;
+        const std::string bytes{std::istreambuf_iterator<char>(input), {}};
+        if (common::sha256_hex(bytes) == source.at("content_sha256").text()) trusted.insert(*id);
+    }
+}
+
 class Analysis {
 public:
     explicit Analysis(const Json& json, const LowerOptions& options)
@@ -82,6 +115,7 @@ public:
                                   options.verify_bundled_source && options.verify_bundled_source(source)))
                 bundled_sources_.insert(source.at("id").number<int64_t>().value_or(-1));
         }
+        add_local_ui_sources(json, options, bundled_sources_);
         for (const auto& package : json.at("packages").items()) {
             const auto hash = package.at("bmeta_contract_hash").text();
             uint64_t value{};
@@ -1016,8 +1050,7 @@ LowerResult lower_analysis_json(std::string_view analysis_json, const LowerOptio
             return invalid_analysis("expected keel.analysis.v1");
         const auto width = doc.at("pointer_bytes").number<uint32_t>();
         if (width != 4 && width != 8) return invalid_analysis("invalid analysis pointer width");
-        if (opts.legacy_bare_view_annotations || opts.legacy_bundled_sources)
-            normalize_legacy_annotations(doc);
+        if (opts.legacy_bare_views || opts.legacy_bundled_sources) normalize_legacy_annotations(doc);
         LowerResult result;
         if (opts.emit_state_schemas) result.state_catalog = build_state_catalog(doc);
         if (opts.check_policy) result.diagnostics = check_ui_policy(doc);

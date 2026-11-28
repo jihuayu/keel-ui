@@ -531,17 +531,16 @@ void verify_programs(const KviewSection& section, const ProgramContext& context,
     }
 }
 
-void verify_agents(const KviewSection& section, AgentSidecar sidecar,
-                   std::span<const std::string_view> strings, const AgentPrograms& programs,
-                   std::span<const CallbackContract* const> callbacks) {
-    require(section.count != 0 && section.count <= section.length / kKviewAgentRecordSize &&
-            section.count >= sidecar.nodes.size(), "invalid KVW1 AGNT record count");
-    const auto table_size = section.count * kKviewAgentRecordSize;
-    KviewCursor records(section.bytes.first(table_size));
-    KviewCursor payload(section.bytes.subspan(table_size));
-    require(std::ranges::equal(payload.take(sidecar.digests.schema.size()), sidecar.digests.schema),
+AgentSidecar verify_agents(const KviewSection& section, AgentSidecar sidecar,
+                           std::span<const std::string_view> strings, const AgentPrograms& programs,
+                           std::span<const CallbackContract* const> callbacks) {
+    const auto table = read_kview_agents(section);
+    require(section.count >= sidecar.nodes.size(), "invalid KVW1 AGNT record count");
+    KviewCursor records(table.records);
+    KviewCursor payload(table.payload);
+    require(std::ranges::equal(table.schema_digest, sidecar.digests.schema),
             "agent schema_digest differs from trusted KVW1");
-    require(std::ranges::equal(payload.take(sidecar.digests.policy.size()), sidecar.digests.policy),
+    require(std::ranges::equal(table.policy_digest, sidecar.digests.policy),
             "agent policy_digest differs from trusted KVW1");
 
     auto check_text = [&](uint32_t index, std::string_view expected) {
@@ -549,6 +548,7 @@ void verify_agents(const KviewSection& section, AgentSidecar sidecar,
         require(strings[index] == expected, "KVW1 AGNT text differs from agent sidecar");
     };
     std::vector<AgentSchemaNode> policy_nodes;
+    policy_nodes.reserve(sidecar.nodes.size());
     std::optional<uint64_t> previous;
     size_t visible = 0;
     for (uint32_t i = 0; i < section.count; ++i) {
@@ -596,16 +596,18 @@ void verify_agents(const KviewSection& section, AgentSidecar sidecar,
                 "invalid KVW1 AGNT action table offset");
         require(record.action_count == d.actions.size(), "KVW1 AGNT action count mismatch");
         for (const auto& action : d.actions) {
-            check_text(payload.read<uint32_t>(), action.name);
-            const auto index = payload.read<uint32_t>();
+            const auto wire_action = read_kview_agent_action(payload);
+            check_text(wire_action.name_str_idx, action.name);
+            const auto index = wire_action.callback_import;
             check_index(index, callbacks.size(), "KVW1 AGNT CIMP index out of bounds");
             require(index == action.callback_import, "KVW1 AGNT callback index mismatch");
             const auto& callback = *callbacks[index];
             require(callback.import.role == CallbackRole::AgentActionEntry &&
                     callback.parameters == action.args, "KVW1 AGNT callback signature mismatch");
-            require(payload.read<uint32_t>() == action.args.size(), "KVW1 AGNT argument count mismatch");
+            require(wire_action.arg_count == action.args.size(), "KVW1 AGNT argument count mismatch");
+            KviewCursor codecs(wire_action.arg_codecs);
             for (const auto codec : action.args)
-                require(payload.read<uint32_t>() == static_cast<uint16_t>(codec),
+                require(codecs.read<uint32_t>() == static_cast<uint32_t>(codec),
                         "KVW1 AGNT argument codec mismatch");
         }
     }
@@ -626,18 +628,13 @@ void verify_agents(const KviewSection& section, AgentSidecar sidecar,
         require(text != policy_nodes.end() && node_key(*text) == key && agent_value_is_public(*text),
                 "KVW1 AGNT row text slot lacks a public descriptor");
     }
+    sidecar.nodes = std::move(policy_nodes);
+    return sidecar;
 }
 
-} // namespace
-
-KviewVerificationResult verify_kview_module(
-    std::span<const uint8_t> bytes, const ViewHostRegistry& registry, bool sandbox_mode) {
-    return verify_kview_module(bytes, registry, sandbox_mode, {});
-}
-
-KviewVerificationResult verify_kview_module(
+KviewVerificationResult verify_module(
     std::span<const uint8_t> bytes, const ViewHostRegistry& registry, bool sandbox_mode,
-    std::string_view sidecar_json) {
+    std::string_view sidecar_json, AgentSidecar* verified_agents) {
     try {
         auto module = KviewModuleView::read(bytes);
         const auto& header = module.header();
@@ -668,17 +665,39 @@ KviewVerificationResult verify_kview_module(
             const std::string_view view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
             auto sidecar = read_agent_sidecar(view, sidecar_json);
             if (agents) {
-                verify_agents(*agents, std::move(sidecar), string_pool, agent_programs, callbacks);
+                sidecar = verify_agents(*agents, std::move(sidecar), string_pool, agent_programs, callbacks);
             } else {
                 require(sidecar.nodes.empty(), "KVW1 agent sidecar requires an AGNT section");
                 require(sidecar.digests.policy == compute_agent_policy_digest({}),
                         "agent policy_digest mismatch for KVW1 without AGNT");
             }
+            if (verified_agents) *verified_agents = std::move(sidecar);
+        } else if (verified_agents) {
+            *verified_agents = AgentSidecar{.digests = compute_agent_schema_digests({})};
         }
         return {module, {}};
     } catch (const std::runtime_error& error) {
         return {std::nullopt, error.what()};
     }
+}
+
+} // namespace
+
+KviewVerificationResult verify_kview_module(
+    std::span<const uint8_t> bytes, const ViewHostRegistry& registry, bool sandbox_mode) {
+    return verify_module(bytes, registry, sandbox_mode, {}, nullptr);
+}
+
+KviewVerificationResult verify_kview_module(
+    std::span<const uint8_t> bytes, const ViewHostRegistry& registry, bool sandbox_mode,
+    std::string_view sidecar_json) {
+    return verify_module(bytes, registry, sandbox_mode, sidecar_json, nullptr);
+}
+
+KviewVerificationResult verify_kview_module(
+    std::span<const uint8_t> bytes, const ViewHostRegistry& registry, bool sandbox_mode,
+    std::string_view sidecar_json, AgentSidecar& verified_agents) {
+    return verify_module(bytes, registry, sandbox_mode, sidecar_json, &verified_agents);
 }
 
 } // namespace keel::view_backend

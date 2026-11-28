@@ -29,8 +29,8 @@ using Fields = std::vector<std::pair<std::string, std::string>>;
 constexpr std::string_view redaction = "[redacted]";
 constexpr std::string_view state_read_failure = "state read failed";
 constexpr size_t snapshot_limit = 100;
-constexpr size_t virtual_limit = 50;
 constexpr size_t reveal_limit = 24;
+constexpr size_t probe_sample_limit = 3;
 
 std::string array_json(auto&& items, auto encode) {
     std::string out = "[";
@@ -182,6 +182,7 @@ struct Node {
         std::optional<Literal> initial;
     };
     std::optional<Gesture> gesture;
+    std::map<std::string, CommandRegistration, std::less<>> commands;
 
     const AgentNodeDescriptor& descriptor() const { return schema.descriptor; }
     std::optional<AgentState> try_read() const {
@@ -490,7 +491,7 @@ struct Field {
 
 std::string source_json(ChangeMeta meta) {
     constexpr std::string_view names[]{"Mouse", "Touch", "Pen", "Keyboard", "Shortcut",
-                                       "Virtual", "Programmatic", "Agent"};
+                                       "Virtual", "Programmatic", "Agent", "Human"};
     if (meta.source == ChangeSource::Agent)
         return object_json({{"kind", json_quote("Agent")}, {"turn_id", std::to_string(meta.turn_id)}});
     return json_quote(names[static_cast<size_t>(meta.source)]);
@@ -533,7 +534,6 @@ struct Change {
     ChangeMeta meta;
     bool redacted;
     bool reverted = false;
-    bool restoration_attempt = false;
 
     std::string json() const {
         return object_json({{"id", std::to_string(id)}, {"ref_id", json_quote(ref_id)},
@@ -546,6 +546,7 @@ struct Change {
 };
 
 struct UndoReceipt {
+    uint64_t turn_id;
     std::vector<uint64_t> reverted;
     std::vector<std::string> skipped;
     std::vector<std::string> restored;
@@ -555,7 +556,8 @@ struct UndoReceipt {
     }
 
     std::string json() const {
-        return object_json({{"reverted_entry_ids", array_json(reverted, [](uint64_t id) { return std::to_string(id); })},
+        return object_json({{"turn_id", std::to_string(turn_id)},
+                            {"reverted_entry_ids", array_json(reverted, [](uint64_t id) { return std::to_string(id); })},
                             {"skipped", array_json(skipped, std::identity{})},
                             {"restored_keyed_items", array_json(restored, std::identity{})}});
     }
@@ -563,9 +565,10 @@ struct UndoReceipt {
 
 AgentSidecar load_kview(std::span<const uint8_t> bytes, const ViewHostRegistry& registry,
                         bool sandbox_mode, std::string_view sidecar) {
-    const auto verified = verify_kview_module(bytes, registry, sandbox_mode, sidecar);
+    AgentSidecar agents;
+    const auto verified = verify_kview_module(bytes, registry, sandbox_mode, sidecar, agents);
     if (!verified) throw std::invalid_argument(verified.diagnostic);
-    return read_agent_sidecar({reinterpret_cast<const char*>(bytes.data()), bytes.size()}, sidecar);
+    return agents;
 }
 
 AgentSidecar load_hir(std::string_view hir, std::string_view sidecar) {
@@ -587,22 +590,30 @@ struct AgentBridge::Impl {
 
     const std::vector<AgentSchemaNode> schema;
     AgentHost host;
+    CommandRegistry command_registry;
     std::recursive_mutex mutex;
     std::condition_variable_any ready;
     std::thread::id turn_owner;
     uint64_t issued = 1;
     uint64_t serving = 1;
-    uint64_t next_act_turn = 1;
+    uint64_t next_mutation_turn = 1;
+    std::optional<GhostPreviewOverlay> preview;
+    std::optional<std::stop_source> preview_cancel;
+    bool preview_cancel_requested = false;
 
     struct Turn {
-        explicit Turn(Impl& state, bool is_act = false)
+        explicit Turn(Impl& state, bool may_mutate = false)
             : state(state), lock(state.mutex) {
             if (state.turn_owner == std::this_thread::get_id())
                 throw std::logic_error("agent tools cannot reenter an active turn");
             const auto ticket = state.issued++;
             state.ready.wait(lock, [&] { return ticket == state.serving; });
             state.turn_owner = std::this_thread::get_id();
-            id = is_act ? state.next_act_turn++ : (uint64_t{1} << 63) | ticket;
+            if (may_mutate) begin_mutation();
+        }
+
+        void begin_mutation() {
+            if (id == 0) id = state.next_mutation_turn++;
         }
 
         ~Turn() {
@@ -614,7 +625,7 @@ struct AgentBridge::Impl {
 
         Impl& state;
         std::unique_lock<std::recursive_mutex> lock;
-        uint64_t id;
+        uint64_t id = 0;
     };
     std::vector<NodePtr> slots;
     std::vector<uint32_t> free_slots;
@@ -622,6 +633,7 @@ struct AgentBridge::Impl {
     uint64_t next_generation;
     std::vector<Change> journal;
     std::map<Field, uint64_t> revisions;
+    std::map<Field, size_t> surviving_writes;
 
     const AgentSchemaNode* descriptor(uint32_t tid, uint32_t slot) const {
         const auto found = std::ranges::lower_bound(schema, std::pair{tid, slot}, {}, [](const auto& node) {
@@ -687,11 +699,12 @@ struct AgentBridge::Impl {
         const auto& display = owner ? *owner : node;
         const auto key = owner ? (masked ? std::string(redaction) : node.binding.key + ".present")
                                : masked ? "value" : node.binding.history_key;
+        if (meta.source != ChangeSource::Agent && !restoration_attempt)
+            surviving_writes[identity] = journal.size();
         revisions[identity] = id;
         journal.push_back({id, std::move(identity), owner ? std::optional(field(*owner)) : std::nullopt,
             node.handle.generation, ref(display.handle), display.descriptor().label, key,
             masked ? std::nullopt : std::move(previous), masked ? std::nullopt : std::move(value), meta, masked});
-        journal.back().restoration_attempt = restoration_attempt;
     }
 
     bool within(const Node& node, const NodePtr& root) const {
@@ -705,6 +718,29 @@ struct AgentBridge::Impl {
                 const auto info = parent->read();
                 return info.shown && info.is_open != false;
             });
+    }
+
+    using CommandAccess = std::variant<CommandState, Failure>;
+
+    CommandAccess command_access(const Node& node, const CommandInfo& command) const {
+        const auto policy = command.state.policy;
+        if (policy == Hidden) return failed("target_not_found", node);
+        // A live command can restrict a compiled capability. Masked
+        // commands need the corresponding data policy on the descriptor.
+        if (policy == Deny || ((policy == Secret || policy == Redact) && node.policy.mask != policy))
+            return failed("policy_denied", node);
+        auto access = command.state;
+        if (policy == Confirm && access.confirmation_prompt.empty())
+            access.confirmation_prompt = "Run " + command.label + '?';
+        return access;
+    }
+
+    CommandAccess command_access(const Node& node, std::string_view action) const {
+        const auto binding = node.commands.find(action);
+        if (binding == node.commands.end()) return CommandState{};
+        const auto command = command_registry.active(binding->second);
+        if (!command) return failed("command_unavailable", node);
+        return command_access(node, *command);
     }
 
     std::string row(const Node& node) const {
@@ -725,10 +761,12 @@ struct AgentBridge::Impl {
         return node.policy.mask ? json_quote(redaction) : value_json(state.value);
     }
 
-    std::string entry(const Node& node, const AgentState& state) const {
+    std::string entry(const Node& node, const AgentState& state, bool has_live_ref = true) const {
         const auto& d = node.descriptor();
-        Fields fields{{"ref", json_quote(ref(node.handle))}, {"component", json_quote(d.component_kind)},
+        Fields fields{{"component", json_quote(d.component_kind)},
                       {"label", json_quote(d.label)}, {"policy_kind", json_quote(policy_name(node.policy))}};
+        if (has_live_ref) fields.insert(fields.begin(), {"ref", json_quote(ref(node.handle))});
+        else fields.emplace_back("off_page", "true");
         if (node.policy.denied && node.policy.mask)
             fields.emplace_back("output_mask", json_quote(*node.policy.mask == Secret ? "Secret" : "Redact"));
         if (!d.section_chain.empty())
@@ -743,8 +781,10 @@ struct AgentBridge::Impl {
         if (state.error) fields.emplace_back("error", json_quote(node.policy.mask ? redaction : *state.error));
         if (!node.policy.prompt.empty()) fields.emplace_back("confirmation_prompt", json_quote(node.policy.prompt));
         std::vector<std::string> actions;
-        for (const auto& action : d.actions)
-            if (supports(node, action.name)) actions.push_back(action.name);
+        if (has_live_ref) for (const auto& action : d.actions)
+            if (supports(node, action.name) &&
+                std::holds_alternative<CommandState>(command_access(node, action.name)))
+                actions.push_back(action.name);
         if (!actions.empty() || node.policy.denied) fields.emplace_back("actions", array_json(actions, json_quote));
         const auto& items = d.value_domain.items;
         if (!node.policy.mask && items.size() > 10) fields.emplace_back("more", std::to_string(items.size()));
@@ -797,7 +837,7 @@ struct AgentBridge::Impl {
         const auto parts = address_parts(text);
         const WordMatch match(parts.back());
         std::vector<NodePtr> dialogs;
-        for (const auto& [generation, node] : view) {
+        if (!label_only) for (const auto& [generation, node] : view) {
             if (node->policy.hidden || !kind_is(*node, "Dialog")) continue;
             const auto state = node->read();
             if (state.is_open == true && active(*node, state)) dialogs.push_back(node);
@@ -868,6 +908,8 @@ struct AgentBridge::Impl {
         const auto node = resolved.matches.front();
         if (node->policy.denied || (node->policy.mask == Secret && !secret_action(action)))
             return failed("policy_denied", *node);
+        const auto access = command_access(*node, action);
+        if (const auto* failure = std::get_if<Failure>(&access)) return *failure;
 
         std::vector<CodecId> codecs;
         const auto codec = value_codec(*node);
@@ -932,21 +974,64 @@ struct AgentBridge::Impl {
     }
 
     std::optional<Failure> approve(Turn& turn, const NodePtr& node, const AgentInvocation& call,
-                                   std::stop_token cancel) {
+                                   std::stop_token cancel, std::string_view command_prompt = {}) {
         if (cancel.stop_requested()) return failed("cancelled", *node);
-        if (!call.reveal && !host.require_approval && node->policy.prompt.empty()) return {};
+        std::string prompt = node->policy.prompt;
+        if (!command_prompt.empty() && command_prompt != prompt) {
+            if (!prompt.empty()) prompt += "; ";
+            prompt += command_prompt;
+        }
+        if (!call.reveal && !host.require_approval && prompt.empty()) return {};
         if (!host.allow) return failed("approval_denied", *node);
 
         const auto before = stamp(node);
         const auto start = host.monotonic_now();
         if (host.max_approval_age.count() == 0) return failed("approval_expired", *node);
+        std::stop_source stop;
+        // Link caller cancellation and banner cancellation to the same approval.
+        std::stop_callback propagate(cancel, [&] { stop.request_stop(); });
+        GhostPreviewOverlay overlay{.target = node->handle, .anchor_node = node->binding.preview_node,
+            .target_label = node->descriptor().label, .action_label = std::string(call.action),
+            .prompt = prompt, .redacted = node->policy.mask.has_value(),
+            .cancel = stop.get_token()};
+        if (node->binding.preview_rect) {
+            try { overlay.anchor_rect = node->binding.preview_rect(); }
+            catch (...) { /* The semantic handle still identifies the anchor. */ }
+        }
+        if (!overlay.redacted) {
+            overlay.clears_value = call.action == "clear";
+            if (overlay.clears_value || (call.action.starts_with("set_") && call.args.size() == 1)) {
+                overlay.previous_value = node->read().value;
+                if (!call.args.empty()) overlay.proposed_value = call.args.front();
+            }
+        }
+        const auto notify = [&](const std::optional<GhostPreviewOverlay>& state) {
+            if (!host.ghost_preview_changed) return;
+            try { host.ghost_preview_changed(state); }
+            catch (...) { /* Rendering failures must not leave a pending preview. */ }
+        };
+        preview = overlay;
+        preview_cancel = stop;
         auto decision = AgentDecision::Deny;
         turn.lock.unlock();
-        try { decision = host.allow(call, node->policy.prompt, start + host.max_approval_age, cancel); }
+        notify(preview);
+        try {
+            if (!stop.stop_requested())
+                decision = host.allow(call, prompt, start + host.max_approval_age, overlay.cancel);
+        }
         catch (...) { /* An absent or interrupted host decision denies the operation. */ }
         turn.lock.lock();
+        const bool banner_cancelled = std::exchange(preview_cancel_requested, false);
+        preview.reset();
+        preview_cancel.reset();
+        if (host.ghost_preview_changed) {
+            turn.lock.unlock();
+            notify(std::nullopt);
+            turn.lock.lock();
+        }
 
-        if (cancel.stop_requested() || decision == AgentDecision::Cancel) return failed("cancelled", *node);
+        if (banner_cancelled || stop.stop_requested() || decision == AgentDecision::Cancel)
+            return failed("cancelled", *node);
         if (host.monotonic_now() - start >= host.max_approval_age) return failed("approval_expired", *node);
         if (decision != AgentDecision::Allow) return failed("approval_denied", *node);
         if (!live(node->handle)) return failed("stale_ref", *node);
@@ -961,6 +1046,7 @@ struct AgentBridge::Impl {
         if (node->policy.denied) return failed("policy_denied", *node);
         if (changes.opened.size() == reveal_limit) return failed("reveal_limit", *node);
         const auto before = node->read();
+        turn.begin_mutation();
         const AgentInvocation call{node->handle, index, "reveal", {},
             {ChangeSource::Agent, ChangeReason::Imperative, true, turn.id}, before.version, true};
         if (auto failure = approve(turn, node, call, cancel)) return failure;
@@ -1007,9 +1093,13 @@ struct AgentBridge::Impl {
         if (!live(node.handle)) return {false, failed("stale_ref", node)};
         if (cancel.stop_requested()) return {false, failed("cancelled", node)};
         if (node.policy.denied) return {false, failed("policy_denied", node)};
+        auto access = command_access(node, step.action);
+        if (const auto* failure = std::get_if<Failure>(&access)) return {false, *failure};
 
         if (step.action == "expect") {
-            if ((!node.policy.prompt.empty() || host.require_approval) &&
+            const bool guarded = !node.policy.prompt.empty() || host.require_approval ||
+                                 std::get<CommandState>(access).policy == Confirm;
+            if (guarded &&
                 (!host.authorize_expect || !host.authorize_expect(invocation(step, turn, index, reason)))) {
                 return {false, failed("policy_denied", node)};
             }
@@ -1027,7 +1117,19 @@ struct AgentBridge::Impl {
         if (!target_state) return {false, failed("validation_failed", node, std::string(state_read_failure))};
         if (!active(node, *target_state)) return {false, failed("target_not_found", node)};
         const auto call = invocation(step, turn, index, reason);
-        if (auto failure = approve(turn, step.node, call, cancel)) return {false, failure};
+        const auto binding = node.commands.find(step.action);
+        if (binding != node.commands.end()) access = command_access(node, step.action);
+        if (const auto* failure = std::get_if<Failure>(&access)) return {false, *failure};
+        const auto approved_command = std::get<CommandState>(access);
+        const auto prompt = approved_command.policy == Confirm
+            ? std::string_view(approved_command.confirmation_prompt) : "";
+        if (auto failure = approve(turn, step.node, call, cancel, prompt)) return {false, failure};
+        if (binding != node.commands.end()) {
+            const auto current = command_access(node, step.action);
+            if (const auto* failure = std::get_if<Failure>(&current)) return {false, *failure};
+            if (std::get<CommandState>(current) != approved_command)
+                return {false, failed("validation_failed", node, "command changed during approval")};
+        }
         if ((guard && !guard()) || !node.binding.dispatch)
             return {false, failed("validation_failed", node)};
 
@@ -1041,22 +1143,63 @@ struct AgentBridge::Impl {
         }
         AgentDispatch result;
         bool dispatched = false;
+        std::optional<Failure> boundary_failure;
+        const auto enter_controller = [&] {
+            if (cancel.stop_requested()) return;
+            dispatched = true;
+            result = node.binding.dispatch(call, cancel);
+        };
+        const auto dispatch_on_ui = [&] {
+            {
+                const std::lock_guard lock(mutex);
+                if (!live(node.handle)) {
+                    boundary_failure = failed("stale_ref", node);
+                    return;
+                }
+                if (guard && !guard()) {
+                    boundary_failure = failed("validation_failed", node);
+                    return;
+                }
+            }
+            if (cancel.stop_requested()) return;
+            if (binding == node.commands.end()) {
+                enter_controller();
+                return;
+            }
+            command_registry.with_active_command(binding->second, [&](std::optional<CommandInfo> current) {
+                if (!current) {
+                    boundary_failure = failed("command_unavailable", node);
+                    return;
+                }
+                const auto access_at_entry = command_access(node, *current);
+                if (const auto* failure = std::get_if<Failure>(&access_at_entry)) {
+                    boundary_failure = *failure;
+                    return;
+                }
+                if (std::get<CommandState>(access_at_entry) != approved_command) {
+                    boundary_failure = failed("validation_failed", node, "command changed before dispatch");
+                    return;
+                }
+                enter_controller();
+            });
+        };
         try {
             if (node.binding.validate) result.error = node.binding.validate(call);
-            if (!result.error && !cancel.stop_requested()) {
-                dispatched = true;
-                turn.lock.unlock();
-                try {
-                    result = node.binding.dispatch(call, cancel);
-                } catch (...) {
-                    turn.lock.lock();
-                    throw;
-                }
-                turn.lock.lock();
-            }
         } catch (...) {
             result.error = "controller rejected the action";
         }
+        if (!result.error && !cancel.stop_requested()) {
+            turn.lock.unlock();
+            try {
+                if (host.dispatch_to_ui) host.dispatch_to_ui(dispatch_on_ui);
+                else dispatch_on_ui();
+                if (auto await_commit = std::move(result.await_commit)) result = await_commit();
+            } catch (...) {
+                result.error = "controller rejected the action";
+            }
+            turn.lock.lock();
+        }
+        if (boundary_failure) return {false, std::move(boundary_failure)};
 
         const auto current = live(node.handle);
         if (!current) return {result.committed, failed("stale_ref", node)};
@@ -1096,12 +1239,12 @@ struct AgentBridge::Impl {
         }), &Change::json);
     }
 
-    std::vector<std::vector<size_t>> undo_groups() const {
+    std::vector<std::vector<size_t>> undo_groups(ChangeSource source) const {
         std::vector<std::vector<size_t>> groups;
         std::map<Field, size_t> by_field;
         for (size_t i = 0; i < journal.size(); ++i) {
             const auto& change = journal[i];
-            if (change.reverted || change.meta.source != ChangeSource::Agent) continue;
+            if (change.reverted || change.meta.source != source) continue;
             const auto [it, inserted] = by_field.emplace(change.field, groups.size());
             if (inserted) groups.emplace_back();
             groups[it->second].push_back(i);
@@ -1109,19 +1252,10 @@ struct AgentBridge::Impl {
         return groups;
     }
 
-    std::optional<Literal> surviving_value(const Change& initial) const {
-        for (const auto& change : journal | std::views::reverse) {
-            if (change.field == initial.field && !change.reverted && change.meta.source != ChangeSource::Agent &&
-                !change.restoration_attempt)
-                return change.value;
-        }
-        return initial.previous;
-    }
-
-    std::optional<Failure> restore_field(Turn& turn, size_t index, const Change& first, const Change& latest,
-                                         UndoReceipt& receipt, std::stop_token cancel) {
+    std::optional<Failure> restore_field(Turn& turn, size_t index, const Change& latest,
+                                        const std::optional<Literal>& wanted, UndoReceipt& receipt,
+                                        std::stop_token cancel) {
         const auto current = find_field(latest.field);
-        const auto wanted = surviving_value(first);
         const bool removed = latest.collection.has_value();
         const auto expected_revision = revision(latest.field);
         auto guard = [&] {
@@ -1173,9 +1307,9 @@ struct AgentBridge::Impl {
         return {};
     }
 
-    UndoReceipt undo(Turn& turn, std::stop_token cancel) {
-        UndoReceipt result;
-        const auto groups = undo_groups();
+    UndoReceipt undo(Turn& turn, ChangeSource source, std::stop_token cancel) {
+        UndoReceipt result{turn.id};
+        const auto groups = undo_groups(source);
         for (size_t index = 0; index < groups.size(); ++index) {
             const auto& entries = groups[index];
             const auto latest = journal[entries.back()];
@@ -1184,7 +1318,14 @@ struct AgentBridge::Impl {
             if (cancel.stop_requested()) failure = Failure{"cancelled", {}};
             else if (std::ranges::any_of(entries, [&](size_t entry) { return journal[entry].redacted; }))
                 failure = Failure{"redacted", {}};
-            else failure = restore_field(turn, index, first, latest, result, cancel);
+            else {
+                // Read the surviving write immediately before restoring this field.
+                // Earlier dispatches can release the lock for human input.
+                const auto surviving = surviving_writes.find(first.field);
+                const auto wanted = surviving == surviving_writes.end() ? first.previous
+                                                                        : journal[surviving->second].value;
+                failure = restore_field(turn, index, latest, wanted, result, cancel);
+            }
             for (const auto entry : entries | std::views::reverse) {
                 auto& change = journal[entry];
                 if (failure) result.skip(change.id, failure->code);
@@ -1221,32 +1362,78 @@ struct AgentBridge::Impl {
             }));
     }
 
+    struct CollectedEntry {
+        std::optional<AgentHandle> handle;
+        std::string json;
+        std::string detached;
+    };
+
+    struct QueryPage {
+        std::vector<CollectedEntry> entries;
+        std::optional<size_t> from;
+        std::optional<std::string> failure;
+    };
+
+    std::vector<std::string> resolved_entries(std::vector<CollectedEntry> entries) const {
+        std::vector<std::string> result;
+        for (auto& item : entries) {
+            if (item.handle && !live(*item.handle)) item.json = std::move(item.detached);
+            if (!item.json.empty()) result.push_back(std::move(item.json));
+        }
+        return result;
+    }
+
+    std::string query_page_json(QueryPage result) const {
+        if (result.failure) return std::move(*result.failure);
+        auto entries = resolved_entries(std::move(result.entries));
+        Fields fields{{"entries", array_json(entries, std::identity{})}};
+        if (result.from) fields.emplace_back("from", std::to_string(*result.from));
+        return object_json(fields);
+    }
+
+    std::optional<QueryPage> virtual_entries(const AgentQuery& request, const NodePtr& root,
+                                             bool probed = false) const {
+        if (!root || !live(root->handle) || root->policy.mask ||
+            !(root->binding.virtual_source || root->binding.virtual_page) ||
+            !(root->descriptor().agent_flags & FLAG_VIRTUAL_SOURCE)) return {};
+        const auto root_state = root->read();
+        if (!active(*root, root_state) || root_state.is_open == false) return {};
+        const auto limit = probed ? probe_sample_limit : VirtualDataSource::page_size;
+        AgentVirtualPage page;
+        try {
+            page = root->binding.virtual_source ? root->binding.virtual_source->page(request.from, limit)
+                                                : root->binding.virtual_page(request.from, limit);
+        } catch (...) {
+            return QueryPage{.failure = object_json({{"code", json_quote("source_failed")}})};
+        }
+        const WordMatch match(request.text);
+        QueryPage result;
+        if (page.from && *page.from > request.from) result.from = page.from;
+        for (const auto& item : std::span(page.rows).first(std::min(limit, page.rows.size()))) {
+            const auto node = item.mounted ? live(*item.mounted) : nullptr;
+            if (node && node != root && within(*node, root) &&
+                node->descriptor().template_id == item.template_id &&
+                node->descriptor().structural_slot_id == item.structural_slot_id) {
+                const auto state = node->read();
+                if (matches_query(*node, state, request, match) ||
+                    (!node->policy.mask && include(*node, state) && match.in(item.label) &&
+                     (request.kind.empty() || kind_is(*node, request.kind))))
+                    result.entries.push_back({node->handle, entry(*node, state), entry(*node, state, false)});
+            } else if (!item.mounted && (request.text.empty() || match.in(item.label))) {
+                const auto* schema = descriptor(item.template_id, item.structural_slot_id);
+                if (!schema || !agent_value_is_public(*schema)) continue;
+                const auto& d = schema->descriptor;
+                if (!request.kind.empty() && fold(request.kind) != fold(d.component_kind)) continue;
+                result.entries.push_back({{}, object_json({{"component", json_quote(d.component_kind)},
+                    {"label", json_quote(item.label)}, {"off_page", "true"}}), {}});
+            }
+        }
+        return result;
+    }
+
     std::string query_entries(const AgentQuery& request, const NodePtr& root) const {
         const WordMatch match(request.text);
         std::vector<std::string> entries;
-        if (root && !root->policy.mask && root->binding.virtual_page &&
-            (root->descriptor().agent_flags & FLAG_VIRTUAL_SOURCE) && active(*root, root->read())) {
-            const auto page = root->binding.virtual_page(request.from, virtual_limit);
-            for (const auto& item : std::span(page.rows).first(std::min(virtual_limit, page.rows.size()))) {
-                const auto node = item.mounted ? live(*item.mounted) : nullptr;
-                if (node && within(*node, root)) {
-                    const auto state = node->read();
-                    if (matches_query(*node, state, request, match) ||
-                        (!node->policy.mask && include(*node, state) && match.in(item.label) &&
-                         (request.kind.empty() || kind_is(*node, request.kind)))) entries.push_back(entry(*node, state));
-                } else if (!item.mounted && (request.text.empty() || match.in(item.label))) {
-                    const auto* schema = descriptor(item.template_id, item.structural_slot_id);
-                    if (!schema || !agent_value_is_public(*schema)) continue;
-                    const auto& d = schema->descriptor;
-                    if (!request.kind.empty() && fold(request.kind) != fold(d.component_kind)) continue;
-                    entries.push_back(object_json({{"component", json_quote(d.component_kind)},
-                                                   {"label", json_quote(item.label)}, {"off_page", "true"}}));
-                }
-            }
-            Fields fields{{"entries", array_json(entries, std::identity{})}};
-            if (page.from && *page.from > request.from) fields.emplace_back("from", std::to_string(*page.from));
-            return object_json(fields);
-        }
         for (const auto& [generation, node] : view) {
             if (node->policy.hidden || !within(*node, root)) continue;
             const auto state = node->read();
@@ -1256,6 +1443,18 @@ struct AgentBridge::Impl {
         return object_json({{"entries", array_json(entries, std::identity{})}});
     }
 };
+
+AgentVirtualPage VirtualDataSource::page(size_t from, size_t limit) const {
+    if (!row_count || !row_at) throw std::invalid_argument("incomplete virtual data source");
+    AgentVirtualPage page;
+    const auto count = row_count();
+    if (from >= count || limit == 0) return page;
+    const auto size = std::min({count - from, limit, page_size});
+    page.rows.reserve(size);
+    for (size_t offset = 0; offset < size; ++offset) page.rows.push_back(row_at(from + offset));
+    if (size < count - from) page.from = from + size;
+    return page;
+}
 
 AgentBridge::AgentBridge(std::string_view hir, std::string_view sidecar, AgentHost host,
                          uint64_t generation_base)
@@ -1287,6 +1486,18 @@ AgentHandle AgentBridge::mount(AgentMount mount) {
     const AgentHandle handle{index, impl_->next_generation++};
     auto policy = attenuate(parent ? parent->policy : Policy{}, *schema);
     auto node = std::make_shared<Node>(Node{handle, *schema, std::move(mount), std::move(policy)});
+    try {
+        for (auto& binding : node->binding.commands) {
+            if (!declared_action(*node, binding.action)) throw std::invalid_argument("undeclared command action");
+            const auto [entry, inserted] = node->commands.emplace(binding.action, 0);
+            if (!inserted) throw std::invalid_argument("duplicate command action");
+            entry->second = impl_->command_registry.add(std::move(binding.command));
+        }
+    } catch (...) {
+        for (const auto& [action, registration] : node->commands) impl_->command_registry.remove(registration);
+        throw;
+    }
+    node->binding.commands.clear();
     if (index == impl_->slots.size()) impl_->slots.push_back(node);
     else {
         impl_->free_slots.pop_back();
@@ -1304,6 +1515,8 @@ bool AgentBridge::unmount(AgentHandle handle) {
     for (const auto& [generation, candidate] : impl_->view)
         if (impl_->within(*candidate, node)) retired.push_back(candidate->handle);
     for (const auto old : retired) {
+        for (const auto& [action, registration] : impl_->slots[old.idx]->commands)
+            impl_->command_registry.remove(registration);
         impl_->view.erase(old.generation);
         impl_->slots[old.idx].reset();
         impl_->free_slots.push_back(old.idx);
@@ -1319,6 +1532,49 @@ bool AgentBridge::is_live(AgentHandle handle) const {
 uint64_t AgentBridge::next_generation() const {
     const std::lock_guard lock(impl_->mutex);
     return impl_->next_generation;
+}
+
+std::optional<GhostPreviewOverlay> AgentBridge::ghost_preview() const {
+    const std::lock_guard lock(impl_->mutex);
+    return impl_->preview;
+}
+
+bool AgentBridge::cancel_ghost_preview() {
+    std::optional<std::stop_source> stop;
+    {
+        const std::lock_guard lock(impl_->mutex);
+        if (!impl_->preview_cancel || std::exchange(impl_->preview_cancel_requested, true)) return false;
+        stop = impl_->preview_cancel;
+    }
+    stop->request_stop();
+    return true;
+}
+
+CommandRegistry& AgentBridge::command_registry() noexcept { return impl_->command_registry; }
+
+std::string AgentBridge::commands(std::string_view text) {
+    const Impl::Turn turn(*impl_);
+    if (!utf8(text)) return object_json({{"code", json_quote("invalid_structure")}});
+    struct Target { const Node& node; const std::string& action; };
+    std::map<CommandRegistration, Target> targets;
+    for (const auto& [generation, node] : impl_->view) {
+        if (!node->policy.hidden && !node->policy.mask && !node->policy.denied && !node->commands.empty() &&
+            node->binding.dispatch && impl_->include(*node, node->read())) {
+            for (const auto& [action, registration] : node->commands)
+                targets.emplace(registration, Target{*node, action});
+        }
+    }
+    std::vector<std::string> entries;
+    for (const auto& command : impl_->command_registry.search(text)) {
+        const auto target = targets.find(command.registration);
+        if (target == targets.end() || (command.state.policy != Allow && command.state.policy != Confirm)) continue;
+        const auto& [node, action] = target->second;
+        const bool confirm = command.state.policy == Confirm || !node.policy.prompt.empty() || impl_->host.require_approval;
+        entries.push_back(object_json({{"id", json_quote(command.id)}, {"label", json_quote(command.label)},
+            {"shortcut", json_quote(command.shortcut)}, {"ref", json_quote(ref(node.handle))},
+            {"action", json_quote(action)}, {"policy_kind", json_quote(confirm ? "Confirm" : "Allow")}}));
+    }
+    return object_json({{"commands", array_json(entries, std::identity{})}});
 }
 
 void AgentBridge::record_change(AgentHandle handle, std::optional<Literal> previous,
@@ -1382,7 +1638,7 @@ std::string AgentBridge::query(std::string_view request, std::stop_token cancel)
     AgentQuery query_request;
     try {
         const auto json = common::JsonReader(request).read();
-        if (!object_shape(json, {"text", "kind", "within", "from", "closed"}, false))
+        if (!object_shape(json, {"text", "kind", "within", "from", "closed", "probe_closed"}, false))
             throw std::invalid_argument("query shape");
         for (const auto& [key, value] : std::get<Json::Object>(json.value)) {
             if (key == "within") {
@@ -1392,10 +1648,10 @@ std::string AgentBridge::query(std::string_view request, std::stop_token cancel)
                 const auto from = value.number<size_t>();
                 if (!from) throw std::invalid_argument("query cursor");
                 query_request.from = *from;
-            } else if (key == "closed") {
+            } else if (key == "closed" || key == "probe_closed") {
                 const auto* closed = std::get_if<bool>(&value.value);
                 if (!closed) throw std::invalid_argument("query closed");
-                query_request.closed = *closed;
+                (key == "closed" ? query_request.closed : query_request.probe_closed) = *closed;
             } else {
                 const auto* text = std::get_if<std::string>(&value.value);
                 if (!text || !utf8(*text)) throw std::invalid_argument("query text");
@@ -1416,6 +1672,7 @@ std::string AgentBridge::query(const AgentQuery& request, std::stop_token cancel
 }
 
 std::string AgentBridge::Impl::query(Turn& turn, const AgentQuery& request, std::stop_token cancel) {
+    if (cancel.stop_requested()) return object_json({{"code", json_quote("cancelled")}});
     NodePtr root;
     if (request.within) {
         const auto resolved = resolve(*request.within, {}, true);
@@ -1426,53 +1683,67 @@ std::string AgentBridge::Impl::query(Turn& turn, const AgentQuery& request, std:
         }
         root = resolved.matches.front();
     }
-    if (!request.closed) return query_entries(request, root);
+    auto page = virtual_entries(request, root);
+    if (!request.closed && !request.probe_closed)
+        return page ? query_page_json(std::move(*page)) : query_entries(request, root);
+    if (page && page->failure) return query_page_json(std::move(*page));
 
     const WordMatch match(request.text);
-    struct CollectedEntry {
-        AgentHandle handle;
-        std::string json;
-    };
-    std::vector<CollectedEntry> entries;
-    std::vector<NodePtr> containers;
-    for (const auto& [generation, node] : view) {
-        if (node->policy.hidden) continue;
-        const auto state = node->read();
-        if ((node->descriptor().agent_flags & FLAG_REVEALS_CHILDREN) && state.is_open == false &&
-            (within(*node, root) || (root && within(*root, node)))) containers.push_back(node);
-        if (within(*node, root) && matches_query(*node, state, request, match))
-            entries.push_back({node->handle, entry(*node, state)});
+    bool has_virtual_page = page.has_value();
+    auto result = std::move(page).value_or(QueryPage{});
+    if (!has_virtual_page) {
+        for (const auto& [generation, node] : view) {
+            if (node->policy.hidden) continue;
+            const auto state = node->read();
+            if (within(*node, root) && matches_query(*node, state, request, match))
+                result.entries.push_back({node->handle, entry(*node, state)});
+        }
     }
     Disclosures temporary;
-    for (const auto& node : containers) {
+    // Parents mount before their children. Re-seek by generation after
+    // disclosure so containers mounted lazily by the host can also be probed.
+    uint64_t visited = 0;
+    while (temporary.opened.size() < reveal_limit) {
+        const auto next = view.upper_bound(visited);
+        if (next == view.end()) break;
+        const auto node = next->second;
+        visited = next->first;
         if (cancel.stop_requested()) return object_json({{"code", json_quote("cancelled")}});
-        if (temporary.opened.size() == reveal_limit) break;
-        if (!live(node->handle) || !active(*node, node->read())) continue;
+        if (node->policy.hidden || node->policy.denied || !node->binding.disclose ||
+            !(node->descriptor().agent_flags & FLAG_REVEALS_CHILDREN) ||
+            !(within(*node, root) || (root && within(*root, node)))) continue;
+        const auto state = node->read();
+        if (state.is_open != false || !active(*node, state)) continue;
         if (const auto failure = open(turn, temporary.opened.size(), node, temporary, cancel)) {
             auto details = failure->details;
             details.emplace_back("code", json_quote(failure->code));
             return object_json(details);
         }
+        if (!has_virtual_page) {
+            if (auto revealed = virtual_entries(request, root, true)) {
+                if (revealed->failure) return query_page_json(std::move(*revealed));
+                result = std::move(*revealed);
+                has_virtual_page = true;
+                continue;
+            }
+        }
         size_t sampled = 0;
         for (const auto& [generation, child] : view) {
-            if (sampled == 3) break;
+            if (sampled == probe_sample_limit) break;
             if (child->policy.hidden || child == node || !within(*child, node) ||
                 !within(*child, root)) continue;
-            // A nested closed container is sampled when it is opened.
-            const auto path = ancestors(*child);
-            const auto nearest = std::ranges::find_if(path | std::views::reverse, [&](const auto& parent) {
-                return std::ranges::find(containers, parent) != containers.end();
-            });
-            if (nearest == (path | std::views::reverse).end() || *nearest != node) continue;
             const auto state = child->read();
-            if (!matches_query(*child, state, request, match)) continue;
-            entries.push_back({child->handle, entry(*child, state)});
+            if (!include(*child, state)) continue;
             ++sampled;
+            if (!matches_query(*child, state, request, match)) continue;
+            if (has_virtual_page && std::ranges::any_of(result.entries, [&](const auto& item) {
+                    return item.handle == child->handle;
+                })) continue;
+            result.entries.push_back({child->handle, entry(*child, state), entry(*child, state, false)});
         }
     }
     temporary.rollback();
-    std::erase_if(entries, [&](const auto& item) { return !live(item.handle); });
-    return object_json({{"entries", array_json(entries, [](const auto& item) { return item.json; })}});
+    return query_page_json(std::move(result));
 }
 
 std::string AgentBridge::act(std::string_view request, std::stop_token cancel) {
@@ -1523,9 +1794,14 @@ std::string AgentBridge::history() {
     return impl_->changes_json(0, false);
 }
 
-std::string AgentBridge::undo_source(UndoSource, std::stop_token cancel) {
-    Impl::Turn turn(*impl_);
-    return impl_->undo(turn, cancel).json();
+std::string AgentBridge::undo_source(UndoSource source, std::stop_token cancel) {
+    switch (source) {
+        case UndoSource::Agent: {
+            Impl::Turn turn(*impl_, true);
+            return impl_->undo(turn, ChangeSource::Agent, cancel).json();
+        }
+    }
+    throw std::invalid_argument("unknown undo source");
 }
 
 } // namespace keel::ui

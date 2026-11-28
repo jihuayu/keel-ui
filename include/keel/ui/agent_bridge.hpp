@@ -1,5 +1,7 @@
 #pragma once
 
+#include "keel/ui/command_registry.hpp"
+#include "keel/ui/mount_batch.hpp"
 #include "keel/view_backend/agent_schema.hpp"
 
 #include <chrono>
@@ -17,7 +19,7 @@ struct AgentHandle {
 
 using AgentAddress = std::variant<std::string, AgentHandle>;
 
-enum class ChangeSource { Mouse, Touch, Pen, Keyboard, Shortcut, Virtual, Programmatic, Agent };
+enum class ChangeSource { Mouse, Touch, Pen, Keyboard, Shortcut, Virtual, Programmatic, Agent, Human };
 
 enum class ChangeReason {
     TriggerPress, TriggerHover, TriggerFocus, ItemPress, Press, ClosePress, ClearPress,
@@ -48,10 +50,28 @@ struct AgentDispatch {
     bool committed = false;
     std::optional<std::string> error;
     std::optional<AgentHandle> restored;
+    // A deferred controller returns its commit waiter from dispatch. The
+    // bridge calls it on the agent turn thread after leaving controller entry.
+    std::function<AgentDispatch()> await_commit;
 };
 
 enum class AgentDecision { Deny, Allow, Cancel };
 enum class UndoSource { Agent };
+
+struct GhostPreviewOverlay {
+    AgentHandle target;
+    std::optional<NodeId> anchor_node;
+    std::optional<Rect> anchor_rect;
+    std::string target_label;
+    std::string action_label;
+    std::string prompt;
+    std::optional<view_backend::Literal> previous_value;
+    std::optional<view_backend::Literal> proposed_value;
+    bool clears_value = false;
+    bool redacted = false;
+    bool non_focus_stealing = true;
+    std::stop_token cancel;
+};
 
 struct AgentHost {
     // Trusted human decision for this exact invocation. The renderer anchors
@@ -65,6 +85,12 @@ struct AgentHost {
     bool require_approval = false;
     // Pure check of existing authorization for a guarded, read-only assertion.
     std::function<bool(const AgentInvocation&)> authorize_expect;
+    // Trusted overlay layer, outside the semantic mount registry. Called for
+    // publication and removal. Render without changing the human focus channel.
+    std::function<void(const std::optional<GhostPreviewOverlay>&)> ghost_preview_changed;
+    // Run controller entry on the UI thread and return when entry returns.
+    // Run inline if already on that thread. If omitted, tools enter inline.
+    std::function<void(const std::function<void()>&)> dispatch_to_ui;
 };
 
 struct AgentState {
@@ -92,6 +118,21 @@ struct AgentVirtualPage {
     std::optional<size_t> from;
 };
 
+// Indexed, read-only data independent of mounted rows and viewport state.
+// Hosts can also bind a backend that provides its own cursors via virtual_page.
+struct VirtualDataSource {
+    static constexpr size_t page_size = 50;
+    std::function<size_t()> row_count;
+    std::function<AgentVirtualRow(size_t)> row_at;
+
+    [[nodiscard]] AgentVirtualPage page(size_t from, size_t limit = page_size) const;
+};
+
+struct AgentCommandBinding {
+    std::string action;
+    CommandSpec command;
+};
+
 // Installed by the trusted renderer in view order, including logical instances
 // behind closed disclosures. The key is stable across remounts and must be
 // unique within this descriptor and parent. It is never used as a live ref.
@@ -105,9 +146,10 @@ struct AgentMount {
     // A pure source read with a maximum row count, independent of the viewport.
     std::function<AgentVirtualPage(size_t from, size_t limit)> virtual_page;
     std::optional<view_backend::CodecId> value_codec;
-    // Pure validation, followed by dispatch through the checked controller.
-    // Dispatch awaits the commit. The host enforces expected_version at commit
-    // time for controllers independently writable outside this bridge.
+    // Pure validation, followed by synchronous entry into the checked
+    // controller. Return an await_commit callback if the commit is deferred.
+    // The host enforces expected_version at commit time for controllers
+    // independently writable outside this bridge.
     std::function<std::optional<std::string>(const AgentInvocation&)> validate;
     std::function<AgentDispatch(const AgentInvocation&, std::stop_token)> dispatch;
     // Open using the agent focus channel, preserving the human panel. Success
@@ -116,6 +158,11 @@ struct AgentMount {
     std::function<std::function<void()>(const AgentInvocation&)> disclose;
     // Semantic field name, independent of the stable key of a repeated node.
     std::string history_key = "value";
+    std::optional<NodeId> preview_node;
+    std::function<std::optional<Rect>()> preview_rect;
+    // Attach shortcuts and palette actions to declared semantic actions.
+    std::vector<AgentCommandBinding> commands;
+    std::optional<VirtualDataSource> virtual_source;
 };
 
 struct AgentQuery {
@@ -124,6 +171,7 @@ struct AgentQuery {
     std::optional<AgentAddress> within;
     size_t from = 0;
     bool closed = false;
+    bool probe_closed = false;
 };
 
 struct AgentToolHints {
@@ -156,6 +204,10 @@ public:
     // The first generation the next mount will allocate. Hosts carrying the
     // allocation across bridge lifetimes use this as the next base.
     [[nodiscard]] uint64_t next_generation() const;
+    [[nodiscard]] std::optional<GhostPreviewOverlay> ghost_preview() const;
+    bool cancel_ghost_preview();
+    [[nodiscard]] CommandRegistry& command_registry() noexcept;
+    [[nodiscard]] std::string commands(std::string_view text = {});
 
     // Call from committed host controller callbacks, including human input.
     // A removal is recorded before unmount and names its owning collection.

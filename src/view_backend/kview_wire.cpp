@@ -287,43 +287,50 @@ SectionData encode_html(StringPool& strings, const KviewHtml& html) {
     return data;
 }
 
-SectionData encode_agents(StringPool& strings, std::span<const AgentSchemaNode> nodes) {
-    SectionData data;
-    data.count = wire_size(nodes.size());
-    data.bytes.resize(wire_size(uint64_t{data.count} * kKviewAgentRecordSize));
-    const auto digests = compute_agent_schema_digests(nodes);
-    data.bytes.insert(data.bytes.end(), digests.schema.begin(), digests.schema.end());
-    data.bytes.insert(data.bytes.end(), digests.policy.begin(), digests.policy.end());
+void write_agent_record(Bytes& bytes, const KviewAgentRecord& record) {
+    write(bytes, record.template_id);
+    write(bytes, record.structural_slot_id);
+    write(bytes, record.kind_str_idx);
+    write(bytes, record.label_prog_or_str);
+    write(bytes, record.section_list_idx);
+    write(bytes, record.row_slot_id);
+    write(bytes, record.policy_and_flags);
+    write(bytes, record.action_count);
+    write(bytes, record.action_table_offset);
+}
 
-    size_t offset = 0;
+SectionData encode_agents(StringPool& strings, std::span<const AgentSchemaNode> nodes) {
+    SectionData data{.count = wire_size(nodes.size())};
+    const auto payload_start = wire_size(uint64_t{data.count} * kKviewAgentRecordSize + 2 * kKviewAgentDigestSize);
+    data.bytes.reserve(payload_start);
+    Bytes payload;
+
     for (const auto& node : nodes) {
         const auto& d = node.descriptor;
         const bool hidden = d.policy_kind == AgentPolicy::Hidden;
         if (d.actions.size() > std::numeric_limits<uint16_t>::max())
             throw std::runtime_error("too many KVW1 agent actions");
-        const auto section_list = wire_size(data.bytes.size());
+        const auto section_list = wire_size(uint64_t{payload_start} + payload.size());
         const auto sections = hidden ? std::span<const std::string>{} : std::span(d.section_chain);
-        write(data.bytes, wire_size(sections.size()));
-        for (const auto& section : sections) write(data.bytes, strings.intern(section));
-        const auto actions = wire_size(data.bytes.size());
+        write(payload, wire_size(sections.size()));
+        for (const auto& section : sections) write(payload, strings.intern(section));
+        const auto actions = wire_size(uint64_t{payload_start} + payload.size());
         for (const auto& action : d.actions) {
-            write(data.bytes, strings.intern(action.name));
-            write(data.bytes, action.callback_import);
-            write(data.bytes, wire_size(action.args.size()));
-            for (const auto codec : action.args) write(data.bytes, static_cast<uint32_t>(codec));
+            write(payload, strings.intern(action.name));
+            write(payload, action.callback_import);
+            write(payload, wire_size(action.args.size()));
+            for (const auto codec : action.args) write(payload, static_cast<uint32_t>(codec));
         }
-        const uint32_t policy_and_flags =
-            static_cast<uint8_t>(*d.policy_kind) | (uint32_t{d.agent_flags} << 8);
-        patch_u32(data.bytes, offset, d.template_id);
-        patch_u32(data.bytes, offset + 4, d.structural_slot_id);
-        patch_u32(data.bytes, offset + 8, hidden ? kNoIndex : strings.intern(d.component_kind));
-        patch_u32(data.bytes, offset + 12, hidden ? kNoIndex : strings.intern(d.label));
-        patch_u32(data.bytes, offset + 16, section_list);
-        patch_u32(data.bytes, offset + 20, d.row_text_slot.value_or(kNoIndex));
-        patch_u32(data.bytes, offset + 24, policy_and_flags | (static_cast<uint32_t>(d.actions.size()) << 16));
-        patch_u32(data.bytes, offset + 28, actions);
-        offset += kKviewAgentRecordSize;
+        write_agent_record(data.bytes, {d.template_id, d.structural_slot_id,
+            hidden ? kNoIndex : strings.intern(d.component_kind), hidden ? kNoIndex : strings.intern(d.label),
+            section_list, d.row_text_slot.value_or(kNoIndex),
+            static_cast<uint16_t>(static_cast<uint8_t>(*d.policy_kind) | (uint16_t{d.agent_flags} << 8)),
+            static_cast<uint16_t>(d.actions.size()), actions});
     }
+    const auto digests = compute_agent_schema_digests(nodes);
+    data.bytes.insert(data.bytes.end(), digests.schema.begin(), digests.schema.end());
+    data.bytes.insert(data.bytes.end(), digests.policy.begin(), digests.policy.end());
+    data.bytes.insert(data.bytes.end(), payload.begin(), payload.end());
     return data;
 }
 
@@ -432,11 +439,13 @@ std::vector<uint8_t> encode_module(const ViewHirUnit& unit, const KviewEncodeOpt
 } // namespace
 
 std::vector<uint8_t> encode_kview_module(const ViewHirUnit& unit, const KviewEncodeOptions& options) {
-    return encode_module(unit, options, project_agent_schema(unit));
+    const auto agents = options.include_agent_schema ? project_agent_schema(unit) : std::vector<AgentSchemaNode>{};
+    return encode_module(unit, options, agents);
 }
 
 KviewAgentArtifact encode_kview_agent_artifact(const ViewHirUnit& unit, const KviewEncodeOptions& options) {
-    const auto agents = project_agent_schema(unit, options.include_source_map);
+    const auto agents = options.include_agent_schema ? project_agent_schema(unit, options.include_source_map)
+                                                     : std::vector<AgentSchemaNode>{};
     auto view = encode_module(unit, options, agents);
     auto sidecar = serialize_agent_sidecar(agents, {reinterpret_cast<const char*>(view.data()), view.size()});
     return {std::move(view), std::move(sidecar)};
@@ -549,10 +558,30 @@ KviewChildRecord read_kview_child(KviewCursor& cursor) {
     return child;
 }
 
+KviewAgentTable read_kview_agents(const KviewSection& section) {
+    if (section.tag != SectionTag::AGNT || section.count == 0 ||
+        section.count > section.bytes.size() / kKviewAgentRecordSize)
+        throw std::runtime_error("invalid KVW1 AGNT record count");
+    KviewCursor bytes(section.bytes);
+    const auto records = bytes.take(size_t(section.count) * kKviewAgentRecordSize);
+    const auto schema = bytes.take(kKviewAgentDigestSize);
+    const auto policy = bytes.take(kKviewAgentDigestSize);
+    return {records, schema, policy, bytes.take(bytes.remaining())};
+}
+
 KviewAgentRecord read_kview_agent(KviewCursor& cursor) {
     return {cursor.read<uint32_t>(), cursor.read<uint32_t>(), cursor.read<uint32_t>(),
             cursor.read<uint32_t>(), cursor.read<uint32_t>(), cursor.read<uint32_t>(),
             cursor.read<uint16_t>(), cursor.read<uint16_t>(), cursor.read<uint32_t>()};
+}
+
+KviewAgentActionRecord read_kview_agent_action(KviewCursor& cursor) {
+    const auto name = cursor.read<uint32_t>();
+    const auto callback = cursor.read<uint32_t>();
+    const auto arg_count = cursor.read<uint32_t>();
+    if (arg_count > cursor.remaining() / sizeof(uint32_t))
+        throw std::runtime_error("KVW1 AGNT argument table out of bounds");
+    return {name, callback, arg_count, cursor.take(size_t(arg_count) * sizeof(uint32_t))};
 }
 
 } // namespace keel::view_backend

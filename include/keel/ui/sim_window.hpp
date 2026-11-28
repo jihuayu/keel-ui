@@ -138,6 +138,8 @@ public:
 
     AgentHandle mount_agent(AgentMount mount);
     bool unmount_agent(AgentHandle handle);
+    [[nodiscard]] std::optional<GhostPreviewOverlay> ghost_preview() const;
+    bool cancel_ghost_preview();
     void record_agent_change(AgentHandle handle, std::optional<Literal> previous,
                              std::optional<Literal> value, ChangeMeta change);
     void record_agent_removal(AgentHandle item, AgentHandle collection, ChangeMeta change);

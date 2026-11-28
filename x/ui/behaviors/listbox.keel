@@ -14,6 +14,13 @@ pub struct VirtualDataSource[T, K] {
     pub key: fn(T) -> K,
 }
 
+pub const AGENT_PAGE_SIZE: i64 = 50
+
+pub struct VirtualPage[T] {
+    pub rows: ListItems[T],
+    pub from: Option[i64],
+}
+
 impl[T, K] VirtualDataSource[T, K] {
     pub fn page(self, offset: i64, limit: i64) -> ListItems[T] {
         let start = if offset < 0 { 0 } else if offset > self.items.len { self.items.len } else { offset }
@@ -24,6 +31,16 @@ impl[T, K] VirtualDataSource[T, K] {
             assert(index >= 0 && index < count)
             at(start + index)
         } }
+    }
+
+    // The cursor advances over source rows before any text filtering.
+    pub fn query_page(self, from: i64) -> VirtualPage[T] {
+        let start = if from < 0 { 0 } else { from }
+        let rows = self.page(start, AGENT_PAGE_SIZE)
+        let next: Option[i64] = if rows.len > 0 && start + rows.len < self.items.len {
+            Some(start + rows.len)
+        } else { None }
+        return VirtualPage[T] { rows: rows, from: next }
     }
 }
 

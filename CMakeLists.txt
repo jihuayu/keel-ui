@@ -153,9 +153,18 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(KEEL_CANVAS REQUIRED IMPORTED_TARGET pangocairo>=1.44)
 pkg_check_modules(KEEL_WEBP REQUIRED IMPORTED_TARGET libwebp)
 add_library(keel_ui STATIC
-    src/ui/gpu_view.cpp src/ui/hatch.cpp src/ui/agent_bridge.cpp src/ui/canvas.cpp
-    src/ui/canvas_replay.cpp src/ui/offscreen_canvas.cpp
-    src/ui/layout_pipeline.cpp src/ui/prepared_text.cpp src/ui/shader_view.cpp src/ui/sim_window.cpp)
+    src/obs/mcp_bridge.cpp
+    src/ui/agent_bridge.cpp
+    src/ui/canvas.cpp
+    src/ui/canvas_replay.cpp
+    src/ui/command_registry.cpp
+    src/ui/gpu_view.cpp
+    src/ui/hatch.cpp
+    src/ui/layout_pipeline.cpp
+    src/ui/offscreen_canvas.cpp
+    src/ui/prepared_text.cpp
+    src/ui/shader_view.cpp
+    src/ui/sim_window.cpp)
 target_link_libraries(keel_ui PUBLIC keel_view_backend
     PRIVATE keel_obs ICU::uc ICU::i18n Threads::Threads PkgConfig::KEEL_CANVAS PkgConfig::KEEL_WEBP)
 set_target_properties(keel_ui PROPERTIES POSITION_INDEPENDENT_CODE ON)

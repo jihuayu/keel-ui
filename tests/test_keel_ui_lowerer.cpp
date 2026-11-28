@@ -175,10 +175,10 @@ void check_legacy_view() {
         .verify_bundled_source = [](const auto& source) {
             return source.at("id").template number<int64_t>() == 1;
         },
-        .legacy_bare_view_annotations = true,
+        .legacy_bare_views = true,
     }));
     const int64_t bundled[] = {1};
-    check_controls(lower_analysis_json(legacy, {.legacy_bundled_sources = std::span(bundled)}));
+    check_controls(lower_analysis_json(legacy, {.legacy_bare_views = true, .trusted_ui_sources = bundled}));
 }
 
 void check_baked_first_frame() {

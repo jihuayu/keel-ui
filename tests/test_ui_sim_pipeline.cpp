@@ -1568,6 +1568,7 @@ void test_settings_agent_full_loop() {
     const auto old_delete_ref = agent_ref(page.mateo_delete_handle);
     const auto old_delete_generation = page.mateo_delete_handle.generation;
     Reply undone(page.sim.undo_source(UndoSource::Agent));
+    check_semantic(undone.at("turn_id"), undo_expectation->at("turn_id"));
     check_semantic(undone.at("reverted_entry_ids"), undo_expectation->at("reverted_entry_ids"));
     check_semantic(undone.at("skipped"), undo_expectation->at("skipped"));
     const auto& restored = undone.at("restored_keyed_items").items();
