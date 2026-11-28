@@ -191,8 +191,23 @@ void test_navigation_and_sheet(IosNativeHost& host) {
     check(host.native_sheet() == sheet_content.sheetPresentationController);
     check(host.native_sheet().detents.count == 2 && host.native_sheet().prefersGrabberVisible);
     check(!host.present_sheet([UIViewController new], {}, false));
+    [sheet_content loadViewIfNeeded];
+    [host.navigation_controller().view layoutIfNeeded];
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+    unsigned resolutions = 0;
+    bool approved = true;
+    check(host.present_confirmation("Approve sheet action", [&](bool allowed) {
+        ++resolutions;
+        approved = allowed;
+    }));
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+    check(host.confirmation_prompt() == "Approve sheet action");
     host.dismiss_sheet(false);
     check(host.native_sheet() == nil);
+    check(resolutions == 1 && !approved && !host.confirmation_visible());
+    check(host.confirmation_prompt().empty());
+    host.dismiss_confirmation();
+    check(resolutions == 1);
     host.haptic(IosHaptic::Light);
     host.haptic(IosHaptic::Success);
     host.haptic(IosHaptic::Selection);

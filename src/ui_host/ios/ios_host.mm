@@ -240,6 +240,7 @@ struct IosNativeHost::State {
     bool sheet_presenting = false;
     std::optional<bool> sheet_dismissal;
     UIAlertController* confirmation = nil;
+    __weak UIViewController* confirmation_presenter = nil;
     bool confirmation_presenting = false;
     bool confirmation_dismiss_requested = false;
     std::function<void(bool)> confirmation_resolution;
@@ -258,21 +259,53 @@ struct IosNativeHost::State {
     }
 
     void dismiss_sheet(bool animated) {
+        auto content = sheet;
+        UIAlertController* alert = nil;
+        std::function<void(bool)> denied;
+        if (confirmation && content &&
+            (confirmation_presenter == content ||
+             confirmation.presentingViewController == content ||
+             content.presentedViewController == confirmation)) {
+            denied = std::exchange(confirmation_resolution, {});
+            confirmation_text.clear();
+            if (confirmation_presenting) {
+                confirmation_dismiss_requested = true;
+            } else {
+                alert = confirmation;
+                confirmation = nil;
+                confirmation_presenter = nil;
+                confirmation_dismiss_requested = false;
+            }
+        }
         if (sheet_presenting) {
+            if (alert) {
+                UIViewController* presenter = alert.presentingViewController ?: content;
+                if (presenter) {
+                    [presenter dismissViewControllerAnimated:NO completion:nil];
+                }
+            }
+            if (denied) denied(false);
             sheet_dismissal = animated;
             return;
         }
-        auto content = sheet;
         sheet = nil;
         sheet_dismissal.reset();
+        if (alert) {
+            UIViewController* presenter = alert.presentingViewController ?: content;
+            if (presenter) {
+                [presenter dismissViewControllerAnimated:NO completion:nil];
+            }
+        }
         if (content.presentingViewController) {
             [content dismissViewControllerAnimated:animated completion:nil];
         }
+        if (denied) denied(false);
     }
 
     void dismiss_alert() {
         auto alert = confirmation;
         confirmation = nil;
+        confirmation_presenter = nil;
         confirmation_dismiss_requested = false;
         [alert.presentingViewController dismissViewControllerAnimated:NO completion:nil];
     }
@@ -283,6 +316,7 @@ struct IosNativeHost::State {
         auto callback = std::exchange(confirmation_resolution, {});
         if (!dismiss) {
             confirmation = nil;  // UIKit dismisses the alert after an action.
+            confirmation_presenter = nil;
         } else if (confirmation_presenting) {
             confirmation_dismiss_requested = true;
         } else {
@@ -731,6 +765,7 @@ bool IosNativeHost::present_confirmation(std::string prompt, std::function<void(
             if (auto state = weak.lock()) state->finish_confirmation(true, false);
         }]];
     state_->confirmation = alert;
+    state_->confirmation_presenter = presenter;
     state_->confirmation_text = std::move(prompt);
     state_->confirmation_resolution = std::move(resolution);
     state_->confirmation_presenting = true;
