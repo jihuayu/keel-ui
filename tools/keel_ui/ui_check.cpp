@@ -1,5 +1,9 @@
 #include "ui_check.hpp"
 
+#include "keel/common/sha256.hpp"
+#include "keel/view_backend/wgsl.hpp"
+
+#include <fstream>
 #include <set>
 
 namespace keel::ui_tool {
@@ -7,6 +11,7 @@ namespace {
 
 using namespace detail;
 using view_backend::SourceSpan;
+namespace fs = std::filesystem;
 
 struct Scope {
     std::set<std::string, std::less<>> parameters;
@@ -181,12 +186,107 @@ private:
     std::map<std::string, const Json*, std::less<>> functions_, identities_;
 };
 
+struct ShaderSource {
+    fs::path path;
+    std::string text;
+};
+
+ShaderSource load_shader_source(fs::path base, const fs::path& file, std::string_view digest) {
+    for (;;) {
+        const auto path = (base / file).lexically_normal();
+        std::ifstream stream(path, std::ios::binary);
+        if (stream) {
+            std::string text{std::istreambuf_iterator<char>(stream), {}};
+            if (digest.empty() || common::sha256_hex(text) == digest) return {path, std::move(text)};
+        }
+        if (file.is_absolute() || base == base.parent_path()) return {};
+        base = base.parent_path();
+    }
+}
+
+// The checked call begins at the callee. Locate the literal's spelling to
+// retain the Keel byte offset of every WGSL byte, including decoded escapes.
+std::vector<size_t> shader_offsets(std::string_view call, size_t start, std::string_view wgsl) {
+    const auto skip_trivia = [&](size_t pos) {
+        for (;;) {
+            pos = call.find_first_not_of(" \t\r\n", pos);
+            if (pos == call.npos) return call.size();
+            if (!call.substr(pos).starts_with("//")) return pos;
+            pos = call.find('\n', pos);
+        }
+    };
+    auto p = call.find('(');
+    if (p == call.npos) return {};
+    p = skip_trivia(p + 1);
+    while (p < call.size() && call[p] == '(') p = skip_trivia(p + 1);
+    if (p == call.size() || call[p++] != '"') return {};
+    std::vector<size_t> offsets;
+    offsets.reserve(wgsl.size() + 1);
+    for (; p < call.size() && call[p] != '"'; ++p) {
+        offsets.push_back(start + p);
+        if (call[p] == '\\' && ++p == call.size()) return {};
+    }
+    if (p == call.size() || offsets.size() != wgsl.size()) return {};
+    offsets.push_back(start + p);
+    return offsets;
+}
+
 } // namespace
 
 std::vector<Diagnostic> check_ui_policy(const sema::Json& analysis_doc) {
     Policy policy(analysis_doc);
     for (const auto& function : analysis_doc.at("functions").items()) policy.check(function);
     return std::move(policy.diagnostics);
+}
+
+std::vector<Diagnostic> check_ui_shaders(std::string_view bytes, const fs::path& entry) {
+    const auto document = sema::JsonReader(bytes).read();
+    const auto base = fs::absolute(fs::is_directory(entry) ? entry : entry.parent_path()).lexically_normal();
+    std::map<uint32_t, const Json*> sources;
+    for (const auto& source : document.at("sources").items())
+        if (const auto id = source.at("id").number<uint32_t>()) sources.emplace(*id, &source);
+    std::map<uint32_t, ShaderSource> loaded;
+    std::set<std::tuple<std::string, uint32_t, uint32_t>> checked;
+    std::vector<Diagnostic> diagnostics;
+    for (const auto& function : document.at("functions").items()) {
+        for (const auto& call : function.at("calls").items()) {
+            if (call.at("callee").text() != "x.ui.ShaderView") continue;
+            const auto& location = call.at("span");
+            auto span = source_span(location);
+            if (!checked.emplace(span.file, span.line, span.col).second) continue;
+            const auto& arg = operand(call.at("term"), 2);
+            const auto wgsl = operand(arg, 0).text() == "str" ? decode_kir_string(operand(arg, 1).text())
+                                                              : std::nullopt;
+            if (!wgsl) {
+                diagnostics.push_back(diagnostic("E_UI_WGSL_INVALID",
+                    "ShaderView requires a WGSL string literal as its first argument", span));
+                continue;
+            }
+            const auto result = view_backend::validate_wgsl(*wgsl);
+            if (result) continue;
+            const auto id = location.at("source_id").number<uint32_t>();
+            const auto offset = location.at("offset").number<size_t>();
+            const auto end = location.at("end_offset").number<size_t>();
+            if (id && offset && end && *offset < *end) {
+                auto [it, inserted] = loaded.try_emplace(*id);
+                if (inserted) {
+                    const auto found = sources.find(*id);
+                    const auto hash = found == sources.end() ? std::string{}
+                        : found->second->at("content_sha256").text();
+                    it->second = load_shader_source(base, span.file, hash);
+                }
+                const auto& source = it->second;
+                if (!source.path.empty() && *end <= source.text.size()) {
+                    const auto spelling = std::string_view(source.text).substr(*offset, *end - *offset);
+                    const auto offsets = shader_offsets(spelling, *offset, *wgsl);
+                    if (!offsets.empty())
+                        span = view_backend::map_wgsl_span(*result.error, span.file, source.text, offsets);
+                }
+            }
+            diagnostics.push_back(diagnostic(std::string(result.error->code), result.error->message, span));
+        }
+    }
+    return diagnostics;
 }
 
 } // namespace keel::ui_tool

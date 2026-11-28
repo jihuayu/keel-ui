@@ -1,5 +1,6 @@
 #include "ui_build.hpp"
 #include "ssr_initial_state.hpp"
+#include "ui_check.hpp"
 #include "web_publish.hpp"
 
 #include "keel/obs/agent_stream.hpp"
@@ -271,7 +272,13 @@ int run_check(const KeelcClient& client, const Arguments& args) {
         }
         return result.status;
     }
-    const auto lowered = lower_analysis_file(analysis);
+    const auto document = read_file(analysis);
+    const auto shaders = check_ui_shaders(document, opts.input);
+    if (!shaders.empty()) {
+        print_diagnostics(shaders, opts.json);
+        return 1;
+    }
+    const auto lowered = lower_analysis_json(document);
     if (!lowered.ok()) {
         print_diagnostics(lowered.diagnostics, opts.json);
         return 1;
@@ -290,15 +297,21 @@ int run_build(const KeelcClient& client, const Arguments& args, const fs::path& 
     const auto target = compiler_target(opts.target);
     const bool web = opts.target == "web";
     const auto runtime = web ? fs::path{} : runtime_archive(tool_directory, target);
+    const ScratchDirectory scratch;
+    const auto analysis = scratch.path() / "analysis.json";
+    const auto checked = client.check(opts.input, analysis, target);
+    if (checked.status != 0) {
+        std::cerr << checked.out << checked.err;
+        return checked.status;
+    }
+    const auto document = read_file(analysis);
+    const auto shaders = check_ui_shaders(document, opts.input);
+    if (!shaders.empty()) {
+        print_diagnostics(shaders, false);
+        return 1;
+    }
     if (web || !opts.view_hir.empty()) {
-        const ScratchDirectory scratch;
-        const auto analysis = scratch.path() / "analysis.json";
-        const auto result = client.check(opts.input, analysis, target);
-        if (result.status != 0) {
-            std::cerr << result.out << result.err;
-            return result.status;
-        }
-        const auto lowered = lower_analysis_file(analysis);
+        const auto lowered = lower_analysis_json(document);
         if (!lowered.ok()) {
             print_diagnostics(lowered.diagnostics, false);
             return 1;
