@@ -386,6 +386,38 @@ static wchar_t* process_widen(const char* text) {
     return wide;
 }
 
+static bool process_append_text(wchar_t* line, size_t* used, const wchar_t* text) {
+    const size_t length = wcslen(text);
+    if (length > 32766 - *used) return false;
+    wmemcpy(line + *used, text, length);
+    *used += length;
+    line[*used] = L'\0';
+    return true;
+}
+
+static bool process_append_cmd_arg(wchar_t* line, size_t* used, const wchar_t* arg,
+                                   bool leading_space) {
+    const size_t length = wcslen(arg);
+    const size_t extra = length + (leading_space ? 1 : 0) + 2;
+    if (wcschr(arg, L'"') || extra > 32766 - *used) return false;
+    if (leading_space) line[(*used)++] = L' ';
+    line[(*used)++] = L'"';
+    wmemcpy(line + *used, arg, length);
+    *used += length;
+    line[(*used)++] = L'"';
+    line[*used] = L'\0';
+    return true;
+}
+
+static bool process_launcher_extension(const wchar_t* extension) {
+    return _wcsicmp(extension, L".exe") == 0 || _wcsicmp(extension, L".com") == 0 ||
+           _wcsicmp(extension, L".bat") == 0 || _wcsicmp(extension, L".cmd") == 0;
+}
+
+static bool process_is_batch(const wchar_t* extension) {
+    return _wcsicmp(extension, L".bat") == 0 || _wcsicmp(extension, L".cmd") == 0;
+}
+
 static bool process_start(process_t* process, const char* const argv[], const char* directory) {
     STARTUPINFOEXW startup = {0};
     startup.StartupInfo.cb = sizeof(startup);
@@ -400,19 +432,55 @@ static bool process_start(process_t* process, const char* const argv[], const ch
     wchar_t* program = process_widen(argv[0]);
     wchar_t* cwd = directory ? process_widen(directory) : NULL;
     wchar_t* executable = malloc(32768 * sizeof(*executable));
-    if (!line || !program || !executable || (directory && !cwd) || wcschr(program, L'"')) goto done;
-    wchar_t* filename = NULL;
-    DWORD resolved = SearchPathW(NULL, program, L".exe", 32768, executable, &filename);
-    if (resolved == 0 || resolved >= 32768 || !filename) goto done;
-    const wchar_t* extension = wcsrchr(filename, L'.');
-    if (!extension || (_wcsicmp(extension, L".exe") != 0 && _wcsicmp(extension, L".com") != 0))
+    wchar_t* command = malloc(32768 * sizeof(*command));
+    if (!line || !program || !executable || !command || (directory && !cwd) || wcschr(program, L'"'))
         goto done;
+    wchar_t* filename = NULL;
+    const wchar_t* extension = NULL;
+    DWORD resolved = SearchPathW(NULL, program, NULL, 32768, executable, &filename);
+    if (resolved && resolved < 32768 && filename) extension = wcsrchr(filename, L'.');
+    if (!extension || !process_launcher_extension(extension)) {
+        static const wchar_t* const extensions[] = {L".exe", L".com", L".bat", L".cmd"};
+        resolved = 0;
+        for (size_t i = 0; i < sizeof(extensions) / sizeof(extensions[0]); ++i) {
+            resolved = SearchPathW(NULL, program, extensions[i], 32768, executable, &filename);
+            if (resolved && resolved < 32768 && filename) {
+                extension = wcsrchr(filename, L'.');
+                if (extension && process_launcher_extension(extension)) break;
+            }
+            resolved = 0;
+        }
+    }
+    if (!resolved || resolved >= 32768 || !filename || !extension) goto done;
+    const bool batch = process_is_batch(extension);
+    const wchar_t* launch = executable;
+    if (batch) {
+        DWORD cmd_length = SearchPathW(NULL, L"cmd.exe", NULL, 32768, command, NULL);
+        if (!cmd_length || cmd_length >= 32768) goto done;
+        launch = command;
+    }
     size_t used = 0;
-    for (size_t i = 0; argv[i]; ++i) {
-        wchar_t* arg = process_widen(argv[i]);
-        bool ok = arg && append_windows_arg(line, &used, arg);
+    if (batch) {
+        if (!append_windows_arg(line, &used, command) ||
+            !process_append_text(line, &used, L" /d /s /c \"")) goto done;
+        wchar_t* arg = process_widen(argv[0]);
+        bool ok = arg && process_append_cmd_arg(line, &used, executable, false);
         free(arg);
         if (!ok) goto done;
+        for (size_t i = 1; argv[i]; ++i) {
+            arg = process_widen(argv[i]);
+            ok = arg && process_append_cmd_arg(line, &used, arg, true);
+            free(arg);
+            if (!ok) goto done;
+        }
+        if (!process_append_text(line, &used, L"\"")) goto done;
+    } else {
+        for (size_t i = 0; argv[i]; ++i) {
+            wchar_t* arg = process_widen(argv[i]);
+            bool ok = arg && append_windows_arg(line, &used, arg);
+            free(arg);
+            if (!ok) goto done;
+        }
     }
 
     child_io[0] = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -433,7 +501,7 @@ static bool process_start(process_t* process, const char* const argv[], const ch
     startup.StartupInfo.hStdInput = child_io[0];
     startup.StartupInfo.hStdOutput = child_io[1];
     startup.StartupInfo.hStdError = child_io[2];
-    started = CreateProcessW(executable, line, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT,
+    started = CreateProcessW(launch, line, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT,
                              NULL, cwd, &startup.StartupInfo, &info) != 0;
     if (started) {
         process->child = info.hProcess;
@@ -447,6 +515,7 @@ done:
         if (child_io[i]) CloseHandle(child_io[i]);
     }
     free(executable);
+    free(command);
     free(cwd);
     free(program);
     free(line);

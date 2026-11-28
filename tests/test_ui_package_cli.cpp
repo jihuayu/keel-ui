@@ -141,7 +141,7 @@ int packager(const std::string& name, const Arguments& args) {
 
 void fake_tools(const fs::path& self, const fs::path& tools) {
     fs::create_directory(tools);
-    for (const auto* name : {"keelc", "gradle", "xcrun", "xcodebuild", "appimagetool", "flatpak"}) {
+    for (const auto* name : {"keelc", "xcrun", "xcodebuild", "appimagetool", "flatpak"}) {
         const auto tool = tools / (std::string(name) + self.extension().string());
         fs::copy_file(self, tool);
     }
@@ -153,7 +153,17 @@ void fake_tools(const fs::path& self, const fs::path& tools) {
 #endif
     environment("PATH", tools.string() + separator + (previous_path ? previous_path : ""));
     environment("KEELC_BIN", (tools / ("keelc" + self.extension().string())).string());
+#ifdef _WIN32
+    const auto launcher = tools / "launchers" / ("gradle" + self.extension().string());
+    fs::create_directories(launcher.parent_path());
+    fs::copy_file(self, launcher);
+    write_file(tools / "gradle.bat", "@\"%~dp0launchers\\gradle.exe\" %*\r\n");
+    environment("KEEL_GRADLE", "");
+#else
+    const auto gradle = tools / ("gradle" + self.extension().string());
+    fs::copy_file(self, gradle);
     environment("KEEL_GRADLE", (tools / ("gradle" + self.extension().string())).string());
+#endif
 }
 
 constexpr std::string_view test_arch() {
