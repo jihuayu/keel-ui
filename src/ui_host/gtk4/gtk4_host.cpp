@@ -671,6 +671,9 @@ struct Gtk4NativeHost::Impl {
 
     explicit Impl(Viewport initial) : view_size(initial) {
         if (!valid_viewport(initial)) throw std::invalid_argument("invalid GTK4 host viewport");
+#if defined(KEEL_HAVE_GTK4)
+        portal_backend = make_gtk4_portal_backend();
+#endif
     }
 
     ~Impl() {
@@ -700,6 +703,7 @@ struct Gtk4NativeHost::Impl {
     std::unordered_map<NodeId, TextUpdate> deferred_text;
     std::optional<NodeId> explicit_focus;
     std::optional<NodeId> explicit_marked;
+    std::shared_ptr<Gtk4PortalBackend> portal_backend;
     std::string confirmation_prompt;
     std::function<void(ui::AgentDecision)> confirmation_resolution;
 
@@ -2035,6 +2039,29 @@ void Gtk4NativeHost::detach_gpu_surface(NodeId id) {
 std::optional<Gtk4GpuSurface> Gtk4NativeHost::gpu_surface(NodeId id) const {
     const auto& gpu = impl_->require(id).gpu;
     return gpu ? std::optional(gpu->state) : std::nullopt;
+}
+
+void Gtk4NativeHost::set_portal_backend(std::shared_ptr<Gtk4PortalBackend> backend) {
+    impl_->portal_backend = std::move(backend);
+}
+
+void Gtk4NativeHost::choose_file(Gtk4FileDialogRequest request, Gtk4FileDialogCompletion completion) {
+    if (!completion) throw std::invalid_argument("GTK4 file chooser requires a completion");
+    auto backend = impl_->portal_backend;
+    if (!backend) {
+        completion({});
+        return;
+    }
+    _GtkWidget* parent = nullptr;
+#if defined(KEEL_HAVE_GTK4)
+    parent = native_window();
+#endif
+    backend->choose_file(std::move(request), parent, std::move(completion));
+}
+
+Gtk4PortalSettings Gtk4NativeHost::read_portal_settings(std::string_view name_space) const {
+    const auto backend = impl_->portal_backend;
+    return backend ? backend->read_settings(name_space) : Gtk4PortalSettings{};
 }
 
 void Gtk4NativeHost::advance_frame_clock(std::chrono::nanoseconds elapsed) {

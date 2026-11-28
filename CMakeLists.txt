@@ -154,11 +154,12 @@ target_link_libraries(keel_ui PUBLIC keel_view_backend PRIVATE keel_obs ICU::uc 
 
 add_library(keel_ui_host_gtk4 STATIC
     src/ui_host/gtk4/gtk4_host.cpp
-    src/ui_host/gtk4/gtk4_agent_bridge.cpp)
+    src/ui_host/gtk4/gtk4_agent_bridge.cpp
+    src/ui_host/gtk4/gtk4_portal.cpp)
 target_link_libraries(keel_ui_host_gtk4 PUBLIC keel_ui)
 if(KEEL_ENABLE_GTK4_NATIVE)
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(KEEL_GTK4 REQUIRED IMPORTED_TARGET gtk4 pangocairo>=1.50)
+    pkg_check_modules(KEEL_GTK4 REQUIRED IMPORTED_TARGET gtk4 pangocairo>=1.50 gio-2.0)
     target_link_libraries(keel_ui_host_gtk4 PUBLIC PkgConfig::KEEL_GTK4)
     target_compile_definitions(keel_ui_host_gtk4 PUBLIC KEEL_HAVE_GTK4=1)
 endif()

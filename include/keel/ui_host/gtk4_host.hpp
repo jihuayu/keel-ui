@@ -8,17 +8,20 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 struct _GtkWidget;
 struct _GtkGLArea;
 struct _GskRenderNode;
 struct _GdkTexture;
+struct _GDBusConnection;
 
 namespace keel::ui_host {
 
@@ -115,9 +118,53 @@ struct Gtk4GpuSurface {
     Gtk4GpuBacking backing = Gtk4GpuBacking::Unavailable;
 };
 
+enum class Gtk4PortalStatus { Success, Cancelled, Unavailable, Error };
+enum class Gtk4FileDialogMode { Open, OpenMultiple, Save, SelectFolder };
+
+struct Gtk4FileDialogRequest {
+    Gtk4FileDialogMode mode = Gtk4FileDialogMode::Open;
+    std::string title;
+    std::string initial_folder_uri;
+    std::string suggested_name;
+};
+
+struct Gtk4FileDialogResult {
+    Gtk4PortalStatus status = Gtk4PortalStatus::Unavailable;
+    std::vector<std::string> uris;
+    std::string error;
+};
+using Gtk4FileDialogCompletion = std::function<void(Gtk4FileDialogResult)>;
+using Gtk4PortalValue = std::variant<bool, int32_t, uint32_t, double, std::string, std::array<double, 3>>;
+
+struct Gtk4PortalSettings {
+    Gtk4PortalStatus status = Gtk4PortalStatus::Unavailable;
+    std::map<std::string, Gtk4PortalValue, std::less<>> values;
+    std::string error;
+};
+
+enum class Gtk4ColorScheme { NoPreference, Dark, Light };
+
+struct Gtk4Appearance {
+    Gtk4ColorScheme color_scheme = Gtk4ColorScheme::NoPreference;
+    std::optional<std::array<double, 3>> accent_color;
+    bool high_contrast = false;
+    bool reduced_motion = false;
+};
+
+class Gtk4PortalBackend {
+public:
+    virtual ~Gtk4PortalBackend() = default;
+    virtual void choose_file(Gtk4FileDialogRequest request, _GtkWidget* parent,
+                             Gtk4FileDialogCompletion completion) = 0;
+    [[nodiscard]] virtual Gtk4PortalSettings read_settings(std::string_view name_space) = 0;
+};
+
 #if defined(KEEL_HAVE_GTK4)
 // Returns an owned render node, or null for text with no visible glyphs.
 [[nodiscard]] _GskRenderNode* gtk4_text_render_node(const Gtk4PreparedText& text, uint32_t rgba);
+// The backend retains an injected connection. The default uses the session bus.
+[[nodiscard]] std::shared_ptr<Gtk4PortalBackend> make_gtk4_portal_backend(
+    _GDBusConnection* connection = nullptr);
 #endif
 
 // Portable mirror of the state materialized by the GTK backend. Bounds are
@@ -286,6 +333,14 @@ public:
     Gtk4GpuSurface submit_gpu_frame(NodeId id, Gtk4GpuFrame frame);
     void detach_gpu_surface(NodeId id);
     [[nodiscard]] std::optional<Gtk4GpuSurface> gpu_surface(NodeId id) const;
+
+    void set_portal_backend(std::shared_ptr<Gtk4PortalBackend> backend);
+    // Native file dialogs use the host window and complete on the GTK thread.
+    // Backends may complete inline, including when no chooser is available.
+    void choose_file(Gtk4FileDialogRequest request, Gtk4FileDialogCompletion completion);
+    // Settings reads perform bounded synchronous D-Bus I/O in the native backend.
+    [[nodiscard]] Gtk4PortalSettings read_portal_settings(std::string_view name_space) const;
+    [[nodiscard]] Gtk4Appearance portal_appearance() const;
 
     // Springs advance only through this explicit clock, in fixed 120 Hz steps.
     // Composite scroll offsets apply immediately; transform/opacity animate.

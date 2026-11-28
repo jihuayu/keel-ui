@@ -1038,6 +1038,158 @@ void test_linux_dmabuf_import() {
 }
 #endif
 
+void test_portal_backend() {
+    struct Mock final : Gtk4PortalBackend {
+        Gtk4FileDialogRequest request;
+        Gtk4FileDialogCompletion pending;
+        std::string queried;
+        Gtk4PortalSettings settings;
+
+        void choose_file(Gtk4FileDialogRequest next, _GtkWidget* parent,
+                         Gtk4FileDialogCompletion completion) override {
+            check(parent == nullptr);
+            request = std::move(next);
+            pending = std::move(completion);
+        }
+
+        Gtk4PortalSettings read_settings(std::string_view name_space) override {
+            queried = name_space;
+            return settings;
+        }
+    };
+    Gtk4NativeHost host;
+    auto mock = std::make_shared<Mock>();
+    host.set_portal_backend(mock);
+    std::optional<Gtk4FileDialogResult> response;
+    const auto complete = [&](Gtk4FileDialogResult result) { response = std::move(result); };
+    host.choose_file({.mode = Gtk4FileDialogMode::OpenMultiple, .title = "Open invoices",
+                      .initial_folder_uri = "file:///tmp"}, complete);
+    check(!response && mock->pending && mock->request.title == "Open invoices" &&
+          mock->request.mode == Gtk4FileDialogMode::OpenMultiple &&
+          mock->request.initial_folder_uri == "file:///tmp");
+    std::exchange(mock->pending, {})({
+        .status = Gtk4PortalStatus::Success, .uris = {"file:///tmp/2026%20Q4.csv", "smb://host/invoices"},
+    });
+    check(response->status == Gtk4PortalStatus::Success && response->uris.size() == 2 &&
+          response->uris.front() == "file:///tmp/2026%20Q4.csv");
+    host.choose_file({.mode = Gtk4FileDialogMode::Save, .suggested_name = "invoices.csv"}, complete);
+    check(mock->request.suggested_name == "invoices.csv");
+    std::exchange(mock->pending, {})({.status = Gtk4PortalStatus::Cancelled});
+    check(response->status == Gtk4PortalStatus::Cancelled && response->uris.empty());
+
+    mock->settings = {
+        .status = Gtk4PortalStatus::Success,
+        .values = {{"color-scheme", uint32_t{1}}, {"contrast", uint32_t{1}},
+                   {"reduced-motion", uint32_t{1}}, {"accent-color", std::array{0.2, 0.5, 0.8}}},
+    };
+    const auto dark = host.portal_appearance();
+    check(mock->queried == "org.freedesktop.appearance" && dark.color_scheme == Gtk4ColorScheme::Dark &&
+          dark.accent_color == std::array{0.2, 0.5, 0.8} && dark.high_contrast && dark.reduced_motion);
+    mock->settings.values["color-scheme"] = uint32_t{2};
+    mock->settings.values["accent-color"] = std::array{-0.1, 0.5, 0.8};
+    const auto light = host.portal_appearance();
+    check(light.color_scheme == Gtk4ColorScheme::Light && !light.accent_color);
+    mock->settings.values["color-scheme"] = uint32_t{9};
+    check(host.portal_appearance().color_scheme == Gtk4ColorScheme::NoPreference);
+    host.set_portal_backend(nullptr);
+    host.choose_file({}, complete);
+    check(response->status == Gtk4PortalStatus::Unavailable);
+    check(host.read_portal_settings("org.freedesktop.appearance").status == Gtk4PortalStatus::Unavailable);
+}
+
+#if defined(KEEL_HAVE_GTK4) && !defined(_WIN32)
+void test_native_portal_settings() {
+    constexpr auto interface_xml = R"(
+      <node><interface name="org.freedesktop.portal.Settings">
+        <method name="ReadAll">
+          <arg type="as" direction="in"/>
+          <arg type="a{sa{sv}}" direction="out"/>
+        </method>
+      </interface></node>)";
+    struct Service {
+        GDBusNodeInfo* info;
+        GDBusConnection* connection = nullptr;
+        guint registration = 0;
+        int requests = 0;
+    } service{g_dbus_node_info_new_for_xml(interface_xml, nullptr)};
+    check(service.info != nullptr);
+    auto* guid = g_dbus_generate_guid();
+    auto* server = g_dbus_server_new_sync("unix:tmpdir=/tmp", G_DBUS_SERVER_FLAGS_NONE,
+                                          guid, nullptr, nullptr, nullptr);
+    g_free(guid);
+    check(server != nullptr);
+    g_signal_connect(server, "new-connection", G_CALLBACK((+[](GDBusServer*, GDBusConnection* connection,
+                                                               gpointer data) -> gboolean {
+        auto& service = *static_cast<Service*>(data);
+        static const GDBusInterfaceVTable methods{
+            .method_call = +[](GDBusConnection*, const gchar*, const gchar*, const gchar*,
+                              const gchar* method, GVariant* args, GDBusMethodInvocation* call,
+                              gpointer data) {
+                auto& service = *static_cast<Service*>(data);
+                ++service.requests;
+                check(std::string_view(method) == "ReadAll");
+                auto* namespaces = g_variant_get_child_value(args, 0);
+                check(g_variant_n_children(namespaces) == 1);
+                auto* requested = g_variant_get_child_value(namespaces, 0);
+                const std::string name = g_variant_get_string(requested, nullptr);
+                g_variant_unref(requested);
+                g_variant_unref(namespaces);
+                if (name == "org.example.unavailable") {
+                    g_dbus_method_invocation_return_error_literal(call, G_DBUS_ERROR,
+                        G_DBUS_ERROR_SERVICE_UNKNOWN, "test portal unavailable");
+                    return;
+                }
+                check(name == "org.freedesktop.appearance");
+                GVariantBuilder values, reply;
+                g_variant_builder_init(&values, G_VARIANT_TYPE_VARDICT);
+                g_variant_builder_add(&values, "{sv}", "color-scheme", g_variant_new_uint32(2));
+                g_variant_builder_add(&values, "{sv}", "accent-color", g_variant_new("(ddd)", 0.1, 0.25, 0.5));
+                g_variant_builder_add(&values, "{sv}", "unsupported", g_variant_new("(ii)", 1, 2));
+                g_variant_builder_init(&reply, G_VARIANT_TYPE("a{sa{sv}}"));
+                g_variant_builder_add(&reply, "{sa{sv}}", name.c_str(), &values);
+                g_dbus_method_invocation_return_value(call, g_variant_new("(a{sa{sv}})", &reply));
+            },
+        };
+        service.connection = G_DBUS_CONNECTION(g_object_ref(connection));
+        service.registration = g_dbus_connection_register_object(connection,
+            "/org/freedesktop/portal/desktop", service.info->interfaces[0], &methods,
+            &service, nullptr, nullptr);
+        check(service.registration != 0);
+        return TRUE;
+    })), &service);
+    g_dbus_server_start(server);
+    const std::string address = g_dbus_server_get_client_address(server);
+    auto request = std::async(std::launch::async, [&] {
+        auto* connection = g_dbus_connection_new_for_address_sync(address.c_str(),
+            G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT, nullptr, nullptr, nullptr);
+        check(connection != nullptr);
+        Gtk4NativeHost host;
+        host.set_portal_backend(make_gtk4_portal_backend(connection));
+        g_object_unref(connection);
+
+        const auto settings = host.read_portal_settings("org.freedesktop.appearance");
+        check(settings.status == Gtk4PortalStatus::Success && settings.values.size() == 2);
+        const auto appearance = host.portal_appearance();
+        check(appearance.color_scheme == Gtk4ColorScheme::Light &&
+              appearance.accent_color == std::array{0.1, 0.25, 0.5});
+        check(host.read_portal_settings("org.example.unavailable").status == Gtk4PortalStatus::Unavailable);
+        host.choose_file({}, [](Gtk4FileDialogResult result) {
+            check(result.status == Gtk4PortalStatus::Unavailable);
+        });
+    });
+    while (request.wait_for(std::chrono::milliseconds(1)) != std::future_status::ready) {
+        while (g_main_context_iteration(nullptr, FALSE)) {}
+    }
+    request.get();
+    check(service.requests == 3 && service.connection != nullptr);
+    g_dbus_connection_unregister_object(service.connection, service.registration);
+    g_object_unref(service.connection);
+    g_dbus_server_stop(server);
+    g_object_unref(server);
+    g_dbus_node_info_unref(service.info);
+}
+#endif
+
 void test_agent_bridge() {
     using keel::common::JsonReader;
     const auto code = [](const std::string& reply) {
@@ -1213,20 +1365,26 @@ int main() {
     constexpr auto color = keel::ui::rgba8_from_rrggbbaa(0x1258b980);
     static_assert(color.r == 0x12 && color.g == 0x58 &&
                   color.b == 0xb9 && color.a == 0x80);
-    constexpr size_t test_count = 11;
-    test_gpu_view();
+    const std::array tests{
+        test_gpu_view,
+        test_all_primitives_and_parity,
+        test_owned_batch_memory,
+        test_dirty_tiers_and_repaint_isolation,
+        test_keyed_hir_reorder_and_removal,
+        test_spring_clock,
+        test_invalid_operations,
+        test_prepared_text,
+        test_ime_deferral,
+        test_scroll_offsets,
+        test_portal_backend,
 #if defined(DMA_HEAP_IOCTL_ALLOC) && defined(KEEL_HAVE_GTK4)
-    test_linux_dmabuf_import();
+        test_linux_dmabuf_import,
 #endif
-    test_all_primitives_and_parity();
-    test_owned_batch_memory();
-    test_dirty_tiers_and_repaint_isolation();
-    test_keyed_hir_reorder_and_removal();
-    test_spring_clock();
-    test_invalid_operations();
-    test_prepared_text();
-    test_ime_deferral();
-    test_scroll_offsets();
-    test_agent_bridge();
-    std::cout << "100% PASS (" << test_count << '/' << test_count << " tests)\n";
+#if defined(KEEL_HAVE_GTK4) && !defined(_WIN32)
+        test_native_portal_settings,
+#endif
+        test_agent_bridge,
+    };
+    for (auto test : tests) test();
+    std::cout << "100% PASS (" << tests.size() << '/' << tests.size() << " tests)\n";
 }
