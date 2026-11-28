@@ -19,6 +19,13 @@ keel_ui_test(keelc_rt_kview_vm_tests test_rt_kview_vm.cpp keel_kview_rt keel_vie
 keel_ui_test(keelc_ed25519_sandbox_tests test_ed25519_sandbox.cpp keel_kview_rt)
 keel_ui_test(test_keel_ui_lowerer test_keel_ui_lowerer.cpp keel_ui_lowerer keel_ui keel_kview_rt)
 keel_ui_test(keel_ui_sim_pipeline_tests test_ui_sim_pipeline.cpp keel_ui)
+add_executable(keel_ui_sim_agent_cli_tests
+    test_ui_sim_agent_cli.cpp "${PROJECT_SOURCE_DIR}/tools/keel_ui/ui_sim.cpp")
+target_compile_definitions(keel_ui_sim_agent_cli_tests PRIVATE KEEL_HAS_UI_SIM=1)
+target_include_directories(keel_ui_sim_agent_cli_tests PRIVATE
+    "${PROJECT_SOURCE_DIR}/tools/keel_ui")
+target_link_libraries(keel_ui_sim_agent_cli_tests PRIVATE keel_ui_compiler_client keel_ui)
+add_test(NAME keel_ui_sim_agent_cli_tests COMMAND keel_ui_sim_agent_cli_tests)
 keel_ui_test(keel_ui_agent_bridge_tests test_ui_agent_bridge.cpp keel_ui keel_ui_compiler_client Threads::Threads)
 set_tests_properties(keel_ui_agent_bridge_tests PROPERTIES TIMEOUT 30)
 add_executable(keel_ui_clock_controller_tests test_ui_clock_controller.cpp)
