@@ -29,6 +29,8 @@ set_tests_properties(keel_ui_clock_controller_tests PROPERTIES
     TIMEOUT 60 ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
 keel_ui_test(keel_ui_host_gtk4_tests test_ui_host_gtk4.cpp keel_ui_host_gtk4)
 keel_ui_test(keel_ui_host_win32_tests test_ui_host_win32.cpp keel_ui_host_win32)
+target_compile_definitions(keel_ui_host_win32_tests PRIVATE
+    KEEL_UI_FIXTURES_DIR="${PROJECT_SOURCE_DIR}/conformance/fixtures")
 if(APPLE)
     keel_ui_test(keel_ui_host_macos_tests test_ui_host_macos.mm keel_ui_host_macos)
     target_compile_options(keel_ui_host_macos_tests PRIVATE -fobjc-arc)
