@@ -201,6 +201,47 @@ T number(const Json& json) {
     return *value;
 }
 
+// Compare exact decimal values before hashing their binary64 projection. This
+// permits alternate spellings such as 1.0 without accepting a rounded edit.
+struct Decimal {
+    std::string digits;
+    int64_t exponent = 0;
+    bool negative = false;
+    bool operator==(const Decimal&) const = default;
+};
+
+Decimal normalized_decimal(std::string_view text) {
+    const bool negative = text.starts_with('-');
+    if (negative) text.remove_prefix(1);
+    const auto exponent_pos = text.find_first_of("eE");
+    std::string digits(text.substr(0, exponent_pos));
+    const auto point = digits.find('.');
+    const auto fraction = point == digits.npos ? 0 : digits.size() - point - 1;
+    if (point != digits.npos) digits.erase(point, 1);
+    const auto first = digits.find_first_not_of('0');
+    if (first == digits.npos) return {};
+    const auto last = digits.find_last_not_of('0');
+    const auto trailing = digits.size() - last - 1;
+    int exponent = 0;
+    if (exponent_pos != text.npos) {
+        auto power = text.substr(exponent_pos + 1);
+        if (power.starts_with('+')) power.remove_prefix(1);
+        const auto end = power.data() + power.size();
+        const auto result = std::from_chars(power.data(), end, exponent);
+        require(result.ec == std::errc{} && result.ptr == end, "invalid agent domain exponent");
+    }
+    return {digits.substr(first, last - first + 1),
+            int64_t{exponent} - static_cast<int64_t>(fraction) + static_cast<int64_t>(trailing),
+            negative};
+}
+
+double domain_number(const Json& json) {
+    const auto value = number<double>(json);
+    require(normalized_decimal(std::get<Json::Number>(json.value).text) ==
+            normalized_decimal(number_json(value)), "agent domain number loses precision");
+    return value;
+}
+
 std::string text(const Json& json) {
     auto value = json.text();
     require(!value.empty(), "invalid agent schema text");
@@ -224,9 +265,9 @@ AgentValueDomain read_domain(const Json& json) {
     domain.kind = named_enum<AgentDomainKind>(json.at("kind"), kDomains);
     if (domain.kind == AgentDomainKind::Number) {
         object(json, {"kind", "min", "max", "step"});
-        domain.min = number<double>(json.at("min"));
-        domain.max = number<double>(json.at("max"));
-        domain.step = number<double>(json.at("step"));
+        domain.min = domain_number(json.at("min"));
+        domain.max = domain_number(json.at("max"));
+        domain.step = domain_number(json.at("step"));
     } else if (domain.kind == AgentDomainKind::ClosedItems) {
         object(json, {"kind", "items"});
         for (const auto& item : array(json.at("items"))) {
@@ -303,6 +344,7 @@ void validate_node(const AgentSchemaNode& node) {
             std::ranges::none_of(d.section_chain, &std::string::empty),
             "empty agent descriptor text");
     require((d.agent_flags & ~kFlags) == 0, "invalid agent descriptor flags");
+    require(d.row_text_slot != kNoIndex, "invalid agent row text slot");
     const auto& domain = d.value_domain;
     require(domain.kind <= AgentDomainKind::ClosedItems, "invalid agent value domain");
     const bool closed = domain.kind == AgentDomainKind::ClosedItems;
@@ -358,12 +400,12 @@ const Policy kHidden{true, false, std::nullopt, {}};
 Policy attenuate(Policy parent, const AgentNodeDescriptor& node) {
     const auto policy = node.policy_kind.value_or(Allow);
     require(policy <= Deny && node.origin <= AgentValueOrigin::ProvenDerived, "invalid ViewHIR agent policy or origin");
-    require((policy == Confirm) == !node.confirmation_prompt.empty(), "invalid ViewHIR agent confirmation prompt");
 
     const bool sensitive = node.origin == AgentValueOrigin::Sensitive ||
         node.component_kind == "PasswordInput" || node.component_kind == "OtpInput" ||
         node.component_kind == "password_input" || node.component_kind == "otp_input";
     require(!sensitive || node.policy_kind != Allow, "E_UI_SENSITIVE_EXPOSED");
+    require((policy == Confirm) == !node.confirmation_prompt.empty(), "invalid ViewHIR agent confirmation prompt");
     if (parent.hidden || policy == Hidden || node.origin == AgentValueOrigin::Unknown)
         return kHidden;
 

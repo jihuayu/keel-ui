@@ -146,6 +146,22 @@ void hides_unknown_origin() {
     check(projected[2].descriptor.actions.empty());
 }
 
+void authenticates_numeric_domains() {
+    auto unit = settings();
+    unit.agent_descriptors[2].value_domain = {AgentDomainKind::Number, -0.5, 1, 0.25, {}};
+    const auto hir = serialize_view_hir_json(unit);
+    const auto json = generate_view_hir_agent_sidecar(hir);
+    check(verify_view_hir_agent_sidecar(hir, json).nodes.size() == 5);
+    const auto max = json.find("\"max\":1");
+    check(max != json.npos);
+    auto alternate_spelling = json;
+    alternate_spelling.replace(max + 6, 1, "1.0e+00");
+    check(verify_view_hir_agent_sidecar(hir, alternate_spelling).nodes.size() == 5);
+    auto different_number = json;
+    different_number.replace(max + 6, 1, "1.00000000000000000001");
+    rejects([&] { (void)verify_view_hir_agent_sidecar(hir, different_number); }, "loses precision");
+}
+
 void inherits_policy_across_templates() {
     auto unit = settings();
     auto& container = unit.agent_descriptors.back();
@@ -170,6 +186,120 @@ void inherits_policy_across_templates() {
     check(projected.back().output_mask == Redact);
 }
 
+ViewHostRegistry settings_registry(const ViewHirUnit& unit) {
+    ViewHostRegistry registry;
+    registry.target_abi_id = unit.target_abi_id;
+    for (const auto& cb : unit.callback_imports)
+        registry.callback_imports.push_back({cb, {}, std::nullopt});
+    registry.callback_imports.front().parameters = {CodecId::GermanString24};
+    return registry;
+}
+
+std::string_view artifact_bytes(std::span<const uint8_t> bytes) {
+    return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+}
+
+void rejects_before_mount(const KviewVerificationResult& result, std::string_view diagnostic,
+                          const std::source_location where = std::source_location::current()) {
+    check(!result.module && result.diagnostic.find(diagnostic) != std::string::npos, where);
+}
+
+void binds_kview_to_its_sidecar() {
+    const auto unit = settings();
+    const auto registry = settings_registry(unit);
+    const auto artifact = encode_kview_agent_artifact(unit, {.include_source_map = true});
+    const auto verified = verify_kview_module(artifact.view, registry, false, artifact.sidecar);
+    check(verified.module.has_value());
+    check(verified.module->header().wire_minor == 1);
+    const auto agents = verified.module->section(SectionTag::AGNT);
+    check(agents && agents->count == unit.agent_descriptors.size());
+    KviewCursor cursor(agents->bytes);
+    const auto first = read_kview_agent(cursor);
+    check(first.template_id == 4 && first.structural_slot_id == 1 &&
+          first.policy_and_flags == (3 << 8 | 1) && first.action_count == 0);
+    check(cursor.remaining() == agents->length - 32);
+    rejects_before_mount(verify_kview_module(artifact.view, registry, false), "requires an agent sidecar");
+
+    for (const auto digest : {"view_digest", "schema_digest", "policy_digest"}) {
+        auto tampered = artifact.sidecar;
+        const auto offset = tampered.find(std::string("\"") + digest + "\":\"");
+        check(offset != std::string::npos);
+        auto& hex = tampered[offset + std::string_view(digest).size() + 4];
+        hex = hex == '0' ? '1' : '0';
+        rejects_before_mount(verify_kview_module(artifact.view, registry, false, tampered), digest);
+    }
+
+    const auto bytes = artifact_bytes(artifact.view);
+    auto nodes = project_agent_schema(unit);
+    nodes[0].descriptor.label = "Forged label";
+    auto forged = serialize_agent_sidecar(nodes, bytes);
+    rejects_before_mount(verify_kview_module(artifact.view, registry, false, forged),
+                         "schema_digest differs from trusted KVW1");
+    const auto hir = serialize_view_hir_json(unit);
+    rejects([&] { (void)verify_view_hir_agent_sidecar(hir, serialize_agent_sidecar(nodes, hir)); },
+            "schema_digest differs from trusted ViewHIR");
+
+    auto changed = artifact.view;
+    changed[agents->offset + agents->count * 32 + 32] ^= 1; // Stored policy digest.
+    forged = serialize_agent_sidecar(project_agent_schema(unit), artifact_bytes(changed));
+    rejects_before_mount(verify_kview_module(changed, registry, false, forged),
+                         "policy_digest differs from trusted KVW1");
+
+    auto legacy = unit;
+    legacy.agent_descriptors.clear();
+    const auto legacy_view = encode_kview_module(legacy);
+    const auto legacy_verified = verify_kview_module(legacy_view, registry, false);
+    check(legacy_verified.module && legacy_verified.module->header().wire_minor == 0);
+    forged = serialize_agent_sidecar(project_agent_schema(unit), artifact_bytes(legacy_view));
+    rejects_before_mount(verify_kview_module(legacy_view, registry, false, forged),
+                         "requires an AGNT section");
+}
+
+void rejects_invalid_agent_records() {
+    auto unit = settings();
+    auto& root = unit.templates.front();
+    root.nodes.push_back({.structural_slot_id = 6, .primitive = PrimitiveKind::Text});
+    root.nodes[0].children.push_back({ChildKind::Node, 5});
+    unit.agent_descriptors[2].row_text_slot = 6;
+    const auto registry = settings_registry(unit);
+    const auto artifact = encode_kview_agent_artifact(
+        unit, {.required_features = FEAT_AGENT_SCHEMA | FEAT_SANDBOX_PKG});
+    check(verify_kview_module(artifact.view, registry, true, artifact.sidecar).module.has_value());
+    const auto agents = *KviewModuleView::read(artifact.view).section(SectionTag::AGNT);
+    KviewCursor table(agents.bytes);
+    (void)read_kview_agent(table);
+    const auto second = read_kview_agent(table);
+    const auto nodes = project_agent_schema(unit);
+
+    auto reject_bad_index = [&](size_t offset, std::string_view diagnostic) {
+        auto bad = artifact.view;
+        std::fill_n(bad.begin() + agents.offset + offset, 4, uint8_t{0xfe});
+        // Recompute the outer digest so the AGNT decoder must reject the index.
+        const auto rebound = serialize_agent_sidecar(nodes, artifact_bytes(bad));
+        rejects_before_mount(verify_kview_module(bad, registry, true, rebound), diagnostic);
+    };
+    reject_bad_index(0, "template or node slot");
+    reject_bad_index(4, "template or node slot");
+    reject_bad_index(8, "STRP index");
+    reject_bad_index(12, "STRP index");
+    reject_bad_index(16, "section list offset");
+    reject_bad_index(20, "row text slot");
+    reject_bad_index(28, "action table offset");
+    reject_bad_index(second.section_list_idx + 4, "STRP index");
+    reject_bad_index(second.action_table_offset, "STRP index");
+    reject_bad_index(second.action_table_offset + 4, "CIMP index");
+    reject_bad_index(second.action_table_offset + 12, "argument codec");
+
+    auto bad_host = registry;
+    bad_host.callback_imports[0].parameters = {CodecId::Bool};
+    rejects_before_mount(verify_kview_module(artifact.view, bad_host, true, artifact.sidecar),
+                         "callback signature mismatch");
+    bad_host = registry;
+    bad_host.callback_imports[0].import.package_callable = false;
+    rejects_before_mount(verify_kview_module(artifact.view, bad_host, true, artifact.sidecar),
+                         "private to the host");
+}
+
 } // namespace
 
 int main() {
@@ -177,7 +307,10 @@ int main() {
         generates_settings_sidecar();
         rejects_explicit_sensitive_allow();
         hides_unknown_origin();
+        authenticates_numeric_domains();
         inherits_policy_across_templates();
+        binds_kview_to_its_sidecar();
+        rejects_invalid_agent_records();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

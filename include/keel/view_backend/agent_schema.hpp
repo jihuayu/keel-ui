@@ -1,6 +1,6 @@
 #pragma once
 
-#include "keel/view_backend/view_hir.hpp"
+#include "keel/view_backend/kview_verifier.hpp"
 
 #include <array>
 
@@ -24,6 +24,20 @@ struct AgentSidecar {
     std::vector<AgentSchemaNode> nodes;
     AgentSchemaDigests digests;
 };
+
+struct KviewAgentArtifact {
+    std::vector<uint8_t> view;
+    std::string sidecar;
+};
+
+[[nodiscard]] KviewAgentArtifact encode_kview_agent_artifact(
+    const ViewHirUnit& unit, const KviewEncodeOptions& options = {});
+
+// The host or package loader supplies trusted view bytes and callback contracts.
+// Verification checks AGNT and the sidecar before returning a mountable module view.
+[[nodiscard]] KviewVerificationResult verify_kview_module(
+    std::span<const uint8_t> bytes, const ViewHostRegistry& registry, bool sandbox_mode,
+    std::string_view sidecar_json);
 
 // Resolves declared policies through the HIR tree. Returns nodes in numeric
 // (template_id, structural_slot_id) order. Invalid input throws std::runtime_error.
