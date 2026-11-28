@@ -1064,6 +1064,34 @@ void test_flex_layout() {
     check(!pipeline.has_layout_overflow() && !pipeline.has_overlapping_hitboxes());
 }
 
+void test_stack_flex_minimums() {
+    LayoutPipeline pipeline({300, 40});
+    NodeSpec row;
+    row.style.direction = Direction::Row;
+    const auto root = pipeline.create_node(kNoNode, row);
+    auto child = box(-1, 20);
+    child.style.min_width = 60;
+    child.style.flex = 1;
+    const auto a = pipeline.create_node(root, child);
+    child.style.min_width = 30;
+    child.style.flex = 2;
+    const auto b = pipeline.create_node(root, child);
+    child.style.flex = 1;
+    const auto c = pipeline.create_node(root, child);
+    (void)pipeline.commit();
+    check(pipeline.node(a).bounds == Rect{0, 0, 105, 20});
+    check(pipeline.node(b).bounds == Rect{105, 0, 120, 20});
+    check(pipeline.node(c).bounds == Rect{225, 0, 75, 20});
+
+    auto capped = pipeline.node(a).style;
+    capped.max_width = 75;
+    pipeline.set_style(a, capped);
+    (void)pipeline.commit();
+    check(pipeline.node(a).bounds == Rect{0, 0, 75, 20});
+    check(pipeline.node(b).bounds == Rect{75, 0, 140, 20});
+    check(pipeline.node(c).bounds == Rect{215, 0, 85, 20});
+}
+
 void test_flex_intrinsic_cross_relayout() {
     constexpr std::string_view wrapped = "abcdefghijklmnopqrst";
     for (const bool nested : {false, true}) {
@@ -1979,6 +2007,7 @@ int main(int argc, char** argv) {
     test_mount_abi();
     test_dirty_tiers();
     test_flex_layout();
+    test_stack_flex_minimums();
     test_flex_intrinsic_cross_relayout();
     test_text_cache();
     test_text_run();

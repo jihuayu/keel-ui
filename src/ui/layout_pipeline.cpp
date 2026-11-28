@@ -901,7 +901,8 @@ Viewport LayoutPipeline::layout_flex(NodeId id, Rect inner, bool arrange,
         const auto& c = get(item.id);
         const auto& cs = c.style;
         if (cs.flex_basis >= 0) return cs.flex_basis;
-        if (cs.flex > 0 && !scroll) return 0.0f;
+        // Stack reserves each flex child's minimum before dividing free space.
+        if (cs.flex > 0 && !scroll) return css ? 0.0f : clamp_main(cs, 0);
         const float declared = axis.main({cs.width, cs.height});
         if (declared >= 0) return declared;
         const float offer = css && !sized_by_parent(c) ? infinity
