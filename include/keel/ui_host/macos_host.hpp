@@ -171,6 +171,9 @@ struct MacOsAgentMount {
     std::function<std::string()> row_text;
     std::function<MacOsAgentState()> read;
     std::function<MacOsAgentDispatch(const MacOsAgentInvocation&)> dispatch;
+    // Opens a closed disclosure through the agent focus channel. Success
+    // returns a closure that restores the temporary disclosure.
+    std::function<std::function<void()>(const MacOsAgentInvocation&)> disclose;
 };
 
 struct MacOsAgentOptions {
@@ -181,6 +184,9 @@ struct MacOsAgentOptions {
     std::function<MacOsAgentDecision(std::string_view prompt,
                                      const MacOsAgentInvocation&)> confirm;
     bool present_non_activating_prompt = true;
+    // Pure check of existing authorization for a guarded, read-only assertion.
+    // The bridge never presents approval UI from the assertion path.
+    std::function<bool(const MacOsAgentInvocation&)> authorize_expect;
 };
 
 class MacOsAgentBridge {

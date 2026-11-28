@@ -1418,6 +1418,37 @@ struct AgentNode {
     AgentPolicyState policy;
 };
 
+std::vector<std::string> disclosure_path(const AgentNode& node) {
+    auto path = node.mount.descriptor.section_chain;
+    const auto& label = node.mount.descriptor.label;
+    if (path.empty() || path.back() != label) path.push_back(label);
+    return path;
+}
+
+class DisclosureTransaction {
+public:
+    struct Opened {
+        std::shared_ptr<AgentNode> node;
+        std::function<void()> restore;
+    };
+
+    ~DisclosureTransaction() { rollback(); }
+
+    void rollback() {
+        if (retain) return;
+        for (auto& item : opened | std::views::reverse) {
+            try {
+                if (item.restore) item.restore();
+            } catch (...) {
+            }
+        }
+        opened.clear();
+    }
+
+    std::vector<Opened> opened;
+    bool retain = false;
+};
+
 bool secret_action(std::string_view action) {
     return action == "set_value" || action == "clear";
 }
@@ -1721,6 +1752,102 @@ struct MacOsAgentBridge::Impl {
         return false;
     }
 
+    std::vector<std::shared_ptr<AgentNode>> ancestors(const AgentNode& node) const {
+        std::vector<std::shared_ptr<AgentNode>> result;
+        auto parent = node.mount.parent;
+        for (size_t depth = 0; parent && depth < 1024; ++depth) {
+            auto current = live_node(*parent);
+            if (!current) break;
+            parent = current->mount.parent;
+            result.push_back(std::move(current));
+        }
+        std::ranges::reverse(result);
+        return result;
+    }
+
+    bool has_closed_disclosure(const AgentNode& node) const {
+        return std::ranges::any_of(ancestors(node), [](const auto& parent) {
+            return read_state(*parent).is_open == false;
+        });
+    }
+
+    MacOsAgentDecision request_reveal_approval(const AgentNode& node,
+                                               const MacOsAgentInvocation& invocation) {
+        MacOsAgentDecision decision = MacOsAgentDecision::Deny;
+        if (options.confirm) {
+            try {
+                decision = options.confirm(node.policy.prompt, invocation);
+            } catch (...) {
+                decision = MacOsAgentDecision::Deny;
+            }
+        } else if (host && options.present_non_activating_prompt) {
+            const std::string prompt = node.policy.prompt.empty()
+                ? "Allow agent to reveal " + node.mount.descriptor.label + "?"
+                : node.policy.prompt;
+            host->present_confirmation(prompt);
+        }
+        return decision;
+    }
+
+    std::optional<AgentFailure> reveal_ancestors(size_t index,
+                                                 const std::shared_ptr<AgentNode>& target,
+                                                 DisclosureTransaction& changes,
+                                                 uint64_t turn) {
+        const auto path = ancestors(*target);
+        const bool closed = std::ranges::any_of(path, [](const auto& parent) {
+            return read_state(*parent).is_open == false;
+        });
+        if (!closed) return std::nullopt;
+
+        for (const auto& parent : path) {
+            if (!is_live(parent->handle)) {
+                return AgentFailure{"target_not_found", index, {}};
+            }
+            if (read_state(*parent).is_open != false) continue;
+            if (parent->policy.denied) {
+                return AgentFailure{"policy_denied", index, {}};
+            }
+            if (!(parent->mount.descriptor.agent_flags & view_backend::FLAG_REVEALS_CHILDREN) ||
+                !parent->mount.disclose) {
+                return AgentFailure{"target_not_found", index, {}};
+            }
+            if (changes.opened.size() >= 24) {
+                return AgentFailure{"reveal_limit", index, {}};
+            }
+
+            MacOsAgentInvocation invocation{
+                parent->handle, index, "reveal", {}, turn, true};
+            const auto decision = request_reveal_approval(*parent, invocation);
+            if (decision == MacOsAgentDecision::Deny) {
+                return AgentFailure{"approval_denied", index, {}};
+            }
+            if (decision == MacOsAgentDecision::Cancel) {
+                return AgentFailure{"cancelled", index, {}};
+            }
+            if (!is_live(parent->handle)) {
+                return AgentFailure{"stale_ref", index, {}};
+            }
+
+            std::function<void()> restore;
+            try {
+                restore = parent->mount.disclose(invocation);
+            } catch (...) {
+                return AgentFailure{"validation_failed", index, {}};
+            }
+            if (!restore) {
+                return AgentFailure{"validation_failed", index, {}};
+            }
+            changes.opened.push_back({parent, std::move(restore)});
+            if (!is_live(target->handle)) {
+                return AgentFailure{"stale_ref", index, {}};
+            }
+            if (read_state(*parent).is_open != true) {
+                return AgentFailure{"validation_failed", index, {}};
+            }
+        }
+        return std::nullopt;
+    }
+
     std::string values_json(const std::map<uint64_t, std::string>& values) const {
         JsonFields fields;
         for (const auto& [generation, value] : values) {
@@ -1733,7 +1860,8 @@ struct MacOsAgentBridge::Impl {
 
     std::string receipt(uint64_t turn, const std::vector<std::string>& steps,
                         const std::map<uint64_t, std::string>& values,
-                        const std::optional<AgentFailure>& failure = std::nullopt) const {
+                        const std::optional<AgentFailure>& failure = std::nullopt,
+                        const std::vector<std::string>& reveals = {}) const {
         JsonFields fields{
             {"turn_id", std::to_string(turn)},
             {"ok", boolean_json(!failure)},
@@ -1745,7 +1873,9 @@ struct MacOsAgentBridge::Impl {
                 }
                 return joined;
             }() + "]"},
-            {"reveals", "[]"},
+            {"reveals", array_json(reveals, [](const std::string& reveal) {
+                return reveal;
+            })},
             {"values", values_json(values)},
         };
         if (failure) {
@@ -2021,9 +2151,11 @@ struct MacOsAgentBridge::Impl {
 
         std::vector<std::string> step_entries;
         std::map<uint64_t, std::string> values;
+        std::vector<std::string> reveal_entries;
         const auto fail = [&](size_t index, std::string code, JsonFields details = {}) {
             return receipt(turn, step_entries, values,
-                           AgentFailure{std::move(code), index, std::move(details)});
+                           AgentFailure{std::move(code), index, std::move(details)},
+                           reveal_entries);
         };
 
         for (size_t index = 0; index < prepared.size(); ++index) {
@@ -2038,8 +2170,49 @@ struct MacOsAgentBridge::Impl {
                 return fail(index, "human_editing");
             }
 
+            if (step.expects && !step.node->policy.prompt.empty()) {
+                MacOsAgentInvocation invocation{
+                    step.node->handle, index, step.action, step.args, turn, false};
+                bool authorized = false;
+                if (options.authorize_expect) {
+                    try {
+                        authorized = options.authorize_expect(invocation);
+                    } catch (...) {
+                        authorized = false;
+                    }
+                }
+                if (!authorized) return fail(index, "policy_denied");
+            }
+
+            if (step.expects) {
+                const auto state = read_state(*step.node);
+                if (step.node->policy.mask == AgentPolicy::Redact) {
+                    if (step.args.empty()) return fail(index, "invalid_structure");
+                    const auto& predicate = step.args.front().text;
+                    bool matched = false;
+                    if (predicate == "is_set") matched = state_is_set(state);
+                    else if (predicate == "is_open") matched = state.is_open.value_or(false);
+                    else return fail(index, "policy_denied");
+                    if (!matched) return fail(index, "expect_failed");
+                } else {
+                    if (!state.value || step.args.empty() ||
+                        !(*state.value == step.args.front())) {
+                        return fail(index, "expect_failed");
+                    }
+                }
+                step_entries.push_back(step_json(index, *step.node, step.action, false));
+                record_value(values, *step.node);
+                continue;
+            }
+
+            DisclosureTransaction disclosures;
+            if (const auto failure =
+                    reveal_ancestors(index, step.node, disclosures, turn)) {
+                return fail(index, failure->code, failure->details);
+            }
+
             const auto before = read_state(*step.node);
-            if (!step.expects && !step.node->policy.prompt.empty()) {
+            if (!step.node->policy.prompt.empty()) {
                 MacOsAgentInvocation invocation{
                     step.node->handle, index, step.action, step.args, turn, false};
                 MacOsAgentDecision decision = MacOsAgentDecision::Deny;
@@ -2062,27 +2235,9 @@ struct MacOsAgentBridge::Impl {
             }
 
             if (!is_live(step.node->handle)) return fail(index, "stale_ref");
-            if (step.expects) {
-                const auto state = read_state(*step.node);
-                if (step.node->policy.mask == AgentPolicy::Redact) {
-                    if (step.args.empty()) return fail(index, "invalid_structure");
-                    const auto& predicate = step.args.front().text;
-                    bool matched = false;
-                    if (predicate == "is_set") matched = state_is_set(state);
-                    else if (predicate == "is_open") matched = state.is_open.value_or(false);
-                    else return fail(index, "policy_denied");
-                    if (!matched) return fail(index, "expect_failed");
-                } else {
-                    if (!state.value || step.args.empty() ||
-                        !(*state.value == step.args.front())) {
-                        return fail(index, "expect_failed");
-                    }
-                }
-                step_entries.push_back(step_json(index, *step.node, step.action, false));
-                record_value(values, *step.node);
-                continue;
+            if (has_closed_disclosure(*step.node)) {
+                return fail(index, "validation_failed");
             }
-
             if (!step.node->mount.dispatch) return fail(index, "validation_failed");
             MacOsAgentInvocation invocation{
                 step.node->handle, index, step.action, step.args, turn, false};
@@ -2106,8 +2261,17 @@ struct MacOsAgentBridge::Impl {
                                 ? std::string("[redacted]") : *outcome.error)}});
             }
             record_value(values, *step.node);
+            disclosures.retain = true;
+            for (const auto& opened : disclosures.opened) {
+                if (!is_live(opened.node->handle) ||
+                    read_state(*opened.node).is_open != true) continue;
+                reveal_entries.push_back(object_json({
+                    {"index", std::to_string(index)},
+                    {"section_chain", array_json(disclosure_path(*opened.node), json_quote)},
+                }));
+            }
         }
-        return receipt(turn, step_entries, values);
+        return receipt(turn, step_entries, values, std::nullopt, reveal_entries);
     }
 };
 

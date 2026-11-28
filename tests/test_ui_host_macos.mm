@@ -1191,6 +1191,228 @@ void test_agent_actions_policies_and_generations() {
     }
 }
 
+void test_agent_expect_authorization_and_disclosures() {
+    @autoreleasepool {
+        MacOsNativeHost host;
+        MacOsAgentBridge bridge(&host);
+        size_t confirmations = 0;
+        bridge.set_options({
+            .confirm = [&](std::string_view, const auto&) {
+                ++confirmations;
+                return MacOsAgentDecision::Allow;
+            },
+        });
+
+        AgentNodeDescriptor guarded;
+        guarded.template_id = 1000;
+        guarded.structural_slot_id = 1;
+        guarded.component_kind = "input";
+        guarded.label = "Guarded input";
+        guarded.section_chain = {"Security"};
+        guarded.value_domain.kind = AgentDomainKind::Text;
+        guarded.policy_kind = AgentPolicy::Confirm;
+        guarded.confirmation_prompt = "Approve guarded input?";
+        guarded.actions.push_back({"set_value", kNoIndex, {CodecId::GermanString24}});
+
+        struct Field {
+            MacOsAgentState state;
+            size_t writes = 0;
+        };
+        const auto mount_field = [&](const AgentNodeDescriptor& descriptor, Field& field,
+                                     std::optional<MacOsAgentHandle> parent = std::nullopt) {
+            MacOsAgentMount binding;
+            binding.descriptor = descriptor;
+            binding.parent = parent;
+            binding.read = [&field] { return field.state; };
+            binding.dispatch = [&field](const MacOsAgentInvocation& invocation) {
+                ++field.writes;
+                ++field.state.version;
+                if (!invocation.args.empty()) field.state.value = invocation.args.front();
+                return MacOsAgentDispatch{true, {}};
+            };
+            return bridge.mount(std::move(binding));
+        };
+        const auto exact_ref = [](MacOsAgentHandle handle) {
+            return "c" + std::to_string(handle.generation);
+        };
+        const auto set_request = [](const std::string& ref, std::string_view value) {
+            return "{\"steps\":[{\"ref\":\"" + ref +
+                "\",\"action\":\"set_value\",\"args\":[\"" + std::string(value) + "\"]}]}";
+        };
+
+        Field guarded_field{.state = {.value = text_value("initial")}};
+        const auto guarded_handle = mount_field(guarded, guarded_field);
+        JsonReply guarded_expect(bridge.act(
+            "{\"steps\":[{\"ref\":\"" + exact_ref(guarded_handle) +
+            "\",\"action\":\"expect\",\"args\":[\"initial\"]}]}"));
+        check(guarded_expect.code() == "policy_denied");
+        check(confirmations == 0 && guarded_field.writes == 0);
+        check(!host.confirmation_visible(),
+              "guarded assertion presented approval UI without authorization");
+
+        size_t expect_authorizations = 0;
+        bridge.set_options({
+            .confirm = [&](std::string_view, const auto&) {
+                ++confirmations;
+                return MacOsAgentDecision::Allow;
+            },
+            .authorize_expect = [&](const MacOsAgentInvocation& invocation) {
+                ++expect_authorizations;
+                check(invocation.action == "expect" && invocation.target == guarded_handle);
+                return true;
+            },
+        });
+        JsonReply authorized_expect(bridge.act(
+            "{\"steps\":[{\"ref\":\"" + exact_ref(guarded_handle) +
+            "\",\"action\":\"expect\",\"args\":[\"initial\"]}]}"));
+        check(authorized_expect.at("ok").flag());
+        check(!authorized_expect.at("steps").items()[0].at("committed").flag());
+        check(expect_authorizations == 1 && confirmations == 0 &&
+                  guarded_field.writes == 0);
+
+        struct Disclosure {
+            bool open = false;
+            bool opens = true;
+            size_t openings = 0;
+            size_t restores = 0;
+            uint64_t version = 0;
+        };
+        const auto mount_disclosure = [&](std::string label, Disclosure& state,
+                                          bool eligible = true) {
+            AgentNodeDescriptor descriptor;
+            descriptor.template_id = 1100;
+            descriptor.structural_slot_id = 1;
+            descriptor.component_kind = "Accordion";
+            descriptor.label = std::move(label);
+            descriptor.policy_kind = AgentPolicy::Allow;
+            if (eligible) descriptor.agent_flags = FLAG_REVEALS_CHILDREN;
+            MacOsAgentMount binding;
+            binding.descriptor = std::move(descriptor);
+            binding.read = [&state] {
+                MacOsAgentState result;
+                result.is_open = state.open;
+                result.version = state.version;
+                return result;
+            };
+            binding.disclose = [&state](const MacOsAgentInvocation& invocation) {
+                check(invocation.reveal && invocation.action == "reveal");
+                ++state.openings;
+                if (state.opens) {
+                    state.open = true;
+                    ++state.version;
+                }
+                return [&state] {
+                    ++state.restores;
+                    if (state.open) {
+                        state.open = false;
+                        ++state.version;
+                    }
+                };
+            };
+            return bridge.mount(std::move(binding));
+        };
+
+        Disclosure first{};
+        const auto first_disclosure = mount_disclosure("Advanced", first);
+        AgentNodeDescriptor volume = guarded;
+        volume.template_id = 1101;
+        volume.structural_slot_id = 2;
+        volume.label = "Volume";
+        volume.section_chain = {"Advanced"};
+        volume.policy_kind = AgentPolicy::Allow;
+        volume.confirmation_prompt.clear();
+        Field volume_field{.state = {.value = text_value("0")}};
+        const auto volume_handle = mount_field(volume, volume_field, first_disclosure);
+        size_t reveal_approvals = 0;
+        size_t action_approvals = 0;
+        auto action_decision = MacOsAgentDecision::Allow;
+        bool close_on_action = false;
+        bridge.set_options({
+            .confirm = [&](std::string_view, const MacOsAgentInvocation& invocation) {
+                if (invocation.reveal) {
+                    ++reveal_approvals;
+                    return MacOsAgentDecision::Allow;
+                }
+                ++action_approvals;
+                if (close_on_action) {
+                    first.open = false;
+                    ++first.version;
+                }
+                return action_decision;
+            },
+        });
+
+        JsonReply revealed(bridge.act(set_request(exact_ref(volume_handle), "6")));
+        check(revealed.at("ok").flag() && first.open && volume_field.writes == 1);
+        check(reveal_approvals == 1 && action_approvals == 0);
+        const auto& reveals = revealed.at("reveals").items();
+        check(reveals.size() == 1 &&
+                  reveals[0].at("index").number<size_t>() == 0 &&
+                  reveals[0].at("section_chain").items()[0].text() == "Advanced");
+
+        JsonReply already_open(bridge.act(set_request(exact_ref(volume_handle), "7")));
+        check(already_open.at("ok").flag() && volume_field.writes == 2);
+        check(reveal_approvals == 1 && already_open.at("reveals").items().empty());
+
+        first.open = false;
+        ++first.version;
+        AgentNodeDescriptor confirmed = volume;
+        confirmed.template_id = 1102;
+        confirmed.structural_slot_id = 3;
+        confirmed.label = "Confirmed volume";
+        confirmed.policy_kind = AgentPolicy::Confirm;
+        confirmed.confirmation_prompt = "Apply volume?";
+        Field confirmed_field{.state = {.value = text_value("1")}};
+        const auto confirmed_handle = mount_field(confirmed, confirmed_field, first_disclosure);
+        action_decision = MacOsAgentDecision::Deny;
+        JsonReply rejected(bridge.act(set_request(exact_ref(confirmed_handle), "8")));
+        check(rejected.code() == "approval_denied" && !first.open &&
+                  confirmed_field.writes == 0 && first.restores == 1);
+        check(reveal_approvals == 2 && action_approvals == 1);
+        check(rejected.at("reveals").items().empty());
+
+        action_decision = MacOsAgentDecision::Allow;
+        close_on_action = true;
+        AgentNodeDescriptor drifting = confirmed;
+        drifting.template_id = 1105;
+        drifting.structural_slot_id = 6;
+        drifting.label = "Drifting volume";
+        Field drifting_field{.state = {.value = text_value("2")}};
+        const auto drifting_handle = mount_field(drifting, drifting_field, first_disclosure);
+        JsonReply drifted_closed(bridge.act(set_request(exact_ref(drifting_handle), "11")));
+        check(drifted_closed.code() == "validation_failed" &&
+                  !first.open && drifting_field.writes == 0 && first.restores == 2);
+
+        Disclosure broken{};
+        broken.opens = false;
+        const auto broken_disclosure = mount_disclosure("Broken disclosure", broken);
+        AgentNodeDescriptor broken_child = volume;
+        broken_child.template_id = 1103;
+        broken_child.structural_slot_id = 4;
+        broken_child.label = "Broken child";
+        broken_child.section_chain = {"Broken disclosure"};
+        Field broken_field{.state = {.value = text_value("0")}};
+        const auto broken_handle = mount_field(broken_child, broken_field, broken_disclosure);
+        JsonReply still_closed(bridge.act(set_request(exact_ref(broken_handle), "9")));
+        check(still_closed.code() == "validation_failed" &&
+                  broken_field.writes == 0 && !broken.open && broken.restores == 1);
+
+        Disclosure ineligible{};
+        const auto ineligible_disclosure =
+            mount_disclosure("Ineligible disclosure", ineligible, false);
+        AgentNodeDescriptor blocked = volume;
+        blocked.template_id = 1104;
+        blocked.structural_slot_id = 5;
+        blocked.label = "Blocked child";
+        blocked.section_chain = {"Ineligible disclosure"};
+        Field blocked_field{.state = {.value = text_value("0")}};
+        const auto blocked_handle = mount_field(blocked, blocked_field, ineligible_disclosure);
+        JsonReply blocked_reply(bridge.act(set_request(exact_ref(blocked_handle), "10")));
+        check(blocked_reply.code() == "target_not_found" &&
+                  blocked_field.writes == 0 && !ineligible.open);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1211,6 +1433,8 @@ int main() {
         std::cout << "PASS Settings fixture snapshot parity\n";
         test_agent_actions_policies_and_generations();
         std::cout << "PASS agent policies, confirmations, and generations\n";
-        std::cout << "8/8 macOS native host contracts passed\n";
+        test_agent_expect_authorization_and_disclosures();
+        std::cout << "PASS agent assertion authorization and disclosures\n";
+        std::cout << "9/9 macOS native host contracts passed\n";
     }
 }
