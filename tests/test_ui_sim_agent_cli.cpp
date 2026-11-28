@@ -72,15 +72,60 @@ const Json* entry_with_label(const Json& snapshot, std::string_view label) {
     return nullptr;
 }
 
+std::string pretty_json(std::string_view compact) {
+    std::string out;
+    size_t indent = 0;
+    bool in_string = false;
+    bool escaped = false;
+    for (const char ch : compact) {
+        if (in_string) {
+            out += ch;
+            if (escaped) escaped = false;
+            else if (ch == '\\') escaped = true;
+            else if (ch == '"') in_string = false;
+            continue;
+        }
+        if (ch == '"') {
+            in_string = true;
+            out += ch;
+        } else if (ch == '{' || ch == '[') {
+            out += ch;
+            out += '\n';
+            out.append(++indent * 2, ' ');
+        } else if (ch == '}' || ch == ']') {
+            out += '\n';
+            out.append(--indent * 2, ' ');
+            out += ch;
+        } else if (ch == ',') {
+            out += ch;
+            out += '\n';
+            out.append(indent * 2, ' ');
+        } else if (ch == ':') {
+            out += ": ";
+        } else {
+            out += ch;
+        }
+    }
+    out += '\n';
+    return out;
+}
+
+void write_view_pair(const ScratchDirectory& directory, std::string_view view_bytes,
+                     std::string_view sidecar_bytes,
+                     std::filesystem::path& view, std::filesystem::path& manifest) {
+    view = directory.path() / "view.json";
+    manifest = directory.path() / "sidecar.json";
+    write_file(view, view_bytes);
+    write_file(manifest, sidecar_bytes);
+}
+
 void test_agent_session() {
     const auto unit = make_view();
     const auto trusted = serialize_view_hir_json(unit);
     const auto sidecar = generate_view_hir_agent_sidecar(trusted);
     ScratchDirectory directory;
-    const auto view = directory.path() / "view.json";
-    const auto manifest = directory.path() / "sidecar.json";
-    write_file(view, trusted);
-    write_file(manifest, sidecar);
+    std::filesystem::path view, manifest;
+    write_view_pair(directory, trusted, sidecar, view, manifest);
 
     const auto result = run({
         "--agent", view.string(), "--sidecar", manifest.string(),
@@ -117,8 +162,39 @@ void test_agent_session() {
     check(restored_entry && restored_entry->at("value").text().empty());
 }
 
+void test_pretty_document_sidecar() {
+    const auto unit = make_view();
+    const auto pretty = pretty_json(serialize_view_hir_json(unit));
+    const auto sidecar = generate_view_hir_agent_sidecar(pretty);
+    ScratchDirectory directory;
+    std::filesystem::path view, manifest;
+    write_view_pair(directory, pretty, sidecar, view, manifest);
+
+    const auto result = run({"--agent", view.string(), "--sidecar", manifest.string(), "--snapshot"});
+    check(result.status == 0 && result.lines.size() == 1);
+    const auto snapshot = JsonReader(result.lines[0]).read();
+    check(entry_with_label(snapshot, "Name") != nullptr);
+}
+
+void test_jsonl_record_sidecar() {
+    const auto unit = make_view();
+    const auto record = serialize_view_hir_json(unit);
+    const auto sidecar = generate_view_hir_agent_sidecar(record);
+    const auto jsonl = std::string(R"({"schema":"keel.ui_state_schemas.v1"})") + "\n" + record + "\n";
+    ScratchDirectory directory;
+    std::filesystem::path view, manifest;
+    write_view_pair(directory, jsonl, sidecar, view, manifest);
+
+    const auto result = run({"--agent", view.string(), "--sidecar", manifest.string(), "--snapshot"});
+    check(result.status == 0 && result.lines.size() == 1);
+    const auto snapshot = JsonReader(result.lines[0]).read();
+    check(entry_with_label(snapshot, "Name") != nullptr);
+}
+
 } // namespace
 
 int main() {
     test_agent_session();
+    test_pretty_document_sidecar();
+    test_jsonl_record_sidecar();
 }

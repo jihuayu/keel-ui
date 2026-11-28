@@ -1,6 +1,7 @@
 #include "ui_sim.hpp"
 
 #if KEEL_HAS_UI_SIM
+#include "keel/common/json.hpp"
 #include "keel/ui/sim_window.hpp"
 #include <algorithm>
 #include <charconv>
@@ -29,27 +30,57 @@ int run_sim(const Arguments& args) {
         return 0;
     }
 #if KEEL_HAS_UI_SIM
+    struct LoadedRecord {
+        view_backend::ViewHirUnit unit;
+        std::string bytes;
+    };
     struct LoadedViews {
-        std::vector<view_backend::ViewHirUnit> units;
+        std::vector<LoadedRecord> records;
         std::map<uint64_t, const view_backend::ViewHirUnit*> by_id;
         const view_backend::ViewHirUnit* root = nullptr;
+        std::string root_bytes;
     };
     const auto load = [](const std::string& path) {
         LoadedViews loaded;
-        loaded.units = view_backend::parse_view_hir_records(read_file(path));
-        if (loaded.units.empty()) throw std::runtime_error("input contains no ViewHIR records");
+        const auto contents = read_file(path);
+        auto remaining = std::string_view(contents);
+        bool first_record = true;
+        while (!remaining.empty()) {
+            const auto newline = remaining.find('\n');
+            const auto record = remaining.substr(0, newline);
+            remaining.remove_prefix(newline == remaining.npos ? remaining.size() : newline + 1);
+            if (record.find_first_not_of(" \t\r") == record.npos) continue;
+            keel::common::Json document;
+            try {
+                document = keel::common::JsonReader(record).read();
+            } catch (const std::runtime_error&) {
+                if (!first_record || remaining.empty()) throw;
+                // A standalone ViewHIR document can be formatted across lines.
+                auto unit = view_backend::parse_view_hir_json(contents);
+                loaded.records.push_back({std::move(unit), contents});
+                remaining = {};
+                first_record = false;
+                continue;
+            }
+            if (document.at("schema").text() != "keel.ui_state_schemas.v1")
+                loaded.records.push_back({view_backend::parse_view_hir_json(record), std::string(record)});
+            first_record = false;
+        }
+        if (loaded.records.empty()) throw std::runtime_error("input contains no ViewHIR records");
         std::set<uint64_t> child_ids;
-        for (const auto& unit : loaded.units) {
+        for (const auto& record : loaded.records) {
+            const auto& unit = record.unit;
             if (!loaded.by_id.emplace(unit.view_id, &unit).second)
                 throw std::runtime_error("duplicate ViewHIR unit " + std::to_string(unit.view_id));
             for (const auto& child : unit.child_imports) child_ids.insert(child.child_view_id);
         }
         // Run the first top-level view in the file's order.
-        const auto root = std::ranges::find_if(loaded.units, [&](const auto& unit) {
-            return !child_ids.contains(unit.view_id);
+        const auto root = std::ranges::find_if(loaded.records, [&](const auto& record) {
+            return !child_ids.contains(record.unit.view_id);
         });
-        if (root == loaded.units.end()) throw std::runtime_error("input contains no root ViewHIR unit");
-        loaded.root = &*root;
+        if (root == loaded.records.end()) throw std::runtime_error("input contains no root ViewHIR unit");
+        loaded.root = &root->unit;
+        loaded.root_bytes = root->bytes;
         return loaded;
     };
     const auto mount_trace = [](ui::SimWindow& sim, const LoadedViews& loaded) {
@@ -316,13 +347,12 @@ int run_sim(const Arguments& args) {
     const auto loaded = load(*view_path);
     ui::SimWindow sim({1280, 800});
     const auto sidecar = read_file(*sidecar_path);
-    const auto trusted = view_backend::serialize_view_hir_json(*loaded.root);
-    const auto verified = view_backend::read_agent_sidecar(trusted, sidecar);
+    const auto verified = view_backend::read_agent_sidecar(loaded.root_bytes, sidecar);
     SimAgentHost mounts(sim, *loaded.root, verified.nodes);
     ui::AgentHost host;
     host.allow = [](const ui::AgentInvocation&, std::string_view, ui::AgentHost::Time,
                     std::stop_token) { return ui::AgentDecision::Allow; };
-    sim.attach_agent(*loaded.root, sidecar, std::move(host));
+    sim.attach_agent(loaded.root_bytes, sidecar, std::move(host));
     mounts.mount_all();
     if (advance_ms) sim.clock().advance(*advance_ms);
     if (settle_ms) (void)sim.clock().settle(*settle_ms);
