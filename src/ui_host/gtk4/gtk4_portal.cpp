@@ -1,6 +1,7 @@
 #include "keel/ui_host/gtk4_host.hpp"
 
 #include <algorithm>
+#include <list>
 #include <utility>
 
 #if defined(KEEL_HAVE_GTK4)
@@ -64,19 +65,84 @@ void append_uris(Gtk4FileDialogResult& result, GListModel* files) {
     }
 }
 
-#if GTK_CHECK_VERSION(4, 10, 0)
+struct FileOperation;
+using FileOperations = std::list<std::shared_ptr<FileOperation>>;
+constexpr auto kPendingFileChoosers = "keel-gtk4-pending-file-choosers";
+
 struct FileOperation {
+    FileOperation(Gtk4FileDialogMode mode, Gtk4FileDialogCompletion completion)
+        : mode(mode), complete(std::move(completion)) {}
+
     Gtk4FileDialogMode mode;
     Gtk4FileDialogCompletion complete;
+    FileOperations* pending = nullptr;
+    FileOperations::iterator position;
+#if GTK_CHECK_VERSION(4, 10, 0)
+    decltype(take_object(g_cancellable_new())) cancellable = take_object(g_cancellable_new());
+
+    void close_dialog() { g_cancellable_cancel(cancellable.get()); }
+#else
+    GtkNativeDialog* dialog = nullptr;
+    gulong response_handler = 0;
+
+    ~FileOperation() { close_dialog(); }
+
+    void close_dialog() {
+        if (!dialog) return;
+        const auto owned = take_object(std::exchange(dialog, nullptr));
+        g_signal_handler_disconnect(owned.get(), response_handler);
+        gtk_native_dialog_destroy(owned.get());
+    }
+#endif
 };
 
+void cancel_file_operations(FileOperations& pending) {
+    // Detach every operation before dismissal can trigger GTK callbacks.
+    for (auto& operation : pending) operation->pending = nullptr;
+    for (auto& operation : pending) operation->close_dialog();
+    for (auto& operation : pending) {
+        auto complete = std::move(operation->complete);
+        complete({.status = Gtk4PortalStatus::Cancelled});
+    }
+}
+
+std::shared_ptr<FileOperation> track_file_operation(GtkWidget* parent, Gtk4FileDialogMode mode,
+                                                   Gtk4FileDialogCompletion completion) {
+    auto* pending = static_cast<FileOperations*>(g_object_get_data(G_OBJECT(parent), kPendingFileChoosers));
+    if (!pending) {
+        pending = new FileOperations;
+        g_object_set_data_full(G_OBJECT(parent), kPendingFileChoosers, pending, +[](gpointer data) {
+            const std::unique_ptr<FileOperations> pending(static_cast<FileOperations*>(data));
+            cancel_file_operations(*pending);
+        });
+    }
+    auto operation = std::make_shared<FileOperation>(mode, std::move(completion));
+    operation->position = pending->insert(pending->end(), operation);
+    operation->pending = pending;
+    return operation;
+}
+
+void finish_file_operation(FileOperation& operation, Gtk4FileDialogResult result) {
+    auto* pending = std::exchange(operation.pending, nullptr);
+    if (!pending) return;
+    const auto owned = std::move(*operation.position);
+    pending->erase(operation.position);
+#if !GTK_CHECK_VERSION(4, 10, 0)
+    operation.close_dialog();
+#endif
+    operation.complete(std::move(result));
+}
+
+#if GTK_CHECK_VERSION(4, 10, 0)
 void file_dialog_finished(GObject* dialog, GAsyncResult* response, gpointer data) {
-    const std::unique_ptr<FileOperation> operation(static_cast<FileOperation*>(data));
+    const std::unique_ptr<std::shared_ptr<FileOperation>> callback(
+        static_cast<std::shared_ptr<FileOperation>*>(data));
+    auto& operation = **callback;
     auto* chooser = GTK_FILE_DIALOG(dialog);
     Gtk4FileDialogResult result{.status = Gtk4PortalStatus::Success};
     GError* error = nullptr;
     using enum Gtk4FileDialogMode;
-    switch (operation->mode) {
+    switch (operation.mode) {
     case Open:
         append_uri(result, gtk_file_dialog_open_finish(chooser, response, &error));
         break;
@@ -99,12 +165,10 @@ void file_dialog_finished(GObject* dialog, GAsyncResult* response, gpointer data
         result.status = Gtk4PortalStatus::Error;
         result.error = error ? error->message : "GTK file chooser returned no files";
     }
-    operation->complete(std::move(result));
+    finish_file_operation(operation, std::move(result));
 }
 #else
 void native_file_chooser_finished(GtkNativeDialog* dialog, int response, gpointer data) {
-    const auto owned_dialog = take_object(dialog);
-    const std::unique_ptr<Gtk4FileDialogCompletion> complete(static_cast<Gtk4FileDialogCompletion*>(data));
     Gtk4FileDialogResult result{.status = Gtk4PortalStatus::Cancelled};
     if (response == GTK_RESPONSE_ACCEPT) {
         append_uris(result, gtk_file_chooser_get_files(GTK_FILE_CHOOSER(dialog)));
@@ -114,7 +178,7 @@ void native_file_chooser_finished(GtkNativeDialog* dialog, int response, gpointe
             result.error = "GTK file chooser returned no files";
         }
     }
-    (*complete)(std::move(result));
+    finish_file_operation(*static_cast<FileOperation*>(data), std::move(result));
 }
 #endif
 
@@ -142,23 +206,25 @@ public:
             // GtkFileDialog uses the GTK native chooser, which selects the
             // XDG FileChooser portal when the platform requires it.
             using enum Gtk4FileDialogMode;
-            auto operation = std::make_unique<FileOperation>(
-                FileOperation{request.mode, std::move(completion)});
+            auto operation = track_file_operation(parent, request.mode, std::move(completion));
+            auto* cancellable = operation->cancellable.get();
+            auto callback = std::make_unique<std::shared_ptr<FileOperation>>(operation);
             switch (request.mode) {
             case Open:
-                gtk_file_dialog_open(chooser.get(), window, nullptr, file_dialog_finished, operation.release());
+                gtk_file_dialog_open(chooser.get(), window, cancellable, file_dialog_finished, callback.release());
                 return;
             case OpenMultiple:
-                gtk_file_dialog_open_multiple(chooser.get(), window, nullptr, file_dialog_finished, operation.release());
+                gtk_file_dialog_open_multiple(chooser.get(), window, cancellable, file_dialog_finished, callback.release());
                 return;
             case Save:
-                gtk_file_dialog_save(chooser.get(), window, nullptr, file_dialog_finished, operation.release());
+                gtk_file_dialog_save(chooser.get(), window, cancellable, file_dialog_finished, callback.release());
                 return;
             case SelectFolder:
-                gtk_file_dialog_select_folder(chooser.get(), window, nullptr, file_dialog_finished, operation.release());
+                gtk_file_dialog_select_folder(chooser.get(), window, cancellable, file_dialog_finished, callback.release());
                 return;
             }
-            operation->complete({.status = Gtk4PortalStatus::Error, .error = "invalid GTK file chooser mode"});
+            finish_file_operation(*operation, {.status = Gtk4PortalStatus::Error,
+                                               .error = "invalid GTK file chooser mode"});
             return;
         }
 #else
@@ -181,21 +247,23 @@ public:
                 return;
             }
 
-            auto pending = std::make_unique<Gtk4FileDialogCompletion>(std::move(completion));
             const char* title = request.title.empty() ? nullptr : request.title.c_str();
-            auto* chooser = gtk_file_chooser_native_new(title, GTK_WINDOW(parent), action, nullptr, nullptr);
-            auto* dialog = GTK_NATIVE_DIALOG(chooser);
+            auto chooser = take_object(
+                gtk_file_chooser_native_new(title, GTK_WINDOW(parent), action, nullptr, nullptr));
+            auto* dialog = GTK_NATIVE_DIALOG(chooser.get());
             gtk_native_dialog_set_modal(dialog, TRUE);
-            gtk_file_chooser_set_select_multiple(GTK_FILE_CHOOSER(chooser), request.mode == OpenMultiple);
+            gtk_file_chooser_set_select_multiple(GTK_FILE_CHOOSER(chooser.get()), request.mode == OpenMultiple);
             if (!request.initial_folder_uri.empty()) {
                 const auto folder = take_object(g_file_new_for_uri(request.initial_folder_uri.c_str()));
-                gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(chooser), folder.get(), nullptr);
+                gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(chooser.get()), folder.get(), nullptr);
             }
             if (request.mode == Save && !request.suggested_name.empty()) {
-                gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(chooser), request.suggested_name.c_str());
+                gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(chooser.get()), request.suggested_name.c_str());
             }
-            // The response handler releases the chooser's initial reference.
-            g_signal_connect(dialog, "response", G_CALLBACK(native_file_chooser_finished), pending.release());
+            auto operation = track_file_operation(parent, request.mode, std::move(completion));
+            operation->response_handler = g_signal_connect(
+                dialog, "response", G_CALLBACK(native_file_chooser_finished), operation.get());
+            operation->dialog = GTK_NATIVE_DIALOG(chooser.release());
             gtk_native_dialog_show(dialog);
             return;
         }
@@ -258,6 +326,18 @@ private:
 #endif
 
 } // namespace
+
+#if defined(KEEL_HAVE_GTK4)
+namespace detail {
+
+void cancel_native_file_choosers(GtkWidget* parent) {
+    const std::unique_ptr<FileOperations> pending(
+        static_cast<FileOperations*>(g_object_steal_data(G_OBJECT(parent), kPendingFileChoosers)));
+    if (pending) cancel_file_operations(*pending);
+}
+
+} // namespace detail
+#endif
 
 Gtk4Appearance Gtk4NativeHost::portal_appearance() const {
     const auto settings = read_portal_settings(kAppearanceNamespace);

@@ -30,6 +30,12 @@
 #endif
 
 namespace keel::ui_host {
+#if defined(KEEL_HAVE_GTK4)
+namespace detail {
+void cancel_native_file_choosers(GtkWidget* parent);
+}
+#endif
+
 namespace {
 
 namespace ui = keel::ui;
@@ -1927,10 +1933,10 @@ struct Gtk4NativeHost::Impl {
         native_root_widget = nullptr;
         native_overlay_widget = nullptr;
         native_box_widget = nullptr;
-        if (native_window_widget) {
-            gtk_window_destroy(GTK_WINDOW(native_window_widget));
-            g_object_unref(native_window_widget);
-            native_window_widget = nullptr;
+        if (auto* window = std::exchange(native_window_widget, nullptr)) {
+            detail::cancel_native_file_choosers(window);
+            gtk_window_destroy(GTK_WINDOW(window));
+            g_object_unref(window);
         }
     }
 #endif
