@@ -382,6 +382,7 @@ struct SimWindow::State {
     struct PlannedGroup;
     struct PlannedNode {
         NodeSpec spec;
+        std::unique_ptr<ShaderView> shader;
         std::vector<Property> properties;
         std::vector<std::pair<uint32_t, CallbackImport>> events;
         std::vector<PlannedGroup> groups;
@@ -633,7 +634,28 @@ SimWindow::State::PlannedNode SimWindow::State::plan_node(
     if (n.style_idx != kNoIndex) {
         for (const auto& p : unit->style_constants.at(n.style_idx).props) apply_property(plan.spec, p);
     }
-    for (const auto& p : n.props) apply_property(plan.spec, p);
+    const Literal* shader_source = nullptr;
+    const Literal* shader_uniforms = nullptr;
+    for (const auto& p : n.props) {
+        if (p.property_id == PropertyId::ShaderSource || p.property_id == PropertyId::ShaderUniforms) {
+            check_property(p.property_id, p.dirty_tier, p.value);
+            auto*& value = p.property_id == PropertyId::ShaderSource ? shader_source : shader_uniforms;
+            require(!value, "duplicate shader property");
+            value = &p.value;
+        } else {
+            apply_property(plan.spec, p);
+        }
+    }
+    require(!shader_uniforms || shader_source, "shader uniforms without a source");
+    if (shader_source) {
+        require(n.primitive == PrimitiveKind::View, "shader requires a view container");
+        if (shader_uniforms) {
+            const auto bytes = decode_shader_uniforms(shader_uniforms->text);
+            plan.shader = std::make_unique<ShaderView>(shader_source->text, bytes);
+        } else {
+            plan.shader = std::make_unique<ShaderView>(shader_source->text);
+        }
+    }
     for (const auto& bag : n.platform_bags) {
         if (bag.platform_mask & PLATFORM_SIM) {
             for (const auto& p : bag.props) apply_property(plan.spec, p);
@@ -685,6 +707,7 @@ std::vector<NodeId> SimWindow::State::mount_nodes(
     roots.reserve(plans.size());
     for (auto& plan : plans) {
         const NodeId id = layout.create_node(parent, std::move(plan.spec), before);
+        if (plan.shader) layout.set_shader(id, std::move(plan.shader));
         roots.push_back(id);
         auto& state = runtime[id];
         state.hir = true;

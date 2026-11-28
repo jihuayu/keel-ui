@@ -49,6 +49,8 @@ constexpr std::array kProperties{
     PropertySchema{Backdrop, "backdrop", DIRTY_PAINT, EnumTag32},
     PropertySchema{Src, "src", DIRTY_PAINT, GermanString24},
     PropertySchema{Placeholder, "placeholder", DIRTY_LAYOUT, GermanString24},
+    PropertySchema{ShaderSource, "shader_source", DIRTY_PAINT, GermanString24},
+    PropertySchema{ShaderUniforms, "shader_uniforms", DIRTY_PAINT, GermanString24},
 };
 
 static_assert([] {

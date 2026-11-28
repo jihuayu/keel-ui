@@ -46,6 +46,9 @@ struct WgslValidation {
 // Writes one element using the validated layout. Returns whether its bytes changed.
 bool write_shader_uniform(std::span<const ShaderUniform> layout, std::span<std::byte> bytes,
                           std::string_view name, uint32_t index, const ShaderUniformValue& value);
+// ViewHIR carries packed uniform bytes as hexadecimal in the string table.
+[[nodiscard]] std::string encode_shader_uniforms(std::span<const std::byte> bytes);
+[[nodiscard]] std::vector<std::byte> decode_shader_uniforms(std::string_view text);
 
 // Each entry maps a decoded WGSL byte to its original Keel spelling.
 // Include one final entry for the end of the decoded text.

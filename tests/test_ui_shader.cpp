@@ -1,4 +1,8 @@
-#include "keel/ui/layout_pipeline.hpp"
+#include "keel/ui/sim_window.hpp"
+#include "keel/sema/json.hpp"
+#include "keel/view_backend/kview_wire.hpp"
+#include "keel/view_backend/kview_verifier.hpp"
+#include "keelc_client.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -195,12 +199,71 @@ void compositing() {
     require(dynamic.needs_continuous_redraw(), "shader resumes when visible");
 }
 
+void cli(const std::filesystem::path& tool) {
+    using namespace keel::ui_tool;
+    const ScratchDirectory files;
+    const auto source = files.path() / "shader.keel";
+    const auto hir = files.path() / "shader.jsonl";
+    const std::string prefix = R"(import x.ui
+@x.ui.view fn card() -> UiNode {
+    return ShaderView(")";
+    const std::string suffix = R"(", ShaderProps {
+        style: Style { width: 120, height: 80, radius: 18 },
+        uniforms: [
+            ShaderUniform { name: "color", value: ShaderUniformValue.Vec4f([0.25, 0.4, 0.75, 1.0]) },
+        ],
+        children: [Text(TextProps { text: Rx.const("Native child") })],
+    })
+}
+)";
+    const std::string layout = "struct Uniforms { color: vec4f, }\\n";
+    const auto valid = prefix + layout + "fn shade(uv: vec2f) -> vec4f { return uniforms.color; }" + suffix;
+    write_file(source, valid);
+    const auto check = run_process(tool, {"check", source.string(), "--emit-view-hir=" + hir.string()});
+    require(check.status == 0, check.err);
+    const auto units = parse_view_hir_records(read_file(hir));
+    require(units.size() == 1, "shader lowered to ViewHIR");
+    const auto& unit = units.front();
+    const auto wire = encode_kview_module(unit);
+    const ViewHostRegistry registry{.target_abi_id = unit.target_abi_id,
+                                    .state_layout_fingerprint = unit.state_layout_fingerprint};
+    const auto verified = verify_kview_module(wire, registry, false);
+    require(static_cast<bool>(verified), verified.diagnostic);
+    SimWindow window({120, 80});
+    window.mount_view_hir(units.front());
+    const auto root = window.layout().root();
+    require(window.layout().node(root).first_child != kNoNode, "native child mounted");
+    const auto* mounted = window.layout().shader(root);
+    require(mounted && mounted->is_static() && mounted->clip().corner_radius == 18, "shader layer mounted");
+
+    const auto malformed = prefix + layout + "fn shade(uv: vec2f) -> f32 { return 0.0; }" + suffix;
+    write_file(source, malformed);
+    const auto line = malformed.rfind('\n', malformed.find("-> f32"));
+    const auto column = malformed.find("-> f32") + 3 - line;
+    const auto result = run_process(tool, {"check", source.string(), "--format=json"});
+    require(result.status == 1, result.out + result.err);
+    const auto report = keel::sema::JsonReader(result.out).read();
+    const auto& errors = report.at("diagnostics").items();
+    require(errors.size() == 1 && errors.front().at("file").text() == "shader.keel" &&
+            errors.front().at("code").text() == "E_UI_WGSL_INVALID" &&
+            errors.front().at("line").number<uint32_t>() == 3 &&
+            errors.front().at("col").number<size_t>() == column, result.out);
+    for (const auto& target : {Arguments{}, Arguments{"--target=web"}}) {
+        Arguments build{"build", source.string()};
+        build.insert(build.end(), target.begin(), target.end());
+        const auto rejected = run_process(tool, build);
+        require(rejected.status == 1 && rejected.err.find("E_UI_WGSL_INVALID") != std::string::npos,
+                rejected.err);
+    }
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         validation();
         compositing();
+        if (argc == 2) cli(argv[1]);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

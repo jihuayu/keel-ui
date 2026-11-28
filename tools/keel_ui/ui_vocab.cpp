@@ -24,6 +24,8 @@ VirtualList(VirtualListProps {items, row_height, overscan, key, render_row, styl
 platform bags, on_click}).
 Input(InputProps {value, placeholder, style, role, platform bags, on_click, on_input}).
 Canvas(CanvasProps {style, role, platform bags, on_click}).
+ShaderView(wgsl, ShaderProps {style, uniforms, children}). WGSL defines
+fn shade(uv: vec2f) -> vec4f and reads keel.size, keel.time, keel.scale.
 Overlay(OverlayProps {style, role, platform bags, on_click, children}).
 When(WhenProps {cond, then_view, else_view}).
 Each(EachProps {items, key, render}).

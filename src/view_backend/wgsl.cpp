@@ -633,6 +633,33 @@ bool write_shader_uniform(std::span<const ShaderUniform> layout, std::span<std::
     }, value);
 }
 
+std::string encode_shader_uniforms(std::span<const std::byte> bytes) {
+    constexpr auto digits = "0123456789abcdef";
+    std::string text;
+    text.reserve(bytes.size() * 2);
+    for (auto byte : bytes) {
+        const auto value = std::to_integer<unsigned>(byte);
+        text += digits[value >> 4];
+        text += digits[value & 15];
+    }
+    return text;
+}
+
+std::vector<std::byte> decode_shader_uniforms(std::string_view text) {
+    if (text.size() % 2 || text.size() > kMaxShaderUniformBytes * 2)
+        throw std::invalid_argument("invalid encoded shader uniform size");
+    std::vector<std::byte> bytes(text.size() / 2);
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        unsigned value = 0;
+        const auto* begin = text.data() + i * 2;
+        const auto parsed = std::from_chars(begin, begin + 2, value, 16);
+        if (parsed.ec != std::errc{} || parsed.ptr != begin + 2)
+            throw std::invalid_argument("invalid encoded shader uniform byte");
+        bytes[i] = static_cast<std::byte>(value);
+    }
+    return bytes;
+}
+
 SourceSpan map_wgsl_span(const WgslError& error, std::string file, std::string_view source,
                          std::span<const size_t> offsets) {
     SourceSpan span{std::move(file)};

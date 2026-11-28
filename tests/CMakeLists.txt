@@ -37,7 +37,7 @@ set_tests_properties(keelc_dev_daemon_tests PROPERTIES WORKING_DIRECTORY "${PROJ
 keel_ui_test(keelc_view_wire_tests test_view_wire.cpp keel_view_backend)
 keel_ui_test(keelc_agent_schema_tests test_agent_schema.cpp keel_view_backend)
 keel_ui_test(keelc_view_ssr_html_tests test_view_ssr_html.cpp keel_view_backend)
-keel_ui_test(keel_ui_shader_tests test_ui_shader.cpp keel_ui)
+keel_ui_test(keel_ui_shader_tests test_ui_shader.cpp keel_ui keel_ui_compiler_client)
 target_compile_definitions(keelc_view_ssr_html_tests PRIVATE $<$<CONFIG:Release>:KEEL_SSR_BENCHMARK>)
 keel_ui_test(keel_ui_web_publish_tests test_web_publish.cpp)
 target_include_directories(keel_ui_web_publish_tests PRIVATE "${PROJECT_SOURCE_DIR}/tools/keel_ui")
@@ -104,6 +104,9 @@ add_executable(keel_stage1_state_snap_migration test_stage1_state_snap_migration
 target_link_libraries(keel_stage1_state_snap_migration PRIVATE keel_dev keel_ui_runtime)
 
 if(KEEL_UI_KEELC)
+    add_test(NAME keel_ui_shader_cli COMMAND keel_ui_shader_tests "$<TARGET_FILE:keel-ui>")
+    set_tests_properties(keel_ui_shader_cli PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+        ENVIRONMENT "KEELC_BIN=${KEEL_UI_KEELC};KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
     add_test(NAME keel_ui_agent_keel_tests COMMAND keel_ui_agent_bridge_tests --keel
         "${PROJECT_SOURCE_DIR}" "${KEEL_UI_KEELC}")
     set_tests_properties(keel_ui_agent_keel_tests PROPERTIES
