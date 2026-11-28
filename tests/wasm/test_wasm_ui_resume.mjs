@@ -877,16 +877,16 @@ test("agent operations restore focus and selection for every human-focused contr
   const link = state.nodes.get("link")
   const edit = state.nodes.get("edit")
   const steal = state.nodes.get("steal")
-  let commits = 0
+  let commits = 0, reads = 0
   const stealFocus = () => steal.focus()
   const agent = await createAgent(state, {
     snapshot() {
+      reads++
       stealFocus()
-      return []
     },
     query() {
+      reads++
       stealFocus()
-      return []
     },
     prepareAct: () => ({
       steps: [{
@@ -926,12 +926,14 @@ test("agent operations restore focus and selection for every human-focused contr
   edit.selectionEnd = 5
   edit.focus()
   await agent.snapshot()
+  assert.equal(reads, 1)
   assert.equal(document.activeElement, edit)
   assert.deepEqual([edit.selectionStart, edit.selectionEnd], [2, 5])
 
   link.dispatchEvent(new KeelEvent("compositionstart"))
   link.focus()
   await agent.query()
+  assert.equal(reads, 2)
   assert.equal(document.activeElement, link)
   assert.equal((await agent.act(request)).failed_step.code, "human_editing")
   assert.equal(document.activeElement, link)

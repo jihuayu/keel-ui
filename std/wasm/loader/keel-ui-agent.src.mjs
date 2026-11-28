@@ -15,6 +15,7 @@ const failure = code => ({ok: false, code})
 // {steps: [{ref, policy_kind, confirmation_prompt, commit}]}.
 // Each commit is synchronous, revalidates its bound live ref and policy, and
 // returns {code?, committed?, value?}, with value already filtered by policy.
+// isLive(ref) rejects stale refs and removes expired receipt values.
 // An expect step only reads through commit. The allow callback is focus-neutral.
 // Confirmation leases default to five minutes and abort temporary preparation.
 export function createAgent(state, {
@@ -23,8 +24,14 @@ export function createAgent(state, {
   if (![snapshot, query, prepareAct, state?.isHumanEditing].every(fn => typeof fn === "function"))
     throw new TypeError("keel: resumed root and semantic agent adapter required")
   let tail = Promise.resolve(), nextTurn = 0
-  const guard = action => state.guardHumanFocus?.(action) ?? action()
-  const alive = ref => !isLive || isLive(ref)
+  const guard = action => state.guardHumanFocus ? state.guardHumanFocus(action) : action()
+  const alive = ref => {
+    try {
+      return !isLive || isLive(ref)
+    } catch {
+      return false
+    }
+  }
 
   async function act(request, authorize, stopped, signal) {
     const turn = new AbortController()
@@ -100,7 +107,8 @@ export function createAgent(state, {
       } catch (code) {
         lease.abort()
         return deadline.aborted ? "approval_expired" :
-          typeof code === "string" ? code : "approval_denied"
+          lifetime.aborted ? "cancelled" :
+            typeof code === "string" ? code : "approval_denied"
       }
     }
     const pending = tail.then(async () => {
