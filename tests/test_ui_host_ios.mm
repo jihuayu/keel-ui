@@ -600,6 +600,70 @@ void test_agent_closed_query_authorization(IosNativeHost& host) {
           panels.back().openings == 0);
 }
 
+void test_agent_closed_query_retirement_recheck(IosNativeHost& host) {
+    IosAgentBridge bridge(&host);
+    IosAgentHandle target{};
+    bool open = false;
+    bool retire_after_open = false;
+    size_t opened_reads = 0;
+    size_t target_reads = 0;
+    size_t approvals = 0;
+    size_t openings = 0;
+    size_t restores = 0;
+
+    AgentNodeDescriptor section;
+    section.template_id = 500;
+    section.structural_slot_id = 1;
+    section.component_kind = "Accordion";
+    section.label = "Advanced";
+    section.policy_kind = AgentPolicy::Allow;
+    section.agent_flags = FLAG_REVEALS_CHILDREN;
+    const auto disclosure = bridge.mount({
+        .descriptor = section,
+        .read = [&] {
+            if (open && retire_after_open && ++opened_reads == 2) {
+                check(bridge.unmount(target));
+            }
+            return IosAgentState{.is_open = open};
+        },
+        .disclose = [&](const IosAgentInvocation& step) -> std::function<void()> {
+            check(step.reveal);
+            open = true;
+            ++openings;
+            return [&] {
+                open = false;
+                ++restores;
+            };
+        },
+    });
+
+    auto control = descriptor(2, "Retired child", AgentPolicy::Allow);
+    control.section_chain = {"Advanced"};
+    target = bridge.mount({
+        .descriptor = control,
+        .parent = disclosure,
+        .read = [&] {
+            ++target_reads;
+            return IosAgentState{
+                .value = Literal{CodecId::GermanString24, 0, "retired"}};
+        },
+    });
+
+    bridge.set_options({
+        .confirm = [&](std::string_view, const IosAgentInvocation& step) {
+            check(step.reveal);
+            ++approvals;
+            return IosAgentDecision::Allow;
+        },
+    });
+    retire_after_open = true;
+    const auto result = JsonReader(bridge.query(
+        R"({"text":"Retired child","closed":true})")).read();
+    check(result.at("entries").items().empty());
+    check(!bridge.is_live(target) && target_reads == 0);
+    check(approvals == 1 && !open && openings == 1 && restores == 1);
+}
+
 void test_agent_human_editing_rechecks(IosNativeHost& host) {
     IosAgentBridge bridge(&host);
     bool open = false;
@@ -743,6 +807,7 @@ void run_tests(UIWindow* window) {
         {"agent disclosure rollback and numeric codecs", test_agent_disclosure_and_numeric_codec},
         {"agent exact closed integer domains", test_agent_closed_integer_domain},
         {"agent closed-query authorization and limits", test_agent_closed_query_authorization},
+        {"agent closed-query retirement recheck", test_agent_closed_query_retirement_recheck},
         {"agent human-editing rechecks", test_agent_human_editing_rechecks},
         {"agent dispatch generation recheck", test_agent_dispatch_generation_recheck},
     };
