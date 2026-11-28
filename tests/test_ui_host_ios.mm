@@ -303,6 +303,19 @@ void test_agent_policy_and_confirmation(IosNativeHost& host) {
     const auto& matches = filtered.json.at("entries").items();
     check(matches.size() == 1 && matches.front().at("filled").flag() &&
           matches.front().at("value").text() == "[redacted]");
+    const std::string hidden_ref = "c" + std::to_string(hidden.generation);
+    const std::string hidden_within =
+        bridge.query("{\"within\":\"" + hidden_ref + "\"}");
+    const std::string missing_within = bridge.query(R"({"within":"c0"})");
+    check(hidden_within == missing_within &&
+          JsonReader(hidden_within).read().at("code").text() == "stale_ref");
+    const std::string hidden_object_within = bridge.query(
+        "{\"within\":{\"idx\":" + std::to_string(hidden.idx) +
+        ",\"generation\":" + std::to_string(hidden.generation) + "}}");
+    const std::string missing_object_within = bridge.query(
+        R"({"within":{"idx":999,"generation":999999}})");
+    check(hidden_object_within == missing_object_within &&
+          JsonReader(hidden_object_within).read().at("code").text() == "stale_ref");
     check(Reply(bridge.act(request(hidden, "set_value", R"("x")"))).code() == "target_not_found");
     check(Reply(bridge.act(request(secret_handle, "expect", R"("private-token")"))).code() == "policy_denied");
     const auto update = Reply(bridge.act(request(secret_handle, "set_value", R"("new-token")")));

@@ -947,6 +947,7 @@ struct AgentBridge {
         if (!std::holds_alternative<std::monostate>(json.at("within").value)) {
             const auto resolved = resolve(json.at("within"), "");
             if (!resolved.node) return query_failure(resolved.code.empty() ? "target_not_found" : resolved.code);
+            if (resolved.node->policy.hidden) return query_failure("stale_ref");
             within_handle = resolved.node->handle;
         }
         const std::string query_text = text.text();

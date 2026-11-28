@@ -1024,7 +1024,7 @@ void test_agent_actions_policies_and_generations() {
         bind(deny_field, deny);
         bind(confirm_field, confirm, "Mateo Cruz");
         bind(tabs_field, tabs);
-        bind(hidden_field, hidden);
+        const auto hidden_handle = bind(hidden_field, hidden);
 
         JsonReply before(bridge.snapshot());
         check(before.entry("Recovery codes") == nullptr, "Hidden descriptor leaked");
@@ -1036,6 +1036,19 @@ void test_agent_actions_policies_and_generations() {
         check(query.at("entries").items()[0].at("label").text() == "Project name");
         query = JsonReader(bridge.query(R"({"text":"Recovery"})")).read();
         check(query.at("entries").items().empty());
+        const std::string hidden_ref = "c" + std::to_string(hidden_handle.generation);
+        JsonReply hidden_within(bridge.query(
+            "{\"within\":\"" + hidden_ref + "\"}"));
+        JsonReply missing_within(bridge.query(R"({"within":"c0"})"));
+        check(hidden_within.wire == missing_within.wire);
+        check(hidden_within.at("code").text() == "stale_ref");
+        JsonReply hidden_object_within(bridge.query(
+            "{\"within\":{\"idx\":" + std::to_string(hidden_handle.idx) +
+            ",\"generation\":" + std::to_string(hidden_handle.generation) + "}}"));
+        JsonReply missing_object_within(bridge.query(
+            R"({"within":{"idx":999,"generation":999999}})"));
+        check(hidden_object_within.wire == missing_object_within.wire);
+        check(hidden_object_within.at("code").text() == "stale_ref");
 
         JsonReply invalid(bridge.act(R"({"steps":[
             {"ref":"General > Project name","action":"set_value","args":["Would apply"]},
