@@ -113,8 +113,7 @@ struct TimingSummary {
     double fps = 0;
 };
 
-TimingSummary summarize(std::vector<double> milliseconds, double wall_seconds,
-                        size_t units_per_sample = 1) {
+TimingSummary summarize(std::vector<double> milliseconds, double wall_seconds) {
     check(!milliseconds.empty(), "benchmark has no samples");
     std::ranges::sort(milliseconds);
     const auto percentile = [&](double fraction) {
@@ -132,7 +131,7 @@ TimingSummary summarize(std::vector<double> milliseconds, double wall_seconds,
         .p95_ms = percentile(0.95),
         .max_ms = milliseconds.back(),
         .fps = wall_seconds > 0
-            ? static_cast<double>(milliseconds.size() * units_per_sample) / wall_seconds
+            ? static_cast<double>(milliseconds.size()) / wall_seconds
             : 0,
     };
 }
@@ -264,8 +263,8 @@ ReactiveBenchmark benchmark_reactive(const Options& options) {
         const auto total_start = Clock::now();
         for (size_t i = 0; i < options.samples; ++i) {
             const uint64_t bits = codec == CodecId::I64 ? 2000 + i % 2 : 10 + i % 2;
-            sim.set_signal(signal, {codec, bits, {}});
             const auto start = Clock::now();
+            sim.set_signal(signal, {codec, bits, {}});
             const auto batch = sim.commit();
             const auto end = Clock::now();
             samples.push_back(std::chrono::duration<double, std::milli>(end - start).count());
@@ -317,7 +316,7 @@ struct FrameBenchmark {
 };
 
 TimingSummary benchmark_shader(const Options& options) {
-    constexpr size_t frames_per_sample = 256;
+    constexpr size_t frames_per_batch = 256;
     ShaderView shader{std::string(shader_source)};
     shader.set_geometry({0, 0, 512, 512}, {0, 0, 512, 512}, 0);
     CountCompositor compositor;
@@ -329,24 +328,23 @@ TimingSummary benchmark_shader(const Options& options) {
     }
     const auto before = compositor.renders;
     std::vector<double> samples;
-    samples.reserve(options.frames);
+    samples.reserve(options.frames * frames_per_batch);
     const auto total_start = Clock::now();
     for (size_t i = 0; i < options.frames; ++i) {
-        const auto start = Clock::now();
-        for (size_t frame = 0; frame < frames_per_sample; ++frame) {
+        for (size_t frame = 0; frame < frames_per_batch; ++frame) {
+            const auto start = Clock::now();
             shader.set_uniform("brightness",
-                               static_cast<float>(i * frames_per_sample + frame + 1));
+                               static_cast<float>(i * frames_per_batch + frame + 1));
             shader.composite(1, compositor, static_cast<float>(frame) * 0.016f, 1);
+            const auto end = Clock::now();
+            samples.push_back(std::chrono::duration<double, std::milli>(end - start).count());
         }
-        const auto end = Clock::now();
-        samples.push_back(std::chrono::duration<double, std::milli>(end - start).count() /
-                          static_cast<double>(frames_per_sample));
     }
-    check(compositor.renders - before == options.frames * frames_per_sample,
+    const auto total_end = Clock::now();
+    check(compositor.renders - before == samples.size(),
           "shader frame was not submitted");
     return summarize(std::move(samples),
-                     std::chrono::duration<double>(Clock::now() - total_start).count(),
-                     frames_per_sample);
+                     std::chrono::duration<double>(total_end - total_start).count());
 }
 
 class CanvasSurface final : public GpuSurface {
@@ -398,39 +396,35 @@ private:
 TimingSummary benchmark_gpu_host(std::unique_ptr<GpuRenderer> renderer,
                                  const Options& options) {
     GpuViewHost host(std::move(renderer));
-    host.resize({512, 512, 1});
+    uint64_t expected_sequence = 1;
     const auto next = [&](Clock::time_point start) {
         const auto deadline = start + std::chrono::seconds(4);
         for (;;) {
             if (auto frame = host.take_frame()) {
                 const auto end = Clock::now();
-                return std::pair{
-                    std::chrono::duration<double, std::milli>(end - start).count(),
-                    std::move(frame),
-                };
+                check(frame->sequence == expected_sequence++, "unexpected GpuView frame sequence");
+                return std::chrono::duration<double, std::milli>(end - start).count();
             }
             if (Clock::now() >= deadline)
                 throw std::runtime_error("GpuView frame was not published");
             std::this_thread::yield();
         }
     };
-    for (size_t i = 0; i < options.warmup + 1; ++i) {
+    // resize queues a render. Drain it before issuing one request per sample.
+    const auto resize_start = Clock::now();
+    host.resize({512, 512, 1});
+    (void)next(resize_start);
+    const auto request = [&] {
         const auto start = Clock::now();
         host.request_frame();
-        auto [unused, frame] = next(start);
-        check(frame.has_value(), "GpuView warmup frame was lost");
-    }
+        return next(start);
+    };
+    for (size_t i = 0; i < options.warmup; ++i) (void)request();
 
     std::vector<double> samples;
     samples.reserve(options.frames);
     const auto total_start = Clock::now();
-    for (size_t i = 0; i < options.frames; ++i) {
-        const auto start = Clock::now();
-        host.request_frame();
-        auto [elapsed, frame] = next(start);
-        check(frame.has_value(), "GpuView frame was lost");
-        samples.push_back(elapsed);
-    }
+    for (size_t i = 0; i < options.frames; ++i) samples.push_back(request());
     const auto total_seconds = std::chrono::duration<double>(
         Clock::now() - total_start).count();
     host.shutdown();
