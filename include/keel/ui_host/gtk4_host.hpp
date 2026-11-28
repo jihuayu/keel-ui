@@ -18,6 +18,7 @@
 struct _GtkWidget;
 struct _GtkGLArea;
 struct _GskRenderNode;
+struct _GdkTexture;
 
 namespace keel::ui_host {
 
@@ -74,6 +75,44 @@ struct Gtk4PreparedText {
 
     TextMeasurement measurement;
     std::vector<Run> runs;
+};
+
+struct Gtk4DmabufPlane {
+    int fd = -1;
+    uint32_t stride = 0;
+    uint32_t offset = 0;
+};
+
+struct Gtk4DmabufFrame {
+    uint32_t fourcc = 0;
+    uint64_t modifier = 0;
+    std::vector<Gtk4DmabufPlane> planes;
+    std::shared_ptr<const void> owner;
+    bool premultiplied = true;
+};
+
+struct Gtk4MemoryFrame {
+    std::span<const std::byte> rgba;
+    size_t stride = 0;
+    std::shared_ptr<const void> owner;
+    bool premultiplied = true;
+};
+
+struct Gtk4GpuFrame {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::optional<Gtk4DmabufFrame> dmabuf;
+    std::optional<Gtk4MemoryFrame> memory;
+};
+
+enum class Gtk4GpuBacking { Unavailable, Dmabuf, Memory };
+
+struct Gtk4GpuSurface {
+    uint64_t frame = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool requested_dmabuf = false;
+    Gtk4GpuBacking backing = Gtk4GpuBacking::Unavailable;
 };
 
 #if defined(KEEL_HAVE_GTK4)
@@ -240,6 +279,14 @@ public:
     void flush_deferred_text();
     [[nodiscard]] size_t deferred_text_updates() const noexcept;
 
+    // Attaches an external frame to a live Canvas (the GpuView mount primitive).
+    // The producer must hand off completed, immutable content. Keep each plane
+    // FD and pixel span valid through its owner until the host and renderer
+    // release the frame. Supplying memory enables fallback after failed import.
+    Gtk4GpuSurface submit_gpu_frame(NodeId id, Gtk4GpuFrame frame);
+    void detach_gpu_surface(NodeId id);
+    [[nodiscard]] std::optional<Gtk4GpuSurface> gpu_surface(NodeId id) const;
+
     // Springs advance only through this explicit clock, in fixed 120 Hz steps.
     // Composite scroll offsets apply immediately; transform/opacity animate.
     void advance_frame_clock(std::chrono::nanoseconds elapsed);
@@ -269,6 +316,7 @@ public:
     size_t present_gpu_frames();
     // Borrowed snapshot of a repaint boundary, available after GTK renders it.
     [[nodiscard]] _GskRenderNode* native_render_node(NodeId boundary) const noexcept;
+    [[nodiscard]] _GdkTexture* native_gpu_texture(NodeId id) const noexcept;
     [[nodiscard]] unsigned native_accessible_role(NodeId id) const noexcept;
     [[nodiscard]] TextMeasurement native_text_measurement(NodeId id) const;
 #endif

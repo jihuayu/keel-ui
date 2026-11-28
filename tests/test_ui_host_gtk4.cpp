@@ -19,6 +19,12 @@
 
 #if defined(KEEL_HAVE_GTK4)
 #include <gtk/gtk.h>
+#if defined(__linux__) && GTK_CHECK_VERSION(4, 14, 0) && __has_include(<linux/dma-heap.h>)
+#include <fcntl.h>
+#include <linux/dma-heap.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#endif
 #endif
 
 namespace {
@@ -921,6 +927,117 @@ void test_scroll_offsets() {
 #endif
 }
 
+void test_gpu_view() {
+    SimWindow sim({120, 100});
+    auto spec = primitive_box(Canvas, 120, 100);
+    spec.style.repaint_boundary = true;
+    const auto canvas = sim.create_node(kNoNode, std::move(spec));
+    (void)sim.commit();
+    Gtk4NativeHost host({120, 100});
+    host.apply(sim.last_batch());
+    check(!host.gpu_surface(canvas));
+
+    auto pixels = std::make_shared<std::array<std::byte, 16>>();
+    (*pixels)[0] = std::byte{0x11};
+    (*pixels)[1] = std::byte{0x22};
+    (*pixels)[2] = std::byte{0x33};
+    (*pixels)[3] = std::byte{0xff};
+    const std::weak_ptr pixel_owner = pixels;
+    Gtk4GpuFrame frame{.width = 2, .height = 2,
+                       .memory = Gtk4MemoryFrame{*pixels, 8, pixels}};
+    const auto first = host.submit_gpu_frame(canvas, frame);
+    check(first.width == 2 && first.height == 2 && !first.requested_dmabuf &&
+          first.backing == Gtk4GpuBacking::Memory);
+    auto invalid = frame;
+    invalid.memory->stride = 5;
+    bool rejected = false;
+    try {
+        host.submit_gpu_frame(canvas, std::move(invalid));
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    check(rejected && host.gpu_surface(canvas)->frame == first.frame);
+
+#if defined(KEEL_HAVE_GTK4)
+    auto* memory = host.native_gpu_texture(canvas);
+    check(GDK_IS_MEMORY_TEXTURE(memory) && gdk_texture_get_width(memory) == 2);
+    std::array<uint32_t, 4> downloaded{};
+    gdk_texture_download(memory, reinterpret_cast<guchar*>(downloaded.data()), 8);
+    check(downloaded.front() == 0xff112233);
+    g_object_ref(memory);
+#endif
+    auto dma_owner = std::make_shared<int>(1);
+    const std::weak_ptr dma_lifetime = dma_owner;
+    frame.dmabuf = Gtk4DmabufFrame{
+        .fourcc = 0xffffffff, .planes = {{0, 8, 0}}, .owner = dma_owner,
+    };
+    const auto fallback = host.submit_gpu_frame(canvas, frame);
+    check(fallback.frame > first.frame && fallback.requested_dmabuf &&
+          fallback.backing == Gtk4GpuBacking::Memory);
+    dma_owner.reset();
+    pixels.reset();
+
+#if defined(KEEL_HAVE_GTK4)
+    if (host.initialize_native()) {
+        host.present_native();
+        gtk_test_widget_wait_for_draw(host.native_window());
+        const auto current = host.submit_gpu_frame(canvas, frame);
+        check(current.requested_dmabuf && current.backing == Gtk4GpuBacking::Memory);
+        gtk_test_widget_wait_for_draw(host.native_window());
+        check(render_tree_contains(host.native_render_node(canvas), [&](auto* node) {
+            return gsk_render_node_get_node_type(node) == GSK_TEXTURE_NODE &&
+                   gsk_texture_node_get_texture(node) == host.native_gpu_texture(canvas);
+        }), "GpuView did not snapshot the GdkMemoryTexture");
+        host.shutdown_native();
+    }
+#endif
+
+    frame.memory.reset();
+    const auto unavailable = host.submit_gpu_frame(canvas, std::move(frame));
+    check(unavailable.requested_dmabuf && unavailable.backing == Gtk4GpuBacking::Unavailable);
+    check(!dma_lifetime.expired());
+    host.detach_gpu_surface(canvas);
+    check(!host.gpu_surface(canvas) && dma_lifetime.expired());
+#if defined(KEEL_HAVE_GTK4)
+    check(!pixel_owner.expired() && !host.native_gpu_texture(canvas));
+    g_object_unref(memory);
+#endif
+    check(pixel_owner.expired());
+}
+
+#if defined(DMA_HEAP_IOCTL_ALLOC) && defined(KEEL_HAVE_GTK4)
+void test_linux_dmabuf_import() {
+    Gtk4NativeHost host({120, 100});
+    if (!host.initialize_native()) return;
+    auto* display = gtk_widget_get_display(host.native_window());
+    constexpr uint32_t abgr8888 = 0x34324241; // DRM_FORMAT_ABGR8888
+    constexpr uint64_t linear = 0;
+    if (!gdk_dmabuf_formats_contains(gdk_display_get_dmabuf_formats(display), abgr8888, linear)) return;
+    const int heap = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+    if (heap < 0) return;
+    dma_heap_allocation_data request{.len = 4096, .fd_flags = O_RDWR | O_CLOEXEC};
+    const auto result = ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &request);
+    ::close(heap);
+    if (result != 0) return;
+    std::shared_ptr<const int> fd(new int(request.fd), [](const int* fd) {
+        ::close(*fd);
+        delete fd;
+    });
+    SimWindow sim({120, 100});
+    const auto canvas = sim.create_node(kNoNode, primitive_box(Canvas, 120, 100));
+    (void)sim.commit();
+    host.apply(sim.last_batch());
+    const auto imported = host.submit_gpu_frame(canvas, {
+        .width = 32, .height = 32,
+        .dmabuf = Gtk4DmabufFrame{
+            .fourcc = abgr8888, .modifier = linear, .planes = {{*fd, 128, 0}}, .owner = fd,
+        },
+    });
+    check(imported.backing == Gtk4GpuBacking::Dmabuf &&
+          GDK_IS_DMABUF_TEXTURE(host.native_gpu_texture(canvas)));
+}
+#endif
+
 void test_agent_bridge() {
     using keel::common::JsonReader;
     const auto code = [](const std::string& reply) {
@@ -1096,7 +1213,11 @@ int main() {
     constexpr auto color = keel::ui::rgba8_from_rrggbbaa(0x1258b980);
     static_assert(color.r == 0x12 && color.g == 0x58 &&
                   color.b == 0xb9 && color.a == 0x80);
-    constexpr size_t test_count = 10;
+    constexpr size_t test_count = 11;
+    test_gpu_view();
+#if defined(DMA_HEAP_IOCTL_ALLOC) && defined(KEEL_HAVE_GTK4)
+    test_linux_dmabuf_import();
+#endif
     test_all_primitives_and_parity();
     test_owned_batch_memory();
     test_dirty_tiers_and_repaint_isolation();

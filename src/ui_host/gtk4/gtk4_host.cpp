@@ -84,6 +84,27 @@ bool valid_paint(const Paint& paint) {
     return std::isfinite(paint.radius) && paint.radius >= 0;
 }
 
+void validate_gpu_frame(const Gtk4GpuFrame& frame) {
+    if (!frame.width || !frame.height || frame.width > INT_MAX || frame.height > INT_MAX ||
+        (!frame.dmabuf && !frame.memory)) {
+        throw std::invalid_argument("invalid GTK4 GPU frame dimensions or backing");
+    }
+    if (const auto& dma = frame.dmabuf) {
+        if (!dma->owner || !dma->fourcc || dma->planes.empty() || dma->planes.size() > 4 ||
+            std::ranges::any_of(dma->planes, [](const auto& plane) {
+                return plane.fd < 0 || plane.stride == 0;
+            })) {
+            throw std::invalid_argument("invalid GTK4 DMA-BUF planes or owner");
+        }
+    }
+    if (const auto& memory = frame.memory) {
+        if (!memory->owner || uint64_t(frame.width) * 4 > memory->stride ||
+            memory->rgba.size() / frame.height < memory->stride) {
+            throw std::invalid_argument("invalid GTK4 GPU pixel span, stride or owner");
+        }
+    }
+}
+
 std::array<float, 9> composite_fields(const Composite& composite) {
     return {
         composite.a, composite.b, composite.c, composite.d, composite.tx, composite.ty,
@@ -123,6 +144,50 @@ template <class T>
 auto own_object(T* object) {
     return std::unique_ptr<T, decltype(&g_object_unref)>(object, g_object_unref);
 }
+
+void release_gpu_owner(gpointer data) {
+    delete static_cast<std::shared_ptr<const void>*>(data);
+}
+
+GdkTexture* memory_texture(const Gtk4GpuFrame& frame, const Gtk4MemoryFrame& memory) {
+    auto* bytes = g_bytes_new_with_free_func(
+        memory.rgba.data(), memory.rgba.size(), release_gpu_owner,
+        new std::shared_ptr<const void>(memory.owner));
+    auto* texture = gdk_memory_texture_new(
+        frame.width, frame.height,
+        memory.premultiplied ? GDK_MEMORY_R8G8B8A8_PREMULTIPLIED : GDK_MEMORY_R8G8B8A8,
+        bytes, memory.stride);
+    g_bytes_unref(bytes);
+    return texture;
+}
+
+#if GTK_CHECK_VERSION(4, 14, 0)
+GdkTexture* dmabuf_texture(GdkDisplay* display, const Gtk4GpuFrame& frame,
+                           const Gtk4DmabufFrame& dma) {
+    auto* formats = gdk_display_get_dmabuf_formats(display);
+    if (!formats || !gdk_dmabuf_formats_contains(formats, dma.fourcc, dma.modifier)) return nullptr;
+
+    const auto builder = own_object(gdk_dmabuf_texture_builder_new());
+    gdk_dmabuf_texture_builder_set_display(builder.get(), display);
+    gdk_dmabuf_texture_builder_set_width(builder.get(), frame.width);
+    gdk_dmabuf_texture_builder_set_height(builder.get(), frame.height);
+    gdk_dmabuf_texture_builder_set_fourcc(builder.get(), dma.fourcc);
+    gdk_dmabuf_texture_builder_set_modifier(builder.get(), dma.modifier);
+    gdk_dmabuf_texture_builder_set_premultiplied(builder.get(), dma.premultiplied);
+    gdk_dmabuf_texture_builder_set_n_planes(builder.get(), dma.planes.size());
+    for (size_t i = 0; i < dma.planes.size(); ++i) {
+        const auto& plane = dma.planes[i];
+        gdk_dmabuf_texture_builder_set_fd(builder.get(), i, plane.fd);
+        gdk_dmabuf_texture_builder_set_stride(builder.get(), i, plane.stride);
+        gdk_dmabuf_texture_builder_set_offset(builder.get(), i, plane.offset);
+    }
+    auto owner = std::make_unique<std::shared_ptr<const void>>(dma.owner);
+    auto* texture = gdk_dmabuf_texture_builder_build(
+        builder.get(), release_gpu_owner, owner.get(), nullptr);
+    if (texture) owner.release();
+    return texture;
+}
+#endif
 
 PangoFontMap* text_font_map() {
     // Pango objects are confined to the thread using this font map. Only
@@ -279,6 +344,7 @@ struct KeelGtkMount {
     GtkWidget parent_instance;
     gboolean repaint_boundary;
     GskRenderNode* render_node;
+    GdkTexture* gpu_texture;
 };
 
 struct KeelGtkMountClass {
@@ -289,22 +355,20 @@ G_DEFINE_TYPE(KeelGtkMount, keel_gtk_mount, GTK_TYPE_WIDGET)
 
 void keel_gtk_mount_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
     auto& mount = *reinterpret_cast<KeelGtkMount*>(widget);
-    const auto snapshot_children = [widget](GtkSnapshot* target) {
-        for (GtkWidget* child = gtk_widget_get_first_child(widget); child;
-             child = gtk_widget_get_next_sibling(child)) {
-            gtk_widget_snapshot_child(widget, child, target);
-        }
-    };
-    if (!mount.repaint_boundary) {
-        snapshot_children(snapshot);
-        return;
+    auto* contents = mount.repaint_boundary ? gtk_snapshot_new() : snapshot;
+    for (GtkWidget* child = gtk_widget_get_first_child(widget); child;
+         child = gtk_widget_get_next_sibling(child)) {
+        gtk_widget_snapshot_child(widget, child, contents);
     }
+    if (mount.gpu_texture) {
+        const graphene_rect_t bounds{
+            {0, 0}, {float(gtk_widget_get_width(widget)), float(gtk_widget_get_height(widget))}};
+        gtk_snapshot_append_texture(contents, mount.gpu_texture, &bounds);
+    }
+    if (!mount.repaint_boundary) return;
 
-    // GTK invalidates this snapshot when the child changes, including edits
-    // and focus changes originating in GTK. The mount's own transform and
-    // opacity are applied outside the retained subtree.
-    GtkSnapshot* contents = gtk_snapshot_new();
-    snapshot_children(contents);
+    // GTK invalidates the snapshot when children or the attached frame change.
+    // The mount's own transform and opacity apply outside its retained subtree.
     g_clear_pointer(&mount.render_node, gsk_render_node_unref);
     mount.render_node = gtk_snapshot_free_to_node(contents);
     if (mount.render_node) gtk_snapshot_append_node(snapshot, mount.render_node);
@@ -313,6 +377,7 @@ void keel_gtk_mount_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
 void keel_gtk_mount_dispose(GObject* object) {
     auto& mount = *reinterpret_cast<KeelGtkMount*>(object);
     g_clear_pointer(&mount.render_node, gsk_render_node_unref);
+    g_clear_object(&mount.gpu_texture);
     while (GtkWidget* child = gtk_widget_get_first_child(GTK_WIDGET(object))) {
         gtk_widget_unparent(child);
     }
@@ -574,11 +639,20 @@ struct Gtk4NativeHost::Impl {
         }
     };
 
+    struct GpuAttachment {
+        Gtk4GpuFrame frame;
+        Gtk4GpuSurface state;
+#if defined(KEEL_HAVE_GTK4)
+        std::shared_ptr<GdkTexture> texture;
+#endif
+    };
+
     struct NodeState {
         HostNode node;
         std::array<Spring, 9> springs;
         bool has_composite = false;
         std::shared_ptr<const Gtk4PreparedText> prepared;
+        std::optional<GpuAttachment> gpu;
         bool native_focus = false;
         bool native_marked = false;
 
@@ -611,6 +685,7 @@ struct Gtk4NativeHost::Impl {
     std::map<NodeId, GskLayer> layers;
     HostStats stats;
     uint64_t next_gsk_render_id = 1;
+    uint64_t next_gpu_frame = 1;
     int64_t pending_frame_ns = 0;
     mutable std::mutex text_mutex;
 #if defined(KEEL_HAVE_GTK4)
@@ -657,6 +732,29 @@ struct Gtk4NativeHost::Impl {
 
     void count_tier(DirtyTier tier) {
         ++stats.dirty_ops[tier_index(tier)];
+    }
+
+    void select_gpu_backing(GpuAttachment& attachment) const {
+        const auto& frame = attachment.frame;
+#if defined(KEEL_HAVE_GTK4)
+#if GTK_CHECK_VERSION(4, 14, 0)
+        if (native_initialized && frame.dmabuf) {
+            auto* display = gtk_widget_get_display(native_window_widget);
+            if (auto* texture = dmabuf_texture(display, frame, *frame.dmabuf)) {
+                attachment.texture.reset(texture, g_object_unref);
+                attachment.state.backing = Gtk4GpuBacking::Dmabuf;
+                return;
+            }
+        }
+#endif
+        if (attachment.state.backing == Gtk4GpuBacking::Memory) return;
+        if (frame.memory) {
+            attachment.texture.reset(memory_texture(frame, *frame.memory), g_object_unref);
+        } else {
+            attachment.texture.reset();
+        }
+#endif
+        attachment.state.backing = frame.memory ? Gtk4GpuBacking::Memory : Gtk4GpuBacking::Unavailable;
     }
 
     std::shared_ptr<const Gtk4PreparedText> prepare_text(std::string_view text, uint32_t token,
@@ -1382,6 +1480,9 @@ struct Gtk4NativeHost::Impl {
         native.mount = static_cast<KeelGtkMount*>(g_object_new(keel_gtk_mount_get_type(), nullptr));
         g_object_ref_sink(native.mount);
         native.mount->repaint_boundary = node.repaint_boundary;
+        if (const auto& gpu = require(id).gpu; gpu && gpu->texture) {
+            g_set_object(&native.mount->gpu_texture, gpu->texture.get());
+        }
         gtk_widget_set_parent(native.widget, GTK_WIDGET(native.mount));
         g_object_set(G_OBJECT(native.widget), "accessible-role",
                      static_cast<int>(native_role(node.role)), nullptr);
@@ -1451,6 +1552,16 @@ struct Gtk4NativeHost::Impl {
         *text->prepared = prepared;
         g_clear_pointer(&text->glyph_node, gsk_render_node_unref);
         gtk_widget_queue_draw(GTK_WIDGET(text));
+    }
+
+    void native_apply_gpu(NodeId id) {
+        const auto found = native_nodes.find(id);
+        if (found == native_nodes.end()) return;
+        const auto& gpu = require(id).gpu;
+        auto* mount = found->second.mount;
+        auto* texture = gpu ? gpu->texture.get() : nullptr;
+        g_set_object(&mount->gpu_texture, texture);
+        gtk_widget_queue_draw(GTK_WIDGET(mount));
     }
 
     static void native_set_repaint_layer(KeelGtkMount& mount, bool enabled) {
@@ -1661,8 +1772,8 @@ struct Gtk4NativeHost::Impl {
         gtk_box_append(GTK_BOX(native_box_widget), native_overlay_widget);
         gtk_window_set_child(GTK_WINDOW(native_window_widget), native_box_widget);
         native_initialized = true;
-        for (const auto& [id, state] : nodes) {
-            (void)state;
+        for (auto& [id, state] : nodes) {
+            if (state.gpu && state.gpu->frame.dmabuf) select_gpu_backing(*state.gpu);
             native_mark_created(id);
         }
         native_sync_batch();
@@ -1889,6 +2000,43 @@ void Gtk4NativeHost::flush_deferred_text() { impl_->flush_deferred_text(); }
 
 size_t Gtk4NativeHost::deferred_text_updates() const noexcept { return impl_->deferred_text.size(); }
 
+Gtk4GpuSurface Gtk4NativeHost::submit_gpu_frame(NodeId id, Gtk4GpuFrame frame) {
+    auto& node = impl_->require(id);
+    if (node.node.primitive != PrimitiveKind::Canvas) {
+        throw std::invalid_argument("GTK4 GPU frames require a Canvas node");
+    }
+    validate_gpu_frame(frame);
+    Gtk4GpuSurface state{
+        .frame = impl_->next_gpu_frame++, .width = frame.width, .height = frame.height,
+        .requested_dmabuf = frame.dmabuf.has_value(),
+    };
+    Impl::GpuAttachment attachment{std::move(frame), state};
+    impl_->select_gpu_backing(attachment);
+    node.gpu = std::move(attachment);
+    ++node.node.paint_revision;
+    impl_->invalidate_effective_layer(id);
+#if defined(KEEL_HAVE_GTK4)
+    impl_->native_apply_gpu(id);
+#endif
+    return node.gpu->state;
+}
+
+void Gtk4NativeHost::detach_gpu_surface(NodeId id) {
+    auto& node = impl_->require(id);
+    if (!node.gpu) return;
+    node.gpu.reset();
+    ++node.node.paint_revision;
+    impl_->invalidate_effective_layer(id);
+#if defined(KEEL_HAVE_GTK4)
+    impl_->native_apply_gpu(id);
+#endif
+}
+
+std::optional<Gtk4GpuSurface> Gtk4NativeHost::gpu_surface(NodeId id) const {
+    const auto& gpu = impl_->require(id).gpu;
+    return gpu ? std::optional(gpu->state) : std::nullopt;
+}
+
 void Gtk4NativeHost::advance_frame_clock(std::chrono::nanoseconds elapsed) {
     impl_->advance_clock(elapsed.count());
 }
@@ -1961,6 +2109,7 @@ void Gtk4NativeHost::reset() noexcept {
     impl_->root_id = ui::kNoNode;
     impl_->stats = {};
     impl_->next_gsk_render_id = 1;
+    impl_->next_gpu_frame = 1;
     impl_->pending_frame_ns = 0;
 }
 
@@ -2041,6 +2190,11 @@ size_t Gtk4NativeHost::present_gpu_frames() { return impl_->native_present_gpu_f
 _GskRenderNode* Gtk4NativeHost::native_render_node(NodeId boundary) const noexcept {
     const auto found = impl_->native_nodes.find(boundary);
     return found == impl_->native_nodes.end() ? nullptr : found->second.mount->render_node;
+}
+
+_GdkTexture* Gtk4NativeHost::native_gpu_texture(NodeId id) const noexcept {
+    const auto node = impl_->nodes.find(id);
+    return node != impl_->nodes.end() && node->second.gpu ? node->second.gpu->texture.get() : nullptr;
 }
 
 unsigned Gtk4NativeHost::native_accessible_role(NodeId id) const noexcept {
