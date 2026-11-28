@@ -1,5 +1,6 @@
 #include "ui_build.hpp"
 #include "ui_dev.hpp"
+#include "ui_evidence.hpp"
 #include "ui_fmt.hpp"
 #include "ui_lint.hpp"
 #include "ui_run.hpp"
@@ -17,6 +18,7 @@ int main(int argc, char** argv) {
         "\n"
         "  check   Check UI sources and emit ViewHIR or state schemas\n"
         "  dev     Start the UI preview and watch for changes\n"
+        "  evidence Compare rendered outputs with a CIEDE2000 matrix\n"
         "  fmt     Format Keel sources and order Props fields\n"
         "  lint    Report compiler and UI lint warnings\n"
         "  run     Run a ViewHIR unit with --target=tui\n"
@@ -36,6 +38,7 @@ int main(int argc, char** argv) {
         for (int i = 2; i < argc; ++i) args.emplace_back(argv[i]);
         if (command == "check") return run_check(client, args);
         if (command == "dev") return run_dev(client, args);
+        if (command == "evidence") return run_evidence(args);
         if (command == "fmt") return run_fmt(client, args);
         if (command == "lint") return run_lint(client, args);
         if (command == "run" || (command == "sim" && selects_tui(args))) return run_tui(args);

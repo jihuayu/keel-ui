@@ -148,7 +148,7 @@ if(APPLE AND NOT ICU_ROOT)
     endif()
 endif()
 find_package(ICU REQUIRED COMPONENTS uc i18n)
-add_library(keel_ui STATIC src/ui/gpu_view.cpp src/ui/hatch.cpp src/ui/agent_bridge.cpp
+add_library(keel_ui STATIC src/ui/evidence.cpp src/ui/gpu_view.cpp src/ui/hatch.cpp src/ui/agent_bridge.cpp
     src/ui/layout_pipeline.cpp src/ui/shader_view.cpp src/ui/sim_window.cpp)
 target_link_libraries(keel_ui PUBLIC keel_view_backend PRIVATE keel_obs ICU::uc ICU::i18n Threads::Threads)
 

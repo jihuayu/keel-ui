@@ -78,3 +78,20 @@ Installed builds load Settings fixtures from
 `share/keel-ui/conformance/fixtures`. The default evidence store is
 `$KEEL_CACHE_DIR/ui-evidence.jsonl` when set, otherwise a per-user state
 directory. `KEEL_UI_FIXTURES` and `KEEL_UI_EVIDENCE` override both defaults.
+
+## Visual evidence
+
+`keel-ui evidence` compares rendered P6 PPM artifacts with CIEDE2000
+perceptual statistics. Repeated inputs form a rectangular reference/candidate
+matrix, and each cell reports mean, P95, and maximum pixel ΔE00:
+
+```sh
+./build/keel-ui evidence \
+  --reference native=render/native.ppm \
+  --candidate simulated=render/sim.ppm \
+  --candidate web=render/web.ppm \
+  --threshold=2 --format=json
+```
+
+Directories expand to their sorted `*.ppm` files. The command exits nonzero
+when any cell's maximum ΔE00 exceeds the threshold.
