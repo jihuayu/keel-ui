@@ -141,9 +141,18 @@ export class MockWorker {
   }
 
   #startCompile(message) {
-    const fixture = getFixtureById(message.payload.presetId);
+    const { presetId } = message.payload;
+    const fixture = getFixtureById(presetId);
     if (!fixture) {
       this.#stats.rejectedHostMessages += 1;
+      this.#emit(
+        createCompileResult({
+          revision: message.revision,
+          requestId: message.requestId,
+          status: "failure",
+          summary: `Unknown preset "${presetId}".`,
+        }),
+      );
       return;
     }
 

@@ -232,6 +232,25 @@ test("edited source cannot inherit diagnostics from a preset fixture", async (t)
   assert.equal(worker.stats.compileRequests, 1);
 });
 
+test("an unknown preset fails its run with the watchdog disabled", async (t) => {
+  const worker = new MockWorker();
+  const controller = new PlaygroundController({ worker, watchdogMs: 0 });
+  t.after(() => {
+    controller.dispose();
+    worker.dispose();
+  });
+
+  const presetId = "missing-preset";
+  const run = controller.run({ ...runOptions(counterFixture), presetId });
+  const state = await waitForState(controller, (candidate) => !candidate.active);
+
+  assert.equal(state.status, RUN_STATUS.ERROR);
+  assert.equal(state.compiledRevision, run.revision);
+  assert.equal(state.requestId, run.requestId);
+  assert.equal(state.cancellation, null);
+  assert.match(state.summary, /Unknown preset.*missing-preset/);
+});
+
 test("cancellation while publishing RUNNING prevents guest dispatch", async (t) => {
   const worker = new MockWorker({
     heartbeatMs: 2,
