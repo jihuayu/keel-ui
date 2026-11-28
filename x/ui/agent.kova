@@ -1,0 +1,49 @@
+//! In-process facade for a host's authenticated kovar.ui.agent.v1 session.
+
+package x.ui
+
+import history
+import observe
+
+pub struct AgentHandle {
+    pub idx: u32,
+    pub generation: u64,
+}
+
+// The host owns the mount registry, approval UI and serialized turn queue.
+// JSON requests and results use the same wire shapes as external tools.
+pub struct AgentHost {
+    pub snapshot: fn() -> String,
+    pub query: fn(String) -> String,
+    pub act: fn(String) -> String,
+    pub observe: Observation,
+    pub history: History,
+    pub commands: Option[fn(String) -> String] = None,
+}
+
+pub struct AgentBridge {
+    host: AgentHost,
+}
+
+impl AgentBridge {
+    pub fn create(host: AgentHost) -> AgentBridge {
+        return AgentBridge { host: host }
+    }
+
+    pub fn snapshot(self) -> String { return self.host.snapshot() }
+
+    pub fn query(self, request: String) -> String { return self.host.query(request) }
+
+    pub fn act(self, request: String) -> String { return self.host.act(request) }
+
+    pub fn commands(self, text: String) -> String {
+        let commands = self.host.commands orelse { return "{\"commands\":[]}" }
+        return commands(text)
+    }
+
+    pub fn observe(self, after_id: u64) -> []ObservedChange {
+        return self.host.observe.since(after_id)
+    }
+
+    pub fn history(self) -> History { return self.host.history }
+}

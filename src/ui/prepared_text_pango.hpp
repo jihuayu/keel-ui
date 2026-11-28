@@ -1,10 +1,10 @@
 #pragma once
 
-#include "keel/ui/prepared_text.hpp"
+#include "kovar/ui/prepared_text.hpp"
 
 #include <pango/pangocairo.h>
 
-namespace keel::ui {
+namespace kovar::ui {
 
 struct PangoTextRun {
     std::shared_ptr<PangoFont> font;
@@ -18,4 +18,4 @@ PreparedTextHandle shape_pango_text(std::string_view text, uint32_t font, float 
 PreparedTextHandle prepare_pango_text(std::string_view text, uint32_t font, float size, float width,
                                      FontVariantNumeric numeric);
 
-} // namespace keel::ui
+} // namespace kovar::ui

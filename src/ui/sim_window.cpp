@@ -1,4 +1,4 @@
-#include "keel/ui/sim_window.hpp"
+#include "kovar/ui/sim_window.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -15,7 +15,7 @@
 #include <utility>
 #include <variant>
 
-namespace keel::ui {
+namespace kovar::ui {
 namespace {
 
 using namespace view_backend;
@@ -1191,16 +1191,16 @@ void write_trace(std::ostream& out, const SimWindow& sim) {
         out << "{\"op\":";
         json_string(out, op_names[op.opcode]);
         out << ",\"node_id\":" << op.node_id;
-        if (op.opcode == KEEL_MOUNT_CREATE_NODE) {
+        if (op.opcode == KOVAR_MOUNT_CREATE_NODE) {
             out << ",\"parent\":" << op.payload.create.placement.parent
                 << ",\"before\":" << op.payload.create.placement.before
                 << ",\"slot\":" << op.payload.create.structural_slot_id;
-        } else if (op.opcode == KEEL_MOUNT_MOVE_NODE) {
+        } else if (op.opcode == KOVAR_MOUNT_MOVE_NODE) {
             out << ",\"parent\":" << op.payload.move.parent << ",\"before\":" << op.payload.move.before;
-        } else if (op.opcode == KEEL_MOUNT_SET_TEXT) {
+        } else if (op.opcode == KOVAR_MOUNT_SET_TEXT) {
             out << ",\"text\":";
             json_string(out, batch.string(op.payload.text.text));
-        } else if (op.opcode == KEEL_MOUNT_SET_NAME) {
+        } else if (op.opcode == KOVAR_MOUNT_SET_NAME) {
             out << ",\"name\":";
             json_string(out, batch.string(op.payload.name));
         }
@@ -1209,4 +1209,4 @@ void write_trace(std::ostream& out, const SimWindow& sim) {
     out << "],\"accessibility\":" << sim.accessibility_tree_json() << "}\n";
 }
 
-} // namespace keel::ui
+} // namespace kovar::ui

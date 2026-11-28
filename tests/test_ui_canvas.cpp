@@ -1,4 +1,4 @@
-#include "keel/ui/canvas.hpp"
+#include "kovar/ui/canvas.hpp"
 
 #include "../src/ui/canvas_replay.hpp"
 
@@ -11,7 +11,7 @@
 #include <iostream>
 #include <numbers>
 
-using namespace keel::ui;
+using namespace kovar::ui;
 
 namespace {
 

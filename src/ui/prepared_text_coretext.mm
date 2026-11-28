@@ -7,12 +7,12 @@
 #include <cmath>
 #include <stdexcept>
 
-namespace keel::ui {
+namespace kovar::ui {
 
 CTFontRef create_coretext_font(uint32_t token, CGFloat size, FontVariantNumeric numeric) {
     if (!std::isfinite(size) || size <= 0) throw std::invalid_argument("invalid UI font size");
     CTFontUIFontType type = kCTFontUIFontSystem;
-    // FontToken.TitleMd, TitleLg, and Mono in x/ui/style.keel.
+    // FontToken.TitleMd, TitleLg, and Mono in x/ui/style.kova.
     if (token == 2 || token == 3) type = kCTFontUIFontEmphasizedSystem;
     if (token == 4) type = kCTFontUIFontUserFixedPitch;
     CTFontRef font = CTFontCreateUIFontForLanguage(type, size, nullptr);
@@ -105,4 +105,4 @@ PreparedTextHandle shape_platform_text(std::string_view text, uint32_t font_toke
     }
 }
 
-} // namespace keel::ui
+} // namespace kovar::ui

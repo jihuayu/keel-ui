@@ -1,5 +1,5 @@
 build/
 build-*/
-.keel-cache/
+.kovar-cache/
 __pycache__/
 .DS_Store

@@ -1,6 +1,6 @@
-#include "keel/dev/redbox_stream.hpp"
-#include "keel/sema/json.hpp"
-#include "keel/view_backend/kview_wire.hpp"
+#include "kovar/dev/redbox_stream.hpp"
+#include "kovar/sema/json.hpp"
+#include "kovar/view_backend/kview_wire.hpp"
 
 #include <array>
 #include <barrier>
@@ -21,8 +21,8 @@
 #include <unistd.h>
 #endif
 
-using namespace keel::dev;
-using namespace keel::view_backend;
+using namespace kovar::dev;
+using namespace kovar::view_backend;
 
 namespace {
 
@@ -47,7 +47,7 @@ SourceMapFixture make_source_map_fixture() {
     ViewNode root;
     root.structural_slot_id = 1;
     root.primitive = PrimitiveKind::Text;
-    root.source_span = {"src/ui/memo.keel", 42, 7, 42, 31};
+    root.source_span = {"src/ui/memo.kova", 42, 7, 42, 31};
     unit.templates = {{1, {root}}};
 
     KviewEncodeOptions options;
@@ -62,18 +62,18 @@ SourceMapFixture make_source_map_fixture() {
 
     const auto entry = decoded->entries().front();
     check(entry.pc == program.offset, "fixture source map must point at the program start");
-    check(entry.location == SourceLocation{"src/ui/memo.keel", 42, 7},
+    check(entry.location == SourceLocation{"src/ui/memo.kova", 42, 7},
           "fixture source map must preserve file, line, and column");
     return {std::move(bytes), std::move(*decoded), entry};
 }
 
-keel::sema::Json parse_line(const std::string& line) {
+kovar::sema::Json parse_line(const std::string& line) {
     check(!line.empty() && line.back() == '\n', "JSONL line must end with a newline");
     check(line.find('\n') == line.size() - 1,
           "JSONL line contains an unescaped interior newline");
-    keel::sema::JsonReader reader(std::string_view(line).substr(0, line.size() - 1));
+    kovar::sema::JsonReader reader(std::string_view(line).substr(0, line.size() - 1));
     auto result = reader.read();
-    check(std::holds_alternative<keel::sema::Json::Object>(result.value),
+    check(std::holds_alternative<kovar::sema::Json::Object>(result.value),
           "JSONL line must parse as an object");
     return result;
 }
@@ -89,7 +89,7 @@ void test_smap_resolution() {
 
     const auto mapped = resolve_view_trap(trap, &fixture.source_map);
     check(mapped.origin == SourceOrigin::KviewSmap, "SMAP match must take precedence");
-    check(mapped.location == SourceLocation{"src/ui/memo.keel", 42, 7},
+    check(mapped.location == SourceLocation{"src/ui/memo.kova", 42, 7},
           "SMAP must restore the exact file:line:col");
     check(mapped.kview_pc == fixture.entry.pc, "resolved kview PC must be preserved");
 
@@ -129,7 +129,7 @@ void test_trap_redbox_recovery_cycle() {
     const auto& redbox = controller.active_redbox();
     check(redbox.has_value(), "Redbox diagnostic must be active");
     check(redbox->trap_kind == TrapKind::BoundsCheck, "Redbox must retain the trap kind");
-    check(redbox->source == SourceLocation{"src/ui/memo.keel", 42, 7},
+    check(redbox->source == SourceLocation{"src/ui/memo.kova", 42, 7},
           "Redbox must expose the resolved source location");
     check(redbox->rollback_generation == 6, "Redbox must expose the rollback generation");
     check(redbox->component_stack == trap.component_stack,
@@ -141,7 +141,7 @@ void test_trap_redbox_recovery_cycle() {
     const auto trap_json = parse_line(lines[0]);
     check(trap_json.at("event").text() == "trap", "trap JSONL event name");
     check(trap_json.at("trap_kind").text() == "BoundsCheck", "trap JSONL kind");
-    check(trap_json.at("file").text() == "src/ui/memo.keel", "trap JSONL file");
+    check(trap_json.at("file").text() == "src/ui/memo.kova", "trap JSONL file");
     check(trap_json.at("line").number<uint64_t>() == 42, "trap JSONL line");
     check(trap_json.at("col").number<uint64_t>() == 7, "trap JSONL column");
     check(trap_json.at("generation").number<uint64_t>() == 7,

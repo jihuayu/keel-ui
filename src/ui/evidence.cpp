@@ -1,4 +1,4 @@
-#include "keel/ui/evidence.hpp"
+#include "kovar/ui/evidence.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -8,7 +8,7 @@
 #include <sstream>
 #include <stdexcept>
 
-namespace keel::ui {
+namespace kovar::ui {
 namespace {
 
 constexpr double pi = 3.14159265358979323846;
@@ -401,4 +401,4 @@ std::string render_deltae00_matrix_text(const DeltaE00Matrix& matrix) {
     return out.str();
 }
 
-} // namespace keel::ui
+} // namespace kovar::ui

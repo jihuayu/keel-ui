@@ -1,8 +1,8 @@
 #include "ui_sim.hpp"
 
-#include "keel/common/json.hpp"
-#include "keel/view_backend/agent_schema.hpp"
-#include "keel/view_backend/view_hir.hpp"
+#include "kovar/common/json.hpp"
+#include "kovar/view_backend/agent_schema.hpp"
+#include "kovar/view_backend/view_hir.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -13,12 +13,12 @@
 
 namespace {
 
-using namespace keel::view_backend;
-using keel::common::Json;
-using keel::common::JsonReader;
-using keel::ui_tool::Arguments;
-using keel::ui_tool::ScratchDirectory;
-using keel::ui_tool::write_file;
+using namespace kovar::view_backend;
+using kovar::common::Json;
+using kovar::common::JsonReader;
+using kovar::ui_tool::Arguments;
+using kovar::ui_tool::ScratchDirectory;
+using kovar::ui_tool::write_file;
 
 void check(bool condition, std::string_view message = "check failed",
            std::source_location at = std::source_location::current()) {
@@ -59,7 +59,7 @@ CliResult run(std::vector<std::string> args) {
     CliResult result;
     std::ostringstream captured;
     auto* previous = std::cout.rdbuf(captured.rdbuf());
-    result.status = keel::ui_tool::run_sim(Arguments(std::move(args)));
+    result.status = kovar::ui_tool::run_sim(Arguments(std::move(args)));
     std::cout.rdbuf(previous);
     std::istringstream lines(captured.str());
     for (std::string line; std::getline(lines, line);) result.lines.push_back(std::move(line));
@@ -180,7 +180,7 @@ void test_jsonl_record_sidecar() {
     const auto unit = make_view();
     const auto record = serialize_view_hir_json(unit);
     const auto sidecar = generate_view_hir_agent_sidecar(record);
-    const auto jsonl = std::string(R"({"schema":"keel.ui_state_schemas.v1"})") + "\n" + record + "\n";
+    const auto jsonl = std::string(R"({"schema":"kovar.ui_state_schemas.v1"})") + "\n" + record + "\n";
     ScratchDirectory directory;
     std::filesystem::path view, manifest;
     write_view_pair(directory, jsonl, sidecar, view, manifest);

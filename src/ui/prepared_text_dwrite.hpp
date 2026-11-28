@@ -1,10 +1,10 @@
 #pragma once
 
-#include "keel/ui/prepared_text.hpp"
+#include "kovar/ui/prepared_text.hpp"
 
 #include <dwrite.h>
 
-namespace keel::ui {
+namespace kovar::ui {
 
 struct DirectWriteRun {
     std::shared_ptr<IDWriteFontFace> face;
@@ -18,4 +18,4 @@ struct DirectWriteRun {
 };
 using DirectWriteRuns = std::vector<DirectWriteRun>;
 
-} // namespace keel::ui
+} // namespace kovar::ui

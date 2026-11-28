@@ -1,14 +1,14 @@
-#include "keel/obs/mcp_bridge.hpp"
+#include "kovar/obs/mcp_bridge.hpp"
 
-#include "keel/common/json.hpp"
-#include "keel/obs/agent_stream.hpp"
-#include "keel/ui/agent_bridge.hpp"
+#include "kovar/common/json.hpp"
+#include "kovar/obs/agent_stream.hpp"
+#include "kovar/ui/agent_bridge.hpp"
 
 #include <algorithm>
 #include <istream>
 #include <ostream>
 
-namespace keel::obs {
+namespace kovar::obs {
 namespace {
 
 using common::Json;
@@ -39,11 +39,11 @@ constexpr std::string_view act_schema =
     R"("action":{"type":"string"},"args":{"type":"array"}}}}}})";
 
 constexpr Tool tools[]{
-    {Operation::Snapshot, "ui.snapshot", "Read the current Keel view",
+    {Operation::Snapshot, "ui.snapshot", "Read the current Kovar view",
      R"({"type":"object","additionalProperties":false})", ui::AgentBridge::snapshot_hints},
-    {Operation::Query, "ui.query", "Search the Keel view, including offscreen or closed content",
+    {Operation::Query, "ui.query", "Search the Kovar view, including offscreen or closed content",
      query_schema, ui::AgentBridge::query_hints},
-    {Operation::Act, "ui.act", "Apply semantic actions to the Keel view",
+    {Operation::Act, "ui.act", "Apply semantic actions to the Kovar view",
      act_schema, ui::AgentBridge::act_hints},
     {Operation::Commands, "ui.commands", "Find enabled agent-accessible commands in the active focus scope",
      R"({"type":"object","additionalProperties":false,"properties":{"text":{"type":"string"}}})",
@@ -141,7 +141,7 @@ std::optional<std::string> McpBridge::handle(std::string_view message, std::stop
                 return error(id, -32602, "Invalid initialization params");
             session_ = Session::AwaitingInitialized;
             return response(id, "result",
-                R"({"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"keel-ui","version":"1"}})");
+                R"({"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"kovar-ui","version":"1"}})");
         }
         if (session_ != Session::Ready) return error(id, -32000, "Session is not initialized");
         if (method == "tools/list") return response(id, "result", tool_index());
@@ -175,4 +175,4 @@ void McpBridge::serve(std::istream& in, std::ostream& out, std::stop_token cance
     }
 }
 
-} // namespace keel::obs
+} // namespace kovar::obs

@@ -1,4 +1,4 @@
-#include "keel/runtime/rt_ed25519.h"
+#include "kovar/runtime/rt_ed25519.h"
 
 static void wipe(void* buffer, size_t len) {
     volatile uint8_t* bytes = buffer;
@@ -485,7 +485,7 @@ static void hash_challenge(Scalar challenge, const uint8_t r[32], const uint8_t 
     scalar_finish_hash(challenge, &hash);
 }
 
-void keel_ed25519_public_key_from_seed(uint8_t public_key[32], const uint8_t seed[32]) {
+void kovar_ed25519_public_key_from_seed(uint8_t public_key[32], const uint8_t seed[32]) {
     uint8_t expanded[64];
     Scalar secret;
     expand_seed(secret, expanded, seed);
@@ -494,7 +494,7 @@ void keel_ed25519_public_key_from_seed(uint8_t public_key[32], const uint8_t see
     wipe(secret, sizeof secret);
 }
 
-void keel_ed25519_sign(uint8_t signature[64], const uint8_t seed[32],
+void kovar_ed25519_sign(uint8_t signature[64], const uint8_t seed[32],
                        const uint8_t* message, size_t message_len) {
     uint8_t expanded[64], public_key[32];
     Scalar secret, nonce, challenge, s;
@@ -516,7 +516,7 @@ void keel_ed25519_sign(uint8_t signature[64], const uint8_t seed[32],
     wipe(nonce, sizeof nonce);
 }
 
-bool keel_ed25519_verify_parts(const uint8_t signature[64], const uint8_t public_key[32],
+bool kovar_ed25519_verify_parts(const uint8_t signature[64], const uint8_t public_key[32],
                                const uint8_t* first, size_t first_len,
                                const uint8_t* second, size_t second_len) {
     Scalar s, difference, challenge;
@@ -537,7 +537,7 @@ bool keel_ed25519_verify_parts(const uint8_t signature[64], const uint8_t public
     return bytes_equal(lhs, rhs, sizeof lhs);
 }
 
-bool keel_ed25519_verify(const uint8_t signature[64], const uint8_t public_key[32],
+bool kovar_ed25519_verify(const uint8_t signature[64], const uint8_t public_key[32],
                          const uint8_t* message, size_t message_len) {
-    return keel_ed25519_verify_parts(signature, public_key, message, message_len, NULL, 0);
+    return kovar_ed25519_verify_parts(signature, public_key, message, message_len, NULL, 0);
 }

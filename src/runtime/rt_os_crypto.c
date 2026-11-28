@@ -8,9 +8,9 @@
 #define _DARWIN_C_SOURCE
 #endif
 
-#include "keel/runtime/rt_os_crypto.h"
-#include "keel/runtime/rt_collections.h"
-#include "keel/runtime/rt_internal.h"
+#include "kovar/runtime/rt_os_crypto.h"
+#include "kovar/runtime/rt_collections.h"
+#include "kovar/runtime/rt_internal.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -148,15 +148,15 @@ static int32_t signal_enqueue(int sig) {
     /* Writers that can see the old fd must leave before close recycles it. */
     atomic_fetch_add(&signal_writers, 1);
     signal_fd_t fd = atomic_load(&signal_writer);
-    int32_t result = KEEL_OS_CLOSED;
+    int32_t result = KOVAR_OS_CLOSED;
     if (fd != SIGNAL_INVALID) {
 #if defined(_WIN32)
         int n = send(fd, (const char*)&byte, 1, 0);
-        result = n == 1 || WSAGetLastError() == WSAEWOULDBLOCK ? 0 : KEEL_OS_ERROR;
+        result = n == 1 || WSAGetLastError() == WSAEWOULDBLOCK ? 0 : KOVAR_OS_ERROR;
 #else
         ssize_t n;
         do { n = write(fd, &byte, 1); } while (n < 0 && errno == EINTR);
-        result = n == 1 || errno == EAGAIN ? 0 : KEEL_OS_ERROR;
+        result = n == 1 || errno == EAGAIN ? 0 : KOVAR_OS_ERROR;
 #endif
     }
     atomic_fetch_sub(&signal_writers, 1);
@@ -221,24 +221,24 @@ static void signal_stop_writes(void) {
 }
 
 static void signal_retire_reader(void) {
-    keel_reactor_close_fd(keel_default_reactor(), (intptr_t)signal_watch.reader);
+    kovar_reactor_close_fd(kovar_default_reactor(), (intptr_t)signal_watch.reader);
     signal_watch.reader = SIGNAL_INVALID;
 #if defined(_WIN32)
     WSACleanup();
 #endif
 }
 
-int64_t keel_signal_watch_shutdown(void) {
-    if (!keel_default_reactor()) return KEEL_OS_ERROR;
+int64_t kovar_signal_watch_shutdown(void) {
+    if (!kovar_default_reactor()) return KOVAR_OS_ERROR;
     signal_lock();
     if (signal_watch.reader != SIGNAL_INVALID) {
         signal_unlock();
-        return KEEL_OS_BUSY;
+        return KOVAR_OS_BUSY;
     }
     signal_fd_t ends[2] = { SIGNAL_INVALID, SIGNAL_INVALID };
     if (!signal_endpoints(ends)) {
         signal_unlock();
-        return KEEL_OS_ERROR;
+        return KOVAR_OS_ERROR;
     }
     signal_watch.reader = ends[0];
     atomic_store(&signal_writer, ends[1]);
@@ -246,7 +246,7 @@ int64_t keel_signal_watch_shutdown(void) {
         signal_stop_writes();
         signal_retire_reader();
         signal_unlock();
-        return KEEL_OS_ERROR;
+        return KOVAR_OS_ERROR;
     }
     signal_watch.active = true;
     signal_watch.generation = signal_watch.generation == INT64_MAX ? 1 : signal_watch.generation + 1;
@@ -255,28 +255,28 @@ int64_t keel_signal_watch_shutdown(void) {
     return handle;
 }
 
-int32_t keel_signal_notify_test(int32_t sig) {
-    if (sig != SIGINT && sig != SIGTERM) return KEEL_OS_INVALID;
+int32_t kovar_signal_notify_test(int32_t sig) {
+    if (sig != SIGINT && sig != SIGTERM) return KOVAR_OS_INVALID;
     return signal_enqueue(sig);
 }
 
-int32_t keel_signal_trigger_for_test(int64_t watcher, int32_t sig) {
+int32_t kovar_signal_trigger_for_test(int64_t watcher, int32_t sig) {
     signal_lock();
     int32_t status = signal_watch.active && signal_watch.generation == watcher
-        ? keel_signal_notify_test(sig) : KEEL_OS_CLOSED;
+        ? kovar_signal_notify_test(sig) : KOVAR_OS_CLOSED;
     signal_unlock();
     return status;
 }
 
-int64_t keel_signal_wait(int64_t watcher, uint64_t deadline_ns, keel_cancel_state_t* cancel) {
+int64_t kovar_signal_wait(int64_t watcher, uint64_t deadline_ns, kovar_cancel_state_t* cancel) {
     signal_lock();
     if (!signal_watch.active || signal_watch.generation != watcher) {
         signal_unlock();
-        return KEEL_OS_CLOSED;
+        return KOVAR_OS_CLOSED;
     }
     if (signal_watch.waiting) {
         signal_unlock();
-        return KEEL_OS_BUSY;
+        return KOVAR_OS_BUSY;
     }
     signal_watch.waiting = true;
     signal_fd_t reader = signal_watch.reader;
@@ -284,15 +284,15 @@ int64_t keel_signal_wait(int64_t watcher, uint64_t deadline_ns, keel_cancel_stat
 
     int64_t result;
     for (;;) {
-        keel_io_err_t io = keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)reader,
-                                                KEEL_REACTOR_READ, cancel, deadline_ns);
-        if (io == KEEL_IO_WOULD_BLOCK) {
+        kovar_io_err_t io = kovar_reactor_wait_fd(kovar_default_reactor(), (intptr_t)reader,
+                                                KOVAR_REACTOR_READ, cancel, deadline_ns);
+        if (io == KOVAR_IO_WOULD_BLOCK) {
             result = cancel && cancel->deadline_ns > 0 &&
-                (!deadline_ns || (uint64_t)cancel->deadline_ns < deadline_ns) ? KEEL_OS_CANCELED : 0;
+                (!deadline_ns || (uint64_t)cancel->deadline_ns < deadline_ns) ? KOVAR_OS_CANCELED : 0;
             break;
         }
-        if (io != KEEL_IO_OK) {
-            result = io == KEEL_IO_CANCELED ? KEEL_OS_CANCELED : KEEL_OS_ERROR;
+        if (io != KOVAR_IO_OK) {
+            result = io == KOVAR_IO_CANCELED ? KOVAR_OS_CANCELED : KOVAR_OS_ERROR;
             break;
         }
         unsigned char byte;
@@ -303,7 +303,7 @@ int64_t keel_signal_wait(int64_t watcher, uint64_t deadline_ns, keel_cancel_stat
         ssize_t n = read(reader, &byte, 1);
         if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
 #endif
-        result = n == 1 ? byte : n == 0 ? KEEL_OS_CLOSED : KEEL_OS_ERROR;
+        result = n == 1 ? byte : n == 0 ? KOVAR_OS_CLOSED : KOVAR_OS_ERROR;
         break;
     }
 
@@ -311,18 +311,18 @@ int64_t keel_signal_wait(int64_t watcher, uint64_t deadline_ns, keel_cancel_stat
     signal_watch.waiting = false;
     if (!signal_watch.active) {
         signal_retire_reader();
-        result = KEEL_OS_CLOSED;
+        result = KOVAR_OS_CLOSED;
     }
     signal_unlock();
     return result;
 }
 
-int64_t keel_signal_wait_current(int64_t watcher, int64_t deadline_ns) {
-    if (deadline_ns < 0) return KEEL_OS_INVALID;
-    return keel_signal_wait(watcher, (uint64_t)deadline_ns, keel_cancel_current());
+int64_t kovar_signal_wait_current(int64_t watcher, int64_t deadline_ns) {
+    if (deadline_ns < 0) return KOVAR_OS_INVALID;
+    return kovar_signal_wait(watcher, (uint64_t)deadline_ns, kovar_cancel_current());
 }
 
-void keel_signal_close(int64_t watcher) {
+void kovar_signal_close(int64_t watcher) {
     signal_lock();
     if (signal_watch.active && signal_watch.generation == watcher) {
         signal_watch.active = false;
@@ -546,12 +546,12 @@ static int read_pipe(HANDLE pipe, uint8_t* buffer, size_t len) {
     return (int)read;
 }
 
-static void close_reader(keel_reactor_t* reactor, HANDLE reader) {
+static void close_reader(kovar_reactor_t* reactor, HANDLE reader) {
     (void)reactor;
     CloseHandle(reader);
 }
 
-static bool process_status(process_t* process, keel_process_output_t* output) {
+static bool process_status(process_t* process, kovar_process_output_t* output) {
     DWORD ready = WaitForSingleObject(process->child, 0);
     if (ready == WAIT_TIMEOUT) return true;
     DWORD code;
@@ -563,12 +563,12 @@ static bool process_status(process_t* process, keel_process_output_t* output) {
 
 static void process_terminate(process_t* process) { TerminateProcess(process->child, 1); }
 
-static keel_io_err_t process_wait(keel_reactor_t* reactor, process_t* process,
-                                  unsigned* turn, uint64_t until, keel_cancel_state_t* cancel) {
+static kovar_io_err_t process_wait(kovar_reactor_t* reactor, process_t* process,
+                                  unsigned* turn, uint64_t until, kovar_cancel_state_t* cancel) {
     (void)process;
     (void)turn;
-    uint64_t now = keel_monotonic_now_ns();
-    return keel_reactor_sleep_ns(reactor, until > now ? until - now : 0, cancel);
+    uint64_t now = kovar_monotonic_now_ns();
+    return kovar_reactor_sleep_ns(reactor, until > now ? until - now : 0, cancel);
 }
 #else
 #define INVALID_READER (-1)
@@ -636,11 +636,11 @@ static int read_pipe(int pipe, uint8_t* buffer, size_t len) {
     return errno == EAGAIN || errno == EINTR ? -2 : -1;
 }
 
-static void close_reader(keel_reactor_t* reactor, int reader) {
-    keel_reactor_close_fd(reactor, reader);
+static void close_reader(kovar_reactor_t* reactor, int reader) {
+    kovar_reactor_close_fd(reactor, reader);
 }
 
-static bool process_status(process_t* process, keel_process_output_t* output) {
+static bool process_status(process_t* process, kovar_process_output_t* output) {
     int status;
     pid_t child = waitpid(process->child, &status, WNOHANG);
     if (child == 0 || (child < 0 && errno == EINTR)) return true;
@@ -660,20 +660,20 @@ static void process_terminate(process_t* process) {
     while (kill(process->child, SIGKILL) < 0 && errno == EINTR) {}
 }
 
-static keel_io_err_t process_wait(keel_reactor_t* reactor, process_t* process,
-                                  unsigned* turn, uint64_t until, keel_cancel_state_t* cancel) {
+static kovar_io_err_t process_wait(kovar_reactor_t* reactor, process_t* process,
+                                  unsigned* turn, uint64_t until, kovar_cancel_state_t* cancel) {
     // The reactor has a single-fd wait. Alternate the waited descriptor and
     // bound each wait while independently watching for child exit.
     unsigned chosen = (*turn)++ % 2;
     if (process->readers[chosen] < 0) chosen = 1 - chosen;
     int fd = process->readers[chosen];
-    if (fd >= 0) return keel_reactor_wait_fd(reactor, fd, KEEL_REACTOR_READ, cancel, until);
-    uint64_t now = keel_monotonic_now_ns();
-    return keel_reactor_sleep_ns(reactor, until > now ? until - now : 0, cancel);
+    if (fd >= 0) return kovar_reactor_wait_fd(reactor, fd, KOVAR_REACTOR_READ, cancel, until);
+    uint64_t now = kovar_monotonic_now_ns();
+    return kovar_reactor_sleep_ns(reactor, until > now ? until - now : 0, cancel);
 }
 #endif
 
-static bool process_append(keel_process_bytes_t* bytes, const uint8_t* data, size_t count,
+static bool process_append(kovar_process_bytes_t* bytes, const uint8_t* data, size_t count,
                             size_t max_bytes) {
     if (count == 0) return true;
     size_t needed = bytes->len + count;
@@ -690,11 +690,11 @@ static bool process_append(keel_process_bytes_t* bytes, const uint8_t* data, siz
     return true;
 }
 
-void keel_process_output_destroy(keel_process_output_t* output) {
+void kovar_process_output_destroy(kovar_process_output_t* output) {
     if (!output) return;
     free(output->stdout_bytes.data);
     free(output->stderr_bytes.data);
-    *output = (keel_process_output_t){0};
+    *output = (kovar_process_output_t){0};
 }
 
 static int64_t process_reap_blocking(void* arg) {
@@ -708,32 +708,32 @@ static int64_t process_reap_blocking(void* arg) {
     return 0;
 }
 
-int32_t keel_process_run_at(const char* const argv[], const char* directory, size_t max_bytes,
-                            uint64_t timeout_ns, keel_cancel_state_t* cancel, keel_process_output_t* output) {
-    if (!argv || !argv[0] || !argv[0][0] || !output) return KEEL_OS_INVALID;
-    *output = (keel_process_output_t){0};
-    keel_reactor_t* reactor = keel_default_reactor();
-    if (!reactor) return KEEL_OS_ERROR;
-    if (cancel && keel_cancel_is_canceled(cancel)) return KEEL_OS_CANCELED;
-    uint64_t started = keel_monotonic_now_ns();
+int32_t kovar_process_run_at(const char* const argv[], const char* directory, size_t max_bytes,
+                            uint64_t timeout_ns, kovar_cancel_state_t* cancel, kovar_process_output_t* output) {
+    if (!argv || !argv[0] || !argv[0][0] || !output) return KOVAR_OS_INVALID;
+    *output = (kovar_process_output_t){0};
+    kovar_reactor_t* reactor = kovar_default_reactor();
+    if (!reactor) return KOVAR_OS_ERROR;
+    if (cancel && kovar_cancel_is_canceled(cancel)) return KOVAR_OS_CANCELED;
+    uint64_t started = kovar_monotonic_now_ns();
     uint64_t deadline = timeout_ns ? deadline_after(started, timeout_ns) : 0;
     uint64_t cancel_deadline = cancel && cancel->deadline_ns > 0 ? (uint64_t)cancel->deadline_ns : 0;
-    if (cancel_deadline && started >= cancel_deadline) return KEEL_OS_CANCELED;
+    if (cancel_deadline && started >= cancel_deadline) return KOVAR_OS_CANCELED;
 
     process_t process = { .readers = { INVALID_READER, INVALID_READER } };
-    int32_t result = KEEL_OS_ERROR;
+    int32_t result = KOVAR_OS_ERROR;
     if (!process_start(&process, argv, directory)) goto done;
 
-    keel_process_bytes_t* streams[] = { &output->stdout_bytes, &output->stderr_bytes };
+    kovar_process_bytes_t* streams[] = { &output->stdout_bytes, &output->stderr_bytes };
     size_t remaining = max_bytes;
     unsigned turn = 0;
     /* Single nonblocking owner for both streams. A ready stream gets one
      * chunk per round, so neither busy producer starves its sibling. */
     for (;;) {
-        uint64_t now = keel_monotonic_now_ns();
-        if ((cancel && keel_cancel_is_canceled(cancel)) ||
+        uint64_t now = kovar_monotonic_now_ns();
+        if ((cancel && kovar_cancel_is_canceled(cancel)) ||
             (cancel_deadline && now >= cancel_deadline && (!deadline || cancel_deadline <= deadline))) {
-            result = KEEL_OS_CANCELED;
+            result = KOVAR_OS_CANCELED;
             break;
         }
         if (deadline && now >= deadline && !output->timed_out) {
@@ -767,17 +767,17 @@ int32_t keel_process_run_at(const char* const argv[], const char* directory, siz
             break;
         }
         if (progress) {
-            keel_coro_yield();
+            kovar_coro_yield();
             continue;
         }
         uint64_t until = deadline_after(now, PROCESS_WAIT_SLICE_NS);
         if (!output->timed_out && deadline && deadline < until) until = deadline;
-        keel_io_err_t io = process_wait(reactor, &process, &turn, until, cancel);
-        if (io == KEEL_IO_CANCELED) {
-            result = KEEL_OS_CANCELED;
+        kovar_io_err_t io = process_wait(reactor, &process, &turn, until, cancel);
+        if (io == KOVAR_IO_CANCELED) {
+            result = KOVAR_OS_CANCELED;
             break;
         }
-        if (io != KEEL_IO_OK && io != KEEL_IO_WOULD_BLOCK) break;
+        if (io != KOVAR_IO_OK && io != KOVAR_IO_WOULD_BLOCK) break;
     }
 
 done:
@@ -786,31 +786,31 @@ done:
     }
     if (process.child && !process.exited) {
         if (!output->timed_out) process_terminate(&process);
-        keel_ffi_offload_blocking(process_reap_blocking, &process);
+        kovar_ffi_offload_blocking(process_reap_blocking, &process);
     }
 #if defined(_WIN32)
     if (process.child) CloseHandle(process.child);
 #endif
-    if (result != 0) keel_process_output_destroy(output);
+    if (result != 0) kovar_process_output_destroy(output);
     return result;
 }
 
-int32_t keel_process_run(const char* const argv[], size_t max_bytes, uint64_t timeout_ns,
-                         keel_cancel_state_t* cancel, keel_process_output_t* output) {
-    return keel_process_run_at(argv, NULL, max_bytes, timeout_ns, cancel, output);
+int32_t kovar_process_run(const char* const argv[], size_t max_bytes, uint64_t timeout_ns,
+                         kovar_cancel_state_t* cancel, kovar_process_output_t* output) {
+    return kovar_process_run_at(argv, NULL, max_bytes, timeout_ns, cancel, output);
 }
 
 typedef struct {
     int64_t argc;
     char** argv;
-    keel_process_output_t output;
+    kovar_process_output_t output;
 } process_capture_t;
 
 static process_capture_t* capture_from_handle(int64_t handle) {
     return (process_capture_t*)(intptr_t)handle;
 }
 
-int64_t keel_process_capture_create(int64_t argc) {
+int64_t kovar_process_capture_create(int64_t argc) {
     if (argc <= 0 || (uint64_t)argc >= SIZE_MAX / sizeof(char*)) return 0;
     process_capture_t* capture = calloc(1, sizeof(*capture));
     if (!capture) return 0;
@@ -823,12 +823,12 @@ int64_t keel_process_capture_create(int64_t argc) {
     return (int64_t)(intptr_t)capture;
 }
 
-int32_t keel_process_capture_arg(int64_t handle, int64_t index, const char* arg, int64_t length) {
+int32_t kovar_process_capture_arg(int64_t handle, int64_t index, const char* arg, int64_t length) {
     process_capture_t* capture = capture_from_handle(handle);
     if (!capture || index < 0 || index >= capture->argc || !arg || length < 0 ||
-        (uint64_t)length >= SIZE_MAX || memchr(arg, '\0', (size_t)length)) return KEEL_OS_INVALID;
+        (uint64_t)length >= SIZE_MAX || memchr(arg, '\0', (size_t)length)) return KOVAR_OS_INVALID;
     char* copy = malloc((size_t)length + 1);
-    if (!copy) return KEEL_OS_ERROR;
+    if (!copy) return KOVAR_OS_ERROR;
     memcpy(copy, arg, (size_t)length);
     copy[length] = '\0';
     free(capture->argv[index]);
@@ -836,45 +836,45 @@ int32_t keel_process_capture_arg(int64_t handle, int64_t index, const char* arg,
     return 0;
 }
 
-int32_t keel_process_capture_run(int64_t handle, int64_t max_bytes, int64_t timeout_ns) {
+int32_t kovar_process_capture_run(int64_t handle, int64_t max_bytes, int64_t timeout_ns) {
     process_capture_t* capture = capture_from_handle(handle);
     if (!capture || max_bytes < 0 || (uint64_t)max_bytes > SIZE_MAX || timeout_ns < 0)
-        return KEEL_OS_INVALID;
+        return KOVAR_OS_INVALID;
     for (int64_t i = 0; i < capture->argc; ++i) {
-        if (!capture->argv[i]) return KEEL_OS_INVALID;
+        if (!capture->argv[i]) return KOVAR_OS_INVALID;
     }
-    keel_process_output_destroy(&capture->output);
-    return keel_process_run((const char* const*)capture->argv, (size_t)max_bytes, (uint64_t)timeout_ns,
-                            keel_cancel_current(), &capture->output);
+    kovar_process_output_destroy(&capture->output);
+    return kovar_process_run((const char* const*)capture->argv, (size_t)max_bytes, (uint64_t)timeout_ns,
+                            kovar_cancel_current(), &capture->output);
 }
 
-static keel_process_bytes_t* capture_stream(int64_t handle, int32_t stream) {
+static kovar_process_bytes_t* capture_stream(int64_t handle, int32_t stream) {
     process_capture_t* capture = capture_from_handle(handle);
     return stream == 0 ? &capture->output.stdout_bytes : &capture->output.stderr_bytes;
 }
 
-int64_t keel_process_capture_length(int64_t handle, int32_t stream) {
+int64_t kovar_process_capture_length(int64_t handle, int32_t stream) {
     return (int64_t)capture_stream(handle, stream)->len;
 }
 
-int64_t keel_process_capture_copy(int64_t handle, int32_t stream, int64_t buffer) {
-    keel_process_bytes_t* bytes = capture_stream(handle, stream);
-    if ((uint64_t)keel_bytes_capacity(buffer) < bytes->len) return KEEL_OS_INVALID;
-    if (bytes->len) memcpy(keel_bytes_data(buffer), bytes->data, bytes->len);
-    keel_bytes_commit(buffer, (int64_t)bytes->len);
+int64_t kovar_process_capture_copy(int64_t handle, int32_t stream, int64_t buffer) {
+    kovar_process_bytes_t* bytes = capture_stream(handle, stream);
+    if ((uint64_t)kovar_bytes_capacity(buffer) < bytes->len) return KOVAR_OS_INVALID;
+    if (bytes->len) memcpy(kovar_bytes_data(buffer), bytes->data, bytes->len);
+    kovar_bytes_commit(buffer, (int64_t)bytes->len);
     return (int64_t)bytes->len;
 }
 
-int64_t keel_process_capture_exit_code(int64_t handle) { return capture_from_handle(handle)->output.exit_code; }
-int32_t keel_process_capture_signal(int64_t handle) { return capture_from_handle(handle)->output.signal_num; }
-int32_t keel_process_capture_timed_out(int64_t handle) { return capture_from_handle(handle)->output.timed_out; }
+int64_t kovar_process_capture_exit_code(int64_t handle) { return capture_from_handle(handle)->output.exit_code; }
+int32_t kovar_process_capture_signal(int64_t handle) { return capture_from_handle(handle)->output.signal_num; }
+int32_t kovar_process_capture_timed_out(int64_t handle) { return capture_from_handle(handle)->output.timed_out; }
 
-void keel_process_capture_destroy(int64_t handle) {
+void kovar_process_capture_destroy(int64_t handle) {
     process_capture_t* capture = capture_from_handle(handle);
     if (!capture) return;
     for (int64_t i = 0; i < capture->argc; ++i) free(capture->argv[i]);
     free(capture->argv);
-    keel_process_output_destroy(&capture->output);
+    kovar_process_output_destroy(&capture->output);
     free(capture);
 }
 
@@ -904,12 +904,12 @@ static BOOL CALLBACK init_bcrypt(PINIT_ONCE once, PVOID arg, PVOID* context) {
 }
 #endif
 
-int32_t keel_crypto_random_bytes(uint8_t* out, size_t len) {
-    if (!out && len) return KEEL_CRYPTO_INVALID;
-    const char* failure = getenv("KEEL_CSPRNG_FAIL_TEST");
+int32_t kovar_crypto_random_bytes(uint8_t* out, size_t len) {
+    if (!out && len) return KOVAR_CRYPTO_INVALID;
+    const char* failure = getenv("KOVAR_CSPRNG_FAIL_TEST");
     if (failure && strcmp(failure, "1") == 0) {
         crypto_wipe(out, len);
-        return KEEL_CRYPTO_SYSTEM;
+        return KOVAR_CRYPTO_SYSTEM;
     }
     if (!len) return 0;
 #if defined(__APPLE__)
@@ -921,7 +921,7 @@ int32_t keel_crypto_random_bytes(uint8_t* out, size_t len) {
         if (read < 0 && errno == EINTR) continue;
         if (read <= 0) {
             crypto_wipe(out, len);
-            return KEEL_CRYPTO_SYSTEM;
+            return KOVAR_CRYPTO_SYSTEM;
         }
         at += (size_t)read;
     }
@@ -932,13 +932,13 @@ int32_t keel_crypto_random_bytes(uint8_t* out, size_t len) {
         const unsigned long use_system_preferred_rng = 2;
         if (!bcrypt_random || bcrypt_random(NULL, out + at, chunk, use_system_preferred_rng) != 0) {
             crypto_wipe(out, len);
-            return KEEL_CRYPTO_SYSTEM;
+            return KOVAR_CRYPTO_SYSTEM;
         }
         at += chunk;
     }
 #else
     crypto_wipe(out, len);
-    return KEEL_CRYPTO_SYSTEM;
+    return KOVAR_CRYPTO_SYSTEM;
 #endif
     return 0;
 }
@@ -1086,43 +1086,43 @@ static bool crypto_ready(void) {
 }
 
 static int32_t crypto_hmac_sha256(const uint8_t* key, size_t key_len, const uint8_t* data,
-                                  size_t len, uint8_t out[KEEL_SHA256_SIZE]) {
-    if (!crypto_ready()) return KEEL_CRYPTO_BACKEND;
+                                  size_t len, uint8_t out[KOVAR_SHA256_SIZE]) {
+    if (!crypto_ready()) return KOVAR_CRYPTO_BACKEND;
     const uint8_t empty = 0;
     size_t written = 0;
     bool ok = crypto.EVP_Q_mac(NULL, "HMAC", "provider=default", "SHA256", NULL,
                                key ? key : &empty, key_len, data ? data : &empty, len,
-                               out, KEEL_SHA256_SIZE, &written) && written == KEEL_SHA256_SIZE;
+                               out, KOVAR_SHA256_SIZE, &written) && written == KOVAR_SHA256_SIZE;
     if (ok) return 0;
-    crypto_wipe(out, KEEL_SHA256_SIZE);
-    return KEEL_CRYPTO_BACKEND;
+    crypto_wipe(out, KOVAR_SHA256_SIZE);
+    return KOVAR_CRYPTO_BACKEND;
 }
 
-int32_t keel_crypto_hkdf_sha256_extract(const uint8_t* salt, size_t salt_len,
+int32_t kovar_crypto_hkdf_sha256_extract(const uint8_t* salt, size_t salt_len,
                                       const uint8_t* ikm, size_t ikm_len, uint8_t prk[32]) {
-    if ((!salt && salt_len) || (!ikm && ikm_len) || !prk) return KEEL_CRYPTO_INVALID;
-    uint8_t zero_salt[KEEL_SHA256_SIZE] = {0};
+    if ((!salt && salt_len) || (!ikm && ikm_len) || !prk) return KOVAR_CRYPTO_INVALID;
+    uint8_t zero_salt[KOVAR_SHA256_SIZE] = {0};
     return crypto_hmac_sha256(salt_len ? salt : zero_salt, salt_len ? salt_len : sizeof(zero_salt),
                               ikm, ikm_len, prk);
 }
 
-int32_t keel_crypto_hkdf_sha256_expand(const uint8_t* prk, size_t prk_len,
+int32_t kovar_crypto_hkdf_sha256_expand(const uint8_t* prk, size_t prk_len,
                                      const uint8_t* info, size_t info_len, uint8_t* out, size_t len) {
-    if (!prk || prk_len < KEEL_SHA256_SIZE || (!info && info_len) || (!out && len) ||
-        len > KEEL_HKDF_SHA256_MAX || info_len > SIZE_MAX - KEEL_SHA256_SIZE - 1) return KEEL_CRYPTO_INVALID;
+    if (!prk || prk_len < KOVAR_SHA256_SIZE || (!info && info_len) || (!out && len) ||
+        len > KOVAR_HKDF_SHA256_MAX || info_len > SIZE_MAX - KOVAR_SHA256_SIZE - 1) return KOVAR_CRYPTO_INVALID;
     if (!len) return 0;
-    uint8_t* input = malloc(KEEL_SHA256_SIZE + info_len + 1);
-    if (!input) return KEEL_CRYPTO_SYSTEM;
-    if (info_len) memcpy(input + KEEL_SHA256_SIZE, info, info_len);
-    size_t start = KEEL_SHA256_SIZE;
+    uint8_t* input = malloc(KOVAR_SHA256_SIZE + info_len + 1);
+    if (!input) return KOVAR_CRYPTO_SYSTEM;
+    if (info_len) memcpy(input + KOVAR_SHA256_SIZE, info, info_len);
+    size_t start = KOVAR_SHA256_SIZE;
     size_t at = 0;
     unsigned counter = 1;
     int32_t status = 0;
     while (at < len) {
-        uint8_t block[KEEL_SHA256_SIZE];
-        input[KEEL_SHA256_SIZE + info_len] = (uint8_t)counter++;
+        uint8_t block[KOVAR_SHA256_SIZE];
+        input[KOVAR_SHA256_SIZE + info_len] = (uint8_t)counter++;
         status = crypto_hmac_sha256(prk, prk_len, input + start,
-                                    KEEL_SHA256_SIZE - start + info_len + 1, block);
+                                    KOVAR_SHA256_SIZE - start + info_len + 1, block);
         if (status == 0) {
             size_t count = len - at < sizeof(block) ? len - at : sizeof(block);
             memcpy(out + at, block, count);
@@ -1134,17 +1134,17 @@ int32_t keel_crypto_hkdf_sha256_expand(const uint8_t* prk, size_t prk_len,
         if (status != 0) break;
     }
     if (status != 0) crypto_wipe(out, len);
-    crypto_wipe(input, KEEL_SHA256_SIZE);
+    crypto_wipe(input, KOVAR_SHA256_SIZE);
     free(input);
     return status;
 }
 
-int32_t keel_crypto_hkdf_sha256(const uint8_t* salt, size_t salt_len,
+int32_t kovar_crypto_hkdf_sha256(const uint8_t* salt, size_t salt_len,
                               const uint8_t* ikm, size_t ikm_len, const uint8_t* info,
                               size_t info_len, uint8_t* out, size_t len) {
-    uint8_t prk[KEEL_SHA256_SIZE];
-    int32_t status = keel_crypto_hkdf_sha256_extract(salt, salt_len, ikm, ikm_len, prk);
-    if (status == 0) status = keel_crypto_hkdf_sha256_expand(prk, sizeof(prk), info, info_len, out, len);
+    uint8_t prk[KOVAR_SHA256_SIZE];
+    int32_t status = kovar_crypto_hkdf_sha256_extract(salt, salt_len, ikm, ikm_len, prk);
+    if (status == 0) status = kovar_crypto_hkdf_sha256_expand(prk, sizeof(prk), info, info_len, out, len);
     crypto_wipe(prk, sizeof(prk));
     return status;
 }
@@ -1169,13 +1169,13 @@ static int32_t crypto_aead(bool seal, const uint8_t key[32], const uint8_t nonce
                            uint8_t* out) {
     enum { EVP_CTRL_AEAD_GET_TAG = 0x10, EVP_CTRL_AEAD_SET_TAG = 0x11 };
     if (!key || !nonce || (!aad && aad_len) || (!in && payload_len) || (!out && payload_len) ||
-        payload_len > UINT64_C(0xffffffff) * 64) return KEEL_CRYPTO_INVALID;
-    if (!crypto_ready()) return KEEL_CRYPTO_BACKEND;
-    int32_t result = KEEL_CRYPTO_BACKEND;
+        payload_len > UINT64_C(0xffffffff) * 64) return KOVAR_CRYPTO_INVALID;
+    if (!crypto_ready()) return KOVAR_CRYPTO_BACKEND;
+    int32_t result = KOVAR_CRYPTO_BACKEND;
     EVP_CIPHER* cipher = crypto.EVP_CIPHER_fetch(NULL, "CHACHA20-POLY1305", "provider=default");
     EVP_CIPHER_CTX* ctx = cipher ? crypto.EVP_CIPHER_CTX_new() : NULL;
     if (!ctx || crypto.EVP_CipherInit_ex2(ctx, cipher, key, nonce, seal, NULL) != 1) goto done;
-    uint8_t tag[KEEL_POLY1305_TAG_SIZE];
+    uint8_t tag[KOVAR_POLY1305_TAG_SIZE];
     if (!seal) {
         memcpy(tag, in + payload_len, sizeof(tag));
         if (crypto.EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, sizeof(tag), tag) != 1) goto done;
@@ -1183,12 +1183,12 @@ static int32_t crypto_aead(bool seal, const uint8_t key[32], const uint8_t nonce
     if (!crypto_cipher_update(ctx, NULL, aad, aad_len) ||
         !crypto_cipher_update(ctx, out, in, payload_len)) goto done;
 
-    uint8_t tail[KEEL_CHACHA20_KEY_SIZE];
+    uint8_t tail[KOVAR_CHACHA20_KEY_SIZE];
     int written = 0;
     int ok = crypto.EVP_CipherFinal_ex(ctx, tail, &written);
     crypto_wipe(tail, sizeof(tail));
     if (!seal && ok != 1) {
-        result = KEEL_CRYPTO_AUTH;
+        result = KOVAR_CRYPTO_AUTH;
         goto done;
     }
     if (ok != 1 || written != 0) goto done;
@@ -1199,76 +1199,76 @@ static int32_t crypto_aead(bool seal, const uint8_t key[32], const uint8_t nonce
 done:
     crypto.EVP_CIPHER_CTX_free(ctx);
     crypto.EVP_CIPHER_free(cipher);
-    if (result != 0) crypto_wipe(out, payload_len + (seal ? KEEL_POLY1305_TAG_SIZE : 0));
+    if (result != 0) crypto_wipe(out, payload_len + (seal ? KOVAR_POLY1305_TAG_SIZE : 0));
     return result;
 }
 
-int32_t keel_crypto_chacha20_poly1305_seal(const uint8_t key[32], const uint8_t nonce[12],
+int32_t kovar_crypto_chacha20_poly1305_seal(const uint8_t key[32], const uint8_t nonce[12],
                                         const uint8_t* aad, size_t aad_len,
                                         const uint8_t* plain, size_t len, uint8_t* sealed) {
-    if (!sealed || len > SIZE_MAX - KEEL_POLY1305_TAG_SIZE) return KEEL_CRYPTO_INVALID;
+    if (!sealed || len > SIZE_MAX - KOVAR_POLY1305_TAG_SIZE) return KOVAR_CRYPTO_INVALID;
     return crypto_aead(true, key, nonce, aad, aad_len, plain, len, sealed);
 }
 
-int32_t keel_crypto_chacha20_poly1305_open(const uint8_t key[32], const uint8_t nonce[12],
+int32_t kovar_crypto_chacha20_poly1305_open(const uint8_t key[32], const uint8_t nonce[12],
                                         const uint8_t* aad, size_t aad_len,
                                         const uint8_t* sealed, size_t len, uint8_t* plain) {
-    if (!sealed || len < KEEL_POLY1305_TAG_SIZE) return KEEL_CRYPTO_INVALID;
-    return crypto_aead(false, key, nonce, aad, aad_len, sealed, len - KEEL_POLY1305_TAG_SIZE, plain);
+    if (!sealed || len < KOVAR_POLY1305_TAG_SIZE) return KOVAR_CRYPTO_INVALID;
+    return crypto_aead(false, key, nonce, aad, aad_len, sealed, len - KOVAR_POLY1305_TAG_SIZE, plain);
 }
 
-static uint8_t* crypto_buffer(int64_t handle) { return (uint8_t*)keel_bytes_data(handle); }
-static size_t crypto_size(int64_t handle) { return (size_t)keel_bytes_len(handle); }
+static uint8_t* crypto_buffer(int64_t handle) { return (uint8_t*)kovar_bytes_data(handle); }
+static size_t crypto_size(int64_t handle) { return (size_t)kovar_bytes_len(handle); }
 
-void keel_crypto_wipe_buffer(int64_t out) {
+void kovar_crypto_wipe_buffer(int64_t out) {
     if (!out) return;
     crypto_wipe(crypto_buffer(out), crypto_size(out));
-    keel_bytes_commit(out, 0);
+    kovar_bytes_commit(out, 0);
 }
 
 static int32_t crypto_commit(int64_t out, int32_t status, size_t size) {
-    if (status == 0) keel_bytes_commit(out, (int64_t)size);
+    if (status == 0) kovar_bytes_commit(out, (int64_t)size);
     return status;
 }
 
-int32_t keel_crypto_random_buffer(int64_t out) {
-    if (!out) return KEEL_CRYPTO_INVALID;
-    keel_crypto_wipe_buffer(out);
-    size_t count = (size_t)keel_bytes_capacity(out);
-    return crypto_commit(out, keel_crypto_random_bytes(crypto_buffer(out), count), count);
+int32_t kovar_crypto_random_buffer(int64_t out) {
+    if (!out) return KOVAR_CRYPTO_INVALID;
+    kovar_crypto_wipe_buffer(out);
+    size_t count = (size_t)kovar_bytes_capacity(out);
+    return crypto_commit(out, kovar_crypto_random_bytes(crypto_buffer(out), count), count);
 }
 
-int32_t keel_crypto_hkdf_extract_buffer(int64_t salt, int64_t ikm, int64_t out) {
-    if (!out || !salt || !ikm || salt == out || ikm == out) return KEEL_CRYPTO_INVALID;
-    keel_crypto_wipe_buffer(out);
-    if (keel_bytes_capacity(out) < KEEL_SHA256_SIZE) return KEEL_CRYPTO_INVALID;
-    return crypto_commit(out, keel_crypto_hkdf_sha256_extract(crypto_buffer(salt), crypto_size(salt),
-                         crypto_buffer(ikm), crypto_size(ikm), crypto_buffer(out)), KEEL_SHA256_SIZE);
+int32_t kovar_crypto_hkdf_extract_buffer(int64_t salt, int64_t ikm, int64_t out) {
+    if (!out || !salt || !ikm || salt == out || ikm == out) return KOVAR_CRYPTO_INVALID;
+    kovar_crypto_wipe_buffer(out);
+    if (kovar_bytes_capacity(out) < KOVAR_SHA256_SIZE) return KOVAR_CRYPTO_INVALID;
+    return crypto_commit(out, kovar_crypto_hkdf_sha256_extract(crypto_buffer(salt), crypto_size(salt),
+                         crypto_buffer(ikm), crypto_size(ikm), crypto_buffer(out)), KOVAR_SHA256_SIZE);
 }
 
-int32_t keel_crypto_hkdf_expand_buffer(int64_t prk, int64_t info, int64_t out) {
-    if (!out || !prk || !info || prk == out || info == out) return KEEL_CRYPTO_INVALID;
-    keel_crypto_wipe_buffer(out);
-    size_t count = (size_t)keel_bytes_capacity(out);
-    return crypto_commit(out, keel_crypto_hkdf_sha256_expand(crypto_buffer(prk), crypto_size(prk),
+int32_t kovar_crypto_hkdf_expand_buffer(int64_t prk, int64_t info, int64_t out) {
+    if (!out || !prk || !info || prk == out || info == out) return KOVAR_CRYPTO_INVALID;
+    kovar_crypto_wipe_buffer(out);
+    size_t count = (size_t)kovar_bytes_capacity(out);
+    return crypto_commit(out, kovar_crypto_hkdf_sha256_expand(crypto_buffer(prk), crypto_size(prk),
                          crypto_buffer(info), crypto_size(info), crypto_buffer(out), count), count);
 }
 
-int32_t keel_crypto_aead_buffer(int32_t seal, int64_t key, int64_t nonce, int64_t aad,
+int32_t kovar_crypto_aead_buffer(int32_t seal, int64_t key, int64_t nonce, int64_t aad,
                                int64_t input, int64_t out) {
     if (!key || !nonce || !aad || !input || !out || out == key || out == nonce ||
-        out == aad || out == input) return KEEL_CRYPTO_INVALID;
-    keel_crypto_wipe_buffer(out);
-    if (crypto_size(key) != KEEL_CHACHA20_KEY_SIZE || crypto_size(nonce) != KEEL_CHACHA20_NONCE_SIZE)
-        return KEEL_CRYPTO_INVALID;
+        out == aad || out == input) return KOVAR_CRYPTO_INVALID;
+    kovar_crypto_wipe_buffer(out);
+    if (crypto_size(key) != KOVAR_CHACHA20_KEY_SIZE || crypto_size(nonce) != KOVAR_CHACHA20_NONCE_SIZE)
+        return KOVAR_CRYPTO_INVALID;
     size_t in_len = crypto_size(input);
-    if (seal ? in_len > SIZE_MAX - KEEL_POLY1305_TAG_SIZE : in_len < KEEL_POLY1305_TAG_SIZE)
-        return KEEL_CRYPTO_INVALID;
-    size_t out_len = seal ? in_len + KEEL_POLY1305_TAG_SIZE : in_len - KEEL_POLY1305_TAG_SIZE;
-    if (out_len > (size_t)keel_bytes_capacity(out)) return KEEL_CRYPTO_INVALID;
-    int32_t status = seal ? keel_crypto_chacha20_poly1305_seal(crypto_buffer(key), crypto_buffer(nonce),
+    if (seal ? in_len > SIZE_MAX - KOVAR_POLY1305_TAG_SIZE : in_len < KOVAR_POLY1305_TAG_SIZE)
+        return KOVAR_CRYPTO_INVALID;
+    size_t out_len = seal ? in_len + KOVAR_POLY1305_TAG_SIZE : in_len - KOVAR_POLY1305_TAG_SIZE;
+    if (out_len > (size_t)kovar_bytes_capacity(out)) return KOVAR_CRYPTO_INVALID;
+    int32_t status = seal ? kovar_crypto_chacha20_poly1305_seal(crypto_buffer(key), crypto_buffer(nonce),
                               crypto_buffer(aad), crypto_size(aad), crypto_buffer(input), in_len, crypto_buffer(out))
-                          : keel_crypto_chacha20_poly1305_open(crypto_buffer(key), crypto_buffer(nonce),
+                          : kovar_crypto_chacha20_poly1305_open(crypto_buffer(key), crypto_buffer(nonce),
                               crypto_buffer(aad), crypto_size(aad), crypto_buffer(input), in_len, crypto_buffer(out));
     return crypto_commit(out, status, out_len);
 }
@@ -1314,31 +1314,31 @@ static bool jwt_base64url_decode(const uint8_t* in, size_t len, uint8_t* out) {
     return (accumulator & ((1U << bits) - 1)) == 0;
 }
 
-int32_t keel_crypto_jwt_base64url(int32_t encode, const char* text, int64_t len,
+int32_t kovar_crypto_jwt_base64url(int32_t encode, const char* text, int64_t len,
                                  int64_t start, int64_t end, int64_t out) {
     if (!text || !out || start < 0 || end < start || end > len || (uint64_t)len > SIZE_MAX)
-        return KEEL_CRYPTO_INVALID;
-    keel_crypto_wipe_buffer(out);
+        return KOVAR_CRYPTO_INVALID;
+    kovar_crypto_wipe_buffer(out);
     size_t input_len = (size_t)(end - start);
     const uint8_t* input = (const uint8_t*)text + start;
-    size_t capacity = (size_t)keel_bytes_capacity(out);
+    size_t capacity = (size_t)kovar_bytes_capacity(out);
     uint8_t* output = crypto_buffer(out);
     size_t size;
     if (encode) {
         size_t extra = (input_len % 3) ? input_len % 3 + 1 : 0;
-        if (input_len / 3 > (SIZE_MAX - extra) / 4) return KEEL_CRYPTO_INVALID;
+        if (input_len / 3 > (SIZE_MAX - extra) / 4) return KOVAR_CRYPTO_INVALID;
         size = input_len / 3 * 4 + extra;
-        if (size > capacity) return KEEL_CRYPTO_INVALID;
+        if (size > capacity) return KOVAR_CRYPTO_INVALID;
         jwt_base64url_encode(input, input_len, output);
     } else {
-        if (!input_len || input_len % 4 == 1) return KEEL_CRYPTO_INVALID;
+        if (!input_len || input_len % 4 == 1) return KOVAR_CRYPTO_INVALID;
         size = input_len / 4 * 3 + input_len % 4 * 3 / 4;
-        if (size > capacity || !jwt_base64url_decode(input, input_len, output)) return KEEL_CRYPTO_INVALID;
+        if (size > capacity || !jwt_base64url_decode(input, input_len, output)) return KOVAR_CRYPTO_INVALID;
     }
     return crypto_commit(out, 0, size);
 }
 
-int64_t keel_crypto_jwt_find_dot(const char* text, int64_t len, int64_t start) {
+int64_t kovar_crypto_jwt_find_dot(const char* text, int64_t len, int64_t start) {
     if (!text || start < 0 || start >= len || (uint64_t)len > SIZE_MAX) return -1;
     const char* dot = memchr(text + start, '.', (size_t)(len - start));
     return dot ? dot - text : -1;
@@ -1347,8 +1347,8 @@ int64_t keel_crypto_jwt_find_dot(const char* text, int64_t len, int64_t start) {
 static int32_t jwt_signature(const char* input, int64_t input_len, const char* secret,
                               int64_t secret_len, uint8_t signature[JWT_HS256_SIGNATURE_LEN]) {
     if (!input || input_len <= 0 || (uint64_t)input_len > SIZE_MAX ||
-        !secret || secret_len <= 0 || (uint64_t)secret_len > SIZE_MAX) return KEEL_CRYPTO_INVALID;
-    uint8_t digest[KEEL_SHA256_SIZE];
+        !secret || secret_len <= 0 || (uint64_t)secret_len > SIZE_MAX) return KOVAR_CRYPTO_INVALID;
+    uint8_t digest[KOVAR_SHA256_SIZE];
     int32_t status = crypto_hmac_sha256((const uint8_t*)secret, (size_t)secret_len,
                                        (const uint8_t*)input, (size_t)input_len, digest);
     if (status != 0) return status;
@@ -1358,31 +1358,31 @@ static int32_t jwt_signature(const char* input, int64_t input_len, const char* s
     return 0;
 }
 
-int32_t keel_crypto_jwt_signature(const char* signing_input, int64_t input_len,
+int32_t kovar_crypto_jwt_signature(const char* signing_input, int64_t input_len,
                                   const char* secret, int64_t secret_len, int64_t out) {
-    if (!out) return KEEL_CRYPTO_INVALID;
-    keel_crypto_wipe_buffer(out);
-    if (keel_bytes_capacity(out) < JWT_HS256_SIGNATURE_LEN) return KEEL_CRYPTO_INVALID;
+    if (!out) return KOVAR_CRYPTO_INVALID;
+    kovar_crypto_wipe_buffer(out);
+    if (kovar_bytes_capacity(out) < JWT_HS256_SIGNATURE_LEN) return KOVAR_CRYPTO_INVALID;
     return crypto_commit(out, jwt_signature(signing_input, input_len, secret, secret_len,
                          crypto_buffer(out)), JWT_HS256_SIGNATURE_LEN);
 }
 
-int32_t keel_crypto_jwt_verify_signature(const char* token, int64_t token_len, int64_t input_len,
+int32_t kovar_crypto_jwt_verify_signature(const char* token, int64_t token_len, int64_t input_len,
                                          const char* secret, int64_t secret_len) {
     if (!token || input_len <= 0 || token_len <= input_len || (uint64_t)token_len > SIZE_MAX ||
         token_len - input_len != JWT_HS256_SIGNATURE_LEN + 1 || token[input_len] != '.')
-        return KEEL_CRYPTO_AUTH;
+        return KOVAR_CRYPTO_AUTH;
     uint8_t expected[JWT_HS256_SIGNATURE_LEN];
     int32_t status = jwt_signature(token, input_len, secret, secret_len, expected);
     if (status == 0 && crypto.CRYPTO_memcmp(expected, token + input_len + 1, sizeof(expected)) != 0)
-        status = KEEL_CRYPTO_AUTH;
+        status = KOVAR_CRYPTO_AUTH;
     crypto_wipe(expected, sizeof(expected));
     return status;
 }
 
 static bool jwt_digit(char ch) { return ch >= '0' && ch <= '9'; }
 
-int32_t keel_crypto_jwt_compare_date(const char* text, int64_t len, int64_t now) {
+int32_t kovar_crypto_jwt_compare_date(const char* text, int64_t len, int64_t now) {
     if (!text || len < 1 || (uint64_t)len > SIZE_MAX || now <= 0) return 2;
     int64_t at = 0;
     bool negative = text[at] == '-';

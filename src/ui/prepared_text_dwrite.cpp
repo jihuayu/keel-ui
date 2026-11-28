@@ -11,7 +11,7 @@
 #include <cmath>
 #include <limits>
 
-namespace keel::ui {
+namespace kovar::ui {
 namespace {
 
 template<class T>
@@ -138,4 +138,4 @@ PreparedTextHandle shape_platform_text(std::string_view text, uint32_t font, flo
     return prepared;
 }
 
-} // namespace keel::ui
+} // namespace kovar::ui

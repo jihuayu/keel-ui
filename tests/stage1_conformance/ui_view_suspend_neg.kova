@@ -1,0 +1,9 @@
+import x.ui
+
+extern "c" fn kovar_coro_yield()
+
+fn wait() { unsafe { kovar_coro_yield() } }
+
+pub @x.ui.view fn invalid() {
+    wait()
+}

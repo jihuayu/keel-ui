@@ -5,10 +5,10 @@
 #define _DARWIN_C_SOURCE
 #endif
 
-#include "keel/runtime/rt_net_public.h"
-#include "keel/runtime/rt_collections.h"
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_io.h"
+#include "kovar/runtime/rt_net_public.h"
+#include "kovar/runtime/rt_collections.h"
+#include "kovar/runtime/rt_internal.h"
+#include "kovar/runtime/rt_io.h"
 
 #include <limits.h>
 #include <stdatomic.h>
@@ -72,7 +72,7 @@ typedef struct {
     uint8_t bytes[16];
 } egress_address_t;
 
-typedef struct keel_net_egress_rule {
+typedef struct kovar_net_egress_rule {
     egress_rule_kind_t kind;
     uint16_t port;
     unsigned prefix;
@@ -171,18 +171,18 @@ static bool egress_parse_rule(const char* text, egress_rule_t* rule) {
     return true;
 }
 
-static void egress_dispose(keel_scoped_slot_t* slot) {
-    keel_net_egress_policy_t* policy = (keel_net_egress_policy_t*)slot;
+static void egress_dispose(kovar_scoped_slot_t* slot) {
+    kovar_net_egress_policy_t* policy = (kovar_net_egress_policy_t*)slot;
     free(policy->rules);
 }
 
-bool keel_net_egress_push_allowlist(keel_net_egress_policy_t* policy,
+bool kovar_net_egress_push_allowlist(kovar_net_egress_policy_t* policy,
                                    const char* const* entries, size_t count) {
     if (!policy || (count && !entries) || count > SIZE_MAX / sizeof(egress_rule_t)) return false;
-    const keel_net_egress_policy_t* outer = keel_scoped_slot_current(KEEL_SCOPED_SLOT_NET_EGRESS);
-    if (count && !outer && !keel_cap_require(KEEL_CAP_NET_EGRESS | KEEL_CAP_UNRESTRICTED_EGRESS))
+    const kovar_net_egress_policy_t* outer = kovar_scoped_slot_current(KOVAR_SCOPED_SLOT_NET_EGRESS);
+    if (count && !outer && !kovar_cap_require(KOVAR_CAP_NET_EGRESS | KOVAR_CAP_UNRESTRICTED_EGRESS))
         return false;
-    for (const keel_net_egress_policy_t* scope = outer; scope; scope = scope->outer) {
+    for (const kovar_net_egress_policy_t* scope = outer; scope; scope = scope->outer) {
         if (scope == policy) return false;
     }
     egress_rule_t* rules = count ? calloc(count, sizeof(*rules)) : NULL;
@@ -196,12 +196,12 @@ bool keel_net_egress_push_allowlist(keel_net_egress_policy_t* policy,
     policy->rules = rules;
     policy->count = count;
     policy->outer = outer;
-    keel_scoped_slot_push(&policy->slot, KEEL_SCOPED_SLOT_NET_EGRESS, policy, egress_dispose);
+    kovar_scoped_slot_push(&policy->slot, KOVAR_SCOPED_SLOT_NET_EGRESS, policy, egress_dispose);
     return true;
 }
 
-void keel_net_egress_pop(keel_net_egress_policy_t* policy) {
-    keel_scoped_slot_pop(&policy->slot);
+void kovar_net_egress_pop(kovar_net_egress_policy_t* policy) {
+    kovar_scoped_slot_pop(&policy->slot);
 }
 
 static const uint8_t* egress_ipv4(const egress_address_t* address) {
@@ -251,10 +251,10 @@ static bool egress_rule_matches(const egress_rule_t* rule, const char* name, int
 
 static bool egress_check(const char* host, int64_t port, const struct addrinfo* resolved, bool resolving) {
     if (!host || !*host || port < 0 || port > UINT16_MAX) return false;
-    keel_attenuation_cap_t cap = keel_cap_current();
-    if (!(cap.mask & KEEL_CAP_NET_EGRESS)) return false;
-    const keel_net_egress_policy_t* policy = keel_scoped_slot_current(KEEL_SCOPED_SLOT_NET_EGRESS);
-    if (!policy) return (cap.mask & KEEL_CAP_UNRESTRICTED_EGRESS) != 0;
+    kovar_attenuation_cap_t cap = kovar_cap_current();
+    if (!(cap.mask & KOVAR_CAP_NET_EGRESS)) return false;
+    const kovar_net_egress_policy_t* policy = kovar_scoped_slot_current(KOVAR_SCOPED_SLOT_NET_EGRESS);
+    if (!policy) return (cap.mask & KOVAR_CAP_UNRESTRICTED_EGRESS) != 0;
 
     egress_address_t literal = {0}, endpoint = {0};
     bool numeric = egress_parse_address(host, &literal);
@@ -279,7 +279,7 @@ static bool egress_check(const char* host, int64_t port, const struct addrinfo* 
     return true;
 }
 
-bool keel_net_egress_check(const char* host, int64_t port) {
+bool kovar_net_egress_check(const char* host, int64_t port) {
     return egress_check(host, port, NULL, false);
 }
 
@@ -288,16 +288,16 @@ enum { DNS_WORKERS = 2, DNS_QUEUE_CAPACITY = 64, DNS_HOST_CAPACITY = 1025 };
 typedef struct dns_job {
     atomic_uint refs;
     atomic_bool abandoned;
-    keel_completion_t done;
+    kovar_completion_t done;
     char host[DNS_HOST_CAPACITY];
     char service[6];
     int socket_type;
     struct addrinfo* addresses;
 } dns_job_t;
 
-static keel_offload_pool_t* dns_pool;
-static keel_os_mutex_t dns_gate;
-static keel_os_cond_t dns_available;
+static kovar_offload_pool_t* dns_pool;
+static kovar_os_mutex_t dns_gate;
+static kovar_os_cond_t dns_available;
 static dns_job_t* dns_queue[DNS_QUEUE_CAPACITY];
 static size_t dns_head;
 static size_t dns_count;
@@ -335,42 +335,42 @@ static int64_t dns_run(void* arg) {
 static void dns_dispatch(void* unused) {
     (void)unused;
     for (;;) {
-        keel_os_mutex_lock(&dns_gate);
-        while (!dns_count) keel_os_cond_wait(&dns_available, &dns_gate, 0);
+        kovar_os_mutex_lock(&dns_gate);
+        while (!dns_count) kovar_os_cond_wait(&dns_available, &dns_gate, 0);
         dns_job_t* job = dns_queue[dns_head];
         dns_head = (dns_head + 1) % DNS_QUEUE_CAPACITY;
         --dns_count;
-        keel_os_mutex_unlock(&dns_gate);
+        kovar_os_mutex_unlock(&dns_gate);
 
         if (!atomic_load_explicit(&job->abandoned, memory_order_acquire)) {
-            (void)keel_offload_pool_run(dns_pool, dns_run, job, NULL, NULL);
+            (void)kovar_offload_pool_run(dns_pool, dns_run, job, NULL, NULL);
         }
         /* Publication happens before the completion latch releases the caller.
          * The dispatcher still owns a reference if the caller has left. */
-        keel_completion_complete(&job->done);
+        kovar_completion_complete(&job->done);
         dns_release(job);
     }
 }
 
 static void dns_init(void) {
-    if (!keel_os_mutex_init(&dns_gate)) return;
-    if (!keel_os_cond_init(&dns_available)) {
-        keel_os_mutex_destroy(&dns_gate);
+    if (!kovar_os_mutex_init(&dns_gate)) return;
+    if (!kovar_os_cond_init(&dns_available)) {
+        kovar_os_mutex_destroy(&dns_gate);
         return;
     }
-    dns_pool = keel_offload_pool_create(DNS_WORKERS, DNS_WORKERS);
+    dns_pool = kovar_offload_pool_create(DNS_WORKERS, DNS_WORKERS);
     unsigned started = 0;
     while (dns_pool && started < DNS_WORKERS) {
-        keel_os_thread_t dispatcher;
-        if (!keel_os_thread_start(&dispatcher, dns_dispatch, NULL)) break;
-        keel_os_thread_detach(dispatcher);
+        kovar_os_thread_t dispatcher;
+        if (!kovar_os_thread_start(&dispatcher, dns_dispatch, NULL)) break;
+        kovar_os_thread_detach(dispatcher);
         ++started;
     }
     if (!started) {
-        if (dns_pool) keel_offload_pool_destroy(dns_pool);
+        if (dns_pool) kovar_offload_pool_destroy(dns_pool);
         dns_pool = NULL;
-        keel_os_cond_destroy(&dns_available);
-        keel_os_mutex_destroy(&dns_gate);
+        kovar_os_cond_destroy(&dns_available);
+        kovar_os_mutex_destroy(&dns_gate);
     }
 }
 
@@ -398,13 +398,13 @@ typedef enum {
 } resolve_mode_t;
 
 static struct addrinfo* resolve(const char* host, int64_t port, int type, resolve_mode_t mode) {
-    if (!host || !host[0] || port < 0 || port > UINT16_MAX || !keel_default_reactor()) return NULL;
+    if (!host || !host[0] || port < 0 || port > UINT16_MAX || !kovar_default_reactor()) return NULL;
     size_t host_length = 0;
     while (host_length < DNS_HOST_CAPACITY && host[host_length]) ++host_length;
     if (host_length == DNS_HOST_CAPACITY) return NULL;
 
-    keel_cancel_state_t* cancel = keel_cancel_current();
-    if (keel_cancel_is_canceled(cancel)) return NULL;
+    kovar_cancel_state_t* cancel = kovar_cancel_current();
+    if (kovar_cancel_is_canceled(cancel)) return NULL;
     char service[6];
     snprintf(service, sizeof(service), "%u", (unsigned)port);
     if (mode != RESOLVE_OFFLOAD) {
@@ -412,31 +412,31 @@ static struct addrinfo* resolve(const char* host, int64_t port, int type, resolv
         if (numeric) return numeric;
     }
     /* Bind DNS needs hostname authority. An IP rule cannot authorize a lookup. */
-    if (mode == RESOLVE_BIND && !keel_net_egress_check(host, port)) return NULL;
+    if (mode == RESOLVE_BIND && !kovar_net_egress_check(host, port)) return NULL;
     if (!dns_ready()) return NULL;
 
     dns_job_t* job = calloc(1, sizeof(*job));
     if (!job) return NULL;
     atomic_init(&job->refs, 2);
     atomic_init(&job->abandoned, false);
-    keel_completion_init(&job->done);
+    kovar_completion_init(&job->done);
     memcpy(job->host, host, host_length + 1);
     memcpy(job->service, service, strlen(service) + 1);
     job->socket_type = type;
 
-    keel_os_mutex_lock(&dns_gate);
+    kovar_os_mutex_lock(&dns_gate);
     if (dns_count == DNS_QUEUE_CAPACITY) {
-        keel_os_mutex_unlock(&dns_gate);
+        kovar_os_mutex_unlock(&dns_gate);
         free(job);
         return NULL;
     }
     dns_queue[(dns_head + dns_count) % DNS_QUEUE_CAPACITY] = job;
     ++dns_count;
-    keel_os_cond_signal(&dns_available);
-    keel_os_mutex_unlock(&dns_gate);
+    kovar_os_cond_signal(&dns_available);
+    kovar_os_mutex_unlock(&dns_gate);
 
     struct addrinfo* addresses = NULL;
-    if (keel_completion_wait(&job->done, cancel, 0) == KEEL_WAIT_OK) {
+    if (kovar_completion_wait(&job->done, cancel, 0) == KOVAR_WAIT_OK) {
         addresses = job->addresses;
         job->addresses = NULL;
     } else {
@@ -452,7 +452,7 @@ static bool numeric_address(const struct addrinfo* address, char* text, net_sock
                     text, capacity, NULL, 0, NI_NUMERICHOST) == 0;
 }
 
-const char* keel_net_resolve_host(const char* host, int64_t port) {
+const char* kovar_net_resolve_host(const char* host, int64_t port) {
     if (!egress_check(host, port, NULL, true)) return "";
     struct addrinfo* addresses = resolve(host, port, SOCK_STREAM, RESOLVE_OFFLOAD);
     if (!addresses) return "";
@@ -468,7 +468,7 @@ const char* keel_net_resolve_host(const char* host, int64_t port) {
             capacity += extra;
         }
     }
-    char* result = capacity ? keel_rt_alloc_cstr(capacity - 1) : NULL;
+    char* result = capacity ? kovar_rt_alloc_cstr(capacity - 1) : NULL;
     if (result) {
         size_t used = 0;
         for (const struct addrinfo* addr = addresses; addr; addr = addr->ai_next) {
@@ -502,12 +502,12 @@ static net_socket_t open_socket(const struct addrinfo* address, int type) {
     if (type == SOCK_STREAM && !set_flag(fd, IPPROTO_TCP, TCP_NODELAY)) goto fail;
     return fd;
 fail:
-    keel_tcp_close((int64_t)fd);
+    kovar_tcp_close((int64_t)fd);
     return NET_INVALID_SOCKET;
 }
 
 static int64_t bind_socket(const char* host, int64_t port, int type) {
-    if (!keel_cap_require(KEEL_CAP_NET_LISTEN)) return -1;
+    if (!kovar_cap_require(KOVAR_CAP_NET_LISTEN)) return -1;
     struct addrinfo* addresses = resolve(host, port, type, RESOLVE_BIND);
     if (!addresses) return -1;
     int64_t result = -1;
@@ -527,18 +527,18 @@ static int64_t bind_socket(const char* host, int64_t port, int type) {
             result = (int64_t)fd;
             break;
         }
-        keel_tcp_close((int64_t)fd);
+        kovar_tcp_close((int64_t)fd);
     }
     freeaddrinfo(addresses);
     return result;
 }
 
-int64_t keel_tcp_listen_addr(const char* host, int64_t port) { return bind_socket(host, port, SOCK_STREAM); }
-int64_t keel_udp_bind_addr(const char* host, int64_t port) { return bind_socket(host, port, SOCK_DGRAM); }
+int64_t kovar_tcp_listen_addr(const char* host, int64_t port) { return bind_socket(host, port, SOCK_STREAM); }
+int64_t kovar_udp_bind_addr(const char* host, int64_t port) { return bind_socket(host, port, SOCK_DGRAM); }
 
 static bool wait_socket(net_socket_t fd, unsigned events) {
-    return keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)fd, events,
-                                keel_cancel_current(), 0) == KEEL_IO_OK;
+    return kovar_reactor_wait_fd(kovar_default_reactor(), (intptr_t)fd, events,
+                                kovar_cancel_current(), 0) == KOVAR_IO_OK;
 }
 
 static bool would_block(int error) {
@@ -554,17 +554,17 @@ static bool connect_socket(net_socket_t fd, const struct addrinfo* addr) {
     if (!would_block(error) && error != NET_IN_PROGRESS &&
         error != NET_ALREADY && error != NET_INTERRUPTED) return false;
     net_socklen_t length = sizeof(error);
-    return wait_socket(fd, KEEL_REACTOR_WRITE) &&
+    return wait_socket(fd, KOVAR_REACTOR_WRITE) &&
         getsockopt(fd, SOL_SOCKET, SO_ERROR, (char*)&error, &length) == 0 && error == 0;
 }
 
-int64_t keel_tcp_connect_addr(const char* host, int64_t port) {
+int64_t kovar_tcp_connect_addr(const char* host, int64_t port) {
     if (port <= 0 || !egress_check(host, port, NULL, true)) return -1;
     struct addrinfo* addresses = resolve(host, port, SOCK_STREAM, RESOLVE_DESTINATION);
     if (!addresses) return -1;
     int64_t result = -1;
     for (const struct addrinfo* addr = addresses; addr; addr = addr->ai_next) {
-        if (keel_cancel_is_canceled(keel_cancel_current())) break;
+        if (kovar_cancel_is_canceled(kovar_cancel_current())) break;
         if (!egress_check(host, port, addr, false)) continue;
         net_socket_t fd = open_socket(addr, SOCK_STREAM);
         if (fd == NET_INVALID_SOCKET) continue;
@@ -572,7 +572,7 @@ int64_t keel_tcp_connect_addr(const char* host, int64_t port) {
             result = (int64_t)fd;
             break;
         }
-        keel_tcp_close((int64_t)fd);
+        kovar_tcp_close((int64_t)fd);
     }
     freeaddrinfo(addresses);
     return result;
@@ -583,7 +583,7 @@ static bool local_address(int64_t fd, struct sockaddr_storage* address) {
     return fd >= 0 && getsockname((net_socket_t)fd, (struct sockaddr*)address, &length) == 0;
 }
 
-int64_t keel_net_local_port(int64_t fd) {
+int64_t kovar_net_local_port(int64_t fd) {
     struct sockaddr_storage address;
     if (!local_address(fd, &address)) return -1;
     if (address.ss_family == AF_INET) return ntohs(((struct sockaddr_in*)&address)->sin_port);
@@ -593,17 +593,17 @@ int64_t keel_net_local_port(int64_t fd) {
 
 static int64_t send_datagram(net_socket_t fd, const struct addrinfo* address, const char* data, int length) {
     for (;;) {
-        if (keel_cancel_is_canceled(keel_cancel_current())) return -1;
+        if (kovar_cancel_is_canceled(kovar_cancel_current())) return -1;
         int64_t count = sendto(fd, data, length, NET_SEND_FLAGS, address->ai_addr,
                                (net_socklen_t)address->ai_addrlen);
         if (count >= 0) return count;
         int error = net_error();
         if (error == NET_INTERRUPTED) continue;
-        if (!would_block(error) || !wait_socket(fd, KEEL_REACTOR_WRITE)) return -1;
+        if (!would_block(error) || !wait_socket(fd, KOVAR_REACTOR_WRITE)) return -1;
     }
 }
 
-int64_t keel_udp_send_to_addr(int64_t fd, const char* host, int64_t port,
+int64_t kovar_udp_send_to_addr(int64_t fd, const char* host, int64_t port,
                               const char* data, int64_t length) {
     if (port <= 0 || !data || length < 0 || length > UINT16_MAX ||
         !egress_check(host, port, NULL, true)) return -1;
@@ -621,26 +621,26 @@ int64_t keel_udp_send_to_addr(int64_t fd, const char* host, int64_t port,
     return count;
 }
 
-int64_t keel_net_send_buffer(int64_t fd, int64_t buffer) {
+int64_t kovar_net_send_buffer(int64_t fd, int64_t buffer) {
     if (fd < 0 || !buffer) return -1;
-    const char* data = keel_bytes_data(buffer);
-    int64_t length = keel_bytes_len(buffer);
+    const char* data = kovar_bytes_data(buffer);
+    int64_t length = kovar_bytes_len(buffer);
     if (!length) return 0;
     int count = length > INT_MAX ? INT_MAX : (int)length;
     for (;;) {
-        if (keel_cancel_is_canceled(keel_cancel_current())) return -1;
+        if (kovar_cancel_is_canceled(kovar_cancel_current())) return -1;
         int64_t result = send((net_socket_t)fd, data, count, NET_SEND_FLAGS);
         if (result > 0) return result;
         if (result == 0) return -1;
         int error = net_error();
         if (error == NET_INTERRUPTED) continue;
-        if (!would_block(error) || !wait_socket((net_socket_t)fd, KEEL_REACTOR_WRITE)) return -1;
+        if (!would_block(error) || !wait_socket((net_socket_t)fd, KOVAR_REACTOR_WRITE)) return -1;
     }
 }
 
-int64_t keel_net_recv_buffer(int64_t fd, int64_t buffer) {
-    if (!buffer || keel_cancel_is_canceled(keel_cancel_current())) return -1;
-    int64_t count = keel_tcp_recv_bytes(fd, keel_bytes_data(buffer), keel_bytes_capacity(buffer), 0);
-    if (count >= 0) keel_bytes_commit(buffer, count);
+int64_t kovar_net_recv_buffer(int64_t fd, int64_t buffer) {
+    if (!buffer || kovar_cancel_is_canceled(kovar_cancel_current())) return -1;
+    int64_t count = kovar_tcp_recv_bytes(fd, kovar_bytes_data(buffer), kovar_bytes_capacity(buffer), 0);
+    if (count >= 0) kovar_bytes_commit(buffer, count);
     return count;
 }

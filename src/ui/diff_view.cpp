@@ -4,7 +4,7 @@
 #include <unordered_map>
 #include <unicode/uchar.h>
 
-namespace keel::ui {
+namespace kovar::ui {
 namespace {
 
 using namespace workbench;
@@ -666,4 +666,4 @@ DiffMode DiffView::mode() const noexcept { return impl_->mode; }
 WorkbenchRange DiffView::visible_rows() const noexcept { return impl_->visible; }
 NodeId DiffView::node() const noexcept { return impl_->root; }
 
-} // namespace keel::ui
+} // namespace kovar::ui

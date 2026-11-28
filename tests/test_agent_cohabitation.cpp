@@ -1,6 +1,6 @@
-#include "keel/common/json.hpp"
-#include "keel/obs/mcp_bridge.hpp"
-#include "keel/ui/sim_window.hpp"
+#include "kovar/common/json.hpp"
+#include "kovar/obs/mcp_bridge.hpp"
+#include "kovar/ui/sim_window.hpp"
 
 #include <algorithm>
 #include <future>
@@ -10,9 +10,9 @@
 #include <stdexcept>
 #include <thread>
 
-using namespace keel::ui;
-using namespace keel::view_backend;
-using keel::common::JsonReader;
+using namespace kovar::ui;
+using namespace kovar::view_backend;
+using kovar::common::JsonReader;
 
 namespace {
 
@@ -26,7 +26,7 @@ struct Reply {
     Reply& operator=(const Reply&) = delete;
 
     std::string wire;
-    keel::common::Json json;
+    kovar::common::Json json;
 };
 
 struct Fixture {
@@ -554,7 +554,7 @@ void mcp_roundtrip() {
         },
         .commands = {{"press", {.id = "save", .label = "Save", .invoke = [](const ChangeMeta&) { return true; }}}}});
     bool authorized = true;
-    keel::obs::McpBridge mcp(sim.agent(), [&](std::string_view) { return authorized; });
+    kovar::obs::McpBridge mcp(sim.agent(), [&](std::string_view) { return authorized; });
     std::istringstream requests(
         R"({"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}})" "\n"
         R"({"jsonrpc":"2.0","method":"notifications/initialized"})" "\n"
@@ -646,8 +646,8 @@ void kview_agent_section_roundtrip() {
             ++state.version;
             return AgentDispatch{.committed = true};
         }});
-    const Reply changed(bridge.act(R"({"steps":[{"ref":"General > Display name","action":"set_value","args":["Keel"]}]})"));
-    check(changed.json.at("ok").flag() && state.value->text == "Keel");
+    const Reply changed(bridge.act(R"({"steps":[{"ref":"General > Display name","action":"set_value","args":["Kovar"]}]})"));
+    check(changed.json.at("ok").flag() && state.value->text == "Kovar");
     const Reply snapshot(bridge.snapshot());
     check(snapshot.json.items().size() == 2 && hidden_reads == 0);
 

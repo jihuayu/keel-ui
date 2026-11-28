@@ -1,6 +1,6 @@
-#include "keelc_client.hpp"
+#include "kovar_client.hpp"
 
-#include "keel/sema/json.hpp"
+#include "kovar/sema/json.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -17,11 +17,11 @@
 namespace {
 
 namespace fs = std::filesystem;
-using keel::sema::JsonReader;
-using keel::ui_tool::run_process;
+using kovar::sema::JsonReader;
+using kovar::ui_tool::run_process;
 
-#ifndef KEEL_UI_SOURCE_ROOT
-#define KEEL_UI_SOURCE_ROOT "."
+#ifndef KOVAR_UI_SOURCE_ROOT
+#define KOVAR_UI_SOURCE_ROOT "."
 #endif
 
 void check(bool condition, const std::source_location location = std::source_location::current()) {
@@ -36,7 +36,7 @@ public:
         std::random_device random;
         for (int attempt = 0; attempt < 32; ++attempt) {
             path = fs::temp_directory_path() /
-                ("keel-ui-fmt-lint-" + std::to_string(random()) + "-" + std::to_string(attempt));
+                ("kovar-ui-fmt-lint-" + std::to_string(random()) + "-" + std::to_string(attempt));
             std::error_code error;
             if (fs::create_directory(path, error)) return;
         }
@@ -76,7 +76,7 @@ void test_ui_handler_lint(const fs::path& compiler, const fs::path& tool,
     constexpr std::string_view source = R"(
 struct PanelProps { on_click: fn() -> bool }
 )";
-    const auto file = fixture.write("handlers.keel", source);
+    const auto file = fixture.write("handlers.kova", source);
     const auto core = run_process(compiler, {"lint", "--format=json", file.string()});
     check(core.status == 0);
     const auto core_report = JsonReader(core.out).read();
@@ -98,7 +98,7 @@ struct PanelProps { on_click: fn() -> bool }
 
 std::size_t position_of(const std::string& source, std::string_view needle);
 
-const keel::sema::Json* diagnostic(const keel::sema::Json& report, std::string_view section,
+const kovar::sema::Json* diagnostic(const kovar::sema::Json& report, std::string_view section,
                                    std::string_view code) {
     for (const auto& item : report.at(section).items()) {
         if (item.at("code").text() == code) return &item;
@@ -106,7 +106,7 @@ const keel::sema::Json* diagnostic(const keel::sema::Json& report, std::string_v
     return nullptr;
 }
 
-std::size_t diagnostic_count(const keel::sema::Json& report, std::string_view section,
+std::size_t diagnostic_count(const kovar::sema::Json& report, std::string_view section,
                              std::string_view code) {
     return static_cast<std::size_t>(std::ranges::count_if(
         report.at(section).items(), [&](const auto& item) { return item.at("code").text() == code; }));
@@ -160,7 +160,7 @@ fn main() {
     let _ = panel()
 }
 )";
-    const auto file = fixture.write("agent_lints.keel", source);
+    const auto file = fixture.write("agent_lints.kova", source);
     const auto result = run_process(tool, {"lint", "--format=json", file.string()});
     check(result.status == 0, std::source_location::current());
     const auto report = JsonReader(result.out).read();
@@ -239,14 +239,14 @@ fn Input(props: InputProps) -> UiNode {
     })
 }
 )";
-    const auto file = fixture.write("sensitive.keel", source);
-    const auto baseline = fixture.write("keel.baseline.json", R"({
+    const auto file = fixture.write("sensitive.kova", source);
+    const auto baseline = fixture.write("kovar.baseline.json", R"({
   "schema_version": 1,
   "entries": [
     {
       "id": "b2sensitive",
       "rule": "ui-sensitive-exposed",
-      "file": "sensitive.keel",
+      "file": "sensitive.kova",
       "symbol": "login",
       "status": "confirmed_ok",
       "reason": "attempted suppression",
@@ -255,7 +255,7 @@ fn Input(props: InputProps) -> UiNode {
     {
       "id": "b2sensitivecode",
       "rule": "E_UI_SENSITIVE_EXPOSED",
-      "file": "sensitive.keel",
+      "file": "sensitive.kova",
       "symbol": "login",
       "status": "confirmed_ok",
       "reason": "attempted suppression",
@@ -294,7 +294,7 @@ import x.ui
     })
 }
 )";
-    const auto file = fixture.write("accessibility.keel", source);
+    const auto file = fixture.write("accessibility.kova", source);
     const auto result = run_process(tool, {"lint", "--format=json", file.string()});
     check(result.status == 0, std::source_location::current());
     const auto report = JsonReader(result.out).read();
@@ -353,7 +353,7 @@ fn Group(props: GroupProps) -> UiNode {
     })
 }
 )";
-    const auto file = fixture.write("hidden_labels.keel", source);
+    const auto file = fixture.write("hidden_labels.kova", source);
     const auto result = run_process(tool, {"lint", "--format=json", file.string()});
     check(result.status == 0, std::source_location::current());
     const auto report = JsonReader(result.out).read();
@@ -398,7 +398,7 @@ fn remove_label(text: String) -> String {
     })
 }
 )";
-    const auto file = fixture.write("static_labels.keel", source);
+    const auto file = fixture.write("static_labels.kova", source);
     const auto result = run_process(tool, {"lint", "--format=json", file.string()});
     check(result.status == 0, std::source_location::current());
     const auto report = JsonReader(result.out).read();
@@ -455,7 +455,7 @@ fn Badge(props: BadgeProps) -> UiNode { return Canvas(CanvasProps {}) }
     })
 }
 )";
-    const auto file = fixture.write("native_layout.keel", source);
+    const auto file = fixture.write("native_layout.kova", source);
     const auto base = run_process(tool, {"lint", "--format=json", file.string()});
     check(base.status == 0);
     const auto normal = JsonReader(base.out).read();
@@ -513,7 +513,7 @@ fn spec() -> SettingsAgentSpec {
 )";
     check(std::string_view(source).find("view") == std::string_view::npos);
     check(std::string_view(source).find("Props") == std::string_view::npos);
-    const auto file = fixture.write("standalone_spec.keel", source);
+    const auto file = fixture.write("standalone_spec.kova", source);
     const auto result = run_process(tool, {"lint", "--format=json", file.string()});
     check(result.status == 0, std::source_location::current());
     const auto report = JsonReader(result.out).read();
@@ -639,17 +639,17 @@ void test_vocab(const fs::path& tool) {
     check(first.out.find("E_UI_SENSITIVE_EXPOSED") != std::string::npos);
     check(first.out.find("non-waivable") != std::string::npos);
 
-    const fs::path root = KEEL_UI_SOURCE_ROOT;
-    const auto ui_source = TempDirectory::read(root / "x/ui/ui.keel") +
-        TempDirectory::read(root / "x/ui/base.keel") +
-        TempDirectory::read(root / "x/ui/shader.keel");
+    const fs::path root = KOVAR_UI_SOURCE_ROOT;
+    const auto ui_source = TempDirectory::read(root / "x/ui/ui.kova") +
+        TempDirectory::read(root / "x/ui/base.kova") +
+        TempDirectory::read(root / "x/ui/shader.kova");
     const auto controls = public_node_controls(ui_source);
     check(!controls.empty());
     for (const auto& control : controls)
         check(first.out.find(control + "(") != std::string::npos,
               std::source_location::current());
 
-    const auto style = TempDirectory::read(root / "x/ui/style.keel");
+    const auto style = TempDirectory::read(root / "x/ui/style.kova");
     for (const auto name : {"Role", "ColorToken", "FontToken", "ShadowToken", "FlexDir",
                             "Align", "Justify", "Overflow"}) {
         const auto variants = enum_variants(style, name);
@@ -686,7 +686,7 @@ std::size_t position_of(const std::string& source, std::string_view needle) {
 }
 
 void test_formatter_canonical_order(const fs::path& tool, const TempDirectory& fixture) {
-    const auto file = fixture.write("format.keel", R"(
+    const auto file = fixture.write("format.kova", R"(
 @x.ui.view
 fn panel() -> UiNode {
     return Column(ColumnProps {
@@ -717,7 +717,7 @@ fn panel() -> UiNode {
 }
 
 void test_formatter_nested_order(const fs::path& tool, const TempDirectory& fixture) {
-    const auto file = fixture.write("nested.keel", R"(
+    const auto file = fixture.write("nested.kova", R"(
 @x.ui.view
 fn panel() -> UiNode {
     return Column(ColumnProps {
@@ -740,7 +740,7 @@ fn panel() -> UiNode {
 }
 
 void test_formatter_preserves_effectful_children(const fs::path& tool, const TempDirectory& fixture) {
-    const auto file = fixture.write("effectful.keel", R"(
+    const auto file = fixture.write("effectful.kova", R"(
 fn panel(child: UiNode) -> UiNode {
     let mut gap = 0
     let first = Row(RowProps {
@@ -774,7 +774,7 @@ fn panel(base: ColumnProps) -> UiNode {
     })
 }
 )";
-    const auto file = fixture.write("spread.keel", source);
+    const auto file = fixture.write("spread.kova", source);
     const auto result = run_process(tool, {"fmt", file.string()}, fixture.path.string());
     check(result.status == 0, std::source_location::current());
     const auto formatted = TempDirectory::read(file);
@@ -791,7 +791,7 @@ fn panel(base: ColumnProps) -> UiNode {
 
 void test_formatter_comments_disable_reorder(const fs::path& tool,
                                              const TempDirectory& fixture) {
-    const auto file = fixture.write("comment.keel", R"(
+    const auto file = fixture.write("comment.kova", R"(
 @x.ui.view
 fn panel() -> UiNode {
     return Column(ColumnProps {
@@ -812,7 +812,7 @@ fn panel() -> UiNode {
 int main(int argc, char** argv) {
     check(argc == 3);
     std::error_code error;
-    fs::current_path(KEEL_UI_SOURCE_ROOT, error);
+    fs::current_path(KOVAR_UI_SOURCE_ROOT, error);
     check(!error);
     const fs::path compiler = fs::absolute(argv[1]);
     const fs::path tool = fs::absolute(argv[2]);

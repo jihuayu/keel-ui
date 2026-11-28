@@ -1,10 +1,10 @@
-#include "keel/ui/sim_window.hpp"
+#include "kovar/ui/sim_window.hpp"
 
 #include "evidence.hpp"
 #include "settings_suite.hpp"
 
-#include "keel/common/json.hpp"
-#include "keel/view_backend/agent_schema.hpp"
+#include "kovar/common/json.hpp"
+#include "kovar/view_backend/agent_schema.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -73,15 +73,15 @@ void operator delete[](void* p, size_t, std::align_val_t) noexcept { free_aligne
 
 namespace {
 
-using namespace keel::ui;
-using namespace keel::view_backend;
-using keel::common::Json;
-using keel::common::JsonReader;
+using namespace kovar::ui;
+using namespace kovar::view_backend;
+using kovar::common::Json;
+using kovar::common::JsonReader;
 using enum CodecId;
 using enum DirtyTier;
 using enum MountOpcode;
 
-std::vector<keel::conformance::CaseResult> case_results;
+std::vector<kovar::conformance::CaseResult> case_results;
 
 void record_case(std::string_view id, std::string approval,
                  size_t mount_ops = 0, size_t relayout_nodes = 0) {
@@ -109,7 +109,7 @@ struct Fixture {
 Fixture load_fixture(std::string_view name) {
     Fixture fixture;
     fixture.bytes = std::make_shared<std::string>();
-    std::ifstream input(std::string(KEEL_SOURCE_DIR) + "/conformance/fixtures/" + std::string(name));
+    std::ifstream input(std::string(KOVAR_SOURCE_DIR) + "/conformance/fixtures/" + std::string(name));
     fixture.bytes->assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
     check(!fixture.bytes->empty(), "fixture is missing");
     fixture.json = JsonReader(*fixture.bytes).read();
@@ -751,7 +751,7 @@ private:
 
     void build_visual() {
         root_node = sim.create_node(kNoNode, box(880, 680));
-        project_node = sim.create_node(root_node, text_node("Project name", "Keel UI"));
+        project_node = sim.create_node(root_node, text_node("Project name", "Kovar UI"));
         token_node = sim.create_node(root_node, text_node("API token", "••••••••"));
         billing_node = sim.create_node(root_node, text_node("Billing email", "••••••••"));
 
@@ -793,7 +793,7 @@ private:
     void bind_state() {
         tabs = {.sim = &sim, .codec = GermanString24, .value = word("general"),
                 .after_write = [this] { activate(tabs.value->text); }};
-        project = {.sim = &sim, .node = project_node, .value = word("Keel UI")};
+        project = {.sim = &sim, .node = project_node, .value = word("Kovar UI")};
         token = {.sim = &sim, .node = token_node, .value = word("fixture-token-initial"),
                  .is_set = true, .masked_visual = true};
         billing = {.sim = &sim, .node = billing_node, .value = word("billing@example.invalid"),
@@ -934,12 +934,12 @@ private:
 void test_mount_abi() {
     FrameArena arena(256);
     std::string source = "GermanString24 text beyond inline capacity";
-    KeelMountOp create{}, set_text{};
-    create.opcode = KEEL_MOUNT_CREATE_NODE;
+    KovarMountOp create{}, set_text{};
+    create.opcode = KOVAR_MOUNT_CREATE_NODE;
     create.node_id = 1;
     create.payload.create = {{0, 0}, 73, 1, 3, 0, 0, arena.copy_string("Accessible name")};
     arena.push(create);
-    set_text.opcode = KEEL_MOUNT_SET_TEXT;
+    set_text.opcode = KOVAR_MOUNT_SET_TEXT;
     set_text.node_id = 1;
     set_text.payload.text = {arena.copy_string(source), 4, 12};
     arena.push(set_text);
@@ -951,7 +951,7 @@ void test_mount_abi() {
     owned.insert(owned.end(), batch.bytes().begin(), batch.bytes().end());
     check(arena.seal().size() == 0);
     const MountBatch received{std::span<const std::byte>(owned).subspan(1)};
-    check(received.header().magic == KEEL_MOUNT_MAGIC && received.size() == 2);
+    check(received.header().magic == KOVAR_MOUNT_MAGIC && received.size() == 2);
     check(received.op(0).payload.create.structural_slot_id == 73);
     check(received.string(received.op(0).payload.create.name) == "Accessible name");
     check(received.string(received.op(1).payload.text.text) == "GermanString24 text beyond inline capacity");
@@ -1406,7 +1406,7 @@ void test_sim_agent_generation_scope() {
     Reply stale(page.sim.act(R"({"steps":[{"ref":")" + old_ref +
                                 R"(","action":"set_value","args":["Stale write"]}]})"));
     check(stale.code() == "stale_ref" && page.project.writes == writes);
-    check(page.project.value == word("Keel UI"));
+    check(page.project.value == word("Kovar UI"));
 
     Reply fresh(page.sim.query(R"({"text":"Project name"})"));
     check(query_entries(fresh).size() == 1 && query_entries(fresh)[0].at("ref").text() != old_ref);
@@ -1481,7 +1481,7 @@ void test_settings_agent_full_loop() {
     }
     check(act_request && act_receipt && undo_expectation);
     page.during_approval = [&] {
-        page.edit_project_human("Keel UI workspace");
+        page.edit_project_human("Kovar UI workspace");
         page.sim.clock().advance(300001);
     };
 
@@ -1493,7 +1493,7 @@ void test_settings_agent_full_loop() {
     const auto* billing_entry = entry_with_label(snapshot, "Billing email");
     const auto* reset_entry = entry_with_label(snapshot, "Reset project");
     check(project_entry && project_entry->at("policy_kind").text() == "Allow");
-    check(project_entry->at("value").text() == "Keel UI");
+    check(project_entry->at("value").text() == "Kovar UI");
     check(token_entry && token_entry->at("policy_kind").text() == "Secret");
     check(token_entry->at("value").text() == "[redacted]" && token_entry->at("filled").flag());
     check(billing_entry && billing_entry->at("policy_kind").text() == "Redact");
@@ -1533,7 +1533,7 @@ void test_settings_agent_full_loop() {
             check_semantic(result.at("values").at(mapped->second), expected_value);
         }
     }
-    check(result.at("values").at(project_ref).text() == "Keel UI workspace");
+    check(result.at("values").at(project_ref).text() == "Kovar UI workspace");
     check(result.at("values").at(priya_ref).text() == "admin");
     check(result.at("values").at(weekly_ref).flag());
     check(page.approvals == 1 && page.human_confirmed);
@@ -1544,7 +1544,7 @@ void test_settings_agent_full_loop() {
     check(page.saved && !page.mateo_present && page.member_count == 23);
     check(page.active_tab == "notifications" && page.weekly_digest.value == flag(true));
 
-    check(page.project.value == word("Keel UI workspace"));
+    check(page.project.value == word("Kovar UI workspace"));
     Reply mateo(page.sim.query(R"({"text":"Mateo Cruz"})"));
     check(query_entries(mateo).empty());
     Reply after_snapshot(page.sim.snapshot());
@@ -1575,7 +1575,7 @@ void test_settings_agent_full_loop() {
     check(restored.size() == 1);
     check(restored[0].at("key").text() == "m24" && restored[0].at("action").text() == "restore");
     check(restored[0].at("generation").number<uint64_t>().value_or(0) > old_delete_generation);
-    check(page.active_tab == "notifications" && page.project.value == word("Keel UI workspace"));
+    check(page.active_tab == "notifications" && page.project.value == word("Kovar UI workspace"));
     check(page.mateo_present && page.member_count == 24 && page.priya_role.value == word("member"));
     check(page.weekly_digest.value == flag(false));
     check(page.mateo_name_handle.generation > old_delete_generation);
@@ -1660,7 +1660,7 @@ void test_settings_invalid_batch() {
     check(result.code() == "invalid_structure");
     check(result.at("failed_step").at("index").number<size_t>() == 1);
     check(result.at("steps").items().empty());
-    check(page.project.value == word("Keel UI"));
+    check(page.project.value == word("Kovar UI"));
     check(page.priya_role.value == word("member"));
     check(page.sim.history() == "[]");
     record_case("settings_page.invalid_batch", "not_required");
@@ -2003,9 +2003,9 @@ void test_release_gate() {
 }
 
 void write_case_results(const std::filesystem::path& path) {
-    using keel::conformance::CaseResults;
-    const auto suite = keel::conformance::verify_settings_suite(
-        std::filesystem::path(KEEL_SOURCE_DIR) / "conformance/fixtures");
+    using kovar::conformance::CaseResults;
+    const auto suite = kovar::conformance::verify_settings_suite(
+        std::filesystem::path(KOVAR_SOURCE_DIR) / "conformance/fixtures");
     CaseResults results{
         .host = "sim",
         .input_digest = suite.input_digest,
@@ -2013,14 +2013,14 @@ void write_case_results(const std::filesystem::path& path) {
         .policy_digest = suite.policy_digest,
         .cases = case_results,
     };
-    const auto errors = keel::conformance::validate_case_results(results, suite);
+    const auto errors = kovar::conformance::validate_case_results(results, suite);
     if (!errors.empty()) {
         for (const auto& error : errors) std::cerr << error << '\n';
         check(false, "executed Settings case results are incomplete");
     }
     if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
     std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    output << keel::conformance::serialize_case_results(results) << '\n';
+    output << kovar::conformance::serialize_case_results(results) << '\n';
     output.close();
     check(output.good(), "write executed Settings case results");
 }
@@ -2032,7 +2032,7 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--case-results")
         result_path = argv[2];
     else
-        check(argc == 1, "usage: keel_ui_sim_pipeline_tests [--case-results <file>]");
+        check(argc == 1, "usage: kovar_ui_sim_pipeline_tests [--case-results <file>]");
 
     test_mount_abi();
     test_dirty_tiers();

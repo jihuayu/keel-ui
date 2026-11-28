@@ -9,7 +9,7 @@
 #include <deque>
 #include <thread>
 
-namespace keel::ui {
+namespace kovar::ui {
 namespace {
 
 using namespace canvas_detail;
@@ -330,4 +330,4 @@ bool OffscreenCanvas::probe_far_corner(RgbaPixel expected) const {
     return raster.probe_far_corner(expected);
 }
 
-} // namespace keel::ui
+} // namespace kovar::ui

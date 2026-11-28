@@ -1,0 +1,711 @@
+package conformance.ui_behaviors_base
+
+import std.mem.{MutIsland, UnsafeCell}
+import x.ui
+import x.ui.base
+import x.ui.controller
+import x.ui.behaviors.focus
+import x.ui.behaviors.popup
+import x.ui.behaviors.listbox
+import x.ui.behaviors.form
+
+struct BoolCommit {
+    value: bool = false,
+    count: i64 = 0,
+}
+
+struct MountedBranch {
+    branch: WhenProps,
+    commit: i64,
+}
+
+impl MountedBranch {
+    fn last(self) -> BoolCommit { return unsafe { ptr_load[BoolCommit](self.commit, 0) } }
+    fn current(self) -> UiNode { return self.branch.select (self.last().value) }
+}
+
+fn binding_source(binding: RxBinding) -> BindingSource {
+    return match binding {
+        .Signal(handle) => BindingSource.Signal(handle),
+        .Selected(handle, key) => BindingSource.Selected { selector: handle, key: key },
+        _ => {
+            assert_msg(false, "expected a graph-backed binding")
+            BindingSource.Signal(SignalHandle { idx: 0, generation: 0 })
+        },
+    }
+}
+
+fn write_bool(_: BindingSlot, value: bool, address: i64) {
+    let old = unsafe { ptr_load[BoolCommit](address, 0) }
+    unsafe { ptr_store[BoolCommit](address, 0, BoolCommit { value: value, count: old.count + 1 }) }
+}
+
+fn write_text(_: BindingSlot, value: String, address: i64) {
+    unsafe { ptr_store[String](address, 0, value) }
+}
+
+fn mount_branch(mut graph: WriteCtx, node: UiNode, tier: u8) -> MountedBranch {
+    let branch = match node.control {
+        .Conditional(value) => value,
+        _ => {
+            assert_msg(false, "expected a conditional control")
+            WhenProps { cond: Rx.const (false), then_view: || node, else_view: || node }
+        },
+    }
+    let address = kovar_typed_alloc_raw[BoolCommit](1)
+    unsafe { ptr_store[BoolCommit](address, 0, BoolCommit { value: branch.cond.initial }) }
+    let binding = graph.bind_bool(binding_source(branch.cond.binding), 0, 0, tier, write_bool, address)
+    assert(binding.is_some())
+    return MountedBranch { branch: branch, commit: address }
+}
+
+fn mount_text(mut graph: WriteCtx, rx: Rx[String]) -> i64 {
+    let address = kovar_typed_alloc_raw[String](1)
+    unsafe { ptr_store[String](address, 0, rx.initial) }
+    let binding = graph.bind_str(binding_source(rx.binding), 0, 0, DIRTY_LAYOUT, write_text, address)
+    assert(binding.is_some())
+    return address
+}
+
+fn child(node: UiNode, index: i64) -> UiNode {
+    return node.children.get(index) orelse {
+        assert_msg(false, "expected child")
+        node
+    }
+}
+
+fn row(node: UiNode, index: i64) -> UiNode {
+    return match node.control {
+        .Keyed(list) => list.row_at(index),
+        _ => {
+            assert_msg(false, "expected keyed children")
+            node
+        },
+    }
+}
+
+fn click(node: UiNode) {
+    let action = node.on_click orelse { assert_msg(false, "expected click handler"); return }
+    action()
+}
+
+fn click_ctx(node: UiNode, mut graph: WriteCtx) {
+    let action = node.on_click_ctx orelse { assert_msg(false, "expected context click handler"); return }
+    action(graph)
+}
+
+fn edit(node: UiNode, text: String) {
+    let action = node.on_input orelse { assert_msg(false, "expected input handler"); return }
+    action(text)
+}
+
+fn text(node: UiNode) -> Rx[String] {
+    return node.text orelse { assert_msg(false, "expected text"); Rx.const ("") }
+}
+
+fn input_value(node: UiNode) -> Rx[String] {
+    return node.value orelse { assert_msg(false, "expected input value"); Rx.const ("") }
+}
+
+fn press() -> ChangeMeta {
+    return ChangeMeta { source: ChangeSource.Keyboard, reason: ChangeReason.Press }
+}
+
+fn agent() -> ChangeMeta {
+    return ChangeMeta { source: ChangeSource.Agent { turn_id: 17 }, reason: ChangeReason.ItemPress }
+}
+
+@pure @no_alloc @no_suspend
+fn human_selection(_: i64, change: ChangeMeta) -> Result[void, String] {
+    if let .Agent(_) = change.source { return Err("human approval required") }
+    return Ok(void)
+}
+
+fn tab_items() -> ListItems[TabItem] {
+    return ListItems[TabItem].from_array[2]([
+        TabItem {
+            label: "General",
+            children: UiChildren.from_slice([Text(TextProps { text: Rx.const ("Project name") })]),
+        },
+        TabItem {
+            label: "Notifications",
+            children: UiChildren.from_slice([Text(TextProps { text: Rx.const ("Deployment alerts") })]),
+        },
+    ])
+}
+
+fn check_settings(mut graph: WriteCtx) {
+    let owner = graph.push_owner()
+    let clicks = UnsafeCell[i64].create(0)
+    let disabled = graph.create_bool(false)
+    let disabled_rx = Rx[bool].from_signal(disabled, false)
+    let button = mount_branch(graph, Button(ButtonProps {
+        label: "Save settings", disabled: disabled_rx,
+        on_click: Some(|| clicks.set(clicks.get() + 1)),
+    }), DIRTY_TREE)
+
+    let name = Controller[String].create("Kovar UI", None, None)
+    let name_slot = ControlSignal[String].create(graph, name)
+    let input = Input(InputProps { value: name_slot.rx(), role: Role.TextBox }.controlled(name))
+    let input_commit = mount_text(graph, input_value(input))
+    let error = graph.create_str("")
+    let field_node = Field(FieldProps {
+        label: "Project name",
+        input: InputProps { value: name_slot.rx(), role: Role.TextBox }.controlled(name),
+        error: Some(Rx[String].from_signal(error, "")),
+        read_only: Some(disabled_rx),
+    })
+    let field = mount_branch(graph, child(field_node, 1), DIRTY_TREE)
+    let field_error = mount_text(graph, text(child(field_node, 3)))
+
+    let alerts = Controller[bool].create(false, None, None)
+    let alerts_slot = ControlSignal[bool].create(graph, alerts)
+    let toggle = mount_branch(graph, Switch(SwitchProps {
+        label: "Deployment alerts", checked: alerts_slot.rx(), controller: Some(alerts),
+    }), DIRTY_PAINT)
+
+    let open_dialog = Controller[bool].create(false, None, None)
+    let dialog_slot = ControlSignal[bool].create(graph, open_dialog)
+    let dialog = mount_branch(graph, Dialog(DialogProps {
+        open: dialog_slot.rx(), controller: Some(open_dialog), title: "Confirm", children: [],
+    }), DIRTY_TREE)
+
+    let active = Controller[i64].create(0, None, None)
+    let active_slot = ControlSignal[i64].create(graph, active)
+    let tabs = Tabs(TabsProps { items: tab_items(), active_index: active_slot.rx(), controller: Some(active) }.bind(graph))
+    let tabs_list = child(child(tabs, 0), 0)
+    let tab_0 = mount_branch(graph, row(tabs_list, 0), DIRTY_PAINT)
+    let tab_1 = mount_branch(graph, row(tabs_list, 1), DIRTY_PAINT)
+    let panels = child(child(tabs, 1), 0)
+    let panel_0 = mount_branch(graph, row(panels, 0), DIRTY_TREE)
+    let panel_1 = mount_branch(graph, row(panels, 1), DIRTY_TREE)
+
+    let selections = UnsafeCell[i64].create(0)
+    let notifications = UnsafeCell[i64].create(0)
+    let selection = Controller[i64].create(0, Some(human_selection), Some(|_, _| {
+        notifications.set(notifications.get() + 1)
+    }))
+    let selected = ControlSignal[i64].create(graph, selection)
+    let open = Controller[bool].create(false, None, None)
+    let open_slot = ControlSignal[bool].create(graph, open)
+    let menu_props = MenuProps {
+        items: ListItems[MenuItem].from_array[3]([
+            MenuItem { label: "Member" },
+            MenuItem { label: "Admin", on_select: Some(|| selections.set(selections.get() + 1)) },
+            MenuItem { label: "Owner", disabled: true },
+        ]),
+        selected_index: selected.rx(), open: Some(open_slot.rx()), controller: Some(selection),
+    }.bind(graph)
+    let menu = mount_branch(graph, Menu(menu_props), DIRTY_TREE)
+    let select_node = Select(SelectProps {
+        label: Rx.const ("Member role"), open: open_slot.rx(), options: menu_props, open_controller: Some(open),
+    }.bind(graph))
+    let select_trigger = mount_branch(graph, child(select_node, 0), DIRTY_TREE)
+    let select_options = mount_branch(graph, child(select_node, 1), DIRTY_TREE)
+    let radio = RadioList(menu_props)
+    let radio_mark = mount_branch(graph, row(child(radio, 0), 1), DIRTY_PAINT)
+
+    let sort = Controller[SortState].create(SortState {}, None, None)
+    let sort_slot = ControlSignal[SortState].create(graph, sort)
+    let row_choice = Controller[i64].create(10, None, None)
+    let row_slot = ControlSignal[i64].create(graph, row_choice)
+    let table = DataTable(DataTableProps {
+        columns: ListItems[TableColumn].from_array[1]([TableColumn { title: "Name" }]),
+        rows: Rx.const (ListItems[TableRow].from_array[2]([
+            TableRow { id: 10, cells: ListItems[String].from_array[1](["Ada"]) },
+            TableRow { id: 11, cells: ListItems[String].from_array[1](["Bao"]) },
+        ])),
+        sort: sort_slot.rx(), sort_column: Rx.const (-1), sort_ascending: Rx.const (true),
+        selected_id: Some(row_slot.rx()), row_controller: Some(row_choice), sort_controller: Some(sort),
+    }.bind(graph))
+    let table_header = mount_branch(graph, row(child(child(table, 0), 0), 0), DIRTY_LAYOUT)
+    let table_row = mount_branch(graph, row(child(table, 1), 1), DIRTY_PAINT)
+
+    assert(graph.flush_frame())
+    assert(button.current().on_click.is_some())
+    assert_eq(unsafe { ptr_load[String](input_commit, 0) }, "Kovar UI")
+    assert(field.current().on_input.is_some())
+    assert_eq(text(child(toggle.current(), 1)).initial, "Off")
+    assert(dialog.current().kind != PrimitiveKind.Overlay)
+    assert_eq(text(child(panel_0.current(), 0)).initial, "Project name")
+    assert_eq(panel_1.current().children.len(), 0)
+    assert(tab_0.current().style.bg == ColorToken.Accent && tab_1.current().style.bg != ColorToken.Accent)
+    assert(menu.current().role != Role.Menu)
+    assert(select_options.current().role != Role.List)
+    assert(!radio_mark.last().value)
+    assert_eq(text(child(table_header.current(), 0)).initial, "Name")
+    assert(!table_row.last().value)
+
+    click(button.current())
+    assert_eq(clicks.get(), 1)
+    edit(field.current(), "Kovar Settings")
+    assert(name_slot.publish(graph))
+    click(toggle.current())
+    assert(alerts_slot.publish(graph))
+    assert(dialog_slot.apply_change(graph, true, press()).is_ok())
+    click(tab_1.current())
+    assert(active_slot.publish(graph))
+    click(select_trigger.current())
+    assert(open_slot.publish(graph))
+    click(table_header.current())
+    assert(sort_slot.publish(graph))
+    click(table_row.current())
+    assert(row_slot.publish(graph))
+    assert(graph.set_bool(disabled, true))
+    assert(graph.set_str(error, "This field is read only"))
+
+    assert(graph.flush_frame())
+    assert(button.current().on_click.is_none())
+    assert(field.current().on_input.is_none())
+    assert_eq(unsafe { ptr_load[String](input_commit, 0) }, "Kovar Settings")
+    assert_eq(unsafe { ptr_load[String](field_error, 0) }, "This field is read only")
+    assert_eq(text(child(toggle.current(), 1)).initial, "On")
+    assert(dialog.current().kind == PrimitiveKind.Overlay)
+    assert_eq(panel_0.current().children.len(), 0)
+    assert_eq(text(child(panel_1.current(), 0)).initial, "Deployment alerts")
+    assert(tab_0.current().style.bg != ColorToken.Accent && tab_1.current().style.bg == ColorToken.Accent)
+    assert_eq(text(child(table_header.current(), 0)).initial, "Name ^")
+    assert(table_row.current().style.bg == ColorToken.Accent)
+    assert_eq(text(child(row(child(table_row.current(), 0), 0), 0)).initial, "Bao")
+
+    let menu_admin = mount_branch(graph, row(child(menu.current(), 0), 1), DIRTY_PAINT)
+    let select_list = child(select_options.current(), 0)
+    let select_admin = mount_branch(graph, row(select_list, 1), DIRTY_PAINT)
+    assert(row(select_list, 2).on_click.is_none())
+    assert(graph.flush_frame())
+
+    let before = select_admin.last().count
+    let edges = graph.active_edges()
+    let nodes = graph.active_nodes()
+    let owners = graph.active_owners()
+    let agent_source = agent().source
+    with (UI_CHANGE_SOURCE: agent_source) {
+        click(select_admin.current())
+    }
+    assert(selected.apply_change(graph, 1, agent()).is_err())
+    assert(!selected.publish(graph))
+    assert(!graph.flush_frame())
+    assert_eq(selection.value(), 0)
+    assert_eq(selections.get(), 0)
+    assert_eq(notifications.get(), 0)
+    assert_eq(select_admin.last().count, before)
+    assert(!menu_admin.last().value && !radio_mark.last().value)
+    assert_eq(graph.active_edges(), edges)
+    assert_eq(graph.active_nodes(), nodes)
+    assert_eq(graph.active_owners(), owners)
+
+    click(select_admin.current())
+    assert(selected.publish(graph))
+    click(dialog.current())
+    assert(dialog_slot.publish(graph))
+    click(table_header.current())
+    assert(sort_slot.publish(graph))
+    assert(graph.set_bool(disabled, false))
+    assert(graph.flush_frame())
+    assert_eq(selections.get(), 1)
+    assert_eq(notifications.get(), 1)
+    assert(select_admin.last().value && menu_admin.last().value && radio_mark.last().value)
+    assert_eq(menu_props.navigate(graph, MenuKey.Down), 0)
+    assert(dialog.current().kind != PrimitiveKind.Overlay)
+    let descending = mount_branch(graph, table_header.current(), DIRTY_LAYOUT)
+    assert(graph.flush_frame())
+    assert_eq(text(child(descending.current(), 0)).initial, "Name v")
+    assert(field.current().on_input.is_some())
+    click(button.current())
+    assert_eq(clicks.get(), 2)
+
+    assert(graph.dispose_owner(owner))
+    row_choice.destroy()
+    sort.destroy()
+    open.destroy()
+    selection.destroy()
+    active.destroy()
+    open_dialog.destroy()
+    alerts.destroy()
+    name.destroy()
+}
+
+fn check_focus_popup(mut graph: WriteCtx) {
+    let horizontal = RovingFocus { axis: FocusAxis.Horizontal, rtl: true, activation: ActivationMode.Automatic }
+    let enabled = |index: i64| index != 1
+    let left = horizontal.navigate(FocusKey.Left, 0, 3, enabled) orelse { assert(false); return }
+    assert(left.index == 2 && left.activate)
+    let right = horizontal.navigate(FocusKey.Right, 0, 3, enabled) orelse { assert(false); return }
+    assert_eq(right.index, 2)
+    let grid = GridFocus { columns: 3 }
+    let below = grid.navigate(FocusKey.Down, 1, 6, |_| true) orelse { assert(false); return }
+    assert_eq(below.index, 4)
+    assert(FocusRecovery.nearest(1, 3, enabled) == Some(2))
+
+    let focus = DualFocusChannel.create()
+    focus.observe_human(HumanFocus { target: Some(11), composing: true })
+    let mut popup = PopupLayer[String].create(PopupPreset {
+        mode: ModalMode.FullModal, retain_during_exit: true,
+    })
+    assert(popup.preset.mode.blocks_outside_pointer() && popup.preset.mode.traps_focus())
+    let steps = OpenSteps { final_focus: Some(0), trigger: Some(2), parent_trigger: Some(3) }
+    assert(popup.open(graph, "Unsaved changes", steps, |write, _| {
+        let mut cx = write
+        let _ = cx.create_i64(1)
+    }))
+    let escape = ChangeMeta { reason: ChangeReason.EscapeKey, ..press() }
+    let outside = ChangeMeta { reason: ChangeReason.OutsidePress, ..agent() }
+    let forbidden = |_: Option[i64]| { assert_msg(false, "unexpected platform focus request") }
+    let live = |node: i64| node > 2
+    let nearest = || Some(4)
+    assert(!popup.close(graph, escape, true, false, focus, live, nearest, forbidden))
+    assert(!popup.close(graph, outside, false, false, focus, live, nearest, forbidden))
+    assert(!popup.close(graph, outside, true, true, focus, live, nearest, forbidden))
+    assert(popup.close(graph, outside, true, false, focus, live, nearest, forbidden))
+    assert(!popup.is_open())
+    assert(popup.payload() == Some("Unsaved changes"))
+    assert(focus.human().target == Some(11) && focus.human().composing)
+    assert(focus.agent().target == Some(3) && focus.agent().turn_id == 17)
+    assert(popup.finish_exit(graph))
+    assert(popup.payload().is_none())
+    assert_eq(graph.active_nodes(), 0)
+
+    assert(popup.open(graph, "Done", steps, |_, _| {}))
+    focus.observe_human(HumanFocus { target: Some(11) })
+    let platform = UnsafeCell[i64].create(-1)
+    assert(popup.close(graph, escape, true, false, focus, |node| node == 4, nearest, |target| {
+        platform.set(target orelse -1)
+    }))
+    assert_eq(platform.get(), 4)
+    assert(focus.human().target == Some(4))
+    assert(popup.finish_exit(graph))
+    focus.destroy()
+}
+
+@pure @no_alloc @no_suspend
+fn validate_field(value: String, _: ChangeMeta) -> Result[void, String] {
+    return if value == "Renamed" { Ok(void) } else { Err("invalid project name") }
+}
+
+fn check_form_and_options() {
+    let form = FormScope.create(FieldFlags {})
+    let inner = form.child(FieldFlags {})
+    let field = FieldControl[String].create(inner, FieldInfo { name: "project_name", required: true },
+        "Default", FieldFlags {}, Some(validate_field), None)
+    assert(field.apply_change("Renamed", press()).is_ok())
+    form.set_flags(FieldFlags { read_only: true })
+    assert(field.apply_change("Renamed", press()).is_err())
+    form.set_flags(FieldFlags { disabled: true })
+    assert(field.flags().disabled)
+    form.reset(press())
+    assert_eq(field.value(), "Default")
+    field.destroy()
+    inner.destroy()
+    form.destroy()
+
+    let items = ListItems[String].from_array[3](["Éclair", "Straße", "Καλά"])
+    let mut list = ListboxEngine[String, String] {
+        source: VirtualDataSource[String, String] { items: items, key: |item| item },
+        label: |item| item,
+        enabled: |_| true,
+    }
+    assert(list.search("é", 0, -1) == Some(0))
+    assert(list.search("STRASS", 1000, 0) == Some(1))
+    assert(list.search("́", 1100, 1).is_none())
+    assert(list.search("ΚΑΛΑ", 2000, 1) == Some(2))
+    assert(list.search("́", 5000, 2).is_none())
+    assert(list.search("e", 5001, -1) == Some(0))
+    let page = list.source.page(1, 8)
+    assert_eq(page.len, 2)
+    assert_eq(page.at(0), "Straße")
+    let selection = Controller[String].create("", None, None)
+    assert(list.select(2, selection, press()).is_ok())
+    assert_eq(selection.value(), "Καλά")
+    selection.destroy()
+
+    let accessed = UnsafeCell[i64].create(0)
+    let virtual = VirtualDataSource[i64, i64] {
+        items: ListItems[i64] { len: 100000, at: |index: i64| {
+            accessed.set(accessed.get() + 1)
+            index
+        } },
+        key: |item| item,
+    }
+    let tail = virtual.page(99998, 100)
+    assert_eq(accessed.get(), 0)
+    assert_eq(tail.len, 2)
+    assert_eq(tail.at(0), 99998)
+    assert_eq(tail.at(1), 99999)
+    assert_eq(accessed.get(), 2)
+    let query = virtual.query_page(99949)
+    assert_eq(query.rows.len, 50)
+    assert_eq(query.from orelse -1, 99999)
+    assert_eq(accessed.get(), 2)
+    let last = virtual.query_page(query.from orelse -1)
+    assert(last.from.is_none())
+    assert_eq(last.rows.at(0), 99999)
+    assert_eq(accessed.get(), 3)
+}
+
+fn ignore_bool(_: BindingSlot, _: bool, _: i64) {}
+fn ignore_text(_: BindingSlot, _: String, _: i64) {}
+
+@no_suspend
+fn mount_panel(mut graph: WriteCtx, key: i64) {
+    let value = graph.create_bool(key == 0)
+    let _ = graph.bind_bool(BindingSource.Signal(value), 0, 0, DIRTY_PAINT, ignore_bool, 0)
+    let text = if key == 0 { "Panel draft" } else { "Other panel" }
+    let text_value = graph.create_str(text)
+    let _ = graph.bind_str(BindingSource.Signal(text_value), 0, 0, DIRTY_TREE, ignore_text, 0)
+}
+
+fn check_tab_activation(mut graph: WriteCtx) {
+    let owner = graph.push_owner()
+    let controller = Controller[i64].create(0, None, None)
+    let active = TabsController.create(graph, tab_items(), controller)
+    assert(active.publish(graph, press(), None, mount_panel))
+    let tabs = Tabs(active.props(Some(0), mount_panel))
+    let tab_list = child(child(tabs, 0), 0)
+    let tab_0 = mount_branch(graph, row(tab_list, 0), DIRTY_PAINT)
+    let tab_1 = mount_branch(graph, row(tab_list, 1), DIRTY_PAINT)
+    let panels = child(child(tabs, 1), 0)
+    let panel_0 = mount_branch(graph, row(panels, 0), DIRTY_TREE)
+    let panel_1 = mount_branch(graph, row(panels, 1), DIRTY_TREE)
+    assert(graph.flush_frame())
+    assert(tab_0.current().on_click.is_none() && tab_0.current().on_click_ctx.is_some())
+    assert(panel_0.last().value && !panel_1.last().value)
+    let retained_owner = active.panel_owner(0) orelse { assert(false); return }
+    assert(panel_0.current().owner == Some(retained_owner))
+    let panel_bindings = graph.active_bindings()
+
+    let agent_source = agent().source
+    with (UI_CHANGE_SOURCE: agent_source) {
+        click_ctx(tab_1.current(), graph)
+    }
+    assert_eq(controller.value(), 1)
+    assert(graph.flush_frame())
+    assert(tab_0.current().style.bg != ColorToken.Accent)
+    assert(tab_1.current().style.bg == ColorToken.Accent)
+    assert(!panel_0.last().value && panel_1.last().value)
+    assert(active.panels.is_kept(0) && active.panels.is_open(1))
+    assert(active.panel_owner(0) == Some(retained_owner))
+
+    click_ctx(tab_0.current(), graph)
+    assert_eq(controller.value(), 0)
+    assert(graph.flush_frame())
+    assert(tab_0.current().style.bg == ColorToken.Accent)
+    assert(tab_1.current().style.bg != ColorToken.Accent)
+    assert(panel_0.last().value && !panel_1.last().value)
+    assert(active.panels.is_open(0) && !active.panels.is_kept(0))
+    assert(active.panel_owner(0) == Some(retained_owner))
+    assert_eq(graph.active_bindings(), panel_bindings)
+
+    active.panels.destroy(graph)
+    controller.destroy()
+    assert(graph.dispose_owner(owner))
+}
+
+fn check_control_signal_liveness(mut graph: WriteCtx) {
+    let owner = graph.push_owner()
+    let controller = Controller[i64].create(0, None, None)
+    let control = ControlSignal[i64].create(graph, controller)
+    assert(control.apply_change(graph, 0, press()).is_ok())
+    assert(graph.dispose_owner(owner))
+    assert(control.apply_change(graph, 1, press()).is_err())
+    assert_eq(controller.value(), 0)
+    controller.destroy()
+}
+
+fn check_select_disabled(mut graph: WriteCtx) {
+    let owner = graph.push_owner()
+    let open = Controller[bool].create(false, None, None)
+    let open_slot = ControlSignal[bool].create(graph, open)
+    let selection = Controller[i64].create(0, None, None)
+    let selected = ControlSignal[i64].create(graph, selection)
+    let blocked = Controller[bool].create(false, None, None)
+    let blocked_slot = ControlSignal[bool].create(graph, blocked)
+    let options = MenuProps {
+        items: ListItems[MenuItem].from_array[3]([
+            MenuItem { label: "Member" },
+            MenuItem { label: "Admin" },
+            MenuItem { label: "Owner", disabled: true },
+        ]),
+        selected_index: selected.rx(), open: Some(open_slot.rx()), controller: Some(selection),
+    }.bind(graph)
+    let node = Select(SelectProps {
+        label: Rx.const ("Member role"), open: open_slot.rx(), disabled: Some(blocked_slot.rx()),
+        options: options, open_controller: Some(open),
+    })
+    let trigger = mount_branch(graph, child(node, 0), DIRTY_TREE)
+    let options_branch = mount_branch(graph, child(node, 1), DIRTY_TREE)
+    assert(graph.flush_frame())
+
+    click(trigger.current())
+    assert(open_slot.publish(graph))
+    assert(graph.flush_frame())
+    let gate = mount_branch(graph, options_branch.current(), DIRTY_TREE)
+    assert(graph.flush_frame())
+    let enabled_list = child(gate.current(), 0)
+    let admin = mount_branch(graph, row(enabled_list, 1), DIRTY_PAINT)
+    assert(graph.flush_frame())
+    click(admin.current())
+    assert(selected.publish(graph))
+    assert(graph.flush_frame())
+    assert_eq(selection.value(), 1)
+
+    assert(blocked_slot.apply_change(graph, true, press()).is_ok())
+    assert(graph.flush_frame())
+    assert(gate.last().value)
+    let locked_list = child(gate.current(), 0)
+    assert(row(locked_list, 0).on_click.is_none())
+    assert(row(locked_list, 1).on_click.is_none())
+    assert_eq(selection.value(), 1)
+
+    assert(blocked_slot.apply_change(graph, false, press()).is_ok())
+    assert(graph.flush_frame())
+    assert(!gate.last().value)
+    let reopened = child(gate.current(), 0)
+    let member = mount_branch(graph, row(reopened, 0), DIRTY_PAINT)
+    assert(graph.flush_frame())
+    click(member.current())
+    assert(selected.publish(graph))
+    assert(graph.flush_frame())
+    assert_eq(selection.value(), 0)
+    assert(row(reopened, 2).on_click.is_none())
+
+    assert(graph.dispose_owner(owner))
+    blocked.destroy()
+    selection.destroy()
+    open.destroy()
+}
+
+fn check_tabs_mount_teardown(mut graph: WriteCtx) {
+    let mount = graph.push_owner()
+    let controller = Controller[i64].create(0, None, None)
+    let active = TabsController.create(graph, tab_items(), controller)
+    graph.pop_owner()
+
+    let event = graph.push_owner()
+    assert(active.publish(graph, press(), None, mount_panel))
+    graph.pop_owner()
+    let panel_owner = active.panel_owner(0) orelse { assert(false); return }
+    assert(graph.owner_is_live(panel_owner))
+
+    assert(graph.dispose_owner(mount))
+    assert(!graph.owner_is_live(panel_owner))
+    assert(active.apply_change(graph, 1, agent(), Some(0), mount_panel).is_err())
+    assert_eq(controller.value(), 0)
+
+    active.panels.destroy(graph)
+    controller.destroy()
+    assert(graph.dispose_owner(event))
+}
+
+fn check_lifetimes(mut graph: WriteCtx) {
+    let owner = graph.push_owner()
+    let controller = Controller[i64].create(0, None, None)
+    let active = TabsController.create(graph, tab_items(), controller)
+    let tabs = Tabs(active.props(None, mount_panel))
+    let panels = child(child(tabs, 1), 0)
+    let first = mount_branch(graph, row(panels, 0), DIRTY_TREE)
+    let second = mount_branch(graph, row(panels, 1), DIRTY_TREE)
+    let group = active.panels
+    let focus = DualFocusChannel.create()
+    let draft = kovar_typed_alloc_raw[SignalHandle](1)
+    let mut popup = PopupLayer[i64].create(PopupPreset {})
+    let options = ListItems[i64].from_array[1]([42])
+    let discarded = ListItems[i64].from_array[1]([-1])
+    assert(graph.flush_frame())
+    let base_nodes = graph.active_nodes()
+    let base_edges = graph.active_edges()
+    let base_bindings = graph.active_bindings()
+    let base_owners = graph.active_owners()
+    assert(active.apply_change(graph, -1, agent(), Some(0), mount_panel).is_err())
+    assert_eq(controller.value(), 0)
+    assert(!graph.flush_frame())
+
+    let mut cycle = 0
+    while cycle < 10000 {
+        assert(active.publish(graph, press(), None, |write, _| {
+            let mut cx = write
+            let value = cx.create_i64(1)
+            unsafe { ptr_store[SignalHandle](draft, 0, value) }
+            mount_panel(cx, 0)
+        }))
+        let input = unsafe { ptr_load[SignalHandle](draft, 0) }
+        assert(graph.set_i64(input, 37))
+
+        assert(popup.open(graph, cycle, OpenSteps { trigger: Some(7) }, mount_panel))
+        let request_owner = graph.push_owner()
+        let async = AsyncOptions[i64].create(graph)
+        graph.pop_owner()
+        let superseded = async.begin(graph) orelse { assert(false); return }
+        // The older completion is already queued when a second producer
+        // starts. Its later deliveries also race the new request's delivery.
+        assert(async.complete(graph, superseded, discarded))
+        let cancelled = async.begin(graph) orelse { assert(false); return }
+        assert(!async.complete(graph, superseded, discarded))
+        assert(async.complete(graph, cancelled, discarded))
+        assert(async.cancel(graph))
+        assert(!async.complete(graph, cancelled, discarded))
+        let fresh = async.begin(graph) orelse { assert(false); return }
+        assert(async.complete(graph, fresh, options))
+        assert(async.snapshot(graph).is_none())
+
+        assert(active.apply_change(graph, 1, agent(), Some(0), mount_panel).is_ok())
+        assert(graph.flush_frame())
+        assert(!first.last().value && second.last().value)
+        assert(group.is_kept(0) && group.is_open(1))
+        assert(graph.peek_i64(input) == Some(37))
+        let delivered = async.snapshot(graph) orelse { assert(false); return }
+        assert_eq(delivered.at(0), 42)
+
+        // Restore the human panel owner without rebuilding its draft.
+        assert(active.apply_change(graph, 0, press(), None, |_, _| { assert(false) }).is_ok())
+        assert(graph.flush_frame())
+        assert(first.last().value && !second.last().value)
+        assert(graph.peek_i64(input) == Some(37))
+        assert(group.close(graph, 0, agent(), Some(0)))
+        group.release_kept(graph)
+        assert(graph.peek_i64(input).is_none() && !group.is_kept(0))
+
+        let late = async.begin(graph) orelse { assert(false); return }
+        assert(popup.close(graph, agent(), true, false, focus, |_| true, || None, |_| { assert(false) }))
+        assert(graph.dispose_owner(request_owner))
+        assert(!async.complete(graph, late, discarded))
+        assert(async.snapshot(graph).is_none())
+        async.destroy(graph)
+        let _ = graph.flush_frame()
+        assert_eq(graph.active_nodes(), base_nodes)
+        assert_eq(graph.active_edges(), base_edges)
+        assert_eq(graph.active_bindings(), base_bindings)
+        assert_eq(graph.active_owners(), base_owners)
+        cycle += 1
+    }
+    focus.destroy()
+    group.destroy(graph)
+    assert(graph.dispose_owner(owner))
+    assert(active.apply_change(graph, 1, agent(), Some(0), mount_panel).is_err())
+    assert_eq(controller.value(), 0)
+    controller.destroy()
+}
+
+fn run(mut graph: WriteCtx) {
+    check_settings(graph)
+    check_focus_popup(graph)
+    check_form_and_options()
+    check_tab_activation(graph)
+    check_control_signal_liveness(graph)
+    check_select_disabled(graph)
+    check_tabs_mount_teardown(graph)
+    check_lifetimes(graph)
+    assert_eq(graph.active_nodes(), 0)
+    assert_eq(graph.active_edges(), 0)
+    assert_eq(graph.active_bindings(), 0)
+    assert_eq(graph.active_owners(), 0)
+}
+
+fn main() {
+    let memory = MutIsland[i64].create(33554432, 0)
+    memory.with_mut(|_: ref mut i64| -> void {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(run)
+        graph.destroy()
+    })
+    memory.destroy()
+}

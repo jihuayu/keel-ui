@@ -1,4 +1,4 @@
-#include "keel/view_backend/wgsl.hpp"
+#include "kovar/view_backend/wgsl.hpp"
 
 #include <algorithm>
 #include <array>
@@ -8,7 +8,7 @@
 #include <map>
 #include <stdexcept>
 
-namespace keel::view_backend {
+namespace kovar::view_backend {
 namespace {
 
 constexpr auto invalid = "E_UI_WGSL_INVALID";
@@ -573,11 +573,11 @@ private:
 
     void declare(Token id, std::string_view type = {}, bool writable = false) {
         constexpr std::string_view reserved[] = {
-            "keel", "uniforms", "Uniforms", "shade", "fn", "struct", "if", "else", "for", "loop",
+            "kovar", "uniforms", "Uniforms", "shade", "fn", "struct", "if", "else", "for", "loop",
             "while", "var", "let", "const", "return", "break", "continue", "discard", "true", "false",
             "bool", "ptr", "array",
         };
-        if (id.text.starts_with("_keel") || id.text.starts_with("__") || id.text == "_"
+        if (id.text.starts_with("_kovar") || id.text.starts_with("__") || id.text == "_"
             || shader_type(id.text) || builtin(id.text)
             || std::ranges::find(reserved, id.text) != std::end(reserved))
             reject(id, "reserved WGSL identifier");
@@ -845,7 +845,7 @@ private:
                     reject(token, "pointers are forbidden in ShaderView WGSL");
                 const auto id = name();
                 if (peek().text == "(") value = call(id);
-                else if (id.text == "keel" || id.text == "uniforms") {
+                else if (id.text == "kovar" || id.text == "uniforms") {
                     expect(".");
                     const auto member = name();
                     if (id.text == "uniforms") {
@@ -861,7 +861,7 @@ private:
                     else if (member.text == "time" || member.text == "scale") {
                         value = "f32";
                         if (member.text == "time") result_.is_static = false;
-                    } else reject(member, "unknown keel shader builtin");
+                    } else reject(member, "unknown kovar shader builtin");
                 } else if (const auto* variable = local(id)) {
                     value = variable->type;
                 } else {
@@ -981,4 +981,4 @@ SourceSpan map_wgsl_span(const WgslError& error, std::string file, std::string_v
     return span;
 }
 
-} // namespace keel::view_backend
+} // namespace kovar::view_backend

@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <vector>
 
-namespace keel::conformance {
+namespace kovar::conformance {
 
 struct SettingsCase {
     std::string id;
@@ -35,4 +35,4 @@ struct SettingsConformance {
 [[nodiscard]] SettingsConformance verify_settings_suite(
     const std::filesystem::path& fixtures_directory);
 
-} // namespace keel::conformance
+} // namespace kovar::conformance

@@ -1,4 +1,4 @@
-#include "keel/ui/canvas.hpp"
+#include "kovar/ui/canvas.hpp"
 
 #include <chrono>
 #include <optional>
@@ -10,7 +10,7 @@
 #endif
 
 namespace {
-using namespace keel::ui;
+using namespace kovar::ui;
 
 template<class F, class R>
 R call(F&& operation, R failure) noexcept {
@@ -36,42 +36,42 @@ struct Request {
 constexpr size_t stop_size = 5 * sizeof(uint64_t);
 } // namespace
 
-CANVAS_ABI OffscreenCanvas* keel_canvas_create(int32_t width, int32_t height) noexcept {
+CANVAS_ABI OffscreenCanvas* kovar_canvas_create(int32_t width, int32_t height) noexcept {
     return call([&] { return new OffscreenCanvas(width, height); }, static_cast<OffscreenCanvas*>(nullptr));
 }
 
-CANVAS_ABI void keel_canvas_destroy(OffscreenCanvas* canvas) noexcept { delete canvas; }
+CANVAS_ABI void kovar_canvas_destroy(OffscreenCanvas* canvas) noexcept { delete canvas; }
 
-CANVAS_ABI void keel_canvas_reset(Canvas* canvas) noexcept { canvas->context().reset(); }
+CANVAS_ABI void kovar_canvas_reset(Canvas* canvas) noexcept { canvas->context().reset(); }
 
-CANVAS_ABI int32_t keel_canvas_resize(Canvas* canvas, int32_t width, int32_t height) noexcept {
+CANVAS_ABI int32_t kovar_canvas_resize(Canvas* canvas, int32_t width, int32_t height) noexcept {
     return call([&] { canvas->resize(width, height); return 1; }, 0);
 }
 
-CANVAS_ABI int64_t keel_canvas_repaint(Canvas* canvas) noexcept {
+CANVAS_ABI int64_t kovar_canvas_repaint(Canvas* canvas) noexcept {
     return call([&] { return static_cast<int64_t>(canvas->repaint().size()); }, int64_t{-1});
 }
 
-CANVAS_ABI int64_t keel_canvas_pixel(Canvas* canvas, int32_t x, int32_t y) noexcept {
+CANVAS_ABI int64_t kovar_canvas_pixel(Canvas* canvas, int32_t x, int32_t y) noexcept {
     return call([&] {
         const auto [r, g, b, a] = canvas->raster().pixel_at(x, y);
         return (int64_t(r) << 24) | (int64_t(g) << 16) | (int64_t(b) << 8) | a;
     }, int64_t{-1});
 }
 
-CANVAS_ABI uint32_t keel_canvas_slot_create(Canvas* canvas, float value) noexcept {
+CANVAS_ABI uint32_t kovar_canvas_slot_create(Canvas* canvas, float value) noexcept {
     return call([&] { return canvas->animations().create(value).id; }, uint32_t{0});
 }
 
-CANVAS_ABI int32_t keel_canvas_slot_set(Canvas* canvas, uint32_t slot, float value) noexcept {
+CANVAS_ABI int32_t kovar_canvas_slot_set(Canvas* canvas, uint32_t slot, float value) noexcept {
     return call([&] { canvas->animations().set({slot}, value); return 1; }, 0);
 }
 
-CANVAS_ABI uint64_t keel_canvas_literal(float value) noexcept {
+CANVAS_ABI uint64_t kovar_canvas_literal(float value) noexcept {
     return std::bit_cast<uint32_t>(value);
 }
 
-CANVAS_ABI int32_t keel_canvas_command(Canvas* canvas, uint32_t opcode, uint32_t even_odd,
+CANVAS_ABI int32_t kovar_canvas_command(Canvas* canvas, uint32_t opcode, uint32_t even_odd,
                                        uint64_t a, uint64_t b, uint64_t c, uint64_t d,
                                        uint64_t e, uint64_t f, uint64_t g) noexcept {
     return call([&] {
@@ -108,13 +108,13 @@ CANVAS_ABI int32_t keel_canvas_command(Canvas* canvas, uint32_t opcode, uint32_t
     }, 0);
 }
 
-CANVAS_ABI void keel_canvas_write_stop(std::byte* buffer, size_t index, uint64_t offset,
+CANVAS_ABI void kovar_canvas_write_stop(std::byte* buffer, size_t index, uint64_t offset,
                                          uint64_t r, uint64_t g, uint64_t b, uint64_t a) noexcept {
     const uint64_t stop[]{offset, r, g, b, a};
     std::memcpy(buffer + index * stop_size, stop, stop_size);
 }
 
-CANVAS_ABI int32_t keel_canvas_gradient(Canvas* canvas, uint32_t radial, uint32_t stroke,
+CANVAS_ABI int32_t kovar_canvas_gradient(Canvas* canvas, uint32_t radial, uint32_t stroke,
                                         uint64_t a, uint64_t b, uint64_t c, uint64_t d,
                                         uint64_t e, uint64_t f, const std::byte* buffer,
                                         size_t count) noexcept {
@@ -136,17 +136,17 @@ CANVAS_ABI int32_t keel_canvas_gradient(Canvas* canvas, uint32_t radial, uint32_
     }, 0);
 }
 
-CANVAS_ABI Path2D* keel_canvas_path_parse(const char* svg, size_t length) noexcept {
+CANVAS_ABI Path2D* kovar_canvas_path_parse(const char* svg, size_t length) noexcept {
     return call([&] { return new Path2D(Path2D::from_svg({svg, length})); }, static_cast<Path2D*>(nullptr));
 }
 
-CANVAS_ABI void keel_canvas_path_destroy(Path2D* path) noexcept { delete path; }
+CANVAS_ABI void kovar_canvas_path_destroy(Path2D* path) noexcept { delete path; }
 
-CANVAS_ABI int32_t keel_canvas_append_path(Canvas* canvas, const Path2D* path) noexcept {
+CANVAS_ABI int32_t kovar_canvas_append_path(Canvas* canvas, const Path2D* path) noexcept {
     return call([&] { canvas->context().append_path(*path); return 1; }, 0);
 }
 
-CANVAS_ABI int32_t keel_canvas_draw_text(Canvas* canvas, const char* text, size_t length,
+CANVAS_ABI int32_t kovar_canvas_draw_text(Canvas* canvas, const char* text, size_t length,
                                          uint64_t x, uint64_t y, const char* font, size_t font_length,
                                          uint64_t size, uint32_t tabular) noexcept {
     return call([&] {
@@ -156,7 +156,7 @@ CANVAS_ABI int32_t keel_canvas_draw_text(Canvas* canvas, const char* text, size_
     }, 0);
 }
 
-CANVAS_ABI int32_t keel_canvas_measure_text(Canvas* canvas, const char* text, size_t length,
+CANVAS_ABI int32_t kovar_canvas_measure_text(Canvas* canvas, const char* text, size_t length,
                                             const char* font, size_t font_length, uint64_t size,
                                             uint32_t tabular, void* out) noexcept {
     return call([&] {
@@ -167,7 +167,7 @@ CANVAS_ABI int32_t keel_canvas_measure_text(Canvas* canvas, const char* text, si
     }, 0);
 }
 
-CANVAS_ABI int32_t keel_canvas_hit_test(Canvas* canvas, float x, float y,
+CANVAS_ABI int32_t kovar_canvas_hit_test(Canvas* canvas, float x, float y,
                                         uint32_t stroke, uint32_t even_odd) noexcept {
     return call([&] {
         const auto frame = canvas->context().frame();
@@ -177,17 +177,17 @@ CANVAS_ABI int32_t keel_canvas_hit_test(Canvas* canvas, float x, float y,
     }, -1);
 }
 
-CANVAS_ABI Request* keel_canvas_export(OffscreenCanvas* canvas, uint32_t webp) noexcept {
+CANVAS_ABI Request* kovar_canvas_export(OffscreenCanvas* canvas, uint32_t webp) noexcept {
     return call([&] {
         return new Request{canvas->export_image(webp ? CanvasImageFormat::WebP : CanvasImageFormat::PNG), {}};
     }, static_cast<Request*>(nullptr));
 }
 
-CANVAS_ABI uint64_t keel_canvas_request_id(const Request* request) noexcept { return request->pending.id; }
+CANVAS_ABI uint64_t kovar_canvas_request_id(const Request* request) noexcept { return request->pending.id; }
 
-CANVAS_ABI void keel_canvas_request_destroy(Request* request) noexcept { delete request; }
+CANVAS_ABI void kovar_canvas_request_destroy(Request* request) noexcept { delete request; }
 
-CANVAS_ABI int64_t keel_canvas_poll(Request* request, uint64_t id) noexcept {
+CANVAS_ABI int64_t kovar_canvas_poll(Request* request, uint64_t id) noexcept {
     return call([&]() -> int64_t {
         if (request->pending.id != id) return -2;
         if (!request->ready) {
@@ -199,12 +199,12 @@ CANVAS_ABI int64_t keel_canvas_poll(Request* request, uint64_t id) noexcept {
     }, int64_t{-2});
 }
 
-CANVAS_ABI int32_t keel_canvas_copy(Request* request, uint64_t id, uint8_t* out, size_t length) noexcept {
+CANVAS_ABI int32_t kovar_canvas_copy(Request* request, uint64_t id, uint8_t* out, size_t length) noexcept {
     if (!request->ready || request->ready->id != id || request->ready->bytes.size() != length) return 0;
     std::memcpy(out, request->ready->bytes.data(), length);
     return 1;
 }
 
-CANVAS_ABI int32_t keel_canvas_probe(OffscreenCanvas* canvas, uint32_t expected) noexcept {
+CANVAS_ABI int32_t kovar_canvas_probe(OffscreenCanvas* canvas, uint32_t expected) noexcept {
     return call([&] { return int32_t(canvas->probe_far_corner(rgba(expected))); }, -1);
 }

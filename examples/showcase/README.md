@@ -1,21 +1,21 @@
 # Showcase
 
-`main.keel` defines the reactive controls and visual surfaces. `style.keel`
+`main.kova` defines the reactive controls and visual surfaces. `style.kova`
 defines the card, control, and preview styles.
 
 ```sh
 # Live preview server
-KEELC_BIN=/path/to/keelc ./build/keel-ui dev examples/showcase
+KOVAR_BIN=/path/to/kovar ./build/kovar-ui dev examples/showcase
 
 # Static SSR/Web bundle
-./build/keel-ui build examples/showcase/main.keel --target=web \
+./build/kovar-ui build examples/showcase/main.kova --target=web \
   -o examples/showcase/dist
 
 # Headless source and SSR checks
-./build/keel-ui check examples/showcase/main.keel
+./build/kovar-ui check examples/showcase/main.kova
 
 # Exercise the mounted controls and print their rendered values
-/path/to/keelc run examples/showcase/main.keel
+/path/to/kovar run examples/showcase/main.kova
 ```
 
 The native command mounts a reactive graph and dispatches the controls against

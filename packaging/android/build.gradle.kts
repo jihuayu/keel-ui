@@ -5,18 +5,18 @@ plugins {
     id("org.jetbrains.kotlin.android") version "2.2.21"
 }
 
-val keelRoot = providers.gradleProperty("keelSourceRoot")
+val kovarRoot = providers.gradleProperty("kovarSourceRoot")
     .map { file(it) }.getOrElse(projectDir.resolve("../..").canonicalFile)
-val keelAssets = providers.gradleProperty("keelAssets")
-val keelIcu = providers.gradleProperty("keelIcuRoot")
-val keelBuildDir = providers.gradleProperty("keelBuildDir")
-val keelNativeDir = providers.gradleProperty("keelNativeDir")
-if (keelBuildDir.isPresent) layout.buildDirectory.set(file(keelBuildDir.get()))
+val kovarAssets = providers.gradleProperty("kovarAssets")
+val kovarIcu = providers.gradleProperty("kovarIcuRoot")
+val kovarBuildDir = providers.gradleProperty("kovarBuildDir")
+val kovarNativeDir = providers.gradleProperty("kovarNativeDir")
+if (kovarBuildDir.isPresent) layout.buildDirectory.set(file(kovarBuildDir.get()))
 
 android {
-    namespace = "org.keel.ui"
+    namespace = "org.kovar.ui"
     compileSdk = 36
-    ndkVersion = providers.gradleProperty("keelNdkVersion").getOrElse("27.2.12479018")
+    ndkVersion = providers.gradleProperty("kovarNdkVersion").getOrElse("27.2.12479018")
 
     defaultConfig {
         minSdk = 28
@@ -26,25 +26,25 @@ android {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
         externalNativeBuild.cmake {
-            arguments += listOf("-DKEEL_SOURCE_ROOT=${keelRoot.absolutePath}",
+            arguments += listOf("-DKOVAR_SOURCE_ROOT=${kovarRoot.absolutePath}",
                 "-DANDROID_WEAK_API_DEFS=ON", "-DANDROID_STL=c++_shared")
-            if (keelIcu.isPresent) arguments += "-DKEEL_ANDROID_ICU_ROOT=${file(keelIcu.get())}"
+            if (kovarIcu.isPresent) arguments += "-DKOVAR_ANDROID_ICU_ROOT=${file(kovarIcu.get())}"
         }
     }
 
     externalNativeBuild.cmake {
         path = file("CMakeLists.txt")
         version = "3.22.1"
-        if (keelNativeDir.isPresent) buildStagingDirectory = file(keelNativeDir.get())
+        if (kovarNativeDir.isPresent) buildStagingDirectory = file(kovarNativeDir.get())
     }
 
     sourceSets {
-        if (keelAssets.isPresent) getByName("main").assets.srcDir(keelAssets.get())
+        if (kovarAssets.isPresent) getByName("main").assets.srcDir(kovarAssets.get())
     }
 
     buildFeatures { prefabPublishing = true }
     prefab {
-        create("keel_android") { headers = keelRoot.resolve("include").absolutePath }
+        create("kovar_android") { headers = kovarRoot.resolve("include").absolutePath }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

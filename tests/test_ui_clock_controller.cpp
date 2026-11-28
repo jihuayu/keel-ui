@@ -1,4 +1,4 @@
-#include "keelc_client.hpp"
+#include "kovar_client.hpp"
 
 #include <filesystem>
 #include <initializer_list>
@@ -7,9 +7,9 @@
 
 namespace {
 
-// Measure the clock in the Keel program so compilation and startup stay outside
+// Measure the clock in the Kovar program so compilation and startup stay outside
 // the non-blocking sanity bound. Both imports resolve to this checkout's sources.
-constexpr std::string_view program = R"KEEL(
+constexpr std::string_view program = R"KOVAR(
 import std.collections.{Vec}
 import std.sync.{Completion}
 import std.task.{TaskMgr}
@@ -254,9 +254,9 @@ fn main() {
     test_system_clock()
     test_controller()
 }
-)KEEL";
+)KOVAR";
 
-constexpr std::string_view invalid_validator = R"KEEL(
+constexpr std::string_view invalid_validator = R"KOVAR(
 import x.ui.controller
 
 fn impure(value: i64, change: ChangeMeta) -> Result[void, String] {
@@ -267,7 +267,7 @@ fn impure(value: i64, change: ChangeMeta) -> Result[void, String] {
 fn main() {
     let _ = Controller[i64].create(0, Some(impure), None)
 }
-)KEEL";
+)KOVAR";
 
 bool require_fragments(std::string_view source, std::string_view name,
                        std::initializer_list<std::string_view> fragments) {
@@ -281,13 +281,13 @@ bool require_fragments(std::string_view source, std::string_view name,
 }
 
 bool validate_source_contracts(const std::filesystem::path& root) {
-    using keel::ui_tool::read_file;
+    using kovar::ui_tool::read_file;
     const auto ui = root / "x" / "ui";
-    const auto clock = read_file(ui / "clock.keel");
-    const auto controller = read_file(ui / "controller.keel");
+    const auto clock = read_file(ui / "clock.kova");
+    const auto controller = read_file(ui / "controller.kova");
 
     bool valid = true;
-    valid = require_fragments(clock, "x/ui/clock.keel", {
+    valid = require_fragments(clock, "x/ui/clock.kova", {
         "pub trait UiClock",
         "pub struct SystemFrameClock",
         "pub struct SeekableClock",
@@ -298,7 +298,7 @@ bool validate_source_contracts(const std::filesystem::path& root) {
         "pub struct ApprovalLease",
         "MAX_CALLBACKS_PER_DRIVE",
     }) && valid;
-    valid = require_fragments(controller, "x/ui/controller.keel", {
+    valid = require_fragments(controller, "x/ui/controller.kova", {
         "pub enum ChangeSource",
         "pub enum ChangeReason",
         "pub struct ChangeMeta",
@@ -324,9 +324,9 @@ bool validate_source_contracts(const std::filesystem::path& root) {
 
 int main(int argc, char** argv) {
     namespace fs = std::filesystem;
-    using keel::ui_tool::run_process;
-    using keel::ui_tool::ScratchDirectory;
-    using keel::ui_tool::write_file;
+    using kovar::ui_tool::run_process;
+    using kovar::ui_tool::ScratchDirectory;
+    using kovar::ui_tool::write_file;
 
     if (argc < 2 || argc > 3) return 1;
     const fs::path source_root = argv[1];
@@ -334,12 +334,12 @@ int main(int argc, char** argv) {
 
     const fs::path compiler = argc == 3 ? argv[2] : fs::path{};
     if (compiler.empty() || compiler.string().ends_with("-NOTFOUND")) {
-        std::cout << "Keel source contract checks passed; set KEEL_UI_KEELC "
+        std::cout << "Kovar source contract checks passed; set KOVAR_UI_KOVAR_BIN "
                      "to run the clock/controller behavior checks.\n";
         return 0;
     }
     if (!fs::is_regular_file(compiler)) {
-        std::cerr << "The configured Keel compiler does not exist: " << compiler << '\n';
+        std::cerr << "The configured Kovar compiler does not exist: " << compiler << '\n';
         return 1;
     }
 
@@ -347,19 +347,19 @@ int main(int argc, char** argv) {
     const ScratchDirectory fixture;
     const fs::path modules = fixture.path() / "x" / "ui";
     fs::create_directories(modules);
-    for (const auto name : {"clock.keel", "controller.keel"}) {
+    for (const auto name : {"clock.kova", "controller.kova"}) {
         fs::copy_file(sources / name, modules / name);
     }
 
-    write_file(fixture.path() / "positive.keel", program);
-    const auto result = run_process(compiler, {"run", "positive.keel"}, fixture.path());
+    write_file(fixture.path() / "positive.kova", program);
+    const auto result = run_process(compiler, {"run", "positive.kova"}, fixture.path());
     if (result.status != 0) {
         std::cerr << result.out << result.err;
         return 1;
     }
 
-    write_file(fixture.path() / "negative.keel", invalid_validator);
-    const auto rejected = run_process(compiler, {"check", "negative.keel"}, fixture.path());
+    write_file(fixture.path() / "negative.kova", invalid_validator);
+    const auto rejected = run_process(compiler, {"check", "negative.kova"}, fixture.path());
     if (rejected.status == 0 || rejected.err.find("E0729") == std::string::npos) {
         std::cerr << "Expected an effect error for the impure validator.\n" << rejected.out << rejected.err;
         return 1;

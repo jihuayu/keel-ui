@@ -1,4 +1,4 @@
-#include "keel/view_backend/kview_verifier.hpp"
+#include "kovar/view_backend/kview_verifier.hpp"
 
 #include <algorithm>
 #include <array>
@@ -8,7 +8,7 @@
 #include <iostream>
 #include <source_location>
 
-using namespace keel::view_backend;
+using namespace kovar::view_backend;
 
 namespace {
 
@@ -132,7 +132,7 @@ Fixture fixture() {
     auto root = node(10);
     root.style_idx = 0;
     root.boundary_flags = BOUNDARY_RELAYOUT_RIGID | BOUNDARY_REPAINT_LAYER;
-    root.source_span = {"ui/panel.keel", 12, 4, 98, 5};
+    root.source_span = {"ui/panel.kova", 12, 4, 98, 5};
     root.props = {{Width, DIRTY_LAYOUT, {F32, std::bit_cast<uint32_t>(300.0f), {}}}};
     root.platform_bags = {{PLATFORM_MACOS, {{Backdrop, DIRTY_PAINT, {EnumTag32, 1, {}}}}}};
     root.children = {child_node(1), child_node(2), child_node(3), child_node(4),
@@ -141,7 +141,7 @@ Fixture fixture() {
         {ChildKind::View, 0, kNoIndex, 52, {}}};
 
     auto title = node(11, PrimitiveKind::Text);
-    title.source_span = {"ui/panel.keel", 14, 6, 20, 7};
+    title.source_span = {"ui/panel.kova", 14, 6, 20, 7};
     title.event_bindings = {{7, 0}};
     title.rx_bindings = {{Text, DIRTY_LAYOUT, {
         constant(GermanString24, 0, "总额💳 "), op(ExprOp::ReadField, 0),
@@ -176,7 +176,7 @@ void test_round_trip() {
     const auto sample = fixture();
     const auto& hir = sample.unit;
     const auto json = serialize_view_hir_json(hir);
-    check(json.starts_with("{\"schema\":\"keel.view_hir.v1\",\"view_id\":18446744073709551615"));
+    check(json.starts_with("{\"schema\":\"kovar.view_hir.v1\",\"view_id\":18446744073709551615"));
     const auto parsed = parse_view_hir_json("\t\n " + json + "\r");
     check(parsed == hir);
     check(serialize_view_hir_json(parsed) == json);
@@ -193,7 +193,7 @@ void test_round_trip() {
                             std::array<uint8_t, 8>{'K', 'V', 'W', '1', 1, 0, 0, 0}));
     check(module.header().target_abi_id == 0x00010008);
     check(module.header().state_layout_fingerprint == hir.state_layout_fingerprint);
-    check(module.header().state_layout_fingerprint == UINT64_C(0x61e767957682c4c1));
+    check(module.header().state_layout_fingerprint == UINT64_C(0xe2cec7f37a95a6fe));
     check(module.header().total_byte_len == desktop.size());
     check(module.header().section_count == 6);
     check(module.header().required_features == FEAT_EXPR_BYTECODE);
@@ -291,7 +291,7 @@ void test_round_trip() {
 
 void test_json_and_digests() {
     check(compute_view_hir_digest(ViewHirUnit{}) ==
-          "a632333d94b52a32ec8a00334ba95cf7772bf6023cd78445697e69707cb27462");
+          "2b8c6164b3c11830874a95df01255b1d5010e7c045573593e112272b197b61cf");
     const auto sample = fixture();
     const auto& parent = sample.unit;
     ViewHirUnit child;
@@ -320,7 +320,7 @@ void test_json_and_digests() {
 
     const auto json = serialize_view_hir_json(parent);
     throws([&] { (void)parse_view_hir_json(json + " trailing"); });
-    throws([&] { (void)parse_view_hir_json("{\"schema\":\"keel.view_hir.v1\"}"); });
+    throws([&] { (void)parse_view_hir_json("{\"schema\":\"kovar.view_hir.v1\"}"); });
     throws([&] { (void)parse_view_hir_json("{\"schema\":\"a\"," + json.substr(1)); });
     throws([&] { (void)parse_view_hir_json("{\"child_body\":{}," + json.substr(1)); });
     auto wrong_schema = json;

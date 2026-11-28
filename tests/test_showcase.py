@@ -9,8 +9,8 @@ from tempfile import TemporaryDirectory
 
 UI_TOOL = Path(sys.argv[1]).resolve()
 SHOWCASE = Path(sys.argv[2]).resolve()
-KEELC = Path(sys.argv[3]).resolve()
-SOURCE = SHOWCASE / "main.keel"
+KOVAR_BIN = Path(sys.argv[3]).resolve()
+SOURCE = SHOWCASE / "main.kova"
 
 
 def run(*args, expected=0, env=None):
@@ -18,7 +18,7 @@ def run(*args, expected=0, env=None):
         [str(UI_TOOL), *map(str, args)],
         capture_output=True,
         text=True,
-        env={**os.environ, "KEELC_BIN": str(KEELC), **(env or {})},
+        env={**os.environ, "KOVAR_BIN": str(KOVAR_BIN), **(env or {})},
         timeout=60,
     )
     assert result.returncode == expected, (args, result.stdout, result.stderr)
@@ -27,7 +27,7 @@ def run(*args, expected=0, env=None):
 
 def main():
     assert SOURCE.is_file()
-    with TemporaryDirectory(prefix="keel-showcase-") as work:
+    with TemporaryDirectory(prefix="kovar-showcase-") as work:
         temp = Path(work)
         hir_path = temp / "showcase.jsonl"
         schema_path = temp / "showcase.schema.jsonl"
@@ -63,16 +63,16 @@ def main():
         run("build", SOURCE, "--target=web", "-o", web)
         html = (web / "index.html").read_text()
         css = (web / "app.css").read_text()
-        assert "Keel UI Showcase" in html
+        assert "Kovar UI Showcase" in html
         assert "Ship the perceptual review." in html
         assert "Canvas · Shader · GpuView" in html
         for label in ("ShaderView", "Canvas", "GpuView", "Note"):
             assert f">{label}</span>" in html, label
-        assert "data-keel-on-click=" in html
-        assert "data-keel-on-input=" in html
-        assert "data-keel-wgsl=" in html
+        assert "data-kovar-on-click=" in html
+        assert "data-kovar-on-input=" in html
+        assert "data-kovar-wgsl=" in html
         assert "<canvas" in html
-        assert (web / "keel-ui-shader.mjs").is_file()
+        assert (web / "kovar-ui-shader.mjs").is_file()
         rules = dict(re.findall(r"\.([\w-]+)\{([^}]+)\}", css))
         for token in (
             "display:flex", "flex:1", "gap:16px", "max-width:928px", "min-width:256px",
@@ -89,15 +89,15 @@ def main():
 
         dev = run(
             "dev", SHOWCASE, "--once", "--agent-stream",
-            env={"KEEL_CACHE_DIR": str(temp / ".keel-cache")},
+            env={"KOVAR_CACHE_DIR": str(temp / ".kovar-cache")},
         )
         assert json.loads(dev.stdout)["event"] == "dev_ready", dev.stdout
 
         native = subprocess.run(
-            [str(KEELC), "run", str(SOURCE)],
+            [str(KOVAR_BIN), "run", str(SOURCE)],
             capture_output=True,
             text=True,
-            env={**os.environ, "KEEL_CACHE_DIR": str(temp / ".keel-cache")},
+            env={**os.environ, "KOVAR_CACHE_DIR": str(temp / ".kovar-cache")},
             timeout=60,
         )
         assert native.returncode == 0, (native.stdout, native.stderr)

@@ -1,12 +1,12 @@
-#include "keel/ui/workbench.hpp"
-#include "keel/common/json.hpp"
+#include "kovar/ui/workbench.hpp"
+#include "kovar/common/json.hpp"
 
 #include <algorithm>
 #include <iostream>
 #include <source_location>
 #include <stdexcept>
 
-using namespace keel::ui;
+using namespace kovar::ui;
 
 namespace {
 
@@ -99,7 +99,7 @@ void data_table() {
         check(page.rows.size() == 50 && page.from == 110'050);
         check(page.rows.front().label == source.label(110'000));
         check(table.visible_rows() == rows && table.visible_columns() == columns);
-        const auto trace = keel::common::JsonReader(window.trace_json()).read();
+        const auto trace = kovar::common::JsonReader(window.trace_json()).read();
         check(trace.at("frame_within_budget").flag());
         std::cout << "DataTable peak frame " << peak << " ms\n";
     }

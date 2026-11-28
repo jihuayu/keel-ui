@@ -13,16 +13,16 @@ from urllib.request import urlopen
 
 COMPILER = Path(sys.argv[1]).resolve()
 if len(sys.argv) == 2:
-    WIRE_TEST = COMPILER.with_name("keelc_view_wire_tests" + COMPILER.suffix)
+    WIRE_TEST = COMPILER.with_name("kovar_view_wire_tests" + COMPILER.suffix)
     FIXTURES = Path(__file__).resolve().with_name("stage1_conformance")
-    UI_TOOL = COMPILER.with_name("keel-ui" + COMPILER.suffix)
+    UI_TOOL = COMPILER.with_name("kovar-ui" + COMPILER.suffix)
 else:
     WIRE_TEST, FIXTURES = map(Path, sys.argv[2:4])
-    UI_TOOL = Path(sys.argv[4]) if len(sys.argv) > 4 else COMPILER.with_name("keel-ui" + COMPILER.suffix)
+    UI_TOOL = Path(sys.argv[4]) if len(sys.argv) > 4 else COMPILER.with_name("kovar-ui" + COMPILER.suffix)
 
 
 def ui_env(env=None):
-    return {**(os.environ if env is None else env), "KEELC_BIN": str(COMPILER)}
+    return {**(os.environ if env is None else env), "KOVAR_BIN": str(COMPILER)}
 
 
 def compile_source(*args, expected=0, env=None):
@@ -43,7 +43,7 @@ def emit_view(source, output, env=None):
 
 
 def check_basic(temp):
-    fixture = FIXTURES / "ui_view_basic.keel"
+    fixture = FIXTURES / "ui_view_basic.kova"
     analysis = temp / "analysis.json"
     compile_source("check", fixture, f"--emit-analysis={analysis}", "--analysis-filter=x.ui.view")
     report = json.loads(analysis.read_text())
@@ -57,16 +57,16 @@ def check_basic(temp):
         ("bg", "ColorToken", True),
         ("items", "i32", True),
     ]
-    for source in (fixture, FIXTURES / "core_i5_pos_view_local.keel"):
+    for source in (fixture, FIXTURES / "core_i5_pos_view_local.kova"):
         snapshot = json.loads(compile_source("check", source, "--emit-sema-json"))
         assert not snapshot["diagnostics"], snapshot["diagnostics"]
         assert "ui_views" not in snapshot
     assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
 
     unit, = emit_view(fixture, temp / "panel.jsonl")
-    debug, = emit_view(fixture, temp / "panel-debug.jsonl", env={**os.environ, "KEEL_KIR_LOCS": "1"})
+    debug, = emit_view(fixture, temp / "panel-debug.jsonl", env={**os.environ, "KOVAR_KIR_LOCS": "1"})
     assert unit == debug
-    assert unit["schema"] == "keel.view_hir.v1"
+    assert unit["schema"] == "kovar.view_hir.v1"
     assert unit["module"] == "conformance.ui_view_basic" and unit["fn_name"] == "panel"
     assert unit["target_abi_id"] in (65540, 65544)
     entry, then, otherwise = unit["templates"]
@@ -95,10 +95,10 @@ def check_basic(temp):
 
 
 def check_base_controls(temp):
-    fixture = FIXTURES / "ui_base_controls.keel"
+    fixture = FIXTURES / "ui_base_controls.kova"
     assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
 
-    source = temp / "base.keel"
+    source = temp / "base.kova"
     source.write_text("package x.ui\nstruct LocalProps { children: []i64 }\n")
     diagnostics = json.loads(compile_source(
         "check", source, "--format=json", expected=1
@@ -107,11 +107,11 @@ def check_base_controls(temp):
 
 
 def check_reactive_capabilities(temp):
-    fixture = FIXTURES / "ui_reactive_graph.keel"
+    fixture = FIXTURES / "ui_reactive_graph.kova"
     assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
 
     def rejects(name, body, code, message):
-        source = temp / f"rx_{name}.keel"
+        source = temp / f"rx_{name}.kova"
         source.write_text("import x.ui\n" + body + "\n")
         diagnostics = json.loads(compile_source(
             "check", source, "--format=json", expected=1
@@ -180,7 +180,7 @@ fn probe(read: ReadCtx) {
 
 def check_dependency_ui_override(temp):
     dependency = temp / "dependency"
-    ui = dependency / "src/ui.keel"
+    ui = dependency / "src/ui.kova"
     ui.parent.mkdir(parents=True)
     ui.write_text("""package x.ui
 
@@ -193,12 +193,12 @@ pub fn Text(props: TextProps) -> UiNode {
     return UiNode { text: "dependency label" }
 }
 """)
-    (dependency / "keel.mod").write_text('{name: "custom_ui", version: "0.1.0"}\n')
+    (dependency / "kovar.mod").write_text('{name: "custom_ui", version: "0.1.0"}\n')
     for alias in ("x", "vendor"):
         app = temp / f"override-{alias}"
-        source = app / "src/main.keel"
+        source = app / "src/main.kova"
         source.parent.mkdir(parents=True)
-        (app / "keel.mod").write_text(
+        (app / "kovar.mod").write_text(
             f'{{name: "app", deps: {{{alias}: {{package: "custom_ui", path: "../dependency"}}}}}}\n'
         )
         source.write_text(f"""import {alias}.ui
@@ -228,7 +228,7 @@ fn main() {{
 
 
 def check_flex_boundaries(temp):
-    source = temp / "flex_boundaries.keel"
+    source = temp / "flex_boundaries.kova"
     source.write_text("""import x.ui
 
 @x.ui.view fn centered_row() -> UiNode {
@@ -273,7 +273,7 @@ def check_flex_boundaries(temp):
 
 
 def check_color_tokens(temp):
-    source = temp / "colors.keel"
+    source = temp / "colors.kova"
     source.write_text("""import x.ui
 
 @x.ui.view fn colors() -> UiNode {
@@ -301,7 +301,7 @@ def check_color_tokens(temp):
 
 
 def check_call_spans(temp):
-    source = temp / "spans.keel"
+    source = temp / "spans.kova"
     source.write_text("""import x.ui
 
 @x.ui.view fn spans() -> UiNode {
@@ -339,7 +339,7 @@ def check_diagnostics():
         "builtin_fn": ("E0801", "`@view` cannot target fn"),
     }
     for name, (code, message) in cases.items():
-        source = FIXTURES / f"ui_view_{name}_neg.keel"
+        source = FIXTURES / f"ui_view_{name}_neg.kova"
         diagnostics = json.loads(compile_source(
             "ui", "check", source, "--format=json", expected=1
         ))["diagnostics"]
@@ -350,12 +350,12 @@ def check_diagnostics():
         ), (name, diagnostics)
 
     for name in ("signal_get", "named_effect", "named_effect_alias", "pure_setter"):
-        compile_source("check", FIXTURES / f"ui_view_{name}.keel")
+        compile_source("check", FIXTURES / f"ui_view_{name}.kova")
 
     for name in ("core_i5_pos_view_local", "ui_view_tracked"):
-        fixture = FIXTURES / f"{name}.keel"
+        fixture = FIXTURES / f"{name}.kova"
         assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
-    assert compile_source("run", FIXTURES / "lang3_closures_sugar.keel") == ""
+    assert compile_source("run", FIXTURES / "lang3_closures_sugar.kova") == ""
 
     for name, code in [
         ("core_i5_neg_view_new", "E0712"),
@@ -365,13 +365,13 @@ def check_diagnostics():
         ("wb56_neg_comptime_view", "E0811"),
     ]:
         diagnostics = json.loads(compile_source(
-            "check", FIXTURES / f"{name}.keel", "--format=json", expected=1
+            "check", FIXTURES / f"{name}.kova", "--format=json", expected=1
         ))["diagnostics"]
         assert any(d["code"] == code for d in diagnostics), (name, diagnostics)
 
 
 def check_child_contract(temp):
-    child = temp / "child.keel"
+    child = temp / "child.kova"
     child_source = """package child
 import x.ui
 pub @x.ui.view fn title() -> UiNode {
@@ -379,7 +379,7 @@ pub @x.ui.view fn title() -> UiNode {
 }
 """
     child.write_text(child_source)
-    parent = temp / "parent.keel"
+    parent = temp / "parent.kova"
     parent.write_text("""package parent
 import child
 import x.ui
@@ -419,7 +419,7 @@ import x.ui
 def check_bare_view_refresh(temp):
     project = temp / "bare-view-refresh"
     project.mkdir()
-    source = project / "main.keel"
+    source = project / "main.kova"
     before = """import x.ui.{view, Text, TextProps, UiNode, Rx}
 
 @view fn page() -> UiNode {
@@ -469,7 +469,7 @@ def check_bare_view_refresh(temp):
 def check_independent_preview_state(temp):
     project = temp / "independent-state"
     project.mkdir()
-    entry = project / "main.keel"
+    entry = project / "main.kova"
     entry.write_text("""import x.ui
 
 @x.ui.state struct Independent {
@@ -491,7 +491,7 @@ def check_independent_preview_state(temp):
 def check_reactive_fields(temp):
     project = temp / "reactive-preview"
     project.mkdir()
-    source = project / "reactive.keel"
+    source = project / "reactive.kova"
     source.write_text("""package reactive
 import x.ui
 
@@ -542,7 +542,7 @@ struct State {
 
 
 def check_each(temp):
-    source = temp / "items.keel"
+    source = temp / "items.kova"
     source.write_text("""package items
 import x.ui
 @x.ui.view fn rows() -> UiNode {
@@ -563,7 +563,7 @@ import x.ui
 
 
 def check_image(temp):
-    source = temp / "image.keel"
+    source = temp / "image.kova"
     source.write_text("""import x.ui
 @x.ui.view fn image() -> UiNode {
     return Image(ImageProps { src: Rx.const("image.png"), alt: "An image" })
@@ -576,7 +576,7 @@ def check_image(temp):
 
 
 def check_first_frame_constants(temp):
-    source = temp / "first_frame.keel"
+    source = temp / "first_frame.kova"
     source.write_text("""import x.ui
 
 @x.ui.view fn first_frame() -> UiNode {
@@ -601,7 +601,7 @@ def check_first_frame_constants(temp):
 
 
 def check_gpu_view(temp):
-    source = FIXTURES / "ui_gpu_view.keel"
+    source = FIXTURES / "ui_gpu_view.kova"
     unit, = emit_view(source, temp / "gpu.jsonl")
     node, = unit["templates"][0]["nodes"]
     assert node["primitive"] == 6
@@ -612,12 +612,12 @@ def check_gpu_view(temp):
 
 
 # Generated source files resolve the standalone x.ui package from an ancestor.
-with TemporaryDirectory(prefix=".keel-ui-views-", dir=FIXTURES.parent) as work:
+with TemporaryDirectory(prefix=".kovar-ui-views-", dir=FIXTURES.parent) as work:
     temp = Path(work)
     check_basic(temp)
     check_base_controls(temp)
     check_reactive_capabilities(temp)
-    fixture = FIXTURES / "ui_props_basic.keel"
+    fixture = FIXTURES / "ui_props_basic.kova"
     assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
     check_dependency_ui_override(temp)
     check_flex_boundaries(temp)

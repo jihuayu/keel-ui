@@ -1,11 +1,11 @@
-#include "keel/ui_host/apple_common.hpp"
+#include "kovar/ui_host/apple_common.hpp"
 
 #import <ImageIO/ImageIO.h>
 
 #include <algorithm>
 #include <cmath>
 
-namespace keel::ui_host::apple_common {
+namespace kovar::ui_host::apple_common {
 namespace {
 
 using ui::Composite;
@@ -38,7 +38,7 @@ CTFontRef create_font(uint32_t token, CGFloat size) {
         token == static_cast<uint32_t>(ui::FontToken::TabularNums);
     token &= ~tabular_nums;
     CTFontUIFontType type = kCTFontUIFontSystem;
-    // FontToken.TitleMd, TitleLg, and Mono in x/ui/style.keel.
+    // FontToken.TitleMd, TitleLg, and Mono in x/ui/style.kova.
     if (token == 2 || token == 3) type = kCTFontUIFontEmphasizedSystem;
     if (token == 4) type = kCTFontUIFontUserFixedPitch;
     CTFontRef font = CTFontCreateUIFontForLanguage(type, size, nullptr);
@@ -294,4 +294,4 @@ SpringSample CompositeSpring::sample() const {
             std::clamp(value(6), 0.0, 1.0)};
 }
 
-} // namespace keel::ui_host::apple_common
+} // namespace kovar::ui_host::apple_common

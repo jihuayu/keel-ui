@@ -10,9 +10,9 @@
 #include <unistd.h>
 #endif
 
-#include "keel/dev/dev_daemon.hpp"
-#include "keel/sema/json.hpp"
-#include "keel/view_backend/kview_verifier.hpp"
+#include "kovar/dev/dev_daemon.hpp"
+#include "kovar/sema/json.hpp"
+#include "kovar/view_backend/kview_verifier.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -32,8 +32,8 @@
 namespace {
 
 namespace fs = std::filesystem;
-using namespace keel::dev;
-using namespace keel::view_backend;
+using namespace kovar::dev;
+using namespace kovar::view_backend;
 
 void check(bool condition, std::string_view message = "check failed",
            const std::source_location location = std::source_location::current()) {
@@ -47,7 +47,7 @@ public:
     TempWorkspace() {
         std::random_device random;
         do {
-            root = fs::temp_directory_path() / ("keel-dev-daemon-" + std::to_string(random()));
+            root = fs::temp_directory_path() / ("kovar-dev-daemon-" + std::to_string(random()));
         } while (!fs::create_directory(root));
     }
 
@@ -86,7 +86,7 @@ std::string source(std::string_view text, std::string_view padding,
 
 void test_workspace_watcher() {
     TempWorkspace workspace;
-    const fs::path file = "ui/card/card.keel";
+    const fs::path file = "ui/card/card.kova";
     const auto initial = source(R"(f"card {format("}")}")", "8", "2", "count: Signal[i32]");
     workspace.write(file, initial);
     workspace.write("ui/card/card.view_hir.json", "{}");
@@ -243,10 +243,10 @@ void test_fifty_package_path0_latency() {
     for (size_t i = 0; i < units.size(); ++i) {
         const auto& root = packages[i].root;
         const auto text = "package " + std::to_string(i);
-        workspace.write(root / "card.keel", source_for(units[i].module, "8", "0x123456ff", text));
+        workspace.write(root / "card.kova", source_for(units[i].module, "8", "0x123456ff", text));
         workspace.write(root / "card.view_hir.json", serialize_view_hir_json(units[i]));
     }
-    const auto leaf_file = packages.back().root / "card.keel";
+    const auto leaf_file = packages.back().root / "card.kova";
     size_t lowerings = 0;
     DevPatchOptions options;
     options.lower_views = [&](const WorkspaceEdit& edit) {
@@ -323,10 +323,10 @@ void test_refresh_routing_and_retry() {
     const DevCompileTarget cards{"cards", "ui"};
     const DevCompileTarget model{"cards", "store"};
     const DevCompileTarget math{"math", "logic"};
-    const fs::path view_file = "cards/card.keel";
+    const fs::path view_file = "cards/card.kova";
     const fs::path hir_file = "cards/card.view_hir.json";
-    const fs::path state_file = "cards/model/state.keel";
-    const fs::path logic_file = "math/update.keel";
+    const fs::path state_file = "cards/model/state.kova";
+    const fs::path logic_file = "math/update.kova";
     const auto base = make_view(1, cards.package, 8, 0x123456ff, "initial");
     auto next = make_view(1, cards.package, 12, 0x654321ff, "patched");
     workspace.write(view_file, "@x.ui.view fn card() { Text { text: \"initial\" } }\n");
@@ -346,7 +346,7 @@ void test_refresh_routing_and_retry() {
     engine.initialize();
     const auto original = engine.cached_view(1);
     workspace.write(view_file, "@x.ui.view fn card() { Text { text: \"patched\" } }\n");
-    rejects([&] { (void)engine.refresh(); }, "cards/card.keel");
+    rejects([&] { (void)engine.refresh(); }, "cards/card.kova");
     check(engine.generation() == 0 && engine.cached_view(1) == original);
     fail = false;
     check(engine.refresh().path == DevRefreshPath::Path0, "unchanged bytes must retry after a lowering failure");
@@ -404,7 +404,7 @@ void test_multi_view_artifact_refresh_and_deletion() {
     const auto write_artifact = [&] {
         workspace.write(file, serialize_view_hir_json(first) + "\r\n \t\r\n" +
             serialize_view_hir_json(second) + "\n" +
-            R"({"schema":"keel.ui_state_schemas.v1","target_abi_id":1,"ui_state_schemas":[]})" + "\n");
+            R"({"schema":"kovar.ui_state_schemas.v1","target_abi_id":1,"ui_state_schemas":[]})" + "\n");
     };
     write_artifact();
     DevPatchEngine engine(WorkspaceWatcher(workspace.root, {{".", target}}));
@@ -582,7 +582,7 @@ void expect_event(std::string_view message, uint64_t generation, uint64_t view) 
     check(message.starts_with("id: " + std::to_string(generation) + "\n"
                               "event: fast_refresh_path0\n"));
     const auto data = after(message, "data: ");
-    const auto payload = keel::sema::JsonReader(data).read();
+    const auto payload = kovar::sema::JsonReader(data).read();
     check(payload.at("generation").number<uint64_t>() == generation);
     const auto& ids = payload.at("dirty_views").items();
     check(ids.size() == 1 && ids.front().text() == std::to_string(view));
@@ -627,20 +627,20 @@ void test_loopback_preview_and_agent_stream() {
     check(port != 0 && port == server.port());
     const auto initial = get(port, "/");
     check(initial.header.starts_with("HTTP/1.1 200 OK\r\n"));
-    check(initial.header.find("X-Keel-Generation: 7\r\n") != initial.header.npos);
+    check(initial.header.find("X-Kovar-Generation: 7\r\n") != initial.header.npos);
     check(initial.body.find("workspace shell") != initial.body.npos);
     check(initial.body.find("initial card") != initial.body.npos);
-    check(initial.body.find("<style id=\"keel-dev-css\">") != initial.body.npos);
+    check(initial.body.find("<style id=\"kovar-dev-css\">") != initial.body.npos);
     check(initial.body.find("padding:8px") != initial.body.npos);
-    check(initial.body.find("from '/keel-ui-resume.mjs'") != initial.body.npos);
-    check(initial.body.find("import '/keel-ui-shader.mjs'") != initial.body.npos);
-    const auto module = get(port, "/keel-ui-resume.mjs");
+    check(initial.body.find("from '/kovar-ui-resume.mjs'") != initial.body.npos);
+    check(initial.body.find("import '/kovar-ui-shader.mjs'") != initial.body.npos);
+    const auto module = get(port, "/kovar-ui-resume.mjs");
     check(module.header.find("Content-Type: text/javascript") != module.header.npos);
-    check(module.body.find("export function resumeKeelRoot") != module.body.npos);
-    const auto shader = get(port, "/keel-ui-shader.mjs");
+    check(module.body.find("export function resumeKovarRoot") != module.body.npos);
+    const auto shader = get(port, "/kovar-ui-shader.mjs");
     check(shader.header.find("Content-Type: text/javascript") != shader.header.npos);
     check(shader.body.find("new MutationObserver") != shader.body.npos &&
-          shader.body.find("data-keel-wgsl") != shader.body.npos, "shader observer was not served");
+          shader.body.find("data-kovar-wgsl") != shader.body.npos, "shader observer was not served");
     const auto root_wire = get(port, "/patch.kview");
     check(root_wire.body.starts_with("KVW1"));
     const auto root_output = engine.cached_view(root_id);
@@ -705,7 +705,7 @@ void test_loopback_preview_and_agent_stream() {
     check(css.body.find("padding:8px") == css.body.npos);
 
     const auto leaf_wire = get(port, "/patch.kview");
-    check(leaf_wire.header.find("X-Keel-Generation: 8\r\n") != leaf_wire.header.npos);
+    check(leaf_wire.header.find("X-Kovar-Generation: 8\r\n") != leaf_wire.header.npos);
     const auto span = std::span(reinterpret_cast<const uint8_t*>(leaf_wire.body.data()), leaf_wire.body.size());
     const auto& patch = refresh.patch->dirty_views.front();
     check(patch.view_id == leaf_id && std::ranges::equal(span, patch.kview_bytes()));
@@ -720,7 +720,7 @@ void test_loopback_preview_and_agent_stream() {
     check(std::feof(stream.get()) && !std::ferror(stream.get()));
     const std::string_view agent_jsonl(jsonl_buffer, length);
     check(agent_jsonl.ends_with('\n') && agent_jsonl.find('\n') == agent_jsonl.size() - 1);
-    const auto event = keel::sema::JsonReader(agent_jsonl).read();
+    const auto event = kovar::sema::JsonReader(agent_jsonl).read();
     check(event.at("event").text() == "fast_refresh_path0");
     check(event.at("path").text() == "path0");
     check(event.at("generation").number<uint64_t>() == 8 && isolation.active_generation() == 8);

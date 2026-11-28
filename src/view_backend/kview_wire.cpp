@@ -1,14 +1,14 @@
-#include "keel/view_backend/kview_wire.hpp"
+#include "kovar/view_backend/kview_wire.hpp"
 
-#include "keel/common/sha256.hpp"
-#include "keel/view_backend/agent_schema.hpp"
+#include "kovar/common/sha256.hpp"
+#include "kovar/view_backend/agent_schema.hpp"
 #include "utf8.hpp"
 
 #include <algorithm>
 #include <map>
 #include <tuple>
 
-namespace keel::view_backend {
+namespace kovar::view_backend {
 namespace {
 
 constexpr std::array kTags{
@@ -342,7 +342,7 @@ uint64_t compute_state_layout_fingerprint(uint32_t abi, std::span<const FieldImp
         return std::tie(a.owner_type_id, a.field_id, a.codec_id, a.align, a.offset, a.width) <
                std::tie(b.owner_type_id, b.field_id, b.codec_id, b.align, b.offset, b.width);
     });
-    constexpr std::string_view domain = "keel.state_layout.v1";
+    constexpr std::string_view domain = "kovar.state_layout.v1";
     Bytes material(domain.begin(), domain.end());
     write(material, abi);
     write(material, wire_size(layout.size()));
@@ -584,4 +584,4 @@ KviewAgentActionRecord read_kview_agent_action(KviewCursor& cursor) {
     return {name, callback, arg_count, cursor.take(size_t(arg_count) * sizeof(uint32_t))};
 }
 
-} // namespace keel::view_backend
+} // namespace kovar::view_backend

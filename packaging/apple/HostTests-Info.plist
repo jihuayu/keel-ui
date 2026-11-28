@@ -3,11 +3,11 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleExecutable</key>
-    <string>keel_ui_host_ios_tests</string>
+    <string>kovar_ui_host_ios_tests</string>
     <key>CFBundleIdentifier</key>
-    <string>org.keel.ui-host-ios-tests</string>
+    <string>org.kovar.ui-host-ios-tests</string>
     <key>CFBundleName</key>
-    <string>Keel UIKit Host Tests</string>
+    <string>Kovar UIKit Host Tests</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -30,7 +30,7 @@
             <array>
                 <dict>
                     <key>UISceneDelegateClassName</key>
-                    <string>KeelIosTestScene</string>
+                    <string>KovarIosTestScene</string>
                 </dict>
             </array>
         </dict>

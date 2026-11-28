@@ -1,4 +1,4 @@
-#include "keel/ui_host/android_jni.hpp"
+#include "kovar/ui_host/android_jni.hpp"
 
 #include <android/hardware_buffer_jni.h>
 #include <android/native_window_jni.h>
@@ -14,7 +14,7 @@
 #include <poll.h>
 #include <thread>
 
-namespace keel::ui_host {
+namespace kovar::ui_host {
 namespace {
 
 class Env {
@@ -218,19 +218,19 @@ void destroy_complete(void* context, ASurfaceTransactionStats* stats) {
 } // namespace
 
 std::unique_ptr<AndroidNativeHost> attach_android_view(JNIEnv* env, jobject view) {
-    if (!view) throw std::invalid_argument("missing KeelView");
+    if (!view) throw std::invalid_argument("missing KovarView");
     auto binding = std::make_shared<Binding>();
     if (env->GetJavaVM(&binding->vm) != JNI_OK) throw std::runtime_error("cannot get Android JVM");
     binding->view = required(env, env->NewGlobalRef(view));
     const LocalRef view_type(env, required(env, env->GetObjectClass(view)));
-    const LocalRef measure_type(env, required(env, env->FindClass("org/keel/ui/KeelTextMeasure")));
-    const LocalRef confirmation_type(env, required(env, env->FindClass("org/keel/ui/KeelConfirmation")));
+    const LocalRef measure_type(env, required(env, env->FindClass("org/kovar/ui/KovarTextMeasure")));
+    const LocalRef confirmation_type(env, required(env, env->FindClass("org/kovar/ui/KovarConfirmation")));
     binding->measurer = static_cast<jclass>(required(env, env->NewGlobalRef(measure_type)));
-    binding->submit = method(env, view_type, "submitKeelFrame", "(Ljava/nio/ByteBuffer;)V");
+    binding->submit = method(env, view_type, "submitKovarFrame", "(Ljava/nio/ByteBuffer;)V");
     binding->measure = required(env, env->GetStaticMethodID(measure_type, "measure", "([BIFF)[F"));
     binding->editing = method(env, view_type, "isHumanEditing", "()Z");
     binding->marked = method(env, view_type, "hasMarkedText", "()Z");
-    binding->confirm = method(env, view_type, "beginConfirmation", "([B)Lorg/keel/ui/KeelConfirmation;");
+    binding->confirm = method(env, view_type, "beginConfirmation", "([B)Lorg/kovar/ui/KovarConfirmation;");
     binding->await = method(env, confirmation_type, "await", "(J)I");
     binding->cancel = method(env, confirmation_type, "cancel", "()V");
     binding->run_on_ui = method(env, view_type, "runOnUiThreadAndWait", "(J)V");
@@ -303,11 +303,11 @@ jobject android_hatch(JNIEnv* env, jobject view, ui::NodeId id) {
     return result;
 }
 
-} // namespace keel::ui_host
+} // namespace kovar::ui_host
 
-extern "C" JNIEXPORT void JNICALL Java_org_keel_ui_KeelView_nativeRunDispatch(
+extern "C" JNIEXPORT void JNICALL Java_org_kovar_ui_KovarView_nativeRunDispatch(
     JNIEnv*, jobject, jlong callback) {
-    auto* ui = reinterpret_cast<keel::ui_host::UiCallback*>(callback);
+    auto* ui = reinterpret_cast<kovar::ui_host::UiCallback*>(callback);
     if (!ui || !ui->dispatch) return;
     try {
         (*ui->dispatch)();
@@ -316,33 +316,33 @@ extern "C" JNIEXPORT void JNICALL Java_org_keel_ui_KeelView_nativeRunDispatch(
     }
 }
 
-extern "C" JNIEXPORT void JNICALL Java_org_keel_ui_KeelView_nativeMountBatch(
+extern "C" JNIEXPORT void JNICALL Java_org_kovar_ui_KovarView_nativeMountBatch(
     JNIEnv* env, jobject view, jobject batch) {
     try {
         const auto* data = static_cast<const std::byte*>(env->GetDirectBufferAddress(batch));
         const auto size = env->GetDirectBufferCapacity(batch);
         if (!data || size < 0) throw std::invalid_argument("MountBatch requires a direct ByteBuffer");
 
-        const keel::ui_host::LocalRef type(env, keel::ui_host::required(env, env->GetObjectClass(view)));
-        const auto submit = keel::ui_host::method(env, type, "submitKeelFrame", "(Ljava/nio/ByteBuffer;)V");
-        keel::ui_host::AndroidNativeHost host({
-            .submit = [&](auto bytes) { keel::ui_host::submit(env, view, submit, bytes); },
-            .measure = [](auto, auto, auto, auto) { return keel::ui::ShapedText{}; },
+        const kovar::ui_host::LocalRef type(env, kovar::ui_host::required(env, env->GetObjectClass(view)));
+        const auto submit = kovar::ui_host::method(env, type, "submitKovarFrame", "(Ljava/nio/ByteBuffer;)V");
+        kovar::ui_host::AndroidNativeHost host({
+            .submit = [&](auto bytes) { kovar::ui_host::submit(env, view, submit, bytes); },
+            .measure = [](auto, auto, auto, auto) { return kovar::ui::ShapedText{}; },
         });
-        host.apply(keel::ui::MountBatch({data, static_cast<size_t>(size)}));
+        host.apply(kovar::ui::MountBatch({data, static_cast<size_t>(size)}));
     } catch (const std::exception& error) {
         if (auto type = env->FindClass("java/lang/IllegalArgumentException"))
             env->ThrowNew(type, error.what());
     }
 }
 
-extern "C" JNIEXPORT jlong JNICALL Java_org_keel_ui_KeelGpuView_nativeCreateControl(
+extern "C" JNIEXPORT jlong JNICALL Java_org_kovar_ui_KovarGpuView_nativeCreateControl(
     JNIEnv* env, jobject, jobject surface) {
-    using namespace keel::ui_host;
+    using namespace kovar::ui_host;
     if (__builtin_available(android 29, *)) {
         auto* window = ANativeWindow_fromSurface(env, surface);
         if (!window) return 0;
-        auto* control = ASurfaceControl_createFromWindow(window, "Keel GpuView");
+        auto* control = ASurfaceControl_createFromWindow(window, "Kovar GpuView");
         ANativeWindow_release(window);
         if (!control) return 0;
         JavaVM* vm = nullptr;
@@ -358,9 +358,9 @@ extern "C" JNIEXPORT jlong JNICALL Java_org_keel_ui_KeelGpuView_nativeCreateCont
     return 0;
 }
 
-extern "C" JNIEXPORT void JNICALL Java_org_keel_ui_KeelGpuView_nativeDestroyControl(
+extern "C" JNIEXPORT void JNICALL Java_org_kovar_ui_KovarGpuView_nativeDestroyControl(
     JNIEnv*, jobject, jlong handle) {
-    using namespace keel::ui_host;
+    using namespace kovar::ui_host;
     if (__builtin_available(android 29, *)) {
         auto* stored = reinterpret_cast<GpuControlHandle*>(handle);
         if (!stored) return;
@@ -388,10 +388,10 @@ extern "C" JNIEXPORT void JNICALL Java_org_keel_ui_KeelGpuView_nativeDestroyCont
     }
 }
 
-extern "C" JNIEXPORT jboolean JNICALL Java_org_keel_ui_KeelGpuView_nativePresent(
+extern "C" JNIEXPORT jboolean JNICALL Java_org_kovar_ui_KovarGpuView_nativePresent(
     JNIEnv* env, jobject, jlong handle, jobject buffer, jint fence, jint width, jint height,
     jobject released) {
-    using namespace keel::ui_host;
+    using namespace kovar::ui_host;
     if (__builtin_available(android 29, *)) {
         const auto state = gpu_control(handle);
         if (!state || !state->control || width <= 0 || height <= 0) return JNI_FALSE;

@@ -1,5 +1,5 @@
-#include "keel/dev/fast_refresh.hpp"
-#include "keel/sema/json.hpp"
+#include "kovar/dev/fast_refresh.hpp"
+#include "kovar/sema/json.hpp"
 
 #include <chrono>
 #include <cstdlib>
@@ -22,8 +22,8 @@
 extern char** environ;
 #endif
 
-using namespace keel::dev;
-using namespace keel::view_backend;
+using namespace kovar::dev;
+using namespace kovar::view_backend;
 
 namespace {
 
@@ -80,9 +80,9 @@ std::shared_ptr<const DispatchTable> resident_dispatch() {
     return dispatch;
 }
 
-keel::sema::Json parse_line(const std::string& line) {
+kovar::sema::Json parse_line(const std::string& line) {
     check(!line.empty() && line.find('\n') == line.size() - 1);
-    return keel::sema::JsonReader(std::string_view(line).substr(0, line.size() - 1)).read();
+    return kovar::sema::JsonReader(std::string_view(line).substr(0, line.size() - 1)).read();
 }
 
 void test_classifier() {
@@ -239,7 +239,7 @@ public:
         const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
         for (unsigned i = 0; i < 32; ++i) {
             auto candidate = fs::temp_directory_path() /
-                             ("keel-fast-refresh-" + std::to_string(stamp) + '-' + std::to_string(i));
+                             ("kovar-fast-refresh-" + std::to_string(stamp) + '-' + std::to_string(i));
             if (fs::create_directory(candidate)) {
                 dir_ = std::move(candidate);
                 return;

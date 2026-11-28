@@ -10,8 +10,8 @@ import {
   DIRTY_COMPOSITE, DIRTY_LAYOUT, DIRTY_PAINT, DIRTY_TREE,
   OP_INSERT_NODE, OP_MOVE_NODE, OP_REMOVE_NODE, OP_REPLACE_SLOT,
   OP_SET_ATTR, OP_SET_COMPOSITE, OP_SET_PAINT, OP_SET_TEXT,
-  applyMountBatch, attachWebGpuCanvas, createAgent, createHtmlHatches, dispose, registerWebMcpTools, resumeKeelRoot,
-} from "../../std/wasm/loader/keel-ui-resume.mjs"
+  applyMountBatch, attachWebGpuCanvas, createAgent, createHtmlHatches, dispose, registerWebMcpTools, resumeKovarRoot,
+} from "../../std/wasm/loader/kovar-ui-resume.mjs"
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
 const settle = async () => {
@@ -19,7 +19,7 @@ const settle = async () => {
   await tick()
 }
 
-class KeelEvent {
+class KovarEvent {
   constructor(type, {bubbles = true} = {}) {
     this.type = type
     this.bubbles = bubbles
@@ -215,7 +215,7 @@ class DOMElement extends DOMNode {
   }
 
   click() {
-    return this.dispatchEvent(new KeelEvent("click"))
+    return this.dispatchEvent(new KovarEvent("click"))
   }
 }
 
@@ -292,36 +292,36 @@ const slotElements = (state, id) => {
 }
 
 test("resume indexes SSR anchors and nodes without recreating the DOM", () => {
-  const root = parseHTML(`<main data-keel-node="root">
+  const root = parseHTML(`<main data-kovar-node="root">
     <ul>
       <!--k:10-->
-      <li data-keel-node="a">A</li>
-      <li data-keel-node="b">B</li>
-      <li data-keel-node="c">C</li>
+      <li data-kovar-node="a">A</li>
+      <li data-kovar-node="b">B</li>
+      <li data-kovar-node="c">C</li>
       <!--/k:10-->
     </ul>
     <!--k:11-->
-    <section data-keel-node="detail"><button data-keel-node="go">Go</button></section>
+    <section data-kovar-node="detail"><button data-kovar-node="go">Go</button></section>
   </main>`)
   const before = allNodes(root)
-  const state = resumeKeelRoot(root, {loadChunk: async () => ({})})
+  const state = resumeKovarRoot(root, {loadChunk: async () => ({})})
 
   assert.equal(state.root, root)
   assert.equal(state.slots.get("10").start.nodeType, 8)
   assert.equal(state.slots.get("10").end.nodeType, 8)
   assert.equal(state.slots.get("11").end, null)
-  assert.equal(state.nodes.get("a"), before.find(node => node.getAttribute?.("data-keel-node") === "a"))
-  assert.equal(state.nodes.get("detail").getAttribute("data-keel-node"), "detail")
+  assert.equal(state.nodes.get("a"), before.find(node => node.getAttribute?.("data-kovar-node") === "a"))
+  assert.equal(state.nodes.get("detail").getAttribute("data-kovar-node"), "detail")
   assert.deepEqual(allNodes(root), before)
   assert.equal(state.rootRemounts, 0)
   assert.equal(state.mountOps, 0)
   assert.deepEqual(Object.keys(root.listeners), [])
 })
 
-const rowStart = key => `<!--keel-row:${Buffer.from(key).toString("hex")}-->`
-const rowHTML = (key, text) => `${rowStart(key)}<div data-keel-node="84321">${text}
-  <!--k:31--><i data-keel-node="leaf">${text}</i><!--/k:31-->
-</div><b data-keel-node="tail">${text}</b><!--/keel-row-->`
+const rowStart = key => `<!--kovar-row:${Buffer.from(key).toString("hex")}-->`
+const rowHTML = (key, text) => `${rowStart(key)}<div data-kovar-node="84321">${text}
+  <!--k:31--><i data-kovar-node="leaf">${text}</i><!--/k:31-->
+</div><b data-kovar-node="tail">${text}</b><!--/kovar-row-->`
 
 test("keyed rows and repeated templates resolve through their enclosing slots", () => {
   const firstKey = "é:雪"
@@ -329,7 +329,7 @@ test("keyed rows and repeated templates resolve through their enclosing slots", 
     <!--k:10--><section><!--k:20-->${rowHTML(firstKey, "A")}${rowHTML("99", "B")}<!--/k:20--></section><!--/k:10-->
     <!--k:11--><section><!--k:20-->${rowHTML(firstKey, "C")}<!--/k:20--></section><!--/k:11-->
   </main>`)
-  const state = resumeKeelRoot(root)
+  const state = resumeKovarRoot(root)
   const first = ["10", "20", [firstKey]]
   const second = ["10", "20", ["99"]]
   const other = ["11", "20", [firstKey]]
@@ -351,9 +351,9 @@ test("keyed rows and repeated templates resolve through their enclosing slots", 
   assert.deepEqual([a.className, b.className, c.className], ["first", "", ""])
   assert.deepEqual(slot.parent.childNodes.filter(node => node.nodeType === 1), [b, tailB, a, tailA])
   assert.deepEqual(slot.parent.childNodes.filter(node => node.nodeType === 8).map(node => node.data),
-    ["k:20", "keel-row:3939", "/keel-row", rowStart(firstKey).slice(4, -3), "/keel-row", "/k:20"])
+    ["k:20", "kovar-row:3939", "/kovar-row", rowStart(firstKey).slice(4, -3), "/kovar-row", "/k:20"])
 
-  const replacement = parseHTML("<div data-keel-node='84321'><!--k:31--><em data-keel-node='leaf'></em><!--/k:31--></div>")
+  const replacement = parseHTML("<div data-kovar-node='84321'><!--k:31--><em data-kovar-node='leaf'></em><!--/k:31--></div>")
   applyMountBatch(state, [
     {op: OP_REPLACE_SLOT, slot: 20, scope: ["10"], key: firstKey, nodes: [replacement]},
     {op: OP_SET_PAINT, nodeId: "leaf", scope: [...first, "31"], prop: "className", value: "updated"},
@@ -379,10 +379,10 @@ test("keyed rows and repeated templates resolve through their enclosing slots", 
 
 test("template occurrences without row markers use the enclosing slot path", () => {
   const root = parseHTML(`<main>
-    <!--k:1--><span data-keel-node="same"></span><!--/k:1-->
-    <!--k:2--><span data-keel-node="same"></span><!--/k:2-->
+    <!--k:1--><span data-kovar-node="same"></span><!--/k:1-->
+    <!--k:2--><span data-kovar-node="same"></span><!--/k:2-->
   </main>`)
-  const state = resumeKeelRoot(root)
+  const state = resumeKovarRoot(root)
   assert.equal(state.nodes.get("same"), undefined)
   applyMountBatch(state, [{op: OP_SET_PAINT, nodeId: "same", scope: ["2"], prop: "className", value: "selected"}])
   assert.equal(state.nodes.get("same", ["1"]).className, "")
@@ -392,9 +392,9 @@ test("template occurrences without row markers use the enclosing slot path", () 
 })
 
 test("move indices apply to the siblings remaining after removal", () => {
-  const root = parseHTML(`<main><!--k:10--><i data-keel-node="a"></i><i data-keel-node="b"></i>
-    <i data-keel-node="c"></i><!--/k:10--><i data-keel-node="outside"></i></main>`)
-  const state = resumeKeelRoot(root)
+  const root = parseHTML(`<main><!--k:10--><i data-kovar-node="a"></i><i data-kovar-node="b"></i>
+    <i data-kovar-node="c"></i><!--/k:10--><i data-kovar-node="outside"></i></main>`)
+  const state = resumeKovarRoot(root)
   const [a, b, c] = ["a", "b", "c"].map(id => state.nodes.get(id))
   const move = (key, index) => applyMountBatch(state, [{op: OP_MOVE_NODE, slot: 10, key, index}])
   move("a", 2)
@@ -410,17 +410,17 @@ test("move indices apply to the siblings remaining after removal", () => {
 
 test("first event lazily loads one chunk and invokes the resolved callback once per event", async () => {
   const root = parseHTML(`<main>
-    <button data-keel-node="go" data-keel-msg="keel:ui_kit@03:42:eyJ4IjoxfQ">Go</button>
+    <button data-kovar-node="go" data-kovar-msg="kovar:ui_kit@03:42:eyJ4IjoxfQ">Go</button>
   </main>`)
   const button = root.childNodes.find(node => node.nodeType === 1)
   let release
   const gate = new Promise(resolve => { release = resolve })
   let loads = 0
   const calls = []
-  const state = resumeKeelRoot(root, {
+  const state = resumeKovarRoot(root, {
     async loadChunk(spec) {
       loads++
-      assert.equal(spec, "keel:ui_kit@03")
+      assert.equal(spec, "kovar:ui_kit@03")
       await gate
       return {
         42(capture, event, context) {
@@ -448,10 +448,10 @@ test("first event lazily loads one chunk and invokes the resolved callback once 
   assert.equal(calls.length, 3)
   assert.equal(loads, 1, "a warm chunk is not loaded again")
 
-  const structured = parseHTML(`<main><button data-keel-on-click="other:cb:payload">Other</button></main>`)
+  const structured = parseHTML(`<main><button data-kovar-on-click="other:cb:payload">Other</button></main>`)
   const other = structured.childNodes.find(node => node.nodeType === 1)
   let otherLoads = 0
-  const structuredState = resumeKeelRoot(structured, {
+  const structuredState = resumeKovarRoot(structured, {
     async loadChunk(spec) {
       otherLoads++
       assert.equal(spec, "other")
@@ -467,14 +467,14 @@ test("first event lazily loads one chunk and invokes the resolved callback once 
 })
 
 test("exact events decode percent captures and register event types introduced by patches", async () => {
-  const root = parseHTML(`<main><!--k:1--><button data-keel-node="events"
-    data-keel-msg="legacy:go" data-keel-on-click="named:click:%7B%22name%22%3A%22caf%C3%A9%22%7D"
-    data-keel-on-input="named:input:42" data-keel-on-blur="named:blur:YWJj"
-    data-keel-on-change="named:change:%5Bplain%20text"
-    data-keel-on-focus="named:focus:%E0%A4%A">Go</button><!--/k:1--></main>`)
+  const root = parseHTML(`<main><!--k:1--><button data-kovar-node="events"
+    data-kovar-msg="legacy:go" data-kovar-on-click="named:click:%7B%22name%22%3A%22caf%C3%A9%22%7D"
+    data-kovar-on-input="named:input:42" data-kovar-on-blur="named:blur:YWJj"
+    data-kovar-on-change="named:change:%5Bplain%20text"
+    data-kovar-on-focus="named:focus:%E0%A4%A">Go</button><!--/k:1--></main>`)
   const calls = []
   const loads = []
-  const state = resumeKeelRoot(root, {
+  const state = resumeKovarRoot(root, {
     loadChunk(chunk) {
       loads.push(chunk)
       return Object.fromEntries(["click", "input", "blur", "change", "focus", "paint-ready"].map(type =>
@@ -483,22 +483,22 @@ test("exact events decode percent captures and register event types introduced b
   })
   const button = state.nodes.get("events")
   for (const type of ["click", "input", "blur", "change", "focus"])
-    button.dispatchEvent(new KeelEvent(type, {bubbles: false}))
+    button.dispatchEvent(new KovarEvent(type, {bubbles: false}))
   await settle()
   assert.deepEqual(loads, ["named"])
   assert.deepEqual(calls, [["click", {name: "café"}], ["input", 42], ["blur", "YWJj"], ["change", "[plain text"]])
 
-  const inserted = parseHTML('<i data-keel-on-paint-ready="named:paint-ready:true"></i>')
+  const inserted = parseHTML('<i data-kovar-on-paint-ready="named:paint-ready:true"></i>')
   applyMountBatch(state, [{op: OP_INSERT_NODE, slot: 1, node: inserted}])
-  inserted.dispatchEvent(new KeelEvent("paint-ready", {bubbles: false}))
+  inserted.dispatchEvent(new KovarEvent("paint-ready", {bubbles: false}))
   await settle()
   assert.deepEqual(calls.at(-1), ["paint-ready", true])
 })
 
 function emittedResumeFixture() {
-  const binary = process.env.KEEL_SSR_TEST_BINARY
+  const binary = process.env.KOVAR_SSR_TEST_BINARY
   if (binary) return execFileSync(binary, ["--emit-resume-fixture"], {encoding: "utf8"})
-  const work = mkdtempSync(join(tmpdir(), "keel-resume-"))
+  const work = mkdtempSync(join(tmpdir(), "kovar-resume-"))
   try {
     const fixture = join(work, "view-ssr")
     const cwd = fileURLToPath(new URL("../..", import.meta.url))
@@ -516,9 +516,9 @@ test("C++ SSR output resumes scoped rows, text, and exact event callbacks", asyn
   const html = emittedResumeFixture()
   assert.doesNotMatch(html, /<(?:script|link)\b|\.wasm\b/i, "SSR emits 0 B of blocking JS and WASM")
   const root = parseHTML(html)
-  assert.ok(root.hasAttribute("data-keel-agent"))
+  assert.ok(root.hasAttribute("data-kovar-agent"))
   const calls = []
-  const state = resumeKeelRoot(root, {
+  const state = resumeKovarRoot(root, {
     loadChunk(chunk) {
       return {
         4294967296: (capture, event) => calls.push([chunk, event.type, capture]),
@@ -534,7 +534,7 @@ test("C++ SSR output resumes scoped rows, text, and exact event callbacks", asyn
   const second = state.nodes.get(84321, rowScope("id:99"))
   assert.deepEqual(Object.keys(root.listeners), ["click", "input"])
   first.click()
-  first.dispatchEvent(new KeelEvent("input"))
+  first.dispatchEvent(new KovarEvent("input"))
   await settle()
   assert.deepEqual(calls, [["31", "click", "\"<>&':--!>"], ["32", "input", "static: café"]])
 
@@ -549,20 +549,20 @@ test("C++ SSR output resumes scoped rows, text, and exact event callbacks", asyn
 })
 
 test("all dirty tiers patch in place with exact counters and zero root remounts", () => {
-  const root = parseHTML(`<main data-keel-node="root">
-    <div data-keel-node="box"></div>
-    <span data-keel-node="label"><!--k:label-->old<!--/k:label--></span>
-    <a data-keel-node="link" href="/old">link</a>
+  const root = parseHTML(`<main data-kovar-node="root">
+    <div data-kovar-node="box"></div>
+    <span data-kovar-node="label"><!--k:label-->old<!--/k:label--></span>
+    <a data-kovar-node="link" href="/old">link</a>
     <ul>
       <!--k:10-->
-      <li data-keel-node="a">A</li>
-      <li data-keel-node="b">B</li>
-      <li data-keel-node="c">C</li>
+      <li data-kovar-node="a">A</li>
+      <li data-kovar-node="b">B</li>
+      <li data-kovar-node="c">C</li>
       <!--/k:10-->
-      <li data-keel-node="outside">outside</li>
+      <li data-kovar-node="outside">outside</li>
     </ul>
   </main>`)
-  const state = resumeKeelRoot(root, {loadChunk: async () => ({})})
+  const state = resumeKovarRoot(root, {loadChunk: async () => ({})})
   const box = state.nodes.get("box")
   const label = state.nodes.get("label")
   const link = state.nodes.get("link")
@@ -571,7 +571,7 @@ test("all dirty tiers patch in place with exact counters and zero root remounts"
   const c = state.nodes.get("c")
   const outside = state.nodes.get("outside")
   const d = root.ownerDocument.createElement("li")
-  d.setAttribute("data-keel-node", "d")
+  d.setAttribute("data-kovar-node", "d")
   d.textContent = "D"
 
   const trace = applyMountBatch(state, [
@@ -584,7 +584,7 @@ test("all dirty tiers patch in place with exact counters and zero root remounts"
     {op: OP_SET_PAINT, nodeId: "box", prop: "borderColor", value: "black"},
     {op: OP_SET_PAINT, nodeId: "box", prop: "className", value: "active"},
     {op: OP_SET_TEXT, nodeId: "label", value: "fresh"},
-    {op: OP_SET_ATTR, nodeId: "link", attr: "href", value: "https://keel.dev/docs"},
+    {op: OP_SET_ATTR, nodeId: "link", attr: "href", value: "https://kovar.dev/docs"},
     {op: OP_MOVE_NODE, slot: "10", key: "c", index: 0},
     {op: OP_INSERT_NODE, slot: "10", node: d, index: 2},
     {op: OP_REMOVE_NODE, slot: "10", key: "b"},
@@ -602,7 +602,7 @@ test("all dirty tiers patch in place with exact counters and zero root remounts"
   assert.equal(box.style.borderColor, "black")
   assert.equal(box.className, "active")
   assert.equal(label.textContent, "fresh")
-  assert.equal(link.getAttribute("href"), "https://keel.dev/docs")
+  assert.equal(link.getAttribute("href"), "https://kovar.dev/docs")
   assert.deepEqual(slotElements(state, "10"), [c, a, d])
   assert.equal(b.parentNode, null)
   assert.equal(c, state.nodes.get("c"))
@@ -613,7 +613,7 @@ test("all dirty tiers patch in place with exact counters and zero root remounts"
   assert.equal(state.rootRemounts, 0)
 
   const replacement = root.ownerDocument.createElement("li")
-  replacement.setAttribute("data-keel-node", "d2")
+  replacement.setAttribute("data-kovar-node", "d2")
   replacement.textContent = "D2"
   applyMountBatch(state, {ops: [{op: OP_REPLACE_SLOT, slot: "10", nodes: [replacement]}]})
   assert.deepEqual(slotElements(state, "10"), [replacement])
@@ -633,17 +633,17 @@ test("all dirty tiers patch in place with exact counters and zero root remounts"
 
 test("text, URL, and message decoding fail closed", async () => {
   const root = parseHTML(`<main>
-    <span data-keel-node="label"><!--k:label--><!--/k:label--></span>
-    <a data-keel-node="href" href="/safe">safe</a>
-    <img data-keel-node="src">
-    <button data-keel-node="bad1" data-keel-msg="garbage">1</button>
-    <button data-keel-node="bad2" data-keel-msg="keel:ui@1:42:{bad json}">2</button>
-    <button data-keel-node="bad3" data-keel-msg="keel:ui@1:__proto__:e30">3</button>
-    <button data-keel-node="bad4" data-keel-msg="keel:ui@1:42:eyJfX3Byb3RvX18iOnsiYSI6MX19">4</button>
-    <button data-keel-node="bad5" data-keel-on-click="keel:ui@1:constructor:e30">5</button>
+    <span data-kovar-node="label"><!--k:label--><!--/k:label--></span>
+    <a data-kovar-node="href" href="/safe">safe</a>
+    <img data-kovar-node="src">
+    <button data-kovar-node="bad1" data-kovar-msg="garbage">1</button>
+    <button data-kovar-node="bad2" data-kovar-msg="kovar:ui@1:42:{bad json}">2</button>
+    <button data-kovar-node="bad3" data-kovar-msg="kovar:ui@1:__proto__:e30">3</button>
+    <button data-kovar-node="bad4" data-kovar-msg="kovar:ui@1:42:eyJfX3Byb3RvX18iOnsiYSI6MX19">4</button>
+    <button data-kovar-node="bad5" data-kovar-on-click="kovar:ui@1:constructor:e30">5</button>
   </main>`)
   let loads = 0
-  const state = resumeKeelRoot(root, {
+  const state = resumeKovarRoot(root, {
     loadChunk() {
       loads++
       return Promise.resolve({})
@@ -661,11 +661,11 @@ test("text, URL, and message decoding fail closed", async () => {
     {op: OP_SET_ATTR, nodeId: "href", attr: "href", value: "//evil.example/x"},
     {op: OP_SET_ATTR, nodeId: "src", attr: "src", value: "javascript:alert(1)"},
     {op: OP_SET_ATTR, nodeId: "href", attr: "__proto__", value: "/polluted"},
-    {op: OP_SET_ATTR, nodeId: "href", attr: "href", value: "https://keel.dev/ok"},
+    {op: OP_SET_ATTR, nodeId: "href", attr: "href", value: "https://kovar.dev/ok"},
   ])
   assert.equal(label.textContent, "<img src=x onerror=alert(1)>")
   assert.equal(label.childNodes.some(child => child.nodeType === 1), false)
-  assert.equal(href.getAttribute("href"), "https://keel.dev/ok")
+  assert.equal(href.getAttribute("href"), "https://kovar.dev/ok")
   assert.equal(src.getAttribute("src"), null)
   assert.equal(Object.prototype.polluted, undefined)
 
@@ -680,14 +680,14 @@ test("text, URL, and message decoding fail closed", async () => {
 
 test("text patches preserve inner anchors, siblings, and void-element text fields", () => {
   const root = parseHTML(`<main>
-    <!--k:9--><div data-keel-node="9"><!--k:9-->old<!--/k:9-->
-      <b data-keel-node="sibling">untouched</b>
+    <!--k:9--><div data-kovar-node="9"><!--k:9-->old<!--/k:9-->
+      <b data-kovar-node="sibling">untouched</b>
     </div><!--/k:9-->
-    <span data-keel-node="missing">keep me</span>
-    <img data-keel-node="image" src="/safe" alt="old">
-    <input data-keel-node="input" value="old">
+    <span data-kovar-node="missing">keep me</span>
+    <img data-kovar-node="image" src="/safe" alt="old">
+    <input data-kovar-node="input" value="old">
   </main>`)
-  const state = resumeKeelRoot(root)
+  const state = resumeKovarRoot(root)
   const label = state.nodes.get(9, ["9"])
   const range = state.slots.get(9, ["9"])
   const sibling = state.nodes.get("sibling")
@@ -713,8 +713,8 @@ test("text patches preserve inner anchors, siblings, and void-element text field
 })
 
 test("reactive patches cover SSR web attributes and CSS properties", () => {
-  const root = parseHTML(`<main><a data-keel-node="link"></a><img data-keel-node="image"></main>`)
-  const state = resumeKeelRoot(root)
+  const root = parseHTML(`<main><a data-kovar-node="link"></a><img data-kovar-node="image"></main>`)
+  const state = resumeKovarRoot(root)
   const link = state.nodes.get("link")
   const image = state.nodes.get("image")
   const attributes = {href: "/docs", rel: "nofollow noopener", "aria-label": 'Read "docs"', "data-testid": "guide"}
@@ -759,9 +759,9 @@ test("reactive patches cover SSR web attributes and CSS properties", () => {
 })
 
 test("dispose removes delegated listeners and resume remains zero-remount", async () => {
-  const root = parseHTML(`<main><!--k:1--><button data-keel-node="go" data-keel-msg="chunk:cb:now">Go</button><!--/k:1--></main>`)
+  const root = parseHTML(`<main><!--k:1--><button data-kovar-node="go" data-kovar-msg="chunk:cb:now">Go</button><!--/k:1--></main>`)
   let loads = 0
-  const state = resumeKeelRoot(root, {
+  const state = resumeKovarRoot(root, {
     loadChunk() {
       loads++
       return Promise.resolve({cb: () => {}})
@@ -770,7 +770,7 @@ test("dispose removes delegated listeners and resume remains zero-remount", asyn
   assert.equal(root.listeners.click.length, 1)
   state.dispose()
   assert.equal(Object.values(root.listeners).every(list => list.length === 0), true)
-  const inserted = parseHTML('<button data-keel-on-focus="chunk:cb:late"></button>')
+  const inserted = parseHTML('<button data-kovar-on-focus="chunk:cb:late"></button>')
   applyMountBatch(state, [{op: OP_INSERT_NODE, slot: 1, node: inserted}])
   assert.equal(inserted.parentNode, root)
   assert.equal(root.listeners.focus, undefined)
@@ -782,11 +782,11 @@ test("dispose removes delegated listeners and resume remains zero-remount", asyn
 })
 
 test("agent reads and guarded writes preserve human focus, selection, and composition", async () => {
-  const root = parseHTML(`<main data-keel-agent>
-    <!--k:panel--><section data-keel-node="panel"><textarea data-keel-node="draft"></textarea></section><!--/k:panel-->
-    <input data-keel-node="input"><button data-keel-node="other">Other</button>
+  const root = parseHTML(`<main data-kovar-agent>
+    <!--k:panel--><section data-kovar-node="panel"><textarea data-kovar-node="draft"></textarea></section><!--/k:panel-->
+    <input data-kovar-node="input"><button data-kovar-node="other">Other</button>
   </main>`)
-  const state = resumeKeelRoot(root)
+  const state = resumeKovarRoot(root)
   const document = root.ownerDocument
   const draft = state.nodes.get("draft")
   const input = state.nodes.get("input")
@@ -799,7 +799,7 @@ test("agent reads and guarded writes preserve human focus, selection, and compos
   draft.selectionEnd = 6
   draft.focus()
   // Start before the optional agent bundle is loaded.
-  draft.dispatchEvent(new KeelEvent("compositionstart"))
+  draft.dispatchEvent(new KovarEvent("compositionstart"))
   const agent = await createAgent(state, {
     snapshot: () => entries,
     query(request) {
@@ -842,7 +842,7 @@ test("agent reads and guarded writes preserve human focus, selection, and compos
   other.focus()
   assert.equal((await agent.act(request)).failed_step.code, "human_editing")
   verifyDraft(other)
-  draft.dispatchEvent(new KeelEvent("compositionend"))
+  draft.dispatchEvent(new KovarEvent("compositionend"))
 
   // A native input's selection is also protected outside composition.
   input.value = "another draft"
@@ -865,13 +865,13 @@ test("agent reads and guarded writes preserve human focus, selection, and compos
 
 test("agent operations restore focus and selection for every human-focused control", async () => {
   const root = parseHTML(`<main>
-    <button data-keel-node="human">Human</button>
-    <a data-keel-node="link" href="/docs">Link</a>
-    <input data-keel-node="edit">
-    <button data-keel-node="steal">Steal</button>
-    <!--k:panel--><section data-keel-node="panel"></section><!--/k:panel-->
+    <button data-kovar-node="human">Human</button>
+    <a data-kovar-node="link" href="/docs">Link</a>
+    <input data-kovar-node="edit">
+    <button data-kovar-node="steal">Steal</button>
+    <!--k:panel--><section data-kovar-node="panel"></section><!--/k:panel-->
   </main>`)
-  const state = resumeKeelRoot(root)
+  const state = resumeKovarRoot(root)
   const document = root.ownerDocument
   const human = state.nodes.get("human")
   const link = state.nodes.get("link")
@@ -930,20 +930,20 @@ test("agent operations restore focus and selection for every human-focused contr
   assert.equal(document.activeElement, edit)
   assert.deepEqual([edit.selectionStart, edit.selectionEnd], [2, 5])
 
-  link.dispatchEvent(new KeelEvent("compositionstart"))
+  link.dispatchEvent(new KovarEvent("compositionstart"))
   link.focus()
   await agent.query()
   assert.equal(reads, 2)
   assert.equal(document.activeElement, link)
   assert.equal((await agent.act(request)).failed_step.code, "human_editing")
   assert.equal(document.activeElement, link)
-  link.dispatchEvent(new KeelEvent("compositionend"))
+  link.dispatchEvent(new KovarEvent("compositionend"))
   assert.equal(commits, 2)
   state.dispose()
 })
 
 test("WebMCP requires explicit authorization and rechecks editing after approval", async () => {
-  const root = parseHTML(`<main data-keel-agent><input data-keel-node="edit"></main>`)
+  const root = parseHTML(`<main data-kovar-agent><input data-kovar-node="edit"></main>`)
   const document = root.ownerDocument
   const tools = new Map()
   document.modelContext = {
@@ -952,7 +952,7 @@ test("WebMCP requires explicit authorization and rechecks editing after approval
       signal.addEventListener("abort", () => tools.delete(tool.name))
     },
   }
-  const state = resumeKeelRoot(root)
+  const state = resumeKovarRoot(root)
   const edit = state.nodes.get("edit")
   const request = {steps: [{ref: "save", action: "press", args: []}]}
   let commits = 0, reads = 0
@@ -991,49 +991,49 @@ test("WebMCP requires explicit authorization and rechecks editing after approval
       })
     },
   })
-  assert.deepEqual([...tools.keys()], ["keel_snapshot", "keel_query", "keel_act", "keel_commands"])
-  assert.equal(tools.get("keel_act").annotations.consequentialHint, true)
-  assert.equal(tools.get("keel_snapshot").annotations.readOnlyHint, true)
-  assert.equal(tools.get("keel_query").annotations.untrustedContentHint, true)
-  assert.equal(tools.get("keel_query").annotations.readOnlyHint, false)
-  assert.deepEqual(await tools.get("keel_snapshot").execute({}), {ok: false, code: "policy_denied"})
-  assert.deepEqual(await tools.get("keel_query").execute({closed: true}), {ok: false, code: "approval_denied"})
+  assert.deepEqual([...tools.keys()], ["kovar_snapshot", "kovar_query", "kovar_act", "kovar_commands"])
+  assert.equal(tools.get("kovar_act").annotations.consequentialHint, true)
+  assert.equal(tools.get("kovar_snapshot").annotations.readOnlyHint, true)
+  assert.equal(tools.get("kovar_query").annotations.untrustedContentHint, true)
+  assert.equal(tools.get("kovar_query").annotations.readOnlyHint, false)
+  assert.deepEqual(await tools.get("kovar_snapshot").execute({}), {ok: false, code: "policy_denied"})
+  assert.deepEqual(await tools.get("kovar_query").execute({closed: true}), {ok: false, code: "approval_denied"})
   assert.equal(reads, 0)
-  const pending = tools.get("keel_act").execute(request)
+  const pending = tools.get("kovar_act").execute(request)
   await confirmation
-  const query = tools.get("keel_query").execute({})
+  const query = tools.get("kovar_query").execute({})
   await Promise.resolve()
   assert.equal(reads, 0)
   edit.value = "draft"
   edit.selectionStart = 0
   edit.selectionEnd = 2
   edit.focus()
-  edit.dispatchEvent(new KeelEvent("compositionstart"))
+  edit.dispatchEvent(new KovarEvent("compositionstart"))
   approve(true)
   assert.equal((await pending).failed_step.code, "human_editing")
   assert.equal(await query, 1)
   assert.equal(document.activeElement, edit)
   assert.deepEqual([edit.selectionStart, edit.selectionEnd], [0, 2])
   assert.equal(commits, 0)
-  edit.dispatchEvent(new KeelEvent("compositionend"))
+  edit.dispatchEvent(new KovarEvent("compositionend"))
   assert.deepEqual(gates, [
     ["snapshot", "external"], ["query", "external"], ["query", "closed"],
     ["act", "external"], ["act", "confirm"], ["query", "external"],
   ])
-  const act = tools.get("keel_act")
+  const act = tools.get("kovar_act")
   confirmImmediately = true
   root.focus()
   const receipt = await act.execute(request)
   assert.equal(receipt.ok, true)
   assert.deepEqual(receipt.steps, [{index: 0, ref: "save", action: "press", committed: true}])
   assert.equal(commits, 1)
-  const commands = tools.get("keel_commands")
+  const commands = tools.get("kovar_commands")
   assert.equal(commands.annotations.readOnlyHint, true)
   assert.deepEqual(await commands.execute({text: "save"}), {commands: [{id: "save"}]})
   saveEnabled = false
   assert.deepEqual(await commands.execute({text: "save"}), {commands: []})
   assert.deepEqual(await commands.execute({text: 7}), {ok: false, code: "invalid_structure"})
-  assert.deepEqual(await tools.get("keel_query").execute({probe_closed: true}), {ok: false, code: "approval_denied"})
+  assert.deepEqual(await tools.get("kovar_query").execute({probe_closed: true}), {ok: false, code: "approval_denied"})
   unregister()
   assert.equal(tools.size, 0)
   assert.deepEqual(await act.execute(request), {ok: false, code: "cancelled"})
@@ -1041,7 +1041,7 @@ test("WebMCP requires explicit authorization and rechecks editing after approval
 })
 
 test("WebMCP accepts frozen closed queries after both approvals", async () => {
-  const state = resumeKeelRoot(parseHTML(`<main data-keel-agent></main>`))
+  const state = resumeKovarRoot(parseHTML(`<main data-kovar-agent></main>`))
   const agent = await createAgent(state, {
     snapshot: () => [],
     query: request => request,
@@ -1055,7 +1055,7 @@ test("WebMCP accepts frozen closed queries after both approvals", async () => {
       return true
     },
   })
-  const query = tools.get("keel_query")
+  const query = tools.get("kovar_query")
   for (const flags of [{closed: true}, {probe_closed: true}, {closed: false, probe_closed: true}]) {
     const original = {within: "Directory", from: 7, ...flags}
     const request = Object.freeze({...original})
@@ -1070,8 +1070,8 @@ test("WebMCP accepts frozen closed queries after both approvals", async () => {
 })
 
 test("Confirm leases time out or cancel, restore preparation, and release the queue", async () => {
-  const root = parseHTML(`<main><button data-keel-node="save">Save</button></main>`)
-  const state = resumeKeelRoot(root)
+  const root = parseHTML(`<main><button data-kovar-node="save">Save</button></main>`)
+  const state = resumeKovarRoot(root)
   const request = {steps: [{ref: "save", action: "press", args: []}]}
   let commits = 0, opened = false, restored = false, approvalSignal
   const prepare = (_, {signal}) => {
@@ -1130,7 +1130,7 @@ test("Confirm leases time out or cancel, restore preparation, and release the qu
   })
   const unregister = await registerWebMcpTools(abortAgent, {allow: abortAllow})
   const abort = new AbortController()
-  const pending = tools.get("keel_act").execute(request, {signal: abort.signal})
+  const pending = tools.get("kovar_act").execute(request, {signal: abort.signal})
   await abortStarted
   abort.abort()
   assert.deepEqual((await pending).failed_step, {index: 0, code: "cancelled"})
@@ -1141,8 +1141,8 @@ test("Confirm leases time out or cancel, restore preparation, and release the qu
 })
 
 test("agent receipts reject stale refs and omit values for refs that expire", async () => {
-  const root = parseHTML(`<main><button data-keel-node="save">Save</button></main>`)
-  const state = resumeKeelRoot(root)
+  const root = parseHTML(`<main><button data-kovar-node="save">Save</button></main>`)
+  const state = resumeKovarRoot(root)
   const live = new Set(["first", "second"])
   let commits = 0
   const agent = await createAgent(state, {
@@ -1215,7 +1215,7 @@ test("agent receipts reject stale refs and omit values for refs that expire", as
 })
 
 test("WebGPU canvas follows backing size and the mount lifecycle", () => {
-  const root = parseHTML('<div><!--k:gpu--><canvas data-keel-node="canvas"></canvas><!--/k:gpu--></div>')
+  const root = parseHTML('<div><!--k:gpu--><canvas data-kovar-node="canvas"></canvas><!--/k:gpu--></div>')
   const canvas = root.childNodes[1]
   const configuration = {device: {limits: {maxTextureDimension2D: 4096}}, format: "bgra8unorm"}
   let configured = null, releases = 0
@@ -1227,7 +1227,7 @@ test("WebGPU canvas follows backing size and the mount lifecycle", () => {
     assert.equal(kind, "webgpu")
     return context
   }
-  const state = resumeKeelRoot(root)
+  const state = resumeKovarRoot(root)
   const gpu = attachWebGpuCanvas(state, canvas, configuration)
   assert.equal(gpu.context, context)
   assert.equal(configured, configuration)
@@ -1254,8 +1254,8 @@ test("WebGPU canvas follows backing size and the mount lifecycle", () => {
 
 test("mount batches preserve WebGPU canvas ownership across resumed roots", () => {
   const [source, target] = parseHTML('<main>' +
-    '<div><!--k:gpu--><section data-keel-node="wrapper"><canvas></canvas></section><!--/k:gpu--><!--k:same--><!--/k:same--></div>' +
-    '<div><!--k:gpu--><p data-keel-node="existing"></p><!--/k:gpu--></div></main>').childNodes
+    '<div><!--k:gpu--><section data-kovar-node="wrapper"><canvas></canvas></section><!--/k:gpu--><!--k:same--><!--/k:same--></div>' +
+    '<div><!--k:gpu--><p data-kovar-node="existing"></p><!--/k:gpu--></div></main>').childNodes
   const wrapper = source.childNodes[1]
   const canvas = wrapper.childNodes[0]
   const existing = target.childNodes[1]
@@ -1263,8 +1263,8 @@ test("mount batches preserve WebGPU canvas ownership across resumed roots", () =
   const configuration = {device: {limits: {maxTextureDimension2D: 4096}}}
   let releases = 0
   canvas.getContext = () => ({configure() {}, unconfigure() { releases++ }})
-  const sourceState = resumeKeelRoot(source)
-  const targetState = resumeKeelRoot(target)
+  const sourceState = resumeKovarRoot(source)
+  const targetState = resumeKovarRoot(target)
   const gpu = attachWebGpuCanvas(sourceState, canvas, configuration)
 
   applyMountBatch(sourceState, [{op: OP_INSERT_NODE, slot: "same", node: wrapper}])
@@ -1275,7 +1275,7 @@ test("mount batches preserve WebGPU canvas ownership across resumed roots", () =
   assert.equal(fresh.parentNode, null)
   assert.equal(wrapper.parentNode, source)
   assert.equal(targetState.treeOps, 0)
-  assert.match(targetState.lastError.message, /another Keel root/)
+  assert.match(targetState.lastError.message, /another Kovar root/)
 
   applyMountBatch(targetState, [{op: OP_REPLACE_SLOT, slot: "gpu", node: wrapper}])
   assert.equal(existing.parentNode, target)
@@ -1304,23 +1304,23 @@ test("mount batches preserve WebGPU canvas ownership across resumed roots", () =
 })
 
 test("HTML Hatch validates kind, generation, and callback scope", () => {
-  const root = parseHTML('<div><!--k:child--><div data-keel-node="node"></div><!--/k:child--></div>')
+  const root = parseHTML('<div><!--k:child--><div data-kovar-node="node"></div><!--/k:child--></div>')
   root.ownerDocument.defaultView = {HTMLElement: DOMElement}
   const node = root.childNodes[1]
-  const state = resumeKeelRoot(root)
+  const state = resumeKovarRoot(root)
   const hatches = createHtmlHatches(state)
   const key = hatches.publish(node)
   assert.notEqual(key, 0n)
   assert.equal(hatches.publish(node), key)
   assert.equal(hatches.publish(root.childNodes[0]), 0n)
-  assert.equal(hatches.imports.keel_ui_hatch_acquire(key, 1), 0n)
+  assert.equal(hatches.imports.kovar_ui_hatch_acquire(key, 1), 0n)
   let escaped
   assert.equal(hatches.withView(key, get => {
     escaped = get
     assert.equal(get(), node)
   }), true)
   assert.equal(escaped(), null)
-  const {keel_ui_hatch_acquire: acquire, keel_ui_hatch_resolve: resolve, keel_ui_hatch_release: release} = hatches.imports
+  const {kovar_ui_hatch_acquire: acquire, kovar_ui_hatch_resolve: resolve, kovar_ui_hatch_release: release} = hatches.imports
   const lease = acquire(key, 4)
   assert.equal(resolve(lease, 4), lease)
   assert.equal(hatches.view(lease), node)
@@ -1337,15 +1337,15 @@ test("HTML Hatch validates kind, generation, and callback scope", () => {
 })
 
 test("gzip byte budgets for the resume module and on-demand agent", () => {
-  for (const [name, budget] of [["keel-ui-resume", 5500], ["keel-ui-agent", 1800]]) {
+  for (const [name, budget] of [["kovar-ui-resume", 5500], ["kovar-ui-agent", 1800]]) {
     const source = readFileSync(new URL(`../../std/wasm/loader/${name}.mjs`, import.meta.url))
     const compressed = gzipSync(source)
     console.log(`${name}: ${source.length} bytes raw, ${compressed.length} bytes gzip`)
     assert.ok(compressed.length <= budget, `${name} gzip is ${compressed.length} bytes (limit ${budget})`)
-    if (name === "keel-ui-resume") {
+    if (name === "kovar-ui-resume") {
       const code = source.toString()
-      assert.doesNotMatch(code, /(?:from|import)\s*["'][^"']*keel-ui-agent/)
-      assert.match(code, /import\(["']\.\/keel-ui-agent\.mjs["']\)/)
+      assert.doesNotMatch(code, /(?:from|import)\s*["'][^"']*kovar-ui-agent/)
+      assert.match(code, /import\(["']\.\/kovar-ui-agent\.mjs["']\)/)
     }
   }
 })

@@ -1,7 +1,7 @@
-#include "keel/ui_host/apple_common.hpp"
-#include "keel/ui/sim_window.hpp"
-#include "keel/ui_host/macos_host.hpp"
-#include "keel/common/json.hpp"
+#include "kovar/ui_host/apple_common.hpp"
+#include "kovar/ui/sim_window.hpp"
+#include "kovar/ui_host/macos_host.hpp"
+#include "kovar/common/json.hpp"
 
 #import <Cocoa/Cocoa.h>
 #import <CoreText/CoreText.h>
@@ -22,12 +22,12 @@
 
 namespace {
 
-using namespace keel::ui;
-using keel::ui_host::MacOsNativeHost;
-using namespace keel::ui_host;
-using namespace keel::view_backend;
-using keel::common::Json;
-using keel::common::JsonReader;
+using namespace kovar::ui;
+using kovar::ui_host::MacOsNativeHost;
+using namespace kovar::ui_host;
+using namespace kovar::view_backend;
+using kovar::common::Json;
+using kovar::common::JsonReader;
 using enum MountOpcode;
 using enum PrimitiveKind;
 
@@ -100,7 +100,7 @@ bool json_equal(const Json& left, const Json& right) {
 }
 
 std::string read_text(std::string_view relative) {
-    const auto path = std::filesystem::path(KEEL_UI_SOURCE_DIR) / relative;
+    const auto path = std::filesystem::path(KOVAR_UI_SOURCE_DIR) / relative;
     std::ifstream input(path);
     if (!input) throw std::runtime_error("cannot open fixture " + path.string());
     std::ostringstream contents;
@@ -210,11 +210,11 @@ NodeId add(SimWindow& sim, NodeId parent, PrimitiveKind kind, Role role,
 }
 
 struct Workspace {
-    SimWindow sim{{420, 360}, nullptr, keel::ui::TextBackend::Native};
+    SimWindow sim{{420, 360}, nullptr, kovar::ui::TextBackend::Native};
     MacOsNativeHost host;
     NodeId root = add(sim, kNoNode, View, Role::Group, "Workspace", -1, -1);
     NodeId header = add(sim, root, View, Role::Group, "Header", 370, 35);
-    NodeId title = add(sim, header, Text, Role::Heading, "Heading", 160, 26, "Keel 日本語");
+    NodeId title = add(sim, header, Text, Role::Heading, "Heading", 160, 26, "Kovar 日本語");
     NodeId button = add(sim, header, View, Role::Button, "Refresh", 80, 26);
     NodeId button_text = add(sim, button, Text, Role::Text, "Refresh label", 80, 26, "Refresh");
     NodeId image = add(sim, root, Image, Role::Image, "Preview", 76, 34);
@@ -417,8 +417,8 @@ void test_native_mount_and_parity() {
 
     auto* label = (NSTextField*)native(ws.host, ws.title);
     check([label isKindOfClass:NSTextField.class] && !label.editable);
-    check([label.stringValue isEqualToString:@"Keel 日本語"]);
-    check(ws.host.text_of(ws.title) == "Keel 日本語" && ws.host.text_of(ws.input) == "調べる");
+    check([label.stringValue isEqualToString:@"Kovar 日本語"]);
+    check(ws.host.text_of(ws.title) == "Kovar 日本語" && ws.host.text_of(ws.input) == "調べる");
     auto* input = (NSTextField*)native(ws.host, ws.input);
     check([input isKindOfClass:NSTextField.class] && input.editable && input.selectable);
     check(input.acceptsFirstResponder, "editable control can acquire the AppKit field editor");
@@ -471,7 +471,7 @@ void test_core_text_cache() {
     check(MacOsNativeHost::measure_text("🦀", 0, font_size, 0).lines == 1);
 
     // A measurement and render token can request CoreText's tabular figures.
-    constexpr auto tabular = keel::ui_host::apple_common::tabular_nums;
+    constexpr auto tabular = kovar::ui_host::apple_common::tabular_nums;
     const auto ones = MacOsNativeHost::measure_text("1111", tabular, font_size, unbounded);
     const auto eights = MacOsNativeHost::measure_text("8888", tabular, font_size, unbounded);
     check(ones.w == eights.w && ones.w > 0);
@@ -977,7 +977,7 @@ void test_agent_actions_policies_and_generations() {
             size_t writes = 0;
             MacOsAgentHandle handle;
         };
-        Field project_field{.state = {.value = text_value("Keel UI")}};
+        Field project_field{.state = {.value = text_value("Kovar UI")}};
         Field secret_field{.state = {.value = text_value("fixture-token-initial")}};
         Field redact_field{.state = {.value = text_value("billing@example.invalid"),
                                      .is_set = true}};

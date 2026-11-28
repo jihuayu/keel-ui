@@ -1,11 +1,11 @@
-#include "keel/ui/canvas.hpp"
+#include "kovar/ui/canvas.hpp"
 
 #include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <numbers>
 
-namespace keel::ui {
+namespace kovar::ui {
 namespace {
 
 template<class T>
@@ -307,4 +307,4 @@ Path2D Path2D::from_svg(std::string_view svg) {
     return path;
 }
 
-} // namespace keel::ui
+} // namespace kovar::ui

@@ -1,6 +1,6 @@
-#include "keel/ui_host/win32_host.hpp"
+#include "kovar/ui_host/win32_host.hpp"
 
-#include "keel/ui/paint_color.hpp"
+#include "kovar/ui/paint_color.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -62,11 +62,11 @@
 #endif
 #endif
 
-namespace keel::ui_host {
+namespace kovar::ui_host {
 namespace {
 
-using keel::ui::kNoNode;
-using keel::view_backend::BOUNDARY_REPAINT_LAYER;
+using kovar::ui::kNoNode;
+using kovar::view_backend::BOUNDARY_REPAINT_LAYER;
 
 constexpr std::string_view kRoleNames[] = {
     "None", "Group", "Heading", "Text", "Button", "Link", "Image", "List",
@@ -84,7 +84,7 @@ bool finite_rect(Rect rect) noexcept {
            std::isfinite(rect.w) && std::isfinite(rect.h);
 }
 
-bool finite_composite(const KeelMountComposite& composite) noexcept {
+bool finite_composite(const KovarMountComposite& composite) noexcept {
     return std::isfinite(composite.a) && std::isfinite(composite.b) &&
            std::isfinite(composite.c) && std::isfinite(composite.d) &&
            std::isfinite(composite.tx) && std::isfinite(composite.ty) &&
@@ -92,7 +92,7 @@ bool finite_composite(const KeelMountComposite& composite) noexcept {
            std::isfinite(composite.scroll_y);
 }
 
-bool finite_paint(const KeelMountPaint& paint) noexcept {
+bool finite_paint(const KovarMountPaint& paint) noexcept {
     return std::isfinite(paint.radius) && paint.radius >= 0;
 }
 
@@ -144,8 +144,8 @@ void json_string(std::ostream& out, std::string_view value) {
 }
 
 DirtyTier dirty_tier_for(uint8_t opcode) {
-    using enum keel::ui::MountOpcode;
-    switch (static_cast<keel::ui::MountOpcode>(opcode)) {
+    using enum kovar::ui::MountOpcode;
+    switch (static_cast<kovar::ui::MountOpcode>(opcode)) {
     case CreateNode:
     case RemoveNode:
     case MoveNode:
@@ -1088,7 +1088,7 @@ struct Win32NativeHost::Impl {
         return active;
     }
 
-    static constexpr wchar_t kWindowClassName[] = L"Keel.Win32NativeHost";
+    static constexpr wchar_t kWindowClassName[] = L"Kovar.Win32NativeHost";
     static constexpr NodeId kApproveButton = 4;
     static constexpr NodeId kDenyButton = 5;
     static_assert(win32_window_policy(Win32WindowMode::Accessory).extended_style ==
@@ -1325,7 +1325,7 @@ struct Win32NativeHost::Impl {
             : std::string(prompt);
         constexpr uint32_t width = 420;
         constexpr uint32_t height = 208;
-        Win32NativeHost banner({.title = "Keel agent confirmation",
+        Win32NativeHost banner({.title = "Kovar agent confirmation",
                                 .width = width, .height = height, .dpi = dpi,
                                 .window_mode = Win32WindowMode::Accessory});
         banner.impl_->accessory_owner = owner;
@@ -1334,25 +1334,25 @@ struct Win32NativeHost::Impl {
         const auto add = [&](NodeId id, NodeId parent, Role role, Rect bounds, uint32_t background,
                              std::string_view label, float font_size) {
             const auto text = frame.copy_string(label);
-            KeelMountOp op{.opcode = KEEL_MOUNT_CREATE_NODE, .node_id = id};
+            KovarMountOp op{.opcode = KOVAR_MOUNT_CREATE_NODE, .node_id = id};
             op.payload.create = {{parent, kNoNode}, id, static_cast<uint8_t>(label.empty()
                 ? PrimitiveKind::View : PrimitiveKind::Text), static_cast<uint8_t>(role),
                 static_cast<uint8_t>(label.empty() ? BOUNDARY_REPAINT_LAYER : 0), 0, text};
             frame.push(op);
-            op.opcode = KEEL_MOUNT_SET_BOUNDS;
+            op.opcode = KOVAR_MOUNT_SET_BOUNDS;
             op.payload.bounds = {bounds, 0};
             frame.push(op);
-            op.opcode = KEEL_MOUNT_SET_PAINT;
+            op.opcode = KOVAR_MOUNT_SET_PAINT;
             op.payload.paint = {background, 0xffffffff, 0, 0, 0, 4};
             frame.push(op);
             if (!label.empty()) {
-                op.opcode = KEEL_MOUNT_SET_TEXT;
+                op.opcode = KOVAR_MOUNT_SET_TEXT;
                 op.payload.text = {text, 0, font_size};
                 frame.push(op);
             }
         };
         add(1, kNoNode, Role::Dialog, {0, 0, width, height}, 0x1c222aff, "", 16);
-        add(2, 1, Role::Heading, {20, 16, 380, 34}, 0, "Keel agent confirmation", 20);
+        add(2, 1, Role::Heading, {20, 16, 380, 34}, 0, "Kovar agent confirmation", 20);
         add(3, 1, Role::Text, {20, 55, 380, 85}, 0, description, 16);
         add(kDenyButton, 1, Role::Button, {220, 164, 72, 30}, 0x455064ff, "Deny", 16);
         add(kApproveButton, 1, Role::Button, {308, 164, 92, 30}, 0x155dbeff, "Approve", 16);
@@ -1799,13 +1799,13 @@ struct Win32NativeHost::Impl {
         }
     }
 
-    void apply_op(const keel::ui::MountBatch& batch, const KeelMountOp& op) {
-        const auto opcode = static_cast<keel::ui::MountOpcode>(op.opcode);
+    void apply_op(const kovar::ui::MountBatch& batch, const KovarMountOp& op) {
+        const auto opcode = static_cast<kovar::ui::MountOpcode>(op.opcode);
         const auto tier = dirty_tier_for(op.opcode);
         ++frame.operations;
         ++frame.dirty_tier_ops[static_cast<size_t>(tier)];
         switch (opcode) {
-        case keel::ui::MountOpcode::CreateNode: {
+        case kovar::ui::MountOpcode::CreateNode: {
             const auto& create = op.payload.create;
             require(op.node_id != kNoNode && !nodes.contains(op.node_id),
                     "invalid or duplicate Win32 node ID");
@@ -1841,10 +1841,10 @@ struct Win32NativeHost::Impl {
             }
             break;
         }
-        case keel::ui::MountOpcode::RemoveNode:
+        case kovar::ui::MountOpcode::RemoveNode:
             (void)erase_subtree(op.node_id);
             break;
-        case keel::ui::MountOpcode::MoveNode: {
+        case kovar::ui::MountOpcode::MoveNode: {
             const auto& move = op.payload.move;
             auto& node = require_node(op.node_id);
             require(move.parent != kNoNode && node.parent == move.parent,
@@ -1852,7 +1852,7 @@ struct Win32NativeHost::Impl {
             reorder_child(move.parent, op.node_id, move.before);
             break;
         }
-        case keel::ui::MountOpcode::SetComposite: {
+        case kovar::ui::MountOpcode::SetComposite: {
             auto& node = require_node(op.node_id);
             require(finite_composite(op.payload.composite), "invalid Win32 composite");
             node.composite = op.payload.composite;
@@ -1861,14 +1861,14 @@ struct Win32NativeHost::Impl {
             });
             break;
         }
-        case keel::ui::MountOpcode::SetPaint: {
+        case kovar::ui::MountOpcode::SetPaint: {
             auto& node = require_node(op.node_id);
             require(finite_paint(op.payload.paint), "invalid Win32 paint");
             (void)checked_backdrop(op.payload.paint.backdrop);
             node.paint = op.payload.paint;
             break;
         }
-        case keel::ui::MountOpcode::SetBounds:
+        case kovar::ui::MountOpcode::SetBounds:
             require(finite_rect(op.payload.bounds.rect) &&
                         op.payload.bounds.rect.w >= 0 && op.payload.bounds.rect.h >= 0 &&
                         std::isfinite(op.payload.bounds.border_width) &&
@@ -1881,7 +1881,7 @@ struct Win32NativeHost::Impl {
                 node.paint_order = op.payload.bounds.paint_order;
             }
             break;
-        case keel::ui::MountOpcode::SetText: {
+        case kovar::ui::MountOpcode::SetText: {
             auto& node = require_node(op.node_id);
             const auto& text = op.payload.text;
             require(std::isfinite(text.font_size) && text.font_size > 0,
@@ -1898,11 +1898,11 @@ struct Win32NativeHost::Impl {
             ++frame.text_updates;
             break;
         }
-        case keel::ui::MountOpcode::SetRepaintLayer:
+        case kovar::ui::MountOpcode::SetRepaintLayer:
             require(op.payload.repaint_layer <= 1, "invalid Win32 repaint layer flag");
             require_node(op.node_id).repaint_layer = op.payload.repaint_layer != 0;
             break;
-        case keel::ui::MountOpcode::SetName: {
+        case kovar::ui::MountOpcode::SetName: {
             auto& node = require_node(op.node_id);
             const std::string name(batch.string(op.payload.name));
             node.name_utf16 = utf8_to_utf16(name);
@@ -1912,7 +1912,7 @@ struct Win32NativeHost::Impl {
         }
     }
 
-    void apply_owned(const keel::ui::MountBatch& batch) {
+    void apply_owned(const kovar::ui::MountBatch& batch) {
         frame = {};
 #ifdef _WIN32
         std::vector<NodeId> text_updates;
@@ -1931,7 +1931,7 @@ struct Win32NativeHost::Impl {
 #ifdef _WIN32
         for (uint32_t index = 0; index < batch.size(); ++index) {
             const auto op = batch.op(index);
-            if (op.opcode != KEEL_MOUNT_SET_BOUNDS && op.opcode != KEEL_MOUNT_SET_TEXT) continue;
+            if (op.opcode != KOVAR_MOUNT_SET_BOUNDS && op.opcode != KOVAR_MOUNT_SET_TEXT) continue;
             if (const auto found = nodes.find(op.node_id); found != nodes.end()) sync_legacy_text(found->second);
         }
 #endif
@@ -1957,14 +1957,14 @@ Win32NativeHost::~Win32NativeHost() = default;
 Win32NativeHost::Win32NativeHost(Win32NativeHost&&) noexcept = default;
 Win32NativeHost& Win32NativeHost::operator=(Win32NativeHost&&) noexcept = default;
 
-void Win32NativeHost::apply(const keel::ui::MountBatch& batch) {
+void Win32NativeHost::apply(const kovar::ui::MountBatch& batch) {
     if (batch.bytes().empty()) return;
     impl_->apply_owned(batch);
 }
 
 void Win32NativeHost::apply(std::span<const std::byte> bytes) {
     if (bytes.empty()) return;
-    apply(keel::ui::MountBatch{bytes});
+    apply(kovar::ui::MountBatch{bytes});
 }
 
 void Win32NativeHost::reset() {
@@ -2354,4 +2354,4 @@ void Win32NativeHost::invalidate() {
 #endif
 }
 
-} // namespace keel::ui_host
+} // namespace kovar::ui_host

@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "keel/runtime/rt_internal.h"
+#include "kovar/runtime/rt_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -19,35 +19,35 @@
 
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer) && !defined(_WIN32)
-#define KEEL_ASAN_FIBERS 1
+#define KOVAR_ASAN_FIBERS 1
 #endif
 #endif
 #if defined(__SANITIZE_ADDRESS__) && !defined(_WIN32)
-#define KEEL_ASAN_FIBERS 1
+#define KOVAR_ASAN_FIBERS 1
 #endif
-#if defined(KEEL_ASAN_FIBERS)
+#if defined(KOVAR_ASAN_FIBERS)
 #include <sanitizer/common_interface_defs.h>
 #endif
 
 _Static_assert(sizeof(void*) == 8, "the coroutine stack ABI requires a 64-bit target");
 
-typedef struct keel_stack_slab keel_stack_slab_t;
+typedef struct kovar_stack_slab kovar_stack_slab_t;
 
-struct keel_stack {
-    keel_stack_t* next;
+struct kovar_stack {
+    kovar_stack_t* next;
     void* base;
     size_t bytes;
     size_t guard;
-    keel_stack_slab_t* slab;
+    kovar_stack_slab_t* slab;
     bool used;
 };
 
 static _Atomic size_t slab_size_override;
-static KEEL_THREAD_LOCAL uintptr_t current_stack_limit;
+static KOVAR_THREAD_LOCAL uintptr_t current_stack_limit;
 
-uintptr_t keel_coro_current_stack_limit(void) { return current_stack_limit; }
+uintptr_t kovar_coro_current_stack_limit(void) { return current_stack_limit; }
 
-void keel_coro_stack_check(size_t frame_bytes) {
+void kovar_coro_stack_check(size_t frame_bytes) {
     const uintptr_t limit = current_stack_limit;
     if (!limit) return;
     uintptr_t sp;
@@ -61,17 +61,17 @@ void keel_coro_stack_check(size_t frame_bytes) {
     sp = (uintptr_t)__builtin_frame_address(0);
 #endif
     if (sp < limit || frame_bytes > sp - limit) {
-        keel_trap_with_kind(KEEL_TRAP_KIND_QUOTA_EXCEEDED, "coroutine stack overflow");
+        kovar_trap_with_kind(KOVAR_TRAP_KIND_QUOTA_EXCEEDED, "coroutine stack overflow");
     }
 }
 
-void* keel_systemstack_call(void* (*fn)(void*), void* arg) {
-    return keel_carrier_call_on_native_stack(fn, arg);
+void* kovar_systemstack_call(void* (*fn)(void*), void* arg) {
+    return kovar_carrier_call_on_native_stack(fn, arg);
 }
 
-bool keel_coro_set_slab_stack_size(size_t bytes) {
-    if (bytes && bytes != KEEL_CORO_SLAB_SMALL_STACK_SIZE &&
-        bytes != KEEL_CORO_SLAB_DEFAULT_STACK_SIZE) return false;
+bool kovar_coro_set_slab_stack_size(size_t bytes) {
+    if (bytes && bytes != KOVAR_CORO_SLAB_SMALL_STACK_SIZE &&
+        bytes != KOVAR_CORO_SLAB_DEFAULT_STACK_SIZE) return false;
 #if defined(_WIN32)
     if (bytes) return false; /* CreateFiberEx owns its stack allocation. */
 #endif
@@ -79,15 +79,15 @@ bool keel_coro_set_slab_stack_size(size_t bytes) {
     return true;
 }
 
-size_t keel_stack_slab_size(void) {
+size_t kovar_stack_slab_size(void) {
 #if defined(_WIN32)
     return 0;
 #else
     size_t bytes = atomic_load_explicit(&slab_size_override, memory_order_relaxed);
     if (bytes) return bytes;
-    const char* enabled = getenv("KEEL_STACK_SLAB");
-    if (!enabled) enabled = getenv("KEEL_CORO_SLAB_STACKS");
-    return enabled && strcmp(enabled, "1") == 0 ? KEEL_CORO_SLAB_DEFAULT_STACK_SIZE : 0;
+    const char* enabled = getenv("KOVAR_STACK_SLAB");
+    if (!enabled) enabled = getenv("KOVAR_CORO_SLAB_STACKS");
+    return enabled && strcmp(enabled, "1") == 0 ? KOVAR_CORO_SLAB_DEFAULT_STACK_SIZE : 0;
 #endif
 }
 
@@ -95,53 +95,53 @@ size_t keel_stack_slab_size(void) {
 enum { SLAB_SHARDS = 8 };
 
 typedef struct {
-    keel_os_mutex_t gate;
-    keel_stack_slab_t* all;
-    keel_stack_slab_t* available;
+    kovar_os_mutex_t gate;
+    kovar_stack_slab_t* all;
+    kovar_stack_slab_t* available;
     size_t count;
     size_t live;
     size_t idle;
     uint64_t reused;
     uint64_t reclaimed;
-} keel_slab_shard_t;
+} kovar_slab_shard_t;
 
-struct keel_coro_slab_pool {
+struct kovar_coro_slab_pool {
     size_t stack_size;
     size_t slot_count;
     atomic_uint next_shard;
-    keel_slab_shard_t shards[SLAB_SHARDS];
+    kovar_slab_shard_t shards[SLAB_SHARDS];
 };
 
-struct keel_stack_slab {
-    keel_slab_shard_t* shard;
-    keel_stack_slab_t* next;
-    keel_stack_slab_t* next_available;
-    keel_stack_t* free_slots;
+struct kovar_stack_slab {
+    kovar_slab_shard_t* shard;
+    kovar_stack_slab_t* next;
+    kovar_stack_slab_t* next_available;
+    kovar_stack_t* free_slots;
     void* base;
     size_t live;
     bool reclaimed;
-    keel_stack_t slots[];
+    kovar_stack_t slots[];
 };
 
-static keel_coro_slab_pool_t* slab_pool_create(size_t stack_size) {
-    keel_coro_slab_pool_t* pool = calloc(1, sizeof(*pool));
+static kovar_coro_slab_pool_t* slab_pool_create(size_t stack_size) {
+    kovar_coro_slab_pool_t* pool = calloc(1, sizeof(*pool));
     if (!pool) return NULL;
     pool->stack_size = stack_size;
-    pool->slot_count = KEEL_CORO_SLAB_SIZE / stack_size;
+    pool->slot_count = KOVAR_CORO_SLAB_SIZE / stack_size;
     atomic_init(&pool->next_shard, 0);
     for (size_t i = 0; i < SLAB_SHARDS; ++i) {
-        if (keel_os_mutex_init(&pool->shards[i].gate)) continue;
-        while (i) keel_os_mutex_destroy(&pool->shards[--i].gate);
+        if (kovar_os_mutex_init(&pool->shards[i].gate)) continue;
+        while (i) kovar_os_mutex_destroy(&pool->shards[--i].gate);
         free(pool);
         return NULL;
     }
     return pool;
 }
 
-static bool slab_grow(keel_coro_slab_pool_t* pool, keel_slab_shard_t* shard) {
-    keel_stack_slab_t* slab = calloc(1, sizeof(*slab) + pool->slot_count * sizeof(keel_stack_t));
+static bool slab_grow(kovar_coro_slab_pool_t* pool, kovar_slab_shard_t* shard) {
+    kovar_stack_slab_t* slab = calloc(1, sizeof(*slab) + pool->slot_count * sizeof(kovar_stack_t));
     if (!slab) return false;
-    void* base = mmap(NULL, KEEL_CORO_SLAB_SIZE, PROT_READ | PROT_WRITE,
+    void* base = mmap(NULL, KOVAR_CORO_SLAB_SIZE, PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base == MAP_FAILED) {
         free(slab);
@@ -150,7 +150,7 @@ static bool slab_grow(keel_coro_slab_pool_t* pool, keel_slab_shard_t* shard) {
     slab->base = base;
     slab->shard = shard;
     for (size_t i = pool->slot_count; i-- > 0;) {
-        keel_stack_t* slot = &slab->slots[i];
+        kovar_stack_t* slot = &slab->slots[i];
         slot->base = (char*)base + i * pool->stack_size;
         slot->bytes = pool->stack_size;
         slot->slab = slab;
@@ -165,13 +165,13 @@ static bool slab_grow(keel_coro_slab_pool_t* pool, keel_slab_shard_t* shard) {
     return true;
 }
 
-static keel_stack_t* slab_acquire(keel_coro_slab_pool_t* pool) {
+static kovar_stack_t* slab_acquire(kovar_coro_slab_pool_t* pool) {
     unsigned index = atomic_fetch_add_explicit(&pool->next_shard, 1, memory_order_relaxed);
-    keel_slab_shard_t* shard = &pool->shards[index % SLAB_SHARDS];
-    keel_os_mutex_lock(&shard->gate);
-    keel_stack_t* slot = NULL;
+    kovar_slab_shard_t* shard = &pool->shards[index % SLAB_SHARDS];
+    kovar_os_mutex_lock(&shard->gate);
+    kovar_stack_t* slot = NULL;
     if (shard->available || slab_grow(pool, shard)) {
-        keel_stack_slab_t* slab = shard->available;
+        kovar_stack_slab_t* slab = shard->available;
         slot = slab->free_slots;
         slab->free_slots = slot->next;
         if (!slab->free_slots) shard->available = slab->next_available;
@@ -181,14 +181,14 @@ static keel_stack_t* slab_acquire(keel_coro_slab_pool_t* pool) {
         slot->used = true;
         slab->reclaimed = false;
     }
-    keel_os_mutex_unlock(&shard->gate);
+    kovar_os_mutex_unlock(&shard->gate);
     return slot;
 }
 
-static void slab_release(keel_stack_t* slot) {
-    keel_stack_slab_t* slab = slot->slab;
-    keel_slab_shard_t* shard = slab->shard;
-    keel_os_mutex_lock(&shard->gate);
+static void slab_release(kovar_stack_t* slot) {
+    kovar_stack_slab_t* slab = slot->slab;
+    kovar_slab_shard_t* shard = slab->shard;
+    kovar_os_mutex_lock(&shard->gate);
     if (!slab->free_slots) {
         slab->next_available = shard->available;
         shard->available = slab;
@@ -197,60 +197,60 @@ static void slab_release(keel_stack_t* slot) {
     slab->free_slots = slot;
     if (--slab->live == 0) ++shard->idle;
     --shard->live;
-    keel_os_mutex_unlock(&shard->gate);
+    kovar_os_mutex_unlock(&shard->gate);
 }
 
-static void slab_pool_destroy(keel_coro_slab_pool_t* pool) {
+static void slab_pool_destroy(kovar_coro_slab_pool_t* pool) {
     for (size_t i = 0; i < SLAB_SHARDS; ++i) {
-        keel_slab_shard_t* shard = &pool->shards[i];
+        kovar_slab_shard_t* shard = &pool->shards[i];
         if (shard->live) abort();
         while (shard->all) {
-            keel_stack_slab_t* slab = shard->all;
+            kovar_stack_slab_t* slab = shard->all;
             shard->all = slab->next;
-            if (munmap(slab->base, KEEL_CORO_SLAB_SIZE)) abort();
+            if (munmap(slab->base, KOVAR_CORO_SLAB_SIZE)) abort();
             free(slab);
         }
-        keel_os_mutex_destroy(&shard->gate);
+        kovar_os_mutex_destroy(&shard->gate);
     }
     free(pool);
 }
 
 static bool slab_discard(void* base) {
 #ifdef MADV_FREE
-    if (madvise(base, KEEL_CORO_SLAB_SIZE, MADV_FREE) == 0) return true;
+    if (madvise(base, KOVAR_CORO_SLAB_SIZE, MADV_FREE) == 0) return true;
 #endif
-    return madvise(base, KEEL_CORO_SLAB_SIZE, MADV_DONTNEED) == 0;
+    return madvise(base, KOVAR_CORO_SLAB_SIZE, MADV_DONTNEED) == 0;
 }
 
-static size_t slab_pool_reclaim(keel_coro_slab_pool_t* pool) {
+static size_t slab_pool_reclaim(kovar_coro_slab_pool_t* pool) {
     size_t count = 0;
     for (size_t i = 0; i < SLAB_SHARDS; ++i) {
-        keel_slab_shard_t* shard = &pool->shards[i];
-        keel_os_mutex_lock(&shard->gate);
-        for (keel_stack_slab_t* slab = shard->available; slab; slab = slab->next_available) {
+        kovar_slab_shard_t* shard = &pool->shards[i];
+        kovar_os_mutex_lock(&shard->gate);
+        for (kovar_stack_slab_t* slab = shard->available; slab; slab = slab->next_available) {
             if (!slab->live && !slab->reclaimed && slab_discard(slab->base)) {
                 slab->reclaimed = true;
                 ++shard->reclaimed;
                 ++count;
             }
         }
-        keel_os_mutex_unlock(&shard->gate);
+        kovar_os_mutex_unlock(&shard->gate);
     }
     return count;
 }
 
-static keel_coro_slab_stats_t slab_pool_stats(keel_coro_slab_pool_t* pool, uint64_t* reused) {
-    keel_coro_slab_stats_t stats = {.stack_size = pool->stack_size};
-    for (size_t i = 0; i < SLAB_SHARDS; ++i) keel_os_mutex_lock(&pool->shards[i].gate);
+static kovar_coro_slab_stats_t slab_pool_stats(kovar_coro_slab_pool_t* pool, uint64_t* reused) {
+    kovar_coro_slab_stats_t stats = {.stack_size = pool->stack_size};
+    for (size_t i = 0; i < SLAB_SHARDS; ++i) kovar_os_mutex_lock(&pool->shards[i].gate);
     for (size_t i = 0; i < SLAB_SHARDS; ++i) {
-        const keel_slab_shard_t* shard = &pool->shards[i];
+        const kovar_slab_shard_t* shard = &pool->shards[i];
         stats.slab_count += shard->count;
         stats.active_stacks += shard->live;
         stats.idle_slabs += shard->idle;
         stats.reclaimed_slabs += shard->reclaimed;
         *reused += shard->reused;
     }
-    for (size_t i = SLAB_SHARDS; i-- > 0;) keel_os_mutex_unlock(&pool->shards[i].gate);
+    for (size_t i = SLAB_SHARDS; i-- > 0;) kovar_os_mutex_unlock(&pool->shards[i].gate);
     stats.vma_count = stats.slab_count;
     return stats;
 }
@@ -259,22 +259,22 @@ static keel_coro_slab_stats_t slab_pool_stats(keel_coro_slab_pool_t* pool, uint6
 #if defined(_WIN32)
 static void CALLBACK fiber_entry(void* arg) {
     (void)arg;
-    for (;;) keel_exec_entry();
+    for (;;) kovar_exec_entry();
 }
 #else
 static void stack_entry(void) {
-    keel_exec_entry();
+    kovar_exec_entry();
     abort();
 }
 #endif
 
 #if !defined(_WIN32)
 #if defined(__x86_64__)
-_Static_assert(offsetof(keel_coro_ctx_t, r15) == 48, "SysV context layout");
+_Static_assert(offsetof(kovar_coro_ctx_t, r15) == 48, "SysV context layout");
 
 __attribute__((noinline, naked))
-static void keel_ctx_switch(keel_coro_ctx_t* from __attribute__((unused)),
-                            keel_coro_ctx_t* to __attribute__((unused))) {
+static void kovar_ctx_switch(kovar_coro_ctx_t* from __attribute__((unused)),
+                            kovar_coro_ctx_t* to __attribute__((unused))) {
     __asm__ volatile(
         "movq %rsp, 0(%rdi)\n\t"
         "movq %rbx, 8(%rdi)\n\t"
@@ -294,12 +294,12 @@ static void keel_ctx_switch(keel_coro_ctx_t* from __attribute__((unused)),
 }
 
 #elif defined(__aarch64__) || defined(__arm64__)
-_Static_assert(offsetof(keel_coro_ctx_t, sp) == 96, "AAPCS64 stack pointer offset");
-_Static_assert(offsetof(keel_coro_ctx_t, d15) == 160, "AAPCS64 context layout");
+_Static_assert(offsetof(kovar_coro_ctx_t, sp) == 96, "AAPCS64 stack pointer offset");
+_Static_assert(offsetof(kovar_coro_ctx_t, d15) == 160, "AAPCS64 context layout");
 
 __attribute__((noinline, naked))
-static void keel_ctx_switch(keel_coro_ctx_t* from __attribute__((unused)),
-                            keel_coro_ctx_t* to __attribute__((unused))) {
+static void kovar_ctx_switch(kovar_coro_ctx_t* from __attribute__((unused)),
+                            kovar_coro_ctx_t* to __attribute__((unused))) {
     __asm__ volatile(
         "stp x19, x20, [x0, #0]\n\t"
         "stp x21, x22, [x0, #16]\n\t"
@@ -333,11 +333,11 @@ static void keel_ctx_switch(keel_coro_ctx_t* from __attribute__((unused)),
 #endif
 #endif
 
-static keel_stack_t* stack_create(void) {
-    keel_stack_t* stack = calloc(1, sizeof(*stack));
+static kovar_stack_t* stack_create(void) {
+    kovar_stack_t* stack = calloc(1, sizeof(*stack));
     if (!stack) return NULL;
 #if defined(_WIN32)
-    stack->bytes = KEEL_CORO_STACK_SIZE;
+    stack->bytes = KOVAR_CORO_STACK_SIZE;
     /* The OS owns the guard and grows the committed portion on demand. */
     stack->base = CreateFiberEx(0, stack->bytes, FIBER_FLAG_FLOAT_SWITCH, fiber_entry, NULL);
     if (!stack->base) {
@@ -346,12 +346,12 @@ static keel_stack_t* stack_create(void) {
     }
 #else
     long page_size = sysconf(_SC_PAGESIZE);
-    if (page_size <= 0 || (uint64_t)page_size > (SIZE_MAX - KEEL_CORO_STACK_SIZE) / 2) {
+    if (page_size <= 0 || (uint64_t)page_size > (SIZE_MAX - KOVAR_CORO_STACK_SIZE) / 2) {
         free(stack);
         return NULL;
     }
     stack->guard = (size_t)page_size;
-    size_t usable = ((KEEL_CORO_STACK_SIZE + stack->guard - 1) / stack->guard) * stack->guard;
+    size_t usable = ((KOVAR_CORO_STACK_SIZE + stack->guard - 1) / stack->guard) * stack->guard;
     stack->bytes = usable + stack->guard;
     stack->base = mmap(NULL, stack->bytes, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -368,7 +368,7 @@ static keel_stack_t* stack_create(void) {
     return stack;
 }
 
-static void stack_destroy(keel_stack_t* stack) {
+static void stack_destroy(kovar_stack_t* stack) {
 #if defined(_WIN32)
     DeleteFiber(stack->base);
 #else
@@ -377,7 +377,7 @@ static void stack_destroy(keel_stack_t* stack) {
     free(stack);
 }
 
-static void stack_reclaim(keel_stack_t* stack) {
+static void stack_reclaim(kovar_stack_t* stack) {
 #if !defined(_WIN32)
     void* usable = (char*)stack->base + stack->guard;
     size_t bytes = stack->bytes - stack->guard;
@@ -390,15 +390,15 @@ static void stack_reclaim(keel_stack_t* stack) {
 #endif
 }
 
-void* keel_stack_usable_low(const keel_stack_t* stack) {
+void* kovar_stack_usable_low(const kovar_stack_t* stack) {
     return (char*)stack->base + stack->guard;
 }
 
-void* keel_stack_usable_top(const keel_stack_t* stack) {
+void* kovar_stack_usable_top(const kovar_stack_t* stack) {
     return (char*)stack->base + stack->bytes;
 }
 
-void* keel_stack_sp(const keel_machine_ctx_t* ctx) {
+void* kovar_stack_sp(const kovar_machine_ctx_t* ctx) {
 #if defined(_WIN32)
     (void)ctx;
     return NULL;
@@ -409,15 +409,15 @@ void* keel_stack_sp(const keel_machine_ctx_t* ctx) {
 #endif
 }
 
-size_t keel_stack_reclaim_below_sp(keel_stack_t* stack, void* current_sp) {
-#if KEEL_CORO_FREEZE_SUPPORTED == 0
+size_t kovar_stack_reclaim_below_sp(kovar_stack_t* stack, void* current_sp) {
+#if KOVAR_CORO_FREEZE_SUPPORTED == 0
     (void)stack;
     (void)current_sp;
     return 0;
 #else
     if (!stack || !current_sp || stack->guard < 4096) return 0;
-    uintptr_t low = (uintptr_t)keel_stack_usable_low(stack);
-    uintptr_t top = (uintptr_t)keel_stack_usable_top(stack);
+    uintptr_t low = (uintptr_t)kovar_stack_usable_low(stack);
+    uintptr_t top = (uintptr_t)kovar_stack_usable_top(stack);
     uintptr_t sp = (uintptr_t)current_sp;
     if (sp <= low) return 0;
     if (sp > top) sp = top;
@@ -437,78 +437,78 @@ size_t keel_stack_reclaim_below_sp(keel_stack_t* stack, void* current_sp) {
 #endif
 }
 
-size_t keel_stack_pool_reclaim_all(keel_stack_pool_t* pool) {
+size_t kovar_stack_pool_reclaim_all(kovar_stack_pool_t* pool) {
     if (!pool) return 0;
 #if !defined(_WIN32)
     if (pool->slab) return slab_pool_reclaim(pool->slab) * pool->slab->slot_count;
 #endif
-    keel_os_mutex_lock(&pool->gate);
+    kovar_os_mutex_lock(&pool->gate);
     size_t reclaimed = 0;
-    for (keel_stack_t* stack = pool->head; stack; stack = stack->next) {
+    for (kovar_stack_t* stack = pool->head; stack; stack = stack->next) {
         stack_reclaim(stack);
 #if !defined(_WIN32)
         if (stack->guard) pool->stats.reclaimed_pages += (stack->bytes - stack->guard) / stack->guard;
 #endif
         ++reclaimed;
     }
-    keel_os_mutex_unlock(&pool->gate);
+    kovar_os_mutex_unlock(&pool->gate);
     return reclaimed;
 }
 
-void keel_stack_pool_note_freeze(keel_stack_pool_t* pool, size_t bytes) {
+void kovar_stack_pool_note_freeze(kovar_stack_pool_t* pool, size_t bytes) {
     if (!pool) return;
-    keel_os_mutex_lock(&pool->gate);
+    kovar_os_mutex_lock(&pool->gate);
     ++pool->stats.freeze_count;
     ++pool->stats.frozen_live;
     pool->stats.frozen_bytes_live += bytes;
     if (pool->stats.frozen_bytes_live > pool->stats.frozen_bytes_peak) {
         pool->stats.frozen_bytes_peak = pool->stats.frozen_bytes_live;
     }
-    keel_os_mutex_unlock(&pool->gate);
+    kovar_os_mutex_unlock(&pool->gate);
 }
 
-void keel_stack_pool_note_thaw(keel_stack_pool_t* pool, size_t bytes) {
+void kovar_stack_pool_note_thaw(kovar_stack_pool_t* pool, size_t bytes) {
     if (!pool) return;
-    keel_os_mutex_lock(&pool->gate);
+    kovar_os_mutex_lock(&pool->gate);
     ++pool->stats.thaw_count;
     if (pool->stats.frozen_live) --pool->stats.frozen_live;
     pool->stats.frozen_bytes_live =
         pool->stats.frozen_bytes_live > bytes ? pool->stats.frozen_bytes_live - bytes : 0;
-    keel_os_mutex_unlock(&pool->gate);
+    kovar_os_mutex_unlock(&pool->gate);
 }
 
-void keel_stack_pool_note_pin_promotion(keel_stack_pool_t* pool) {
+void kovar_stack_pool_note_pin_promotion(kovar_stack_pool_t* pool) {
     if (!pool) return;
-    keel_os_mutex_lock(&pool->gate);
+    kovar_os_mutex_lock(&pool->gate);
     ++pool->stats.pin_promotions;
-    keel_os_mutex_unlock(&pool->gate);
+    kovar_os_mutex_unlock(&pool->gate);
 }
 
-void keel_stack_pool_note_reclaim(keel_stack_pool_t* pool, size_t pages) {
+void kovar_stack_pool_note_reclaim(kovar_stack_pool_t* pool, size_t pages) {
     if (!pool || !pages) return;
-    keel_os_mutex_lock(&pool->gate);
+    kovar_os_mutex_lock(&pool->gate);
     pool->stats.reclaimed_pages += pages;
-    keel_os_mutex_unlock(&pool->gate);
+    kovar_os_mutex_unlock(&pool->gate);
 }
 
-bool keel_stack_pool_init(keel_stack_pool_t* pool, size_t capacity, size_t reclaim_watermark) {
+bool kovar_stack_pool_init(kovar_stack_pool_t* pool, size_t capacity, size_t reclaim_watermark) {
     memset(pool, 0, sizeof(*pool));
     atomic_init(&pool->carrier_cached, 0);
     atomic_init(&pool->carrier_reused, 0);
     pool->capacity = capacity;
     pool->reclaim_watermark = reclaim_watermark;
-    if (!keel_os_mutex_init(&pool->gate)) return false;
+    if (!kovar_os_mutex_init(&pool->gate)) return false;
 #if !defined(_WIN32)
-    size_t bytes = keel_stack_slab_size();
+    size_t bytes = kovar_stack_slab_size();
     if (bytes && !(pool->slab = slab_pool_create(bytes))) {
-        keel_os_mutex_destroy(&pool->gate);
+        kovar_os_mutex_destroy(&pool->gate);
         return false;
     }
 #endif
     return true;
 }
 
-void keel_stack_pool_destroy(keel_stack_pool_t* pool) {
+void kovar_stack_pool_destroy(kovar_stack_pool_t* pool) {
 #if !defined(_WIN32)
     if (pool->slab) {
         slab_pool_destroy(pool->slab);
@@ -517,21 +517,21 @@ void keel_stack_pool_destroy(keel_stack_pool_t* pool) {
 #endif
     if (pool->stats.live_stacks != 0) abort();
     while (pool->head) {
-        keel_stack_t* stack = pool->head;
+        kovar_stack_t* stack = pool->head;
         pool->head = stack->next;
         stack_destroy(stack);
     }
     pool->cached = 0;
     pool->stats.cached_stacks = 0;
-    keel_os_mutex_destroy(&pool->gate);
+    kovar_os_mutex_destroy(&pool->gate);
 }
 
-keel_stack_stats_t keel_stack_pool_stats(keel_stack_pool_t* pool) {
+kovar_stack_stats_t kovar_stack_pool_stats(kovar_stack_pool_t* pool) {
 #if !defined(_WIN32)
     if (pool->slab) {
         uint64_t reused = 0;
-        keel_coro_slab_stats_t slab = slab_pool_stats(pool->slab, &reused);
-        return (keel_stack_stats_t){
+        kovar_coro_slab_stats_t slab = slab_pool_stats(pool->slab, &reused);
+        return (kovar_stack_stats_t){
             .total_allocated = slab.slab_count,
             .pool_reused = reused,
             .live_stacks = slab.active_stacks,
@@ -539,74 +539,74 @@ keel_stack_stats_t keel_stack_pool_stats(keel_stack_pool_t* pool) {
         };
     }
 #endif
-    keel_os_mutex_lock(&pool->gate);
-    keel_stack_stats_t stats = pool->stats;
+    kovar_os_mutex_lock(&pool->gate);
+    kovar_stack_stats_t stats = pool->stats;
     size_t cached = atomic_load_explicit(&pool->carrier_cached, memory_order_relaxed);
     if (cached > stats.live_stacks) cached = stats.live_stacks;
     stats.live_stacks -= cached;
     stats.cached_stacks += cached;
     stats.pool_reused += atomic_load_explicit(&pool->carrier_reused, memory_order_relaxed);
-    keel_os_mutex_unlock(&pool->gate);
+    kovar_os_mutex_unlock(&pool->gate);
     return stats;
 }
 
-keel_coro_slab_stats_t keel_stack_pool_slab_stats(keel_stack_pool_t* pool) {
+kovar_coro_slab_stats_t kovar_stack_pool_slab_stats(kovar_stack_pool_t* pool) {
 #if !defined(_WIN32)
     uint64_t reused = 0;
     if (pool && pool->slab) return slab_pool_stats(pool->slab, &reused);
 #else
     (void)pool;
 #endif
-    return (keel_coro_slab_stats_t){0};
+    return (kovar_coro_slab_stats_t){0};
 }
 
-keel_stack_t* keel_stack_acquire(keel_stack_pool_t* pool) {
+kovar_stack_t* kovar_stack_acquire(kovar_stack_pool_t* pool) {
     if (!pool) return stack_create();
 #if !defined(_WIN32)
     if (pool->slab) return slab_acquire(pool->slab);
 #endif
-    keel_os_mutex_lock(&pool->gate);
-    keel_stack_t* stack = pool->head;
+    kovar_os_mutex_lock(&pool->gate);
+    kovar_stack_t* stack = pool->head;
     if (stack) {
         pool->head = stack->next;
         --pool->cached;
         pool->stats.cached_stacks = pool->cached;
         ++pool->stats.pool_reused;
         ++pool->stats.live_stacks;
-        keel_os_mutex_unlock(&pool->gate);
+        kovar_os_mutex_unlock(&pool->gate);
         return stack;
     }
-    keel_os_mutex_unlock(&pool->gate);
+    kovar_os_mutex_unlock(&pool->gate);
 
     stack = stack_create();
     if (stack) {
-        keel_os_mutex_lock(&pool->gate);
+        kovar_os_mutex_lock(&pool->gate);
         ++pool->stats.total_allocated;
         ++pool->stats.live_stacks;
-        keel_os_mutex_unlock(&pool->gate);
+        kovar_os_mutex_unlock(&pool->gate);
     }
     return stack;
 }
 
-bool keel_stack_can_cache_locally(const keel_stack_pool_t* pool) {
-#if KEEL_CORO_FREEZE_SUPPORTED
-    return !pool || (!pool->slab && pool->reclaim_watermark == KEEL_STACK_RECLAIM_DISABLED);
+bool kovar_stack_can_cache_locally(const kovar_stack_pool_t* pool) {
+#if KOVAR_CORO_FREEZE_SUPPORTED
+    return !pool || (!pool->slab && pool->reclaim_watermark == KOVAR_STACK_RECLAIM_DISABLED);
 #else
     (void)pool;
     return false;
 #endif
 }
 
-void keel_stack_release_uncached(keel_stack_pool_t* pool, keel_stack_t* stack) {
+void kovar_stack_release_uncached(kovar_stack_pool_t* pool, kovar_stack_t* stack) {
     if (pool) {
-        keel_os_mutex_lock(&pool->gate);
+        kovar_os_mutex_lock(&pool->gate);
         --pool->stats.live_stacks;
-        keel_os_mutex_unlock(&pool->gate);
+        kovar_os_mutex_unlock(&pool->gate);
     }
     stack_destroy(stack);
 }
 
-void keel_stack_release(keel_stack_pool_t* pool, keel_stack_t* stack) {
+void kovar_stack_release(kovar_stack_pool_t* pool, kovar_stack_t* stack) {
 #if !defined(_WIN32)
     if (stack->slab) {
         slab_release(stack);
@@ -614,7 +614,7 @@ void keel_stack_release(keel_stack_pool_t* pool, keel_stack_t* stack) {
     }
 #endif
     if (pool) {
-        keel_os_mutex_lock(&pool->gate);
+        kovar_os_mutex_lock(&pool->gate);
         --pool->stats.live_stacks;
         if (pool->cached < pool->capacity) {
             if (pool->cached >= pool->reclaim_watermark) stack_reclaim(stack);
@@ -622,16 +622,16 @@ void keel_stack_release(keel_stack_pool_t* pool, keel_stack_t* stack) {
             pool->head = stack;
             ++pool->cached;
             pool->stats.cached_stacks = pool->cached;
-            keel_os_mutex_unlock(&pool->gate);
+            kovar_os_mutex_unlock(&pool->gate);
             return;
         }
-        keel_os_mutex_unlock(&pool->gate);
+        kovar_os_mutex_unlock(&pool->gate);
     }
     stack_destroy(stack);
 }
 
 #if !defined(_WIN32)
-static void save_fp_env(keel_machine_ctx_t* ctx) {
+static void save_fp_env(kovar_machine_ctx_t* ctx) {
 #if defined(__x86_64__)
     uint16_t control;
     __asm__ volatile("fnstcw %0" : "=m"(control));
@@ -645,7 +645,7 @@ static void save_fp_env(keel_machine_ctx_t* ctx) {
 #endif
 }
 
-static void load_fp_env(const keel_machine_ctx_t* ctx) {
+static void load_fp_env(const kovar_machine_ctx_t* ctx) {
 #if defined(__x86_64__)
     uint16_t control = (uint16_t)ctx->fp_control;
     __asm__ volatile("fldcw %0" : : "m"(control));
@@ -665,8 +665,8 @@ static void load_fp_env(const keel_machine_ctx_t* ctx) {
 }
 #endif
 
-void keel_stack_prepare(keel_stack_t* stack, keel_machine_ctx_t* ctx) {
-    keel_stack_attach(stack, ctx);
+void kovar_stack_prepare(kovar_stack_t* stack, kovar_machine_ctx_t* ctx) {
+    kovar_stack_attach(stack, ctx);
 #if defined(_WIN32)
     if (fegetenv(&ctx->fp_env)) abort();
 #else
@@ -689,7 +689,7 @@ void keel_stack_prepare(keel_stack_t* stack, keel_machine_ctx_t* ctx) {
 #endif
 }
 
-void keel_stack_attach(keel_stack_t* stack, keel_machine_ctx_t* ctx) {
+void kovar_stack_attach(kovar_stack_t* stack, kovar_machine_ctx_t* ctx) {
     ctx->coro.stack_size = stack->bytes;
 #if defined(_WIN32)
     ctx->coro.ctx.fiber = stack->base;
@@ -697,13 +697,13 @@ void keel_stack_attach(keel_stack_t* stack, keel_machine_ctx_t* ctx) {
     ctx->coro.stack_base = stack->base;
     ctx->stack_bottom = (char*)stack->base + stack->guard;
     ctx->stack_bytes = stack->bytes - stack->guard;
-    ctx->stack_limit = (uintptr_t)ctx->stack_bottom + KEEL_CORO_GUARD_SIZE;
+    ctx->stack_limit = (uintptr_t)ctx->stack_bottom + KOVAR_CORO_GUARD_SIZE;
 #endif
 }
 
-bool keel_stack_enter_thread(keel_machine_ctx_t* ctx, bool* converted) {
+bool kovar_stack_enter_thread(kovar_machine_ctx_t* ctx, bool* converted) {
     *converted = false;
-    ctx->native_stack = !keel_carrier_on_coro_stack();
+    ctx->native_stack = !kovar_carrier_on_coro_stack();
 #if defined(_WIN32)
     if (IsThreadAFiber()) {
         ctx->coro.ctx.fiber = GetCurrentFiber();
@@ -714,7 +714,7 @@ bool keel_stack_enter_thread(keel_machine_ctx_t* ctx, bool* converted) {
     }
 #else
     if (!ctx->native_stack) {
-        keel_carrier_copy_stack_bounds(ctx);
+        kovar_carrier_copy_stack_bounds(ctx);
     } else {
 #if defined(__APPLE__)
         pthread_t self = pthread_self();
@@ -732,7 +732,7 @@ bool keel_stack_enter_thread(keel_machine_ctx_t* ctx, bool* converted) {
     return true;
 }
 
-void keel_stack_leave_thread(bool converted) {
+void kovar_stack_leave_thread(bool converted) {
 #if defined(_WIN32)
     if (converted && !ConvertFiberToThread()) abort();
 #else
@@ -740,18 +740,18 @@ void keel_stack_leave_thread(bool converted) {
 #endif
 }
 
-void keel_stack_first_entry(keel_machine_ctx_t* ctx) {
+void kovar_stack_first_entry(kovar_machine_ctx_t* ctx) {
 #if defined(_WIN32)
     /* A recycled Fiber starts with the new task's floating-point state. */
     if (fesetenv(&ctx->fp_env)) abort();
-#elif defined(KEEL_ASAN_FIBERS)
+#elif defined(KOVAR_ASAN_FIBERS)
     __sanitizer_finish_switch_fiber(ctx->sanitizer_fake_stack, NULL, NULL);
 #else
     (void)ctx;
 #endif
 }
 
-void keel_stack_switch(keel_machine_ctx_t* from, keel_machine_ctx_t* to, bool exiting) {
+void kovar_stack_switch(kovar_machine_ctx_t* from, kovar_machine_ctx_t* to, bool exiting) {
     current_stack_limit = to->stack_limit;
 #if defined(_WIN32)
     if (fegetenv(&from->fp_env)) abort();
@@ -761,7 +761,7 @@ void keel_stack_switch(keel_machine_ctx_t* from, keel_machine_ctx_t* to, bool ex
      * has been freed, so only a live context may restore from its record. */
     if (!exiting && fesetenv(&from->fp_env)) abort();
 #else
-#if defined(KEEL_ASAN_FIBERS)
+#if defined(KOVAR_ASAN_FIBERS)
     __sanitizer_start_switch_fiber(exiting ? NULL : &from->sanitizer_fake_stack,
                                    to->stack_bottom, to->stack_bytes);
 #else
@@ -769,25 +769,25 @@ void keel_stack_switch(keel_machine_ctx_t* from, keel_machine_ctx_t* to, bool ex
 #endif
     save_fp_env(from);
     load_fp_env(to);
-    keel_ctx_switch(&from->coro.ctx, &to->coro.ctx);
-    keel_stack_first_entry(from);
+    kovar_ctx_switch(&from->coro.ctx, &to->coro.ctx);
+    kovar_stack_first_entry(from);
 #endif
 }
 
 /* A trap resumes the live isolation caller at the instruction after its save.
  * Keep the return address out of the x86 stack slot that later calls reuse. */
 #if defined(_WIN32)
-_Noreturn void keel_trap_restore_regs(keel_trap_regs_t* regs) {
+_Noreturn void kovar_trap_restore_regs(kovar_trap_regs_t* regs) {
     RtlRestoreContext(regs, NULL);
     abort();
 }
 #elif defined(__x86_64__)
-_Static_assert(offsetof(keel_trap_regs_t, pc) == 56, "SysV trap PC offset");
-_Static_assert(offsetof(keel_trap_regs_t, mxcsr) == 64, "SysV trap MXCSR offset");
-_Static_assert(offsetof(keel_trap_regs_t, x87_control) == 68, "SysV trap x87 offset");
+_Static_assert(offsetof(kovar_trap_regs_t, pc) == 56, "SysV trap PC offset");
+_Static_assert(offsetof(kovar_trap_regs_t, mxcsr) == 64, "SysV trap MXCSR offset");
+_Static_assert(offsetof(kovar_trap_regs_t, x87_control) == 68, "SysV trap x87 offset");
 
 __attribute__((noinline, naked))
-int keel_trap_save_regs(keel_trap_regs_t* regs __attribute__((unused))) {
+int kovar_trap_save_regs(kovar_trap_regs_t* regs __attribute__((unused))) {
     __asm__ volatile(
         "leaq 8(%rsp), %rax\n\t"
         "movq %rax, 0(%rdi)\n\t"
@@ -806,7 +806,7 @@ int keel_trap_save_regs(keel_trap_regs_t* regs __attribute__((unused))) {
 }
 
 __attribute__((noinline, naked))
-_Noreturn void keel_trap_restore_regs(keel_trap_regs_t* regs __attribute__((unused))) {
+_Noreturn void kovar_trap_restore_regs(kovar_trap_regs_t* regs __attribute__((unused))) {
     __asm__ volatile(
         "ldmxcsr 64(%rdi)\n\t"
         "fldcw 68(%rdi)\n\t"
@@ -821,11 +821,11 @@ _Noreturn void keel_trap_restore_regs(keel_trap_regs_t* regs __attribute__((unus
         "jmp *56(%rdi)\n\t");
 }
 #else
-_Static_assert(offsetof(keel_trap_regs_t, fpcr) == 168, "AAPCS64 trap FPCR offset");
-_Static_assert(offsetof(keel_trap_regs_t, fpsr) == 176, "AAPCS64 trap FPSR offset");
+_Static_assert(offsetof(kovar_trap_regs_t, fpcr) == 168, "AAPCS64 trap FPCR offset");
+_Static_assert(offsetof(kovar_trap_regs_t, fpsr) == 176, "AAPCS64 trap FPSR offset");
 
 __attribute__((noinline, naked))
-int keel_trap_save_regs(keel_trap_regs_t* regs __attribute__((unused))) {
+int kovar_trap_save_regs(kovar_trap_regs_t* regs __attribute__((unused))) {
     __asm__ volatile(
         "stp x19, x20, [x0, #0]\n\t"
         "stp x21, x22, [x0, #16]\n\t"
@@ -847,7 +847,7 @@ int keel_trap_save_regs(keel_trap_regs_t* regs __attribute__((unused))) {
 }
 
 __attribute__((noinline, naked))
-_Noreturn void keel_trap_restore_regs(keel_trap_regs_t* regs __attribute__((unused))) {
+_Noreturn void kovar_trap_restore_regs(kovar_trap_regs_t* regs __attribute__((unused))) {
     __asm__ volatile(
         "ldp x9, x10, [x0, #168]\n\t"
         "msr fpcr, x9\n\t"
@@ -872,7 +872,7 @@ _Noreturn void keel_trap_restore_regs(keel_trap_regs_t* regs __attribute__((unus
 typedef struct {
     uintptr_t prev;
     uintptr_t pc;
-} keel_trap_fp_record_t;
+} kovar_trap_fp_record_t;
 
 static uintptr_t trap_raw_pc(uintptr_t pc) {
 #if defined(__arm64e__)
@@ -883,8 +883,8 @@ static uintptr_t trap_raw_pc(uintptr_t pc) {
 }
 
 static bool trap_read_frame(uintptr_t fp, uintptr_t low, uintptr_t high,
-                            keel_trap_fp_record_t* record) {
-    if (fp < low || fp % _Alignof(keel_trap_fp_record_t)) return false;
+                            kovar_trap_fp_record_t* record) {
+    if (fp < low || fp % _Alignof(kovar_trap_fp_record_t)) return false;
     if (high) {
         if (fp > high || high - fp < sizeof(*record)) return false;
         memcpy(record, (const void*)fp, sizeof(*record));
@@ -902,13 +902,13 @@ static bool trap_read_frame(uintptr_t fp, uintptr_t low, uintptr_t high,
 #endif
 }
 
-void keel_trap_capture_pcs(keel_trap_info_t* info, uintptr_t fp, uintptr_t pc) {
+void kovar_trap_capture_pcs(kovar_trap_info_t* info, uintptr_t fp, uintptr_t pc) {
     const size_t capacity = sizeof(info->pcs) / sizeof(info->pcs[0]);
     if (info->pc_count >= capacity) return;
     if (pc) info->pcs[info->pc_count++] = trap_raw_pc(pc);
     if (!fp) return;
 
-    keel_trap_fp_record_t record;
+    kovar_trap_fp_record_t record;
     uintptr_t low = 0, high = 0;
 #if defined(__GNUC__) || defined(__clang__)
     uintptr_t active_stack = (uintptr_t)__builtin_frame_address(0);
@@ -929,8 +929,8 @@ void keel_trap_capture_pcs(keel_trap_info_t* info, uintptr_t fp, uintptr_t pc) {
     high = (uintptr_t)tib->StackBase;
 #endif
     if (!high) {
-        keel_machine_ctx_t stack = {0};
-        keel_carrier_copy_stack_bounds(&stack);
+        kovar_machine_ctx_t stack = {0};
+        kovar_carrier_copy_stack_bounds(&stack);
         low = (uintptr_t)stack.stack_bottom;
         high = low + stack.stack_bytes;
     }
@@ -939,7 +939,7 @@ void keel_trap_capture_pcs(keel_trap_info_t* info, uintptr_t fp, uintptr_t pc) {
     if (!trap_read_frame(fp, low, high, &record)) return;
     while (info->pc_count < capacity) {
         uintptr_t next = record.prev;
-        if (next <= fp || next - fp > KEEL_CORO_STACK_SIZE) break;
+        if (next <= fp || next - fp > KOVAR_CORO_STACK_SIZE) break;
         if (!trap_read_frame(next, low, high, &record) || !record.pc) break;
         info->pcs[info->pc_count++] = trap_raw_pc(record.pc);
         fp = next;

@@ -1,8 +1,8 @@
-#include "keel/ui/agent_bridge.hpp"
+#include "kovar/ui/agent_bridge.hpp"
 
-#include "keel/common/json.hpp"
-#include "keel/ui/sim_window.hpp"
-#include "keelc_client.hpp"
+#include "kovar/common/json.hpp"
+#include "kovar/ui/sim_window.hpp"
+#include "kovar_client.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -13,10 +13,10 @@
 #include <stdexcept>
 #include <thread>
 
-using namespace keel::ui;
-using namespace keel::view_backend;
-using keel::common::Json;
-using keel::common::JsonReader;
+using namespace kovar::ui;
+using namespace kovar::view_backend;
+using kovar::common::Json;
+using kovar::common::JsonReader;
 
 namespace {
 
@@ -944,7 +944,7 @@ void reveal_and_snapshot_limits() {
     check(std::ranges::none_of(panels, &Panel::open));
 }
 
-constexpr std::string_view keel_program = R"KEEL(
+constexpr std::string_view kovar_program = R"KOVAR(
 import std.collections.{Vec}
 import x.ui.agent
 import x.ui.command_reg
@@ -998,19 +998,19 @@ fn main() {
     commands.destroy()
     enabled.destroy()
 }
-)KEEL";
+)KOVAR";
 
-int run_keel(const std::filesystem::path& root, const std::filesystem::path& compiler) {
-    using namespace keel::ui_tool;
+int run_kovar(const std::filesystem::path& root, const std::filesystem::path& compiler) {
+    using namespace kovar::ui_tool;
     namespace fs = std::filesystem;
     const ScratchDirectory fixture;
     const auto relative = fs::path("x") / "ui";
     const auto modules = fixture.path() / relative;
     fs::create_directories(modules);
-    for (const auto file : {"agent.keel", "command_reg.keel", "controller.keel", "history.keel", "observe.keel"})
+    for (const auto file : {"agent.kova", "command_reg.kova", "controller.kova", "history.kova", "observe.kova"})
         fs::copy_file(root / relative / file, modules / file);
-    write_file(fixture.path() / "main.keel", keel_program);
-    const auto result = run_process(compiler, {"run", "main.keel"}, fixture.path());
+    write_file(fixture.path() / "main.kova", kovar_program);
+    const auto result = run_process(compiler, {"run", "main.kova"}, fixture.path());
     if (result.status != 0) std::cerr << result.out << result.err;
     return result.status == 0 ? 0 : 1;
 }
@@ -1019,7 +1019,7 @@ int run_keel(const std::filesystem::path& root, const std::filesystem::path& com
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 4 && std::string_view(argv[1]) == "--keel") return run_keel(argv[2], argv[3]);
+        if (argc == 4 && std::string_view(argv[1]) == "--kovar") return run_kovar(argv[2], argv[3]);
         stale_handles_and_authentication();
         semantic_resolution();
         same_row_and_virtual_query();

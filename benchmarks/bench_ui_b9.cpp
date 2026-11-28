@@ -1,7 +1,7 @@
-#include "keel/dev/dev_daemon.hpp"
-#include "keel/view_backend/html_emitter.hpp"
-#include "keel/view_backend/kview_wire.hpp"
-#include "keel/view_backend/view_hir.hpp"
+#include "kovar/dev/dev_daemon.hpp"
+#include "kovar/view_backend/html_emitter.hpp"
+#include "kovar/view_backend/kview_wire.hpp"
+#include "kovar/view_backend/view_hir.hpp"
 #include "view_hir_lowerer.hpp"
 
 #include <algorithm>
@@ -26,8 +26,8 @@
 namespace {
 
 namespace fs = std::filesystem;
-using namespace keel::dev;
-using namespace keel::view_backend;
+using namespace kovar::dev;
+using namespace kovar::view_backend;
 using Clock = std::chrono::steady_clock;
 
 constexpr size_t kSsrDynamicNodes = 1000;
@@ -83,7 +83,7 @@ Options parse_options(int argc, char** argv) {
         };
         if (arg == "--help" || arg == "-h") {
             std::cout
-                << "usage: keel_ui_b9_bench [--iterations=N] [--warmup=N] [--packages=N]\n"
+                << "usage: kovar_ui_b9_bench [--iterations=N] [--warmup=N] [--packages=N]\n"
                    "       [--smoke] [--json] [--check]\n"
                    "       [--ssr-budget-us=N] [--refresh-budget-ms=N]\n";
             std::exit(0);
@@ -237,7 +237,7 @@ public:
         std::random_device random;
         do {
             root = fs::temp_directory_path() /
-                ("keel-ui-b9-" + std::to_string(random()) + "-" +
+                ("kovar-ui-b9-" + std::to_string(random()) + "-" +
                  std::to_string(Clock::now().time_since_epoch().count()));
         } while (!fs::create_directory(root));
     }
@@ -279,7 +279,7 @@ std::string_view after(std::string_view source, std::string_view prefix) {
 }
 
 ViewHirUnit lower_card(std::string_view package, std::string_view source) {
-    using keel::ui_tool::detail::quote;
+    using kovar::ui_tool::detail::quote;
     const auto padding = after(source, "padding: Edges.all(");
     uint32_t result = 0;
     const auto parsed = std::from_chars(padding.data(), padding.data() + padding.size(), result);
@@ -287,10 +287,10 @@ ViewHirUnit lower_card(std::string_view package, std::string_view source) {
               *parsed.ptr == ')', "benchmark source padding is invalid");
     const auto text = after(source, "text: Rx.const(\"");
 
-    // Minimal keel.analysis.v1 fixture for the card, with the edited literals
-    // substituted at save time. Use the same ViewHIR lowerer as keel-ui dev.
+    // Minimal kovar.analysis.v1 fixture for the card, with the edited literals
+    // substituted at save time. Use the same ViewHIR lowerer as kovar-ui dev.
     const auto document = R"json({
-        "schema":"keel.analysis.v1","pointer_bytes":8,"byte_order":"little",
+        "schema":"kovar.analysis.v1","pointer_bytes":8,"byte_order":"little",
         "sources":[{"id":1,"from_bundled":true}],
         "structs":[{"type_ref":"struct:Style","qualified_name":"x.ui.Style"}],
         "enums":[{"type_ref":"enum:ColorToken","qualified_name":"x.ui.ColorToken"}],
@@ -304,7 +304,7 @@ ViewHirUnit lower_card(std::string_view package, std::string_view source) {
                     ["scalar","i32",)json" + quote(std::to_string(result)) + R"json(]]]]]}
         ],
         "functions":[{"name":"card","link_name":"card","package":)json" + quote(package) + R"json(,
-            "file":"card.keel","pub":true,"return_type_ref":"struct:UiNode",
+            "file":"card.kova","pub":true,"return_type_ref":"struct:UiNode",
             "annotations":[{"name":"x.ui.view","qualified_name":"x.ui.view"}],
             "kir_body":[["FN","card","struct:UiNode"],["RET",["call","Text",
                 ["struct","TextProps","style=",["call","card_style"],
@@ -313,7 +313,7 @@ ViewHirUnit lower_card(std::string_view package, std::string_view source) {
                  "text=",["call","$impl.Rx.const$str$",["str",)json" +
                     quote(quote(text.substr(0, text.find('"')))) + R"json(]]]]]]}]
     })json";
-    auto lowered = keel::ui_tool::lower_analysis_json(document, {.emit_view_hir_jsonl = false});
+    auto lowered = kovar::ui_tool::lower_analysis_json(document, {.emit_view_hir_jsonl = false});
     if (!lowered.ok()) throw std::runtime_error(lowered.diagnostics.front().message);
     check(lowered.views.size() == 1, "benchmark card did not lower to one view");
     return std::move(lowered.views.front());
@@ -339,7 +339,7 @@ RefreshResult benchmark_fast_refresh(const Options& options) {
                          {package, package + ".cgu"}});
         const auto source = workspace.source(package, "8", "package " + std::to_string(i));
         units.push_back(lower_card(package, source));
-        workspace.write(roots.back().root / "card.keel", source);
+        workspace.write(roots.back().root / "card.kova", source);
     }
     auto& parent = units.front();
     if (units.size() > 1) parent.templates.front().nodes.front().primitive = PrimitiveKind::View;
@@ -352,7 +352,7 @@ RefreshResult benchmark_fast_refresh(const Options& options) {
                         serialize_view_hir_json(units[i]));
     }
 
-    const auto leaf_file = roots.back().root / "card.keel";
+    const auto leaf_file = roots.back().root / "card.kova";
     const auto leaf_target = roots.back().target;
     DevPatchOptions patch_options;
     patch_options.lower_views = [&](const WorkspaceEdit& edit) {
@@ -432,7 +432,7 @@ void print_json(const Options& options, const SsrResult& ssr, const RefreshResul
     const bool budget_pass = ssr.timings.p95 <= options.ssr_p95_budget_us &&
         refresh.timings.p95 <= options.refresh_p95_budget_ms;
     std::cout << std::fixed << std::setprecision(4)
-              << "{\"schema\":\"keel.ui.bench.b9.v1\""
+              << "{\"schema\":\"kovar.ui.bench.b9.v1\""
               << ",\"ssr\":{\"nodes\":" << ssr.nodes
               << ",\"iterations\":" << options.ssr_iterations
               << ",\"warmup\":" << options.ssr_warmup
@@ -490,7 +490,7 @@ int main(int argc, char** argv) {
             refresh.timings.p95 <= options.refresh_p95_budget_ms;
         return options.enforce_budget && !budget_pass ? 1 : 0;
     } catch (const std::exception& error) {
-        std::cerr << "keel-ui-b9-bench: " << error.what() << '\n';
+        std::cerr << "kovar-ui-b9-bench: " << error.what() << '\n';
         return 2;
     }
 }

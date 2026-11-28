@@ -16,9 +16,9 @@ const settle = async () => {
 class Canvas {
   constructor(source) {
     this.attributes = new Map([
-      ["data-keel-wgsl", source],
-      ["data-keel-uniforms", ""],
-      ["data-keel-shader-static", ""],
+      ["data-kovar-wgsl", source],
+      ["data-kovar-uniforms", ""],
+      ["data-kovar-shader-static", ""],
     ])
     this.dataset = {}
     this.syncDataset()
@@ -30,8 +30,8 @@ class Canvas {
   }
 
   syncDataset() {
-    this.dataset.keelWgsl = this.attributes.get("data-keel-wgsl")
-    this.dataset.keelUniforms = this.attributes.get("data-keel-uniforms")
+    this.dataset.kovarWgsl = this.attributes.get("data-kovar-wgsl")
+    this.dataset.kovarUniforms = this.attributes.get("data-kovar-uniforms")
   }
 
   setAttribute(name, value) {
@@ -48,7 +48,7 @@ class Canvas {
   }
 
   matches(selector) {
-    return selector === "canvas[data-keel-wgsl]" && this.hasAttribute("data-keel-wgsl")
+    return selector === "canvas[data-kovar-wgsl]" && this.hasAttribute("data-kovar-wgsl")
   }
 
   checkVisibility() {
@@ -170,7 +170,7 @@ class FakeResizeObserver {
 const document = {
   hidden: false,
   querySelectorAll(selector) {
-    return selector === "canvas[data-keel-wgsl]" ? [canvas] : []
+    return selector === "canvas[data-kovar-wgsl]" ? [canvas] : []
   },
   addEventListener() {},
 }
@@ -208,8 +208,8 @@ async function renderFrames() {
   assert.fail("shader rendering did not settle")
 }
 
-test("in-place data-keel-wgsl updates rebuild the WebGPU pipeline", async () => {
-  await import("../../std/wasm/loader/keel-ui-shader.mjs")
+test("in-place data-kovar-wgsl updates rebuild the WebGPU pipeline", async () => {
+  await import("../../std/wasm/loader/kovar-ui-shader.mjs")
 
   intersectionObserver.callback([{
     target: canvas,
@@ -224,8 +224,8 @@ test("in-place data-keel-wgsl updates rebuild the WebGPU pipeline", async () => 
   assert.equal(counters.submits, 1)
   assert.ok(shaderSources[0].includes(firstSource))
 
-  canvas.setAttribute("data-keel-wgsl", secondSource)
-  mutationObserver.attribute(canvas, "data-keel-wgsl")
+  canvas.setAttribute("data-kovar-wgsl", secondSource)
+  mutationObserver.attribute(canvas, "data-kovar-wgsl")
   await renderFrames()
 
   assert.equal(counters.modules, 2)

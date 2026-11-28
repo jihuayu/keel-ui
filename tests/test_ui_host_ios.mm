@@ -1,5 +1,5 @@
-#include "keel/common/json.hpp"
-#include "keel/ui_host/ios_host.hpp"
+#include "kovar/common/json.hpp"
+#include "kovar/ui_host/ios_host.hpp"
 
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
@@ -13,11 +13,11 @@
 
 namespace {
 
-using namespace keel::ui;
-using namespace keel::ui_host;
-using namespace keel::view_backend;
-using keel::common::Json;
-using keel::common::JsonReader;
+using namespace kovar::ui;
+using namespace kovar::ui_host;
+using namespace kovar::view_backend;
+using kovar::common::Json;
+using kovar::common::JsonReader;
 
 void check(bool condition, std::source_location at = std::source_location::current()) {
     if (!condition) throw std::runtime_error("line " + std::to_string(at.line()));
@@ -27,26 +27,26 @@ struct Batch {
     FrameArena arena;
 
     void create(NodeId id, NodeId parent, PrimitiveKind kind, Role role, std::string_view name) {
-        KeelMountOp op{.opcode = KEEL_MOUNT_CREATE_NODE, .node_id = id};
+        KovarMountOp op{.opcode = KOVAR_MOUNT_CREATE_NODE, .node_id = id};
         op.payload.create = {{parent, 0}, 0, static_cast<uint8_t>(kind), static_cast<uint8_t>(role),
                              0, 0, arena.copy_string(name)};
         arena.push(op);
     }
 
-    void bounds(NodeId id, keel::ui::Rect rect) {
-        KeelMountOp op{.opcode = KEEL_MOUNT_SET_BOUNDS, .node_id = id};
+    void bounds(NodeId id, kovar::ui::Rect rect) {
+        KovarMountOp op{.opcode = KOVAR_MOUNT_SET_BOUNDS, .node_id = id};
         op.payload.bounds = {rect, 1};
         arena.push(op);
     }
 
     void text(NodeId id, std::string_view text) {
-        KeelMountOp op{.opcode = KEEL_MOUNT_SET_TEXT, .node_id = id};
+        KovarMountOp op{.opcode = KOVAR_MOUNT_SET_TEXT, .node_id = id};
         op.payload.text = {arena.copy_string(text), apple_common::tabular_nums, 18};
         arena.push(op);
     }
 
     void composite(NodeId id, Composite value) {
-        KeelMountOp op{.opcode = KEEL_MOUNT_SET_COMPOSITE, .node_id = id};
+        KovarMountOp op{.opcode = KOVAR_MOUNT_SET_COMPOSITE, .node_id = id};
         op.payload.composite = value;
         arena.push(op);
     }
@@ -66,7 +66,7 @@ void test_mount(IosNativeHost& host) {
     batch.create(4, 1, PrimitiveKind::View, Role::ListItem, "Report");
     batch.bounds(4, {0, 280, 300, 60});
     batch.composite(1, {1, 0, 0, 1, 0, 0, 1, 8, 42});
-    KeelMountOp paint{.opcode = KEEL_MOUNT_SET_PAINT, .node_id = 4};
+    KovarMountOp paint{.opcode = KOVAR_MOUNT_SET_PAINT, .node_id = 4};
     paint.payload.paint = {.bg = 0xff0000ff, .radius = 12};
     batch.arena.push(paint);
     batch.apply(host);
@@ -81,7 +81,7 @@ void test_mount(IosNativeHost& host) {
     check([host.hatch<CALayer>(4).cornerCurve isEqualToString:kCACornerCurveContinuous]);
     check(host.hatch<CALayer>(4).borderWidth == 1);
     check((host.hatch<UIView>(2).accessibilityTraits & UIAccessibilityTraitHeader) != 0);
-    check(host.bounds_of(4) == keel::ui::Rect{0, 280, 300, 60});
+    check(host.bounds_of(4) == kovar::ui::Rect{0, 280, 300, 60});
     check(host.text_of(2) == "office Café 漢字");
 
     auto tree = host.accessibility_tree_json();
@@ -92,7 +92,7 @@ void test_mount(IosNativeHost& host) {
 
     scroll.contentOffset = CGPointMake(13, 52);
     const UIView* row = host.hatch<UIView>(4);
-    KeelMountOp move{.opcode = KEEL_MOUNT_MOVE_NODE, .node_id = 4};
+    KovarMountOp move{.opcode = KOVAR_MOUNT_MOVE_NODE, .node_id = 4};
     move.payload.move = {1, 2};
     batch.arena.push(move);
     batch.bounds(4, {0, 290, 300, 60});
@@ -118,7 +118,7 @@ void test_mount(IosNativeHost& host) {
     check(std::ranges::any_of(bytes, [](uint8_t value) { return value != 0; }));
     CFRelease(pixels);
 
-    batch.arena.push({.opcode = KEEL_MOUNT_REMOVE_NODE, .node_id = 1});
+    batch.arena.push({.opcode = KOVAR_MOUNT_REMOVE_NODE, .node_id = 1});
     batch.apply(host);
     check(host.node_count() == 0 && scroll.superview == nil);
 }
@@ -171,14 +171,14 @@ void test_image_surface_and_spring(IosNativeHost& host) {
           layer.affineTransform.tx < 80);
     for (int tick = 0; tick < 240 && host.step_animations(1.0 / 120); ++tick) {}
     check(layer.affineTransform.tx == 80 && layer.opacity == 0.5f);
-    batch.arena.push({.opcode = KEEL_MOUNT_REMOVE_NODE, .node_id = 1});
-    batch.arena.push({.opcode = KEEL_MOUNT_REMOVE_NODE, .node_id = 2});
+    batch.arena.push({.opcode = KOVAR_MOUNT_REMOVE_NODE, .node_id = 1});
+    batch.arena.push({.opcode = KOVAR_MOUNT_REMOVE_NODE, .node_id = 2});
     batch.apply(host);
 }
 
 void test_navigation_and_sheet(IosNativeHost& host) {
     check(host.navigation_bar() == host.hatch<UINavigationController>().navigationBar);
-    check([host.navigation_bar().topItem.title isEqualToString:@"Keel Tests"]);
+    check([host.navigation_bar().topItem.title isEqualToString:@"Kovar Tests"]);
     auto tab_bar = host.tab_bar();
     tab_bar.items = @[[[UITabBarItem alloc] initWithTabBarSystemItem:UITabBarSystemItemFavorites tag:1]];
     tab_bar.selectedItem = tab_bar.items.firstObject;
@@ -257,8 +257,8 @@ void test_editing(IosNativeHost& host) {
     batch.text(1, "guarded");
     batch.apply(host);
     check(host.human_editing() && host.deferred_text_updates() == 1);
-    batch.arena.push({.opcode = KEEL_MOUNT_REMOVE_NODE, .node_id = 1});
-    batch.arena.push({.opcode = KEEL_MOUNT_REMOVE_NODE, .node_id = 2});
+    batch.arena.push({.opcode = KOVAR_MOUNT_REMOVE_NODE, .node_id = 1});
+    batch.arena.push({.opcode = KOVAR_MOUNT_REMOVE_NODE, .node_id = 2});
     batch.apply(host);
     host.end_human_editing();
     check(!host.is_human_editing() && host.deferred_text_updates() == 0);
@@ -815,7 +815,7 @@ void run_tests(UIWindow* window) {
     for (const auto& [name, test] : tests) {
         @autoreleasepool {
             IosNativeHost host({
-                .title = "Keel Tests",
+                .title = "Kovar Tests",
                 .input_kind = [](NodeId id) {
                     return id == 2 ? IosInputKind::Multiline : IosInputKind::SingleLine;
                 },
@@ -891,12 +891,12 @@ void run_tests(UIWindow* window) {
 
 } // namespace
 
-@interface KeelIosTestScene : UIResponder <UIWindowSceneDelegate>
+@interface KovarIosTestScene : UIResponder <UIWindowSceneDelegate>
 @property(nonatomic, strong) UIWindow* window;
 @property(nonatomic) BOOL ranTests;
 @end
 
-@implementation KeelIosTestScene
+@implementation KovarIosTestScene
 - (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session
       options:(UISceneConnectionOptions*)options {
     (void)session;
@@ -914,13 +914,13 @@ void run_tests(UIWindow* window) {
 }
 @end
 
-@interface KeelIosTestApp : UIResponder <UIApplicationDelegate>
+@interface KovarIosTestApp : UIResponder <UIApplicationDelegate>
 @end
-@implementation KeelIosTestApp
+@implementation KovarIosTestApp
 @end
 
 int main(int argc, char** argv) {
     @autoreleasepool {
-        return UIApplicationMain(argc, argv, nil, NSStringFromClass(KeelIosTestApp.class));
+        return UIApplicationMain(argc, argv, nil, NSStringFromClass(KovarIosTestApp.class));
     }
 }

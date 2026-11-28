@@ -1,6 +1,6 @@
-#include "keel/ui/prepared_text.hpp"
+#include "kovar/ui/prepared_text.hpp"
 #include "prepared_text_platform.hpp"
-#if defined(KEEL_HAVE_GTK4)
+#if defined(KOVAR_HAVE_GTK4)
 #include "prepared_text_pango.hpp"
 #endif
 
@@ -12,7 +12,7 @@
 #include <future>
 #include <thread>
 
-namespace keel::ui {
+namespace kovar::ui {
 namespace {
 
 constexpr float infinity = std::numeric_limits<float>::infinity();
@@ -230,7 +230,7 @@ PreparedTextHandle PreparedTextCache::prepare(std::string_view text, TextFingerp
     return prepared;
 }
 
-#if defined(__APPLE__) || defined(_WIN32) || defined(KEEL_HAVE_GTK4)
+#if defined(__APPLE__) || defined(_WIN32) || defined(KOVAR_HAVE_GTK4)
 namespace {
 
 using PlatformShaper = decltype(&shape_platform_text);
@@ -286,7 +286,7 @@ TextEngine& text_engine() {
 } // namespace
 #endif
 
-#if defined(KEEL_HAVE_GTK4)
+#if defined(KOVAR_HAVE_GTK4)
 PreparedTextHandle prepare_pango_text(std::string_view text, uint32_t font, float size, float width,
                                      FontVariantNumeric numeric) {
     return text_engine().prepare(text, font, size, width, numeric, shape_pango_text);
@@ -297,11 +297,11 @@ PreparedTextHandle prepare_native_text(std::string_view text, uint32_t font, flo
                                        FontVariantNumeric numeric) {
     if (!std::isfinite(size) || size <= 0 || std::isnan(width) || width < 0)
         throw std::invalid_argument("invalid prepared text dimensions");
-#if defined(__APPLE__) || defined(_WIN32) || defined(KEEL_HAVE_GTK4)
+#if defined(__APPLE__) || defined(_WIN32) || defined(KOVAR_HAVE_GTK4)
     if (auto prepared = text_engine().prepare(text, font, size, width, numeric, shape_platform_text))
         return prepared;
 #endif
     return PreparedTextCache::prepare_fallback(text, font, size, width);
 }
 
-} // namespace keel::ui
+} // namespace kovar::ui

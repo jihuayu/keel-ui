@@ -1,7 +1,7 @@
-#include "keel/ui_host/ios_host.hpp"
+#include "kovar/ui_host/ios_host.hpp"
 
 #include "../apple_common/agent_bridge.hpp"
-#include "keel/ui/paint_color.hpp"
+#include "kovar/ui/paint_color.hpp"
 
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
@@ -12,21 +12,21 @@
 #include <unordered_map>
 #include <unordered_set>
 
-@interface KeelIosTextView : UIView
-@property(nonatomic, copy) NSString* keelText;
-@property(nonatomic) uint32_t keelFontToken;
-@property(nonatomic) CGFloat keelFontSize;
-@property(nonatomic, strong) UIColor* keelColor;
+@interface KovarIosTextView : UIView
+@property(nonatomic, copy) NSString* kovarText;
+@property(nonatomic) uint32_t kovarFontToken;
+@property(nonatomic) CGFloat kovarFontSize;
+@property(nonatomic, strong) UIColor* kovarColor;
 @end
 
-@implementation KeelIosTextView
+@implementation KovarIosTextView
 - (void)drawRect:(CGRect)rect {
     (void)rect;
-    if (self.keelText.length == 0) return;
+    if (self.kovarText.length == 0) return;
     auto context = UIGraphicsGetCurrentContext();
-    auto frame = keel::ui_host::apple_common::create_text_frame(
-        self.keelText, self.keelFontToken, self.keelFontSize,
-        [self.keelColor resolvedColorWithTraitCollection:self.traitCollection].CGColor, self.bounds.size);
+    auto frame = kovar::ui_host::apple_common::create_text_frame(
+        self.kovarText, self.kovarFontToken, self.kovarFontSize,
+        [self.kovarColor resolvedColorWithTraitCollection:self.traitCollection].CGColor, self.bounds.size);
     CGContextSaveGState(context);
     CGContextSetTextMatrix(context, CGAffineTransformIdentity);
     CGContextTranslateCTM(context, 0, self.bounds.size.height);
@@ -44,25 +44,25 @@
 }
 @end
 
-@interface KeelIosCanvasLayer : CALayer
-@property(nonatomic) BOOL keelHasSurface;
+@interface KovarIosCanvasLayer : CALayer
+@property(nonatomic) BOOL kovarHasSurface;
 @end
 
-@implementation KeelIosCanvasLayer
+@implementation KovarIosCanvasLayer
 - (void)display {
     // Preserve the producer's contents across UIKit repaint invalidations.
-    if (!self.keelHasSurface) [super display];
+    if (!self.kovarHasSurface) [super display];
 }
 @end
 
-@interface KeelIosCanvasView : UIView
+@interface KovarIosCanvasView : UIView
 @end
 
-@implementation KeelIosCanvasView
-+ (Class)layerClass { return KeelIosCanvasLayer.class; }
+@implementation KovarIosCanvasView
++ (Class)layerClass { return KovarIosCanvasLayer.class; }
 @end
 
-namespace keel::ui_host {
+namespace kovar::ui_host {
 namespace {
 
 using apple_common::copy_string;
@@ -140,7 +140,7 @@ struct Node {
     UIScrollView* scroll = nil;
     UITextField* field = nil;
     UITextView* editor = nil;
-    KeelIosTextView* label = nil;
+    KovarIosTextView* label = nil;
     UIImageView* image = nil;
     NodeId parent = kNoNode;
     std::vector<NodeId> children;
@@ -159,7 +159,7 @@ struct Node {
         return input() && (guard || view.isFirstResponder || input().markedTextRange != nil);
     }
 
-    void set_bounds(const KeelMountBounds& spec) {
+    void set_bounds(const KovarMountBounds& spec) {
         if (bounds != spec.rect) {
             bounds = spec.rect;
             view.layer.position = CGPointMake(bounds.x, bounds.y);
@@ -190,8 +190,8 @@ struct Node {
         layer.shadowOffset = CGSizeMake(0, offset[shadow]);
         if (label || field || editor) {
             UIColor* color = paint.color ? rgba(paint.color) : UIColor.labelColor;
-            if (label && ![label.keelColor isEqual:color]) {
-                label.keelColor = color;
+            if (label && ![label.kovarColor isEqual:color]) {
+                label.kovarColor = color;
                 [label setNeedsDisplay];
             }
             if (field && ![field.textColor isEqual:color]) field.textColor = color;
@@ -211,9 +211,9 @@ struct Node {
                 if (![editor.text isEqualToString:value]) editor.text = value;
             }
         } else if (label) {
-            label.keelText = value;
-            label.keelFontToken = font_token;
-            label.keelFontSize = font_size;
+            label.kovarText = value;
+            label.kovarFontToken = font_token;
+            label.kovarFontSize = font_size;
             if (name.empty()) label.accessibilityLabel = value;
             [label setNeedsDisplay];
         }
@@ -370,7 +370,7 @@ struct IosNativeHost::State {
         }
     }
 
-    void create(NodeId id, const KeelMountCreate& create, ui::MountBatch batch) {
+    void create(NodeId id, const KovarMountCreate& create, ui::MountBatch batch) {
         if (id == kNoNode || nodes.contains(id)) throw std::invalid_argument("duplicate MountBatch node");
         Node node;
         node.kind = static_cast<PrimitiveKind>(create.primitive);
@@ -383,10 +383,10 @@ struct IosNativeHost::State {
         switch (node.kind) {
         case PrimitiveKind::View:
         case PrimitiveKind::Overlay: node.view = [UIView new]; break;
-        case PrimitiveKind::Canvas: node.view = [KeelIosCanvasView new]; break;
+        case PrimitiveKind::Canvas: node.view = [KovarIosCanvasView new]; break;
         case PrimitiveKind::Text:
-            node.view = node.label = [KeelIosTextView new];
-            node.label.keelColor = UIColor.labelColor;
+            node.view = node.label = [KovarIosTextView new];
+            node.label.kovarColor = UIColor.labelColor;
             node.label.opaque = NO;
             node.label.userInteractionEnabled = NO;
             node.label.contentMode = UIViewContentModeRedraw;
@@ -826,8 +826,8 @@ void IosNativeHost::set_gpu_surface(NodeId id, IOSurfaceRef surface, double cont
         throw std::invalid_argument("invalid GpuView contents scale");
     }
     const LayerTransaction transaction;
-    auto layer = (KeelIosCanvasLayer*)node.view.layer;
-    layer.keelHasSurface = surface != nullptr;
+    auto layer = (KovarIosCanvasLayer*)node.view.layer;
+    layer.kovarHasSurface = surface != nullptr;
     layer.contentsScale = contents_scale;
     layer.contents = (__bridge ::id)surface;
 }
@@ -951,4 +951,4 @@ std::string IosAgentBridge::act(std::string_view request) {
     return impl_->act(request);
 }
 
-} // namespace keel::ui_host
+} // namespace kovar::ui_host

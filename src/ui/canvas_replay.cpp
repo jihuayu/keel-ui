@@ -6,7 +6,7 @@
 #include <cmath>
 #include <numbers>
 
-namespace keel::ui {
+namespace kovar::ui {
 namespace canvas_detail {
 namespace {
 
@@ -710,4 +710,4 @@ std::vector<Rect> compute_damage_rects(CanvasFrame frame, AnimSnapshot before,
     return damage;
 }
 
-} // namespace keel::ui
+} // namespace kovar::ui

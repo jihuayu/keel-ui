@@ -1,6 +1,6 @@
-#include "keel/runtime/rt_kview_vm.h"
+#include "kovar/runtime/rt_kview_vm.h"
 
-#include "keel/runtime/rt_types.h"
+#include "kovar/runtime/rt_types.h"
 
 #include <float.h>
 #include <math.h>
@@ -22,26 +22,26 @@ static uint32_t u32(const uint8_t* p) {
     return (uint32_t)u16(p) | (uint32_t)u16(p + 2) << 16;
 }
 
-static KeelKviewStatus prepare(KeelKviewModule* out, const uint8_t* bytes, size_t length,
-                               uint8_t mode, KeelKviewVerify verify, void* context) {
+static KovarKviewStatus prepare(KovarKviewModule* out, const uint8_t* bytes, size_t length,
+                               uint8_t mode, KovarKviewVerify verify, void* context) {
     const bool sandbox = mode == MODE_PACKAGE;
     if (length < HEADER_SIZE || u32(bytes) != UINT32_C(0x3157564b) ||
         u16(bytes + 4) != 1 || u16(bytes + 6) > MAX_WIRE_MINOR || u32(bytes + 16) != length ||
         (!sandbox && ((u32(bytes + 8) & FEATURE_SANDBOX_PKG) != 0 ||
                       u32(bytes + 12) != (UINT32_C(0x10000) | sizeof(void*)))))
-        return KEEL_KVIEW_MODULE_REJECTED;
-    if (!verify(context, bytes, length, sandbox)) return KEEL_KVIEW_MODULE_REJECTED;
+        return KOVAR_KVIEW_MODULE_REJECTED;
+    if (!verify(context, bytes, length, sandbox)) return KOVAR_KVIEW_MODULE_REJECTED;
 
-    KeelKviewModule module = {0};
+    KovarKviewModule module = {0};
     const uint16_t count = u16(bytes + 28);
     if (count > (length - HEADER_SIZE) / DIRECTORY_ENTRY_SIZE)
-        return KEEL_KVIEW_MODULE_REJECTED;
+        return KOVAR_KVIEW_MODULE_REJECTED;
     for (uint16_t i = 0; i < count; ++i) {
         const uint8_t* entry = bytes + HEADER_SIZE + i * DIRECTORY_ENTRY_SIZE;
         const uint32_t offset = u32(entry + 4);
         const uint32_t size = u32(entry + 8);
-        if (offset > length || size > length - offset) return KEEL_KVIEW_MODULE_REJECTED;
-        const KeelKviewSection section = {bytes + offset, size, u32(entry + 12)};
+        if (offset > length || size > length - offset) return KOVAR_KVIEW_MODULE_REJECTED;
+        const KovarKviewSection section = {bytes + offset, size, u32(entry + 12)};
         switch (u32(entry)) {
             case 0x50525453: module.strings = section; break;   /* STRP */
             case 0x4c595453: module.styles = section; break;    /* STYL */
@@ -54,33 +54,33 @@ static KeelKviewStatus prepare(KeelKviewModule* out, const uint8_t* bytes, size_
     }
     if (!module.strings.bytes || !module.styles.bytes || !module.fields.bytes ||
         !module.callbacks.bytes || !module.children.bytes || !module.programs.count)
-        return KEEL_KVIEW_MODULE_REJECTED;
+        return KOVAR_KVIEW_MODULE_REJECTED;
 
     module.mode = mode;
     *out = module;
-    return KEEL_KVIEW_OK;
+    return KOVAR_KVIEW_OK;
 }
 
-KeelKviewStatus keel_kview_prepare_native(KeelKviewModule* out, const uint8_t* bytes,
-                                        size_t length, KeelKviewVerify verify, void* context) {
-    if (!out) return KEEL_KVIEW_INVALID_ARGUMENT;
-    *out = (KeelKviewModule){0};
-    if (!bytes || !verify) return KEEL_KVIEW_INVALID_ARGUMENT;
+KovarKviewStatus kovar_kview_prepare_native(KovarKviewModule* out, const uint8_t* bytes,
+                                        size_t length, KovarKviewVerify verify, void* context) {
+    if (!out) return KOVAR_KVIEW_INVALID_ARGUMENT;
+    *out = (KovarKviewModule){0};
+    if (!bytes || !verify) return KOVAR_KVIEW_INVALID_ARGUMENT;
     return prepare(out, bytes, length, MODE_NATIVE, verify, context);
 }
 
-KeelKviewStatus keel_kview_prepare_package(KeelKviewModule* out, const uint8_t* bytes,
-                                         size_t length, const KeelViewTrustedRoot* roots,
-                                         size_t root_count, KeelKviewVerify verify, void* context,
-                                         KeelViewPackageStatus* package_status) {
-    if (!out) return KEEL_KVIEW_INVALID_ARGUMENT;
-    *out = (KeelKviewModule){0};
-    if (!verify) return KEEL_KVIEW_INVALID_ARGUMENT;
-    KeelViewPackage package;
-    const KeelViewPackageStatus status = keel_kviewpkg_verify(bytes, length, roots, root_count,
+KovarKviewStatus kovar_kview_prepare_package(KovarKviewModule* out, const uint8_t* bytes,
+                                         size_t length, const KovarViewTrustedRoot* roots,
+                                         size_t root_count, KovarKviewVerify verify, void* context,
+                                         KovarViewPackageStatus* package_status) {
+    if (!out) return KOVAR_KVIEW_INVALID_ARGUMENT;
+    *out = (KovarKviewModule){0};
+    if (!verify) return KOVAR_KVIEW_INVALID_ARGUMENT;
+    KovarViewPackage package;
+    const KovarViewPackageStatus status = kovar_kviewpkg_verify(bytes, length, roots, root_count,
                                                              &package);
     if (package_status) *package_status = status;
-    if (status != KEEL_VPKG_OK) return KEEL_KVIEW_PACKAGE_REJECTED;
+    if (status != KOVAR_VPKG_OK) return KOVAR_KVIEW_PACKAGE_REJECTED;
     return prepare(out, package.payload, package.payload_len, MODE_PACKAGE, verify, context);
 }
 
@@ -92,8 +92,8 @@ enum {
 };
 
 enum { TEXT_PROPERTY = 9, STACK_LIMIT = 1024 };
-_Static_assert(sizeof(keel_str_t) == 24 && offsetof(keel_str_t, u.sso.meta) == 23 &&
-               offsetof(keel_str_t, u.view.len) == 16, "KVW1 German String ABI");
+_Static_assert(sizeof(kovar_str_t) == 24 && offsetof(kovar_str_t, u.sso.meta) == 23 &&
+               offsetof(kovar_str_t, u.view.len) == 16, "KVW1 German String ABI");
 _Static_assert(sizeof(float) == 4 && sizeof(double) == 8 &&
                FLT_RADIX == 2 && FLT_MANT_DIG == 24 && DBL_MANT_DIG == 53, "KVW1 float ABI");
 
@@ -104,11 +104,11 @@ typedef struct {
 
 typedef struct Activation {
     struct Activation* parent;
-    KeelKviewBinding binding;
+    KovarKviewBinding binding;
     Program program;
     const uint8_t* pc;
-    const KeelKviewScope* scope;
-    const KeelKviewScope** keys;
+    const KovarKviewScope* scope;
+    const KovarKviewScope** keys;
     size_t key_mask;
     uint32_t ordinal;
     uint32_t count;
@@ -116,15 +116,15 @@ typedef struct Activation {
 } Activation;
 
 typedef struct {
-    const KeelKviewHost* host;
-    KeelViewBudget* budget;
+    const KovarKviewHost* host;
+    KovarViewBudget* budget;
     uint64_t generation;
     uint8_t* arena;
     size_t capacity, front, back;
-    KeelKviewOp* ops;
+    KovarKviewOp* ops;
     size_t op_count;
-    KeelKviewStats stats;
-    KeelKviewValue* values;
+    KovarKviewStats stats;
+    KovarKviewValue* values;
     size_t value_count, value_capacity;
     size_t* nodes;
     size_t node_depth, node_capacity;
@@ -137,21 +137,21 @@ static uint64_t u64(const uint8_t* p) {
     return (uint64_t)u32(p) | (uint64_t)u32(p + 4) << 32;
 }
 
-static KeelKviewStatus charge(Vm* vm, uint64_t steps) {
+static KovarKviewStatus charge(Vm* vm, uint64_t steps) {
     if (vm->budget) {
-        const KeelViewBudgetStatus status = keel_view_budget_charge_steps(vm->budget, steps);
-        if (status != KEEL_VBUDGET_OK) return (KeelKviewStatus)status;
+        const KovarViewBudgetStatus status = kovar_view_budget_charge_steps(vm->budget, steps);
+        if (status != KOVAR_VBUDGET_OK) return (KovarKviewStatus)status;
     }
     vm->stats.steps_executed += steps;
-    return KEEL_KVIEW_OK;
+    return KOVAR_KVIEW_OK;
 }
 
-static KeelKviewStatus enter_depth(Vm* vm) {
-    return vm->budget ? (KeelKviewStatus)keel_view_budget_enter_depth(vm->budget) : KEEL_KVIEW_OK;
+static KovarKviewStatus enter_depth(Vm* vm) {
+    return vm->budget ? (KovarKviewStatus)kovar_view_budget_enter_depth(vm->budget) : KOVAR_KVIEW_OK;
 }
 
 static void leave_depth(Vm* vm) {
-    if (vm->budget) (void)keel_view_budget_leave_depth(vm->budget);
+    if (vm->budget) (void)kovar_view_budget_leave_depth(vm->budget);
 }
 
 /* Grow ops upward and strings, identity paths and scratch downward. */
@@ -164,11 +164,11 @@ static void* arena_alloc(Vm* vm, size_t size, size_t align) {
     return vm->arena + vm->back;
 }
 
-static KeelKviewStatus emit(Vm* vm, KeelKviewOp op) {
-    if (sizeof(op) > vm->back - vm->front) return KEEL_KVIEW_ARENA_FULL;
+static KovarKviewStatus emit(Vm* vm, KovarKviewOp op) {
+    if (sizeof(op) > vm->back - vm->front) return KOVAR_KVIEW_ARENA_FULL;
     vm->ops[vm->op_count++] = op;
     vm->front += sizeof(op);
-    return KEEL_KVIEW_OK;
+    return KOVAR_KVIEW_OK;
 }
 
 static void* grow_stack(Vm* vm, const void* old, size_t* capacity, size_t width, size_t align) {
@@ -180,81 +180,81 @@ static void* grow_stack(Vm* vm, const void* old, size_t* capacity, size_t width,
     return storage;
 }
 
-static KeelKviewStatus copy_text(Vm* vm, KeelKviewText* text) {
-    if (text->length == SIZE_MAX) return KEEL_KVIEW_ARENA_FULL;
-    const KeelKviewStatus status = charge(vm, text->length / 64);
-    if (status != KEEL_KVIEW_OK) return status;
+static KovarKviewStatus copy_text(Vm* vm, KovarKviewText* text) {
+    if (text->length == SIZE_MAX) return KOVAR_KVIEW_ARENA_FULL;
+    const KovarKviewStatus status = charge(vm, text->length / 64);
+    if (status != KOVAR_KVIEW_OK) return status;
     char* copy = arena_alloc(vm, text->length + 1, 1);
-    if (!copy) return KEEL_KVIEW_ARENA_FULL;
+    if (!copy) return KOVAR_KVIEW_ARENA_FULL;
     if (text->length) memcpy(copy, text->data, text->length);
     copy[text->length] = '\0';
     text->data = copy;
-    return KEEL_KVIEW_OK;
+    return KOVAR_KVIEW_OK;
 }
 
-static unsigned codec_width(KeelKviewCodec codec) {
+static unsigned codec_width(KovarKviewCodec codec) {
     switch (codec) {
-        case KEEL_KVIEW_BOOL: return 1;
-        case KEEL_KVIEW_I32: case KEEL_KVIEW_U32: case KEEL_KVIEW_F32:
-        case KEEL_KVIEW_ENUM_TAG: return 4;
-        case KEEL_KVIEW_I64: case KEEL_KVIEW_U64: case KEEL_KVIEW_F64:
-        case KEEL_KVIEW_SIGNAL_HANDLE: return 8;
-        case KEEL_KVIEW_STRING: return sizeof(keel_str_t);
+        case KOVAR_KVIEW_BOOL: return 1;
+        case KOVAR_KVIEW_I32: case KOVAR_KVIEW_U32: case KOVAR_KVIEW_F32:
+        case KOVAR_KVIEW_ENUM_TAG: return 4;
+        case KOVAR_KVIEW_I64: case KOVAR_KVIEW_U64: case KOVAR_KVIEW_F64:
+        case KOVAR_KVIEW_SIGNAL_HANDLE: return 8;
+        case KOVAR_KVIEW_STRING: return sizeof(kovar_str_t);
         default: return 0;
     }
 }
 
-static bool valid_value(KeelKviewValue value, KeelKviewCodec codec) {
+static bool valid_value(KovarKviewValue value, KovarKviewCodec codec) {
     if (value.codec != codec) return false;
     const unsigned width = codec_width(codec);
-    if (codec == KEEL_KVIEW_STRING) return value.text.data || !value.text.length;
-    if (codec == KEEL_KVIEW_BOOL) return value.bits <= 1;
+    if (codec == KOVAR_KVIEW_STRING) return value.text.data || !value.text.length;
+    if (codec == KOVAR_KVIEW_BOOL) return value.bits <= 1;
     if (width == 4) return value.bits <= UINT32_MAX;
     return width == 8;
 }
 
-static KeelKviewStatus push(Vm* vm, KeelKviewValue value) {
-    if (vm->value_count == STACK_LIMIT) return KEEL_KVIEW_BINDING_ERROR;
+static KovarKviewStatus push(Vm* vm, KovarKviewValue value) {
+    if (vm->value_count == STACK_LIMIT) return KOVAR_KVIEW_BINDING_ERROR;
     if (vm->value_count == vm->value_capacity) {
         void* storage = grow_stack(vm, vm->values, &vm->value_capacity, sizeof(*vm->values),
-                                   _Alignof(KeelKviewValue));
-        if (!storage) return KEEL_KVIEW_ARENA_FULL;
+                                   _Alignof(KovarKviewValue));
+        if (!storage) return KOVAR_KVIEW_ARENA_FULL;
         vm->values = storage;
     }
     vm->values[vm->value_count++] = value;
-    return KEEL_KVIEW_OK;
+    return KOVAR_KVIEW_OK;
 }
 
-static KeelKviewLocation location(const Vm* vm) {
+static KovarKviewLocation location(const Vm* vm) {
     return vm->ops[vm->nodes[vm->node_depth - 1]].location;
 }
 
 /* STRP and STYL are variable-size sequences in v1.0. */
-static KeelKviewStatus pool_record(Vm* vm, KeelKviewSection pool, uint64_t index,
+static KovarKviewStatus pool_record(Vm* vm, KovarKviewSection pool, uint64_t index,
                                    size_t width, const uint8_t** out) {
-    if (index >= pool.count) return KEEL_KVIEW_MODULE_REJECTED;
-    const KeelKviewStatus status = charge(vm, index);
-    if (status != KEEL_KVIEW_OK) return status;
+    if (index >= pool.count) return KOVAR_KVIEW_MODULE_REJECTED;
+    const KovarKviewStatus status = charge(vm, index);
+    if (status != KOVAR_KVIEW_OK) return status;
     const uint8_t* p = pool.bytes;
     for (uint64_t i = 0; i < index; ++i) p += 4 + (size_t)u32(p) * width;
     *out = p;
-    return KEEL_KVIEW_OK;
+    return KOVAR_KVIEW_OK;
 }
 
-static KeelKviewStatus literal(Vm* vm, const uint8_t* p, KeelKviewValue* out) {
-    *out = (KeelKviewValue){.codec = (KeelKviewCodec)u16(p), .bits = u64(p + 4)};
-    if (out->codec != KEEL_KVIEW_STRING) return KEEL_KVIEW_OK;
+static KovarKviewStatus literal(Vm* vm, const uint8_t* p, KovarKviewValue* out) {
+    *out = (KovarKviewValue){.codec = (KovarKviewCodec)u16(p), .bits = u64(p + 4)};
+    if (out->codec != KOVAR_KVIEW_STRING) return KOVAR_KVIEW_OK;
     const uint8_t* string;
-    const KeelKviewStatus status = pool_record(vm, vm->active->binding.module->strings,
+    const KovarKviewStatus status = pool_record(vm, vm->active->binding.module->strings,
                                               out->bits, 1, &string);
-    if (status != KEEL_KVIEW_OK) return status;
+    if (status != KOVAR_KVIEW_OK) return status;
     out->bits = 0;
-    out->text = (KeelKviewText){(const char*)string + 4, u32(string)};
-    return KEEL_KVIEW_OK;
+    out->text = (KovarKviewText){(const char*)string + 4, u32(string)};
+    return KOVAR_KVIEW_OK;
 }
 
-static bool read_native(const KeelKviewBinding* binding, uint64_t owner_type_id,
-                        uint32_t offset, uint32_t width, KeelKviewValue* out) {
+static bool read_native(const KovarKviewBinding* binding, uint64_t owner_type_id,
+                        uint32_t offset, uint32_t width, KovarKviewValue* out) {
     if (!binding->owner || binding->owner_type_id != owner_type_id ||
         width != codec_width(out->codec) || offset > binding->owner_size ||
         width > binding->owner_size - offset) return false;
@@ -272,19 +272,19 @@ static bool read_native(const KeelKviewBinding* binding, uint64_t owner_type_id,
         case 8:
             memcpy(&out->bits, p, sizeof(out->bits));
             break;
-        case sizeof(keel_str_t): {
-            const uint8_t meta = p[offsetof(keel_str_t, u.sso.meta)];
-            const unsigned tag = meta & KEEL_STR_TAG_MASK;
-            if (tag == KEEL_STR_TAG_SSO) {
-                if (meta > KEEL_STR_INLINE_CAP) return false;
-                out->text = (KeelKviewText){(const char*)p, meta};
+        case sizeof(kovar_str_t): {
+            const uint8_t meta = p[offsetof(kovar_str_t, u.sso.meta)];
+            const unsigned tag = meta & KOVAR_STR_TAG_MASK;
+            if (tag == KOVAR_STR_TAG_SSO) {
+                if (meta > KOVAR_STR_INLINE_CAP) return false;
+                out->text = (KovarKviewText){(const char*)p, meta};
             } else {
-                if (tag != KEEL_STR_TAG_STATIC && tag != KEEL_STR_TAG_ISLAND) return false;
+                if (tag != KOVAR_STR_TAG_STATIC && tag != KOVAR_STR_TAG_ISLAND) return false;
                 const uint8_t* data;
                 uint32_t length;
-                memcpy(&data, p + offsetof(keel_str_t, u.view.ptr), sizeof(data));
-                memcpy(&length, p + offsetof(keel_str_t, u.view.len), sizeof(length));
-                out->text = (KeelKviewText){(const char*)data, length};
+                memcpy(&data, p + offsetof(kovar_str_t, u.view.ptr), sizeof(data));
+                memcpy(&length, p + offsetof(kovar_str_t, u.view.len), sizeof(length));
+                out->text = (KovarKviewText){(const char*)data, length};
             }
             break;
         }
@@ -293,13 +293,13 @@ static bool read_native(const KeelKviewBinding* binding, uint64_t owner_type_id,
     return true;
 }
 
-static KeelKviewStatus field_read(Vm* vm, uint32_t index, bool signal) {
-    const KeelKviewBinding* binding = &vm->active->binding;
+static KovarKviewStatus field_read(Vm* vm, uint32_t index, bool signal) {
+    const KovarKviewBinding* binding = &vm->active->binding;
     const uint8_t* field = binding->module->fields.bytes + (size_t)index * IMPORT_SIZE;
     const uint64_t owner_type_id = u64(field);
     const uint32_t field_id = u32(field + 8);
-    const KeelKviewCodec codec = (KeelKviewCodec)u16(field + 12);
-    KeelKviewValue value = {.codec = codec};
+    const KovarKviewCodec codec = (KovarKviewCodec)u16(field + 12);
+    KovarKviewValue value = {.codec = codec};
 
     bool read;
     if (binding->module->mode == MODE_PACKAGE) {
@@ -309,28 +309,28 @@ static KeelKviewStatus field_read(Vm* vm, uint32_t index, bool signal) {
     } else {
         read = read_native(binding, owner_type_id, u32(field + 16), u32(field + 20), &value);
     }
-    if (!read || !valid_value(value, codec)) return KEEL_KVIEW_BINDING_ERROR;
+    if (!read || !valid_value(value, codec)) return KOVAR_KVIEW_BINDING_ERROR;
     if (signal) {
         const uint64_t handle = value.bits;
-        value = (KeelKviewValue){0};
+        value = (KovarKviewValue){0};
         if (!vm->host->read_signal ||
             !vm->host->read_signal(vm->host->context, location(vm), owner_type_id, field_id,
                                    handle, &value) ||
-            value.codec == KEEL_KVIEW_SIGNAL_HANDLE || !valid_value(value, value.codec))
-            return KEEL_KVIEW_BINDING_ERROR;
+            value.codec == KOVAR_KVIEW_SIGNAL_HANDLE || !valid_value(value, value.codec))
+            return KOVAR_KVIEW_BINDING_ERROR;
     }
     return push(vm, value);
 }
 
-static bool resolve_callback(const KeelKviewHost* host, uint64_t id, uint64_t signature,
-                             KeelKviewCallbackRole role, bool sandbox, KeelKviewCallback* out) {
-    *out = (KeelKviewCallback){0};
+static bool resolve_callback(const KovarKviewHost* host, uint64_t id, uint64_t signature,
+                             KovarKviewCallbackRole role, bool sandbox, KovarKviewCallback* out) {
+    *out = (KovarKviewCallback){0};
     return host->resolve_callback && host->resolve_callback(host->context, id, signature, role, out) &&
            out->invoke && out->parameter_count <= STACK_LIMIT &&
            (!out->parameter_count || out->parameters) && (!sandbox || out->package_callable);
 }
 
-static bool valid_args(const KeelKviewCallback* callback, const KeelKviewValue* args, size_t count) {
+static bool valid_args(const KovarKviewCallback* callback, const KovarKviewValue* args, size_t count) {
     if (count != callback->parameter_count || (count && !args)) return false;
     for (size_t i = 0; i < count; ++i) {
         if (!valid_value(args[i], callback->parameters[i])) return false;
@@ -338,35 +338,35 @@ static bool valid_args(const KeelKviewCallback* callback, const KeelKviewValue* 
     return true;
 }
 
-static KeelKviewStatus thunk(Vm* vm, const uint8_t* record) {
+static KovarKviewStatus thunk(Vm* vm, const uint8_t* record) {
     const bool sandbox = vm->active->binding.module->mode == MODE_PACKAGE;
-    KeelKviewCallback callback;
-    if (vm->host->generation != vm->generation) return KEEL_KVIEW_STALE_EVENT;
+    KovarKviewCallback callback;
+    if (vm->host->generation != vm->generation) return KOVAR_KVIEW_STALE_EVENT;
     if (!resolve_callback(vm->host, u64(record), u64(record + 8),
-                          (KeelKviewCallbackRole)record[16], sandbox, &callback) ||
+                          (KovarKviewCallbackRole)record[16], sandbox, &callback) ||
         callback.parameter_count > vm->value_count)
-        return KEEL_KVIEW_BINDING_ERROR;
+        return KOVAR_KVIEW_BINDING_ERROR;
 
     const size_t base = vm->value_count - callback.parameter_count;
-    const KeelKviewValue* args = vm->values + base;
-    KeelKviewValue result = {0};
-    if (!valid_args(&callback, args, callback.parameter_count)) return KEEL_KVIEW_BINDING_ERROR;
-    if (vm->host->generation != vm->generation) return KEEL_KVIEW_STALE_EVENT;
+    const KovarKviewValue* args = vm->values + base;
+    KovarKviewValue result = {0};
+    if (!valid_args(&callback, args, callback.parameter_count)) return KOVAR_KVIEW_BINDING_ERROR;
+    if (vm->host->generation != vm->generation) return KOVAR_KVIEW_STALE_EVENT;
     if (!callback.invoke(vm->host->context, location(vm), args, callback.parameter_count,
                          callback.result_codec ? &result : NULL))
-        return KEEL_KVIEW_BINDING_ERROR;
+        return KOVAR_KVIEW_BINDING_ERROR;
     vm->value_count = base;
-    if (!callback.result_codec) return KEEL_KVIEW_OK;
-    if (!valid_value(result, callback.result_codec)) return KEEL_KVIEW_BINDING_ERROR;
-    if (result.codec == KEEL_KVIEW_STRING) {
-        const KeelKviewStatus status = copy_text(vm, &result.text);
-        if (status != KEEL_KVIEW_OK) return status;
+    if (!callback.result_codec) return KOVAR_KVIEW_OK;
+    if (!valid_value(result, callback.result_codec)) return KOVAR_KVIEW_BINDING_ERROR;
+    if (result.codec == KOVAR_KVIEW_STRING) {
+        const KovarKviewStatus status = copy_text(vm, &result.text);
+        if (status != KOVAR_KVIEW_OK) return status;
     }
     return push(vm, result);
 }
 
-static int64_t signed_value(KeelKviewValue value) {
-    if (value.codec == KEEL_KVIEW_I32) {
+static int64_t signed_value(KovarKviewValue value) {
+    if (value.codec == KOVAR_KVIEW_I32) {
         const uint32_t bits = (uint32_t)value.bits;
         int32_t result;
         memcpy(&result, &bits, sizeof(result));
@@ -377,71 +377,71 @@ static int64_t signed_value(KeelKviewValue value) {
     return result;
 }
 
-static KeelKviewStatus signed_math(unsigned opcode, KeelKviewValue* lhs, KeelKviewValue rhs) {
+static KovarKviewStatus signed_math(unsigned opcode, KovarKviewValue* lhs, KovarKviewValue rhs) {
     const int64_t a = signed_value(*lhs), b = signed_value(rhs);
-    const bool narrow = lhs->codec == KEEL_KVIEW_I32;
+    const bool narrow = lhs->codec == KOVAR_KVIEW_I32;
     const int64_t min = narrow ? INT32_MIN : INT64_MIN;
     const int64_t max = narrow ? INT32_MAX : INT64_MAX;
     int64_t result;
     switch (opcode) {
         case ADD:
-            if (b > 0 ? a > max - b : a < min - b) return KEEL_KVIEW_ARITHMETIC_ERROR;
+            if (b > 0 ? a > max - b : a < min - b) return KOVAR_KVIEW_ARITHMETIC_ERROR;
             result = a + b;
             break;
         case SUBTRACT:
-            if (b > 0 ? a < min + b : a > max + b) return KEEL_KVIEW_ARITHMETIC_ERROR;
+            if (b > 0 ? a < min + b : a > max + b) return KOVAR_KVIEW_ARITHMETIC_ERROR;
             result = a - b;
             break;
         case MULTIPLY:
             if (a > 0 ? (b > max / a || b < min / a) :
                 a < 0 && (b > 0 ? a < min / b : b < max / a))
-                return KEEL_KVIEW_ARITHMETIC_ERROR;
+                return KOVAR_KVIEW_ARITHMETIC_ERROR;
             result = a * b;
             break;
         case DIVIDE:
-            if (!b || (a == min && b == -1)) return KEEL_KVIEW_ARITHMETIC_ERROR;
+            if (!b || (a == min && b == -1)) return KOVAR_KVIEW_ARITHMETIC_ERROR;
             result = a / b;
             break;
         case LESS:
-            *lhs = (KeelKviewValue){.codec = KEEL_KVIEW_BOOL, .bits = a < b};
-            return KEEL_KVIEW_OK;
-        default: return KEEL_KVIEW_BINDING_ERROR;
+            *lhs = (KovarKviewValue){.codec = KOVAR_KVIEW_BOOL, .bits = a < b};
+            return KOVAR_KVIEW_OK;
+        default: return KOVAR_KVIEW_BINDING_ERROR;
     }
     lhs->bits = narrow ? (uint32_t)result : (uint64_t)result;
-    return KEEL_KVIEW_OK;
+    return KOVAR_KVIEW_OK;
 }
 
-static KeelKviewStatus unsigned_math(unsigned opcode, KeelKviewValue* lhs, KeelKviewValue rhs) {
+static KovarKviewStatus unsigned_math(unsigned opcode, KovarKviewValue* lhs, KovarKviewValue rhs) {
     const uint64_t a = lhs->bits, b = rhs.bits;
-    const uint64_t max = lhs->codec == KEEL_KVIEW_U32 ? UINT32_MAX : UINT64_MAX;
+    const uint64_t max = lhs->codec == KOVAR_KVIEW_U32 ? UINT32_MAX : UINT64_MAX;
     switch (opcode) {
         case ADD:
-            if (a > max - b) return KEEL_KVIEW_ARITHMETIC_ERROR;
+            if (a > max - b) return KOVAR_KVIEW_ARITHMETIC_ERROR;
             lhs->bits = a + b;
             break;
         case SUBTRACT:
-            if (a < b) return KEEL_KVIEW_ARITHMETIC_ERROR;
+            if (a < b) return KOVAR_KVIEW_ARITHMETIC_ERROR;
             lhs->bits = a - b;
             break;
         case MULTIPLY:
-            if (b && a > max / b) return KEEL_KVIEW_ARITHMETIC_ERROR;
+            if (b && a > max / b) return KOVAR_KVIEW_ARITHMETIC_ERROR;
             lhs->bits = a * b;
             break;
         case DIVIDE:
-            if (!b) return KEEL_KVIEW_ARITHMETIC_ERROR;
+            if (!b) return KOVAR_KVIEW_ARITHMETIC_ERROR;
             lhs->bits = a / b;
             break;
         case LESS:
-            *lhs = (KeelKviewValue){.codec = KEEL_KVIEW_BOOL, .bits = a < b};
+            *lhs = (KovarKviewValue){.codec = KOVAR_KVIEW_BOOL, .bits = a < b};
             break;
-        default: return KEEL_KVIEW_BINDING_ERROR;
+        default: return KOVAR_KVIEW_BINDING_ERROR;
     }
-    return KEEL_KVIEW_OK;
+    return KOVAR_KVIEW_OK;
 }
 
 /* Keep each operation in its declared precision and canonicalize NaNs. */
 #define DEFINE_FLOAT_MATH(name, Float, Bits, nan_bits)                                      \
-    static void name(unsigned opcode, KeelKviewValue* lhs, KeelKviewValue rhs) {          \
+    static void name(unsigned opcode, KovarKviewValue* lhs, KovarKviewValue rhs) {          \
         Bits a_bits = (Bits)lhs->bits, b_bits = (Bits)rhs.bits;                            \
         Float a, b, result;                                                              \
         memcpy(&a, &a_bits, sizeof(a));                                                   \
@@ -459,7 +459,7 @@ static KeelKviewStatus unsigned_math(unsigned opcode, KeelKviewValue* lhs, KeelK
                 }                                                                       \
                 break;                                                                  \
             default:                                                                    \
-                *lhs = (KeelKviewValue){.codec = KEEL_KVIEW_BOOL,                         \
+                *lhs = (KovarKviewValue){.codec = KOVAR_KVIEW_BOOL,                         \
                     .bits = opcode == EQUAL ? a == b : a < b};                           \
                 return;                                                                 \
         }                                                                               \
@@ -482,8 +482,8 @@ static size_t decimal(char* dest, uint64_t value) {
     return length;
 }
 
-static size_t float_text(char* dest, KeelKviewValue value) {
-    const bool narrow = value.codec == KEEL_KVIEW_F32;
+static size_t float_text(char* dest, KovarKviewValue value) {
+    const bool narrow = value.codec == KOVAR_KVIEW_F32;
     const unsigned mantissa = narrow ? 23 : 52;
     const unsigned exponent_max = narrow ? 255 : 2047;
     const unsigned exponent = (unsigned)(value.bits >> mantissa) & exponent_max;
@@ -520,58 +520,58 @@ static size_t float_text(char* dest, KeelKviewValue value) {
     return (size_t)(p - dest) + decimal(p, (uint64_t)(power < 0 ? -power : power));
 }
 
-static KeelKviewStatus stringify(Vm* vm, KeelKviewValue* value) {
+static KovarKviewStatus stringify(Vm* vm, KovarKviewValue* value) {
     char buffer[32];
     size_t length;
     switch (value->codec) {
-        case KEEL_KVIEW_STRING: return KEEL_KVIEW_OK;
-        case KEEL_KVIEW_BOOL:
-            value->text = value->bits ? (KeelKviewText){"true", 4} : (KeelKviewText){"false", 5};
-            value->codec = KEEL_KVIEW_STRING;
+        case KOVAR_KVIEW_STRING: return KOVAR_KVIEW_OK;
+        case KOVAR_KVIEW_BOOL:
+            value->text = value->bits ? (KovarKviewText){"true", 4} : (KovarKviewText){"false", 5};
+            value->codec = KOVAR_KVIEW_STRING;
             value->bits = 0;
-            return KEEL_KVIEW_OK;
-        case KEEL_KVIEW_I32: case KEEL_KVIEW_I64: {
+            return KOVAR_KVIEW_OK;
+        case KOVAR_KVIEW_I32: case KOVAR_KVIEW_I64: {
             const int64_t number = signed_value(*value);
             length = 0;
             if (number < 0) buffer[length++] = '-';
             length += decimal(buffer + length, number < 0 ? 0 - (uint64_t)number : (uint64_t)number);
             break;
         }
-        case KEEL_KVIEW_U32: case KEEL_KVIEW_U64: case KEEL_KVIEW_ENUM_TAG:
+        case KOVAR_KVIEW_U32: case KOVAR_KVIEW_U64: case KOVAR_KVIEW_ENUM_TAG:
             length = decimal(buffer, value->bits);
             break;
-        case KEEL_KVIEW_F32: case KEEL_KVIEW_F64:
+        case KOVAR_KVIEW_F32: case KOVAR_KVIEW_F64:
             length = float_text(buffer, *value);
             break;
-        default: return KEEL_KVIEW_BINDING_ERROR;
+        default: return KOVAR_KVIEW_BINDING_ERROR;
     }
-    KeelKviewText text = {buffer, length};
-    const KeelKviewStatus status = copy_text(vm, &text);
-    if (status == KEEL_KVIEW_OK) *value = (KeelKviewValue){.codec = KEEL_KVIEW_STRING, .text = text};
+    KovarKviewText text = {buffer, length};
+    const KovarKviewStatus status = copy_text(vm, &text);
+    if (status == KOVAR_KVIEW_OK) *value = (KovarKviewValue){.codec = KOVAR_KVIEW_STRING, .text = text};
     return status;
 }
 
-static KeelKviewStatus concatenate(Vm* vm, KeelKviewValue* lhs, KeelKviewValue rhs) {
-    if (lhs->codec != KEEL_KVIEW_STRING) return KEEL_KVIEW_BINDING_ERROR;
+static KovarKviewStatus concatenate(Vm* vm, KovarKviewValue* lhs, KovarKviewValue rhs) {
+    if (lhs->codec != KOVAR_KVIEW_STRING) return KOVAR_KVIEW_BINDING_ERROR;
     const size_t left = lhs->text.length, right = rhs.text.length;
-    if (left == SIZE_MAX || right > SIZE_MAX - left - 1) return KEEL_KVIEW_ARENA_FULL;
-    const KeelKviewStatus status = charge(vm, (left + right) / 64);
-    if (status != KEEL_KVIEW_OK) return status;
+    if (left == SIZE_MAX || right > SIZE_MAX - left - 1) return KOVAR_KVIEW_ARENA_FULL;
+    const KovarKviewStatus status = charge(vm, (left + right) / 64);
+    if (status != KOVAR_KVIEW_OK) return status;
     char* text = arena_alloc(vm, left + right + 1, 1);
-    if (!text) return KEEL_KVIEW_ARENA_FULL;
+    if (!text) return KOVAR_KVIEW_ARENA_FULL;
     if (left) memcpy(text, lhs->text.data, left);
     if (right) memcpy(text + left, rhs.text.data, right);
     text[left + right] = '\0';
-    lhs->text = (KeelKviewText){text, left + right};
-    return KEEL_KVIEW_OK;
+    lhs->text = (KovarKviewText){text, left + right};
+    return KOVAR_KVIEW_OK;
 }
 
-static KeelKviewStatus expression(Vm* vm, unsigned opcode, const uint8_t* p) {
+static KovarKviewStatus expression(Vm* vm, unsigned opcode, const uint8_t* p) {
     switch (opcode) {
         case PUSH_LITERAL: {
-            KeelKviewValue value;
-            const KeelKviewStatus status = literal(vm, p, &value);
-            return status == KEEL_KVIEW_OK ? push(vm, value) : status;
+            KovarKviewValue value;
+            const KovarKviewStatus status = literal(vm, p, &value);
+            return status == KOVAR_KVIEW_OK ? push(vm, value) : status;
         }
         case READ_FIELD: case READ_SIGNAL:
             return field_read(vm, u32(p), opcode == READ_SIGNAL);
@@ -581,172 +581,172 @@ static KeelKviewStatus expression(Vm* vm, unsigned opcode, const uint8_t* p) {
         default: break;
     }
 
-    if (!vm->value_count) return KEEL_KVIEW_BINDING_ERROR;
-    KeelKviewValue* lhs = &vm->values[vm->value_count - 1];
+    if (!vm->value_count) return KOVAR_KVIEW_BINDING_ERROR;
+    KovarKviewValue* lhs = &vm->values[vm->value_count - 1];
     if (opcode == TO_STRING) return stringify(vm, lhs);
     if (opcode == NOT) {
-        if (lhs->codec != KEEL_KVIEW_BOOL) return KEEL_KVIEW_BINDING_ERROR;
+        if (lhs->codec != KOVAR_KVIEW_BOOL) return KOVAR_KVIEW_BINDING_ERROR;
         lhs->bits = !lhs->bits;
-        return KEEL_KVIEW_OK;
+        return KOVAR_KVIEW_OK;
     }
 
-    if (vm->value_count < 2) return KEEL_KVIEW_BINDING_ERROR;
-    const KeelKviewValue rhs = *lhs--;
+    if (vm->value_count < 2) return KOVAR_KVIEW_BINDING_ERROR;
+    const KovarKviewValue rhs = *lhs--;
     --vm->value_count;
-    if (lhs->codec != rhs.codec) return KEEL_KVIEW_BINDING_ERROR;
+    if (lhs->codec != rhs.codec) return KOVAR_KVIEW_BINDING_ERROR;
     if (opcode == CONCAT) return concatenate(vm, lhs, rhs);
     if (opcode == AND || opcode == OR) {
-        if (lhs->codec != KEEL_KVIEW_BOOL) return KEEL_KVIEW_BINDING_ERROR;
+        if (lhs->codec != KOVAR_KVIEW_BOOL) return KOVAR_KVIEW_BINDING_ERROR;
         lhs->bits = opcode == AND ? (lhs->bits && rhs.bits) : (lhs->bits || rhs.bits);
-    } else if (lhs->codec == KEEL_KVIEW_F32) {
+    } else if (lhs->codec == KOVAR_KVIEW_F32) {
         float32_math(opcode, lhs, rhs);
-    } else if (lhs->codec == KEEL_KVIEW_F64) {
+    } else if (lhs->codec == KOVAR_KVIEW_F64) {
         float64_math(opcode, lhs, rhs);
     } else if (opcode == EQUAL) {
         bool equal = lhs->bits == rhs.bits;
-        if (lhs->codec == KEEL_KVIEW_STRING) {
+        if (lhs->codec == KOVAR_KVIEW_STRING) {
             const size_t length = lhs->text.length;
             equal = length == rhs.text.length;
             if (equal && length) {
-                const KeelKviewStatus status = charge(vm, length / 64);
-                if (status != KEEL_KVIEW_OK) return status;
+                const KovarKviewStatus status = charge(vm, length / 64);
+                if (status != KOVAR_KVIEW_OK) return status;
                 equal = memcmp(lhs->text.data, rhs.text.data, length) == 0;
             }
         }
-        *lhs = (KeelKviewValue){.codec = KEEL_KVIEW_BOOL, .bits = equal};
-    } else if (lhs->codec == KEEL_KVIEW_I32 || lhs->codec == KEEL_KVIEW_I64) {
+        *lhs = (KovarKviewValue){.codec = KOVAR_KVIEW_BOOL, .bits = equal};
+    } else if (lhs->codec == KOVAR_KVIEW_I32 || lhs->codec == KOVAR_KVIEW_I64) {
         return signed_math(opcode, lhs, rhs);
-    } else if (lhs->codec == KEEL_KVIEW_U32 || lhs->codec == KEEL_KVIEW_U64) {
+    } else if (lhs->codec == KOVAR_KVIEW_U32 || lhs->codec == KOVAR_KVIEW_U64) {
         return unsigned_math(opcode, lhs, rhs);
     } else {
-        return KEEL_KVIEW_BINDING_ERROR;
+        return KOVAR_KVIEW_BINDING_ERROR;
     }
-    return KEEL_KVIEW_OK;
+    return KOVAR_KVIEW_OK;
 }
 
-static KeelKviewStatus property(Vm* vm, uint16_t id, uint8_t tier, KeelKviewValue value) {
-    const KeelKviewOp* node = &vm->ops[vm->nodes[vm->node_depth - 1]];
-    if (value.codec == KEEL_KVIEW_STRING) {
+static KovarKviewStatus property(Vm* vm, uint16_t id, uint8_t tier, KovarKviewValue value) {
+    const KovarKviewOp* node = &vm->ops[vm->nodes[vm->node_depth - 1]];
+    if (value.codec == KOVAR_KVIEW_STRING) {
         value.bits = 0;
-        KeelKviewStatus status = copy_text(vm, &value.text);
-        if (status != KEEL_KVIEW_OK) return status;
+        KovarKviewStatus status = copy_text(vm, &value.text);
+        if (status != KOVAR_KVIEW_OK) return status;
         if (vm->active->binding.module->mode == MODE_PACKAGE &&
-            ((node->primitive == KEEL_KVIEW_IMAGE && id == TEXT_PROPERTY) ||
+            ((node->primitive == KOVAR_KVIEW_IMAGE && id == TEXT_PROPERTY) ||
              (vm->host->is_url_property &&
-              vm->host->is_url_property(vm->host->context, (KeelKviewPrimitive)node->primitive, id)))) {
-            if (memchr(value.text.data, 0, value.text.length)) return KEEL_KVIEW_EGRESS_DENIED;
-            status = (KeelKviewStatus)keel_view_sandbox_check_egress(vm->budget, value.text.data);
-            if (status != KEEL_KVIEW_OK) return status;
+              vm->host->is_url_property(vm->host->context, (KovarKviewPrimitive)node->primitive, id)))) {
+            if (memchr(value.text.data, 0, value.text.length)) return KOVAR_KVIEW_EGRESS_DENIED;
+            status = (KovarKviewStatus)kovar_view_sandbox_check_egress(vm->budget, value.text.data);
+            if (status != KOVAR_KVIEW_OK) return status;
         }
     } else {
-        value.text = (KeelKviewText){0};
+        value.text = (KovarKviewText){0};
     }
-    KeelKviewOp op = *node;
-    op.kind = id == TEXT_PROPERTY ? KEEL_KVIEW_SET_TEXT : KEEL_KVIEW_SET_PROP;
+    KovarKviewOp op = *node;
+    op.kind = id == TEXT_PROPERTY ? KOVAR_KVIEW_SET_TEXT : KOVAR_KVIEW_SET_PROP;
     op.property_id = id;
     op.dirty_tier = tier;
     op.data.value = value;
     return emit(vm, op);
 }
 
-static KeelKviewStatus literal_property(Vm* vm, const uint8_t* p) {
-    KeelKviewValue value;
-    const KeelKviewStatus status = literal(vm, p + 4, &value);
-    return status == KEEL_KVIEW_OK ? property(vm, u16(p), p[2], value) : status;
+static KovarKviewStatus literal_property(Vm* vm, const uint8_t* p) {
+    KovarKviewValue value;
+    const KovarKviewStatus status = literal(vm, p + 4, &value);
+    return status == KOVAR_KVIEW_OK ? property(vm, u16(p), p[2], value) : status;
 }
 
-static KeelKviewStatus open_node(Vm* vm, const uint8_t* p) {
-    KeelKviewStatus status = enter_depth(vm);
-    if (status != KEEL_KVIEW_OK) return status;
-    if (vm->node_depth == STACK_LIMIT) return KEEL_KVIEW_DEPTH_LIMIT;
+static KovarKviewStatus open_node(Vm* vm, const uint8_t* p) {
+    KovarKviewStatus status = enter_depth(vm);
+    if (status != KOVAR_KVIEW_OK) return status;
+    if (vm->node_depth == STACK_LIMIT) return KOVAR_KVIEW_DEPTH_LIMIT;
     if (vm->budget) {
-        status = (KeelKviewStatus)keel_view_budget_alloc_node(vm->budget);
-        if (status != KEEL_KVIEW_OK) return status;
+        status = (KovarKviewStatus)kovar_view_budget_alloc_node(vm->budget);
+        if (status != KOVAR_KVIEW_OK) return status;
     }
-    if (vm->stats.nodes_emitted == UINT32_MAX) return KEEL_KVIEW_NODE_LIMIT;
+    if (vm->stats.nodes_emitted == UINT32_MAX) return KOVAR_KVIEW_NODE_LIMIT;
     if (vm->node_depth == vm->node_capacity) {
         void* storage = grow_stack(vm, vm->nodes, &vm->node_capacity, sizeof(*vm->nodes),
                                    _Alignof(size_t));
-        if (!storage) return KEEL_KVIEW_ARENA_FULL;
+        if (!storage) return KOVAR_KVIEW_ARENA_FULL;
         vm->nodes = storage;
     }
 
-    const KeelKviewOp op = {
+    const KovarKviewOp op = {
         .location = {vm->active->scope, u32(p + 3)},
-        .kind = KEEL_KVIEW_CREATE_NODE,
+        .kind = KOVAR_KVIEW_CREATE_NODE,
         .primitive = p[0],
         .dirty_tier = p[1],
         .boundary_flags = p[2],
     };
     vm->nodes[vm->node_depth++] = vm->op_count;
     status = emit(vm, op);
-    if (status != KEEL_KVIEW_OK) return status;
+    if (status != KOVAR_KVIEW_OK) return status;
     ++vm->stats.nodes_emitted;
     const uint32_t style = u32(p + 7);
-    if (style == UINT32_MAX) return KEEL_KVIEW_OK;
+    if (style == UINT32_MAX) return KOVAR_KVIEW_OK;
 
     const uint8_t* record;
     status = pool_record(vm, vm->active->binding.module->styles, style, 16, &record);
-    if (status != KEEL_KVIEW_OK) return status;
+    if (status != KOVAR_KVIEW_OK) return status;
     const uint32_t count = u32(record);
     for (uint32_t i = 0; i < count; ++i) {
         status = charge(vm, 1);
-        if (status != KEEL_KVIEW_OK) return status;
+        if (status != KOVAR_KVIEW_OK) return status;
         status = literal_property(vm, record + 4 + i * 16);
-        if (status != KEEL_KVIEW_OK) return status;
+        if (status != KOVAR_KVIEW_OK) return status;
     }
-    return KEEL_KVIEW_OK;
+    return KOVAR_KVIEW_OK;
 }
 
-static KeelKviewStatus bind_event(Vm* vm, const uint8_t* p) {
-    const KeelKviewModule* module = vm->active->binding.module;
+static KovarKviewStatus bind_event(Vm* vm, const uint8_t* p) {
+    const KovarKviewModule* module = vm->active->binding.module;
     const uint8_t* record = module->callbacks.bytes + (size_t)u32(p + 4) * IMPORT_SIZE;
-    KeelKviewOp op = vm->ops[vm->nodes[vm->node_depth - 1]];
-    op.kind = KEEL_KVIEW_BIND_EVENT;
-    op.data.event = (KeelKviewEvent){
+    KovarKviewOp op = vm->ops[vm->nodes[vm->node_depth - 1]];
+    op.kind = KOVAR_KVIEW_BIND_EVENT;
+    op.data.event = (KovarKviewEvent){
         .callback_id = u64(record),
         .signature_id = u64(record + 8),
         .generation = vm->generation,
         .event_id = u32(p),
         .sandboxed = module->mode == MODE_PACKAGE,
     };
-    KeelKviewCallback callback;
+    KovarKviewCallback callback;
     if (!resolve_callback(vm->host, op.data.event.callback_id, op.data.event.signature_id,
-                          KEEL_KVIEW_EVENT_VOID, op.data.event.sandboxed, &callback) ||
+                          KOVAR_KVIEW_EVENT_VOID, op.data.event.sandboxed, &callback) ||
         callback.result_codec)
-        return KEEL_KVIEW_BINDING_ERROR;
+        return KOVAR_KVIEW_BINDING_ERROR;
     return emit(vm, op);
 }
 
-static Program program_at(KeelKviewSection programs, const uint8_t* entry) {
+static Program program_at(KovarKviewSection programs, const uint8_t* entry) {
     const uint8_t* start = programs.bytes + u32(entry + 4);
     return (Program){start, start + u32(entry + 8)};
 }
 
-static KeelKviewStatus find_program(Vm* vm, KeelKviewSection programs, uint32_t id, Program* out) {
+static KovarKviewStatus find_program(Vm* vm, KovarKviewSection programs, uint32_t id, Program* out) {
     const uint8_t* entry = programs.bytes;
     for (uint32_t i = 0; i < programs.count; ++i, entry += PROGRAM_ENTRY_SIZE) {
         if (u32(entry) == id) {
             *out = program_at(programs, entry);
-            return KEEL_KVIEW_OK;
+            return KOVAR_KVIEW_OK;
         }
-        const KeelKviewStatus status = charge(vm, 1);
-        if (status != KEEL_KVIEW_OK) return status;
+        const KovarKviewStatus status = charge(vm, 1);
+        if (status != KOVAR_KVIEW_OK) return status;
     }
-    return KEEL_KVIEW_MODULE_REJECTED;
+    return KOVAR_KVIEW_MODULE_REJECTED;
 }
 
-static KeelKviewStatus assign_scope(Vm* vm, KeelKviewScopeKind kind, uint64_t key,
-                                     const KeelKviewScope** out) {
+static KovarKviewStatus assign_scope(Vm* vm, KovarKviewScopeKind kind, uint64_t key,
+                                     const KovarKviewScope** out) {
     Activation* active = vm->active;
-    KeelKviewScope* scope = arena_alloc(vm, sizeof(*scope), _Alignof(KeelKviewScope));
-    if (!scope) return KEEL_KVIEW_ARENA_FULL;
-    *scope = (KeelKviewScope){active->parent->scope, key, active->slot, kind};
+    KovarKviewScope* scope = arena_alloc(vm, sizeof(*scope), _Alignof(KovarKviewScope));
+    if (!scope) return KOVAR_KVIEW_ARENA_FULL;
+    *scope = (KovarKviewScope){active->parent->scope, key, active->slot, kind};
     *out = scope;
-    return KEEL_KVIEW_OK;
+    return KOVAR_KVIEW_OK;
 }
 
-static KeelKviewStatus key_slot(Vm* vm, const KeelKviewScope** keys, size_t mask,
+static KovarKviewStatus key_slot(Vm* vm, const KovarKviewScope** keys, size_t mask,
                                 uint64_t key, size_t* out) {
     /* Mix both halves of the key before masking, then probe linearly. */
     uint64_t hash = key;
@@ -754,73 +754,73 @@ static KeelKviewStatus key_slot(Vm* vm, const KeelKviewScope** keys, size_t mask
     hash = (hash ^ (hash >> 27)) * UINT64_C(0x94d049bb133111eb);
     size_t i = (size_t)(hash ^ (hash >> 31)) & mask;
     while (keys[i]) {
-        const KeelKviewStatus status = charge(vm, 1);
-        if (status != KEEL_KVIEW_OK) return status;
-        if (keys[i]->key == key) return KEEL_KVIEW_DUPLICATE_KEY;
+        const KovarKviewStatus status = charge(vm, 1);
+        if (status != KOVAR_KVIEW_OK) return status;
+        if (keys[i]->key == key) return KOVAR_KVIEW_DUPLICATE_KEY;
         i = (i + 1) & mask;
     }
     *out = i;
-    return KEEL_KVIEW_OK;
+    return KOVAR_KVIEW_OK;
 }
 
-static KeelKviewStatus grow_keys(Vm* vm, Activation* active, size_t old_capacity) {
-    if (old_capacity > SIZE_MAX / 2 / sizeof(*active->keys)) return KEEL_KVIEW_ARENA_FULL;
+static KovarKviewStatus grow_keys(Vm* vm, Activation* active, size_t old_capacity) {
+    if (old_capacity > SIZE_MAX / 2 / sizeof(*active->keys)) return KOVAR_KVIEW_ARENA_FULL;
     const size_t capacity = old_capacity ? old_capacity * 2 : 2;
-    KeelKviewStatus status = charge(vm, old_capacity);
-    if (status != KEEL_KVIEW_OK) return status;
-    const KeelKviewScope** keys = arena_alloc(vm, capacity * sizeof(*keys),
-                                              _Alignof(const KeelKviewScope*));
-    if (!keys) return KEEL_KVIEW_ARENA_FULL;
+    KovarKviewStatus status = charge(vm, old_capacity);
+    if (status != KOVAR_KVIEW_OK) return status;
+    const KovarKviewScope** keys = arena_alloc(vm, capacity * sizeof(*keys),
+                                              _Alignof(const KovarKviewScope*));
+    if (!keys) return KOVAR_KVIEW_ARENA_FULL;
     for (size_t i = 0; i < capacity; ++i) keys[i] = NULL;
     for (size_t i = 0; i < old_capacity; ++i) {
-        const KeelKviewScope* scope = active->keys[i];
+        const KovarKviewScope* scope = active->keys[i];
         if (!scope) continue;
         size_t slot;
         status = key_slot(vm, keys, capacity - 1, scope->key, &slot);
-        if (status != KEEL_KVIEW_OK) return status;
+        if (status != KOVAR_KVIEW_OK) return status;
         keys[slot] = scope;
     }
     active->keys = keys;
     active->key_mask = capacity - 1;
-    return KEEL_KVIEW_OK;
+    return KOVAR_KVIEW_OK;
 }
 
-static KeelKviewStatus each_iteration(Vm* vm) {
+static KovarKviewStatus each_iteration(Vm* vm) {
     Activation* active = vm->active;
-    KeelKviewStatus status = charge(vm, 1);
-    if (status != KEEL_KVIEW_OK) return status;
+    KovarKviewStatus status = charge(vm, 1);
+    if (status != KOVAR_KVIEW_OK) return status;
     uint64_t key = active->ordinal;
     if (!vm->host->each_key)
-        return assign_scope(vm, KEEL_KVIEW_EACH_SCOPE, key, &active->scope);
+        return assign_scope(vm, KOVAR_KVIEW_EACH_SCOPE, key, &active->scope);
 
-    const KeelKviewLocation each = {active->parent->scope, active->slot};
+    const KovarKviewLocation each = {active->parent->scope, active->slot};
     if (!vm->host->each_key(vm->host->context, each, active->ordinal, &key))
-        return KEEL_KVIEW_BINDING_ERROR;
+        return KOVAR_KVIEW_BINDING_ERROR;
     const size_t capacity = active->keys ? active->key_mask + 1 : 0;
     if (active->ordinal >= capacity / 2) {
         status = grow_keys(vm, active, capacity);
-        if (status != KEEL_KVIEW_OK) return status;
+        if (status != KOVAR_KVIEW_OK) return status;
     }
     size_t i;
     status = key_slot(vm, active->keys, active->key_mask, key, &i);
-    if (status != KEEL_KVIEW_OK) return status;
-    status = assign_scope(vm, KEEL_KVIEW_EACH_SCOPE, key, &active->scope);
-    if (status == KEEL_KVIEW_OK) active->keys[i] = active->scope;
+    if (status != KOVAR_KVIEW_OK) return status;
+    status = assign_scope(vm, KOVAR_KVIEW_EACH_SCOPE, key, &active->scope);
+    if (status == KOVAR_KVIEW_OK) active->keys[i] = active->scope;
     return status;
 }
 
-static KeelKviewStatus push_call(Vm* vm, KeelKviewBinding binding, Program program, uint32_t slot,
-                                 KeelKviewScopeKind kind, uint64_t key, uint32_t count) {
-    KeelKviewStatus status = enter_depth(vm);
-    if (status != KEEL_KVIEW_OK) return status;
-    if (vm->call_depth == STACK_LIMIT) return KEEL_KVIEW_DEPTH_LIMIT;
+static KovarKviewStatus push_call(Vm* vm, KovarKviewBinding binding, Program program, uint32_t slot,
+                                 KovarKviewScopeKind kind, uint64_t key, uint32_t count) {
+    KovarKviewStatus status = enter_depth(vm);
+    if (status != KOVAR_KVIEW_OK) return status;
+    if (vm->call_depth == STACK_LIMIT) return KOVAR_KVIEW_DEPTH_LIMIT;
 
     Activation* active = vm->free_activation;
     if (active) {
         vm->free_activation = active->parent;
     } else {
         active = arena_alloc(vm, sizeof(*active), _Alignof(Activation));
-        if (!active) return KEEL_KVIEW_ARENA_FULL;
+        if (!active) return KOVAR_KVIEW_ARENA_FULL;
     }
     *active = (Activation){
         .parent = vm->active, .binding = binding, .program = program, .pc = program.start,
@@ -828,17 +828,17 @@ static KeelKviewStatus push_call(Vm* vm, KeelKviewBinding binding, Program progr
     };
     vm->active = active;
     ++vm->call_depth;
-    if (kind != KEEL_KVIEW_EACH_SCOPE) return assign_scope(vm, kind, key, &active->scope);
+    if (kind != KOVAR_KVIEW_EACH_SCOPE) return assign_scope(vm, kind, key, &active->scope);
 
     return each_iteration(vm);
 }
 
-static KeelKviewStatus finish_call(Vm* vm) {
+static KovarKviewStatus finish_call(Vm* vm) {
     Activation* active = vm->active;
     leave_depth(vm);
     if (active->count && ++active->ordinal < active->count) {
-        const KeelKviewStatus status = enter_depth(vm);
-        if (status != KEEL_KVIEW_OK) return status;
+        const KovarKviewStatus status = enter_depth(vm);
+        if (status != KOVAR_KVIEW_OK) return status;
         active->pc = active->program.start;
         return each_iteration(vm);
     }
@@ -846,55 +846,55 @@ static KeelKviewStatus finish_call(Vm* vm) {
     active->parent = vm->free_activation;
     vm->free_activation = active;
     --vm->call_depth;
-    return KEEL_KVIEW_OK;
+    return KOVAR_KVIEW_OK;
 }
 
-static KeelKviewStatus structure(Vm* vm, unsigned opcode, const uint8_t* p) {
-    const KeelKviewBinding* binding = &vm->active->binding;
+static KovarKviewStatus structure(Vm* vm, unsigned opcode, const uint8_t* p) {
+    const KovarKviewBinding* binding = &vm->active->binding;
     const uint32_t slot = u32(p + 1);
     uint32_t target = u32(p + 5);
     if (opcode == INVOKE_CHILD) {
         const uint8_t* record = binding->module->children.bytes + (size_t)target * IMPORT_SIZE;
-        const KeelKviewLocation call = {vm->active->scope, slot};
+        const KovarKviewLocation call = {vm->active->scope, slot};
         const uint64_t id = u64(record);
-        KeelKviewBinding child = {0};
+        KovarKviewBinding child = {0};
         if (!vm->host->resolve_child ||
             !vm->host->resolve_child(vm->host->context, call, id, u64(record + 8), &child) ||
             !child.module || child.module->mode != binding->module->mode)
-            return KEEL_KVIEW_BINDING_ERROR;
-        const KeelKviewSection programs = child.module->programs;
+            return KOVAR_KVIEW_BINDING_ERROR;
+        const KovarKviewSection programs = child.module->programs;
         return push_call(vm, child, program_at(programs, programs.bytes), slot,
-                         KEEL_KVIEW_CHILD_SCOPE, id, 0);
+                         KOVAR_KVIEW_CHILD_SCOPE, id, 0);
     }
 
-    if (vm->value_count != 1) return KEEL_KVIEW_BINDING_ERROR;
-    const KeelKviewValue value = vm->values[--vm->value_count];
+    if (vm->value_count != 1) return KOVAR_KVIEW_BINDING_ERROR;
+    const KovarKviewValue value = vm->values[--vm->value_count];
     uint32_t count = 0;
-    KeelKviewScopeKind kind = KEEL_KVIEW_WHEN_SCOPE;
+    KovarKviewScopeKind kind = KOVAR_KVIEW_WHEN_SCOPE;
     if (opcode == WHEN) {
-        if (value.codec != KEEL_KVIEW_BOOL) return KEEL_KVIEW_BINDING_ERROR;
+        if (value.codec != KOVAR_KVIEW_BOOL) return KOVAR_KVIEW_BINDING_ERROR;
         if (!value.bits) target = u32(p + 9);
-        if (target == UINT32_MAX) return KEEL_KVIEW_OK;
+        if (target == UINT32_MAX) return KOVAR_KVIEW_OK;
     } else {
-        if (value.codec != KEEL_KVIEW_U32) return KEEL_KVIEW_BINDING_ERROR;
+        if (value.codec != KOVAR_KVIEW_U32) return KOVAR_KVIEW_BINDING_ERROR;
         count = (uint32_t)value.bits;
-        if (!count) return KEEL_KVIEW_OK;
-        kind = KEEL_KVIEW_EACH_SCOPE;
+        if (!count) return KOVAR_KVIEW_OK;
+        kind = KOVAR_KVIEW_EACH_SCOPE;
     }
     Program program;
-    const KeelKviewStatus status = find_program(vm, binding->module->programs, target, &program);
-    if (status != KEEL_KVIEW_OK) return status;
+    const KovarKviewStatus status = find_program(vm, binding->module->programs, target, &program);
+    if (status != KOVAR_KVIEW_OK) return status;
     if (count && !vm->host->each_key && program.start == program.end) {
         /* A positional empty template has no per-item output or hooks. */
-        const KeelKviewStatus depth = enter_depth(vm);
-        if (depth != KEEL_KVIEW_OK) return depth;
+        const KovarKviewStatus depth = enter_depth(vm);
+        if (depth != KOVAR_KVIEW_OK) return depth;
         leave_depth(vm);
         return charge(vm, count);
     }
     return push_call(vm, *binding, program, slot, kind, target, count);
 }
 
-static KeelKviewStatus instruction(Vm* vm) {
+static KovarKviewStatus instruction(Vm* vm) {
     /* Widths exclude the opcode byte. Admission verifies operand semantics. */
     static const uint8_t widths[] = {
         [OPEN_NODE] = 11, [SET_LITERAL_PROPERTY] = 16, [SET_PLATFORM_PROPERTY] = 17,
@@ -906,52 +906,52 @@ static KeelKviewStatus instruction(Vm* vm) {
     const unsigned opcode = *active->pc++;
     const uint8_t* p = active->pc;
     if (opcode >= sizeof(widths) || widths[opcode] > (size_t)(active->program.end - p))
-        return KEEL_KVIEW_MODULE_REJECTED;
+        return KOVAR_KVIEW_MODULE_REJECTED;
     active->pc += widths[opcode];
 
     switch (opcode) {
         case OPEN_NODE: return open_node(vm, p);
         case CLOSE_NODE: {
-            KeelKviewOp op = vm->ops[vm->nodes[--vm->node_depth]];
-            op.kind = KEEL_KVIEW_CLOSE_NODE;
+            KovarKviewOp op = vm->ops[vm->nodes[--vm->node_depth]];
+            op.kind = KOVAR_KVIEW_CLOSE_NODE;
             leave_depth(vm);
             return emit(vm, op);
         }
         case SET_LITERAL_PROPERTY: return literal_property(vm, p);
         case SET_PLATFORM_PROPERTY:
-            return (vm->host->platform_mask & p[0]) ? literal_property(vm, p + 1) : KEEL_KVIEW_OK;
+            return (vm->host->platform_mask & p[0]) ? literal_property(vm, p + 1) : KOVAR_KVIEW_OK;
         case WRITE_PROPERTY:
-            if (vm->value_count != 1 || vm->values[0].codec != (KeelKviewCodec)u16(p + 3))
-                return KEEL_KVIEW_BINDING_ERROR;
+            if (vm->value_count != 1 || vm->values[0].codec != (KovarKviewCodec)u16(p + 3))
+                return KOVAR_KVIEW_BINDING_ERROR;
             vm->value_count = 0;
             return property(vm, u16(p), p[2], vm->values[0]);
         case BIND_EVENT: return bind_event(vm, p);
         case WHEN: case EACH: case INVOKE_CHILD:
             return structure(vm, opcode, p);
         default:
-            return opcode >= PUSH_LITERAL ? expression(vm, opcode, p) : KEEL_KVIEW_MODULE_REJECTED;
+            return opcode >= PUSH_LITERAL ? expression(vm, opcode, p) : KOVAR_KVIEW_MODULE_REJECTED;
     }
 }
 
-KeelKviewStatus keel_kview_execute(const KeelKviewBinding* binding, const KeelKviewHost* host,
-                                  KeelViewBudget* budget, void* arena, size_t arena_size,
-                                  KeelKviewFrame* out) {
-    if (!out) return KEEL_KVIEW_INVALID_ARGUMENT;
-    *out = (KeelKviewFrame){0};
+KovarKviewStatus kovar_kview_execute(const KovarKviewBinding* binding, const KovarKviewHost* host,
+                                  KovarViewBudget* budget, void* arena, size_t arena_size,
+                                  KovarKviewFrame* out) {
+    if (!out) return KOVAR_KVIEW_INVALID_ARGUMENT;
+    *out = (KovarKviewFrame){0};
     if (!binding || !binding->module || !host || !arena ||
         (binding->module->mode != MODE_NATIVE && binding->module->mode != MODE_PACKAGE) ||
         (binding->module->mode == MODE_PACKAGE && !budget))
-        return KEEL_KVIEW_INVALID_ARGUMENT;
+        return KOVAR_KVIEW_INVALID_ARGUMENT;
 
-    const size_t misalignment = (uintptr_t)arena % _Alignof(KeelKviewOp);
-    const size_t padding = misalignment ? _Alignof(KeelKviewOp) - misalignment : 0;
-    if (padding > arena_size) return KEEL_KVIEW_ARENA_FULL;
-    const KeelKviewSection programs = binding->module->programs;
+    const size_t misalignment = (uintptr_t)arena % _Alignof(KovarKviewOp);
+    const size_t padding = misalignment ? _Alignof(KovarKviewOp) - misalignment : 0;
+    if (padding > arena_size) return KOVAR_KVIEW_ARENA_FULL;
+    const KovarKviewSection programs = binding->module->programs;
     const Program program = program_at(programs, programs.bytes);
     Activation root = {.binding = *binding, .program = program, .pc = program.start};
-    KeelKviewValue values[16];
+    KovarKviewValue values[16];
     size_t nodes[16];
-    KeelViewBudget pending;
+    KovarViewBudget pending;
     if (budget) {
         pending = *budget;
         pending.live_view_nodes = 0;
@@ -959,54 +959,54 @@ KeelKviewStatus keel_kview_execute(const KeelKviewBinding* binding, const KeelKv
     Vm vm = {
         .host = host, .budget = budget ? &pending : NULL, .generation = host->generation,
         .arena = arena, .capacity = arena_size, .front = padding, .back = arena_size,
-        .ops = (KeelKviewOp*)((uint8_t*)arena + padding),
+        .ops = (KovarKviewOp*)((uint8_t*)arena + padding),
         .values = values, .value_capacity = sizeof(values) / sizeof(values[0]),
         .nodes = nodes, .node_capacity = sizeof(nodes) / sizeof(nodes[0]),
         .active = &root,
     };
-    KeelKviewStatus status = KEEL_KVIEW_OK;
-    while (status == KEEL_KVIEW_OK) {
+    KovarKviewStatus status = KOVAR_KVIEW_OK;
+    while (status == KOVAR_KVIEW_OK) {
         if (vm.active->pc == vm.active->program.end) {
             if (vm.active == &root) break;
             status = finish_call(&vm);
         } else {
             status = charge(&vm, 1);
-            if (status == KEEL_KVIEW_OK) status = instruction(&vm);
+            if (status == KOVAR_KVIEW_OK) status = instruction(&vm);
         }
     }
 
-    if (status == KEEL_KVIEW_OK && host->generation != vm.generation)
-        status = KEEL_KVIEW_STALE_EVENT;
+    if (status == KOVAR_KVIEW_OK && host->generation != vm.generation)
+        status = KOVAR_KVIEW_STALE_EVENT;
     if (budget) {
         budget->event_steps_used = pending.event_steps_used;
-        if (status == KEEL_KVIEW_OK) budget->live_view_nodes = pending.live_view_nodes;
+        if (status == KOVAR_KVIEW_OK) budget->live_view_nodes = pending.live_view_nodes;
     }
     vm.stats.arena_bytes_used = vm.front + (vm.capacity - vm.back);
     out->stats = vm.stats;
-    if (status == KEEL_KVIEW_OK) {
+    if (status == KOVAR_KVIEW_OK) {
         out->ops = vm.op_count ? vm.ops : NULL;
         out->op_count = vm.op_count;
     }
     return status;
 }
 
-KeelKviewStatus keel_kview_dispatch_event(const KeelKviewHost* host, KeelViewBudget* budget,
-                                         const KeelKviewOp* op,
-                                         const KeelKviewValue* args, size_t arg_count) {
-    if (!host || !op || op->kind != KEEL_KVIEW_BIND_EVENT || (op->data.event.sandboxed && !budget))
-        return KEEL_KVIEW_INVALID_ARGUMENT;
-    const KeelKviewEvent event = op->data.event;
-    if (event.generation != host->generation) return KEEL_KVIEW_STALE_EVENT;
+KovarKviewStatus kovar_kview_dispatch_event(const KovarKviewHost* host, KovarViewBudget* budget,
+                                         const KovarKviewOp* op,
+                                         const KovarKviewValue* args, size_t arg_count) {
+    if (!host || !op || op->kind != KOVAR_KVIEW_BIND_EVENT || (op->data.event.sandboxed && !budget))
+        return KOVAR_KVIEW_INVALID_ARGUMENT;
+    const KovarKviewEvent event = op->data.event;
+    if (event.generation != host->generation) return KOVAR_KVIEW_STALE_EVENT;
     if (budget) {
-        const KeelViewBudgetStatus status = keel_view_budget_charge_steps(budget, 1);
-        if (status != KEEL_VBUDGET_OK) return (KeelKviewStatus)status;
+        const KovarViewBudgetStatus status = kovar_view_budget_charge_steps(budget, 1);
+        if (status != KOVAR_VBUDGET_OK) return (KovarKviewStatus)status;
     }
-    KeelKviewCallback callback;
-    if (!resolve_callback(host, event.callback_id, event.signature_id, KEEL_KVIEW_EVENT_VOID,
+    KovarKviewCallback callback;
+    if (!resolve_callback(host, event.callback_id, event.signature_id, KOVAR_KVIEW_EVENT_VOID,
                           event.sandboxed, &callback) ||
         callback.result_codec || !valid_args(&callback, args, arg_count))
-        return KEEL_KVIEW_BINDING_ERROR;
-    if (event.generation != host->generation) return KEEL_KVIEW_STALE_EVENT;
+        return KOVAR_KVIEW_BINDING_ERROR;
+    if (event.generation != host->generation) return KOVAR_KVIEW_STALE_EVENT;
     return callback.invoke(host->context, op->location, args, arg_count, NULL)
-               ? KEEL_KVIEW_OK : KEEL_KVIEW_BINDING_ERROR;
+               ? KOVAR_KVIEW_OK : KOVAR_KVIEW_BINDING_ERROR;
 }

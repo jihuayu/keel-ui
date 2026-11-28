@@ -22,7 +22,7 @@
       "label": "Project name",
       "section_chain": ["General"],
       "policy_kind": "Allow",
-      "value": "Keel UI",
+      "value": "Kovar UI",
       "actions": ["set_value"]
     },
     {

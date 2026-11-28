@@ -1,10 +1,10 @@
-#include "keel/ui/layout_pipeline.hpp"
+#include "kovar/ui/layout_pipeline.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <tuple>
 
-namespace keel::ui {
+namespace kovar::ui {
 namespace {
 
 using enum DirtyTier;
@@ -377,7 +377,7 @@ void LayoutPipeline::reserve_frame(size_t nodes, size_t strings, size_t tree_cha
     // Tree ops are budgeted separately.
     constexpr size_t property_ops = 6;
     constexpr size_t max_bytes = UINT32_MAX;
-    constexpr size_t header = sizeof(KeelMountBatchHeader), op = sizeof(KeelMountOp);
+    constexpr size_t header = sizeof(KovarMountBatchHeader), op = sizeof(KovarMountOp);
     if (strings > max_bytes - header || nodes > (max_bytes - header - strings) / (property_ops * op) ||
         tree_changes > (max_bytes - header - strings - nodes * property_ops * op) / op) {
         throw std::length_error("UI frame exceeds MountBatch ABI");
@@ -542,8 +542,8 @@ void LayoutPipeline::set_style(NodeId id, Style style) {
     if (old.composite != style.composite) {
         const auto& a = old.composite;
         const auto& b = style.composite;
-        if (a.scroll_x != b.scroll_x) n.scroll_changes |= KEEL_MOUNT_SCROLL_X_CHANGED;
-        if (a.scroll_y != b.scroll_y) n.scroll_changes |= KEEL_MOUNT_SCROLL_Y_CHANGED;
+        if (a.scroll_x != b.scroll_x) n.scroll_changes |= KOVAR_MOUNT_SCROLL_X_CHANGED;
+        if (a.scroll_y != b.scroll_y) n.scroll_changes |= KOVAR_MOUNT_SCROLL_Y_CHANGED;
         if ((a.opacity > 0) != (b.opacity > 0)
             || std::tie(a.a, a.b, a.c, a.d, a.tx, a.ty, a.scroll_x, a.scroll_y) !=
             std::tie(b.a, b.b, b.c, b.d, b.tx, b.ty, b.scroll_x, b.scroll_y)) schedule_prepaint(id);
@@ -589,7 +589,7 @@ void LayoutPipeline::sync_scroll_offset(NodeId id, ScrollAxis axis, float offset
     auto& composite = n.style.composite;
     const bool horizontal = axis == ScrollAxis::X;
     auto& current = horizontal ? composite.scroll_x : composite.scroll_y;
-    const auto changed = horizontal ? KEEL_MOUNT_SCROLL_X_CHANGED : KEEL_MOUNT_SCROLL_Y_CHANGED;
+    const auto changed = horizontal ? KOVAR_MOUNT_SCROLL_X_CHANGED : KOVAR_MOUNT_SCROLL_Y_CHANGED;
     n.scroll_changes &= ~changed;
     if (current == offset) return;
     current = offset;
@@ -763,14 +763,14 @@ void LayoutPipeline::repaint(NodeId id) {
 
 void LayoutPipeline::emit(NodeId id, MountOpcode opcode) {
     auto& n = get(id);
-    KeelMountOp op{};
+    KovarMountOp op{};
     std::memset(&op, 0, sizeof(op));
     op.opcode = static_cast<uint8_t>(opcode);
     op.node_id = id;
     switch (opcode) {
     case SetComposite:
         op.payload.composite = n.style.composite;
-        op.reserved[0] = KEEL_MOUNT_HAS_SCROLL_FLAGS | n.scroll_changes;
+        op.reserved[0] = KOVAR_MOUNT_HAS_SCROLL_FLAGS | n.scroll_changes;
         n.scroll_changes = 0;
         ++trace_.composite_ops;
         break;
@@ -790,7 +790,7 @@ void LayoutPipeline::emit(NodeId id, MountOpcode opcode) {
 
 void LayoutPipeline::emit_tree(const TreeChange& change) {
     auto& n = get(change.id);
-    KeelMountOp op{};
+    KovarMountOp op{};
     std::memset(&op, 0, sizeof(op));
     op.opcode = static_cast<uint8_t>(change.opcode);
     op.node_id = change.id;
@@ -1502,4 +1502,4 @@ bool LayoutPipeline::visited_in_last_layout(NodeId id) const {
     return trace_frame_ != 0 && contains(id) && get(id).layout_frame == trace_frame_;
 }
 
-} // namespace keel::ui
+} // namespace kovar::ui

@@ -1,4 +1,4 @@
-#include "keel/ui/layout_pipeline.hpp"
+#include "kovar/ui/layout_pipeline.hpp"
 
 #include <cmath>
 #include <iostream>
@@ -9,7 +9,7 @@
 
 namespace {
 
-using namespace keel::ui;
+using namespace kovar::ui;
 
 void check(bool condition, std::source_location location = std::source_location::current()) {
     if (!condition) throw std::runtime_error("layout parity assertion failed at line " +
@@ -262,7 +262,7 @@ void test_counter(TextBackend backend, bool formatted) {
     const auto prepared_in = [](MountBatch batch) {
         for (uint32_t i = 0; i < batch.size(); ++i) {
             auto op = batch.op(i);
-            if (op.opcode == KEEL_MOUNT_SET_TEXT) return batch.prepared_text(op.payload.text);
+            if (op.opcode == KOVAR_MOUNT_SET_TEXT) return batch.prepared_text(op.payload.text);
         }
         return PreparedTextHandle{};
     };

@@ -1,12 +1,12 @@
-#include "keel/dev/redbox_stream.hpp"
+#include "kovar/dev/redbox_stream.hpp"
 
-#include "keel/obs/agent_stream.hpp"
+#include "kovar/obs/agent_stream.hpp"
 
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
 
-namespace keel::dev {
+namespace kovar::dev {
 
 std::string_view to_string(TrapKind kind) noexcept {
     switch (kind) {
@@ -31,14 +31,14 @@ std::string_view to_string(SourceOrigin origin) noexcept {
 
 std::string_view trap_code(TrapKind kind) noexcept {
     switch (kind) {
-        case TrapKind::BoundsCheck: return "keel.trap.bounds_check";
-        case TrapKind::DivZero: return "keel.trap.div_zero";
-        case TrapKind::IntOverflow: return "keel.trap.int_overflow";
-        case TrapKind::Panic: return "keel.trap.panic";
-        case TrapKind::ViewBudget: return "keel.trap.view_budget";
-        case TrapKind::Runtime: return "keel.trap.runtime";
+        case TrapKind::BoundsCheck: return "kovar.trap.bounds_check";
+        case TrapKind::DivZero: return "kovar.trap.div_zero";
+        case TrapKind::IntOverflow: return "kovar.trap.int_overflow";
+        case TrapKind::Panic: return "kovar.trap.panic";
+        case TrapKind::ViewBudget: return "kovar.trap.view_budget";
+        case TrapKind::Runtime: return "kovar.trap.runtime";
     }
-    return "keel.trap.runtime";
+    return "kovar.trap.runtime";
 }
 
 std::string_view to_string(FastRefreshPath path) noexcept {
@@ -128,7 +128,7 @@ JsonValue component_stack_json(const std::vector<std::string>& stack) {
 }
 
 std::string redbox_title(TrapKind kind) {
-    return "Keel Redbox: " + std::string(to_string(kind));
+    return "Kovar Redbox: " + std::string(to_string(kind));
 }
 
 JsonValue trap_event_json(const RedboxDiagnostic& diagnostic, uint64_t failing_generation,
@@ -272,4 +272,4 @@ void DevIsolationController::on_migration_failed(uint64_t attempted_generation,
     on_refresh_rejected(attempted_generation, FastRefreshPath::PathB, reason);
 }
 
-} // namespace keel::dev
+} // namespace kovar::dev

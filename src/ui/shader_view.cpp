@@ -1,9 +1,9 @@
-#include "keel/ui/shader_view.hpp"
+#include "kovar/ui/shader_view.hpp"
 
 #include <algorithm>
 #include <cmath>
 
-namespace keel::ui {
+namespace kovar::ui {
 
 bool ShaderClip::contains(float x, float y) const noexcept {
     const auto [left, top, width, height] = local_bounds;
@@ -67,4 +67,4 @@ void ShaderView::composite(NodeId node, ShaderCompositor& compositor, float time
     compositor.paint_children(node);
 }
 
-} // namespace keel::ui
+} // namespace kovar::ui

@@ -1,10 +1,10 @@
-#include "keel/view_backend/html_emitter.hpp"
-#include "keel/view_backend/grid_style.hpp"
+#include "kovar/view_backend/html_emitter.hpp"
+#include "kovar/view_backend/grid_style.hpp"
 
-#include "keel/common/sha256.hpp"
-#include "keel/runtime/rt_types.h"
-#include "keel/view_backend/kview_verifier.hpp"
-#include "keel/view_backend/wgsl.hpp"
+#include "kovar/common/sha256.hpp"
+#include "kovar/runtime/rt_types.h"
+#include "kovar/view_backend/kview_verifier.hpp"
+#include "kovar/view_backend/wgsl.hpp"
 #include "utf8.hpp"
 
 #include <algorithm>
@@ -22,12 +22,12 @@
 #include <utility>
 
 #if defined(_MSC_VER)
-#define KEEL_HTML_NOINLINE __declspec(noinline)
+#define KOVAR_HTML_NOINLINE __declspec(noinline)
 #else
-#define KEEL_HTML_NOINLINE [[gnu::noinline]]
+#define KOVAR_HTML_NOINLINE [[gnu::noinline]]
 #endif
 
-namespace keel::view_backend {
+namespace kovar::view_backend {
 namespace detail {
 
 enum class HoleContext { Text, Attribute, Url, Capture };
@@ -681,7 +681,7 @@ private:
                 }))
                 throw std::runtime_error("invalid SSR DOM event name for event " + number(id));
             require(names.insert(name).second, "duplicate SSR DOM event name");
-            html += " data-keel-on-";
+            html += " data-kovar-on-";
             html += name;
             html += "=\"" + number(descriptor->chunk) + ':' + number(callback->callback_id) + ':';
             if (!descriptor->capture.empty())
@@ -845,10 +845,10 @@ private:
         }
         std::string classes;
         add_class(classes, "position:absolute;inset:0;width:100%;height:100%;z-index:-1;pointer-events:none");
-        html += "<canvas aria-hidden=\"true\" class=\"" + classes + "\" data-keel-wgsl=\"";
+        html += "<canvas aria-hidden=\"true\" class=\"" + classes + "\" data-kovar-wgsl=\"";
         write_html_string(HoleContext::Attribute, wgsl.text, append_to(html));
-        html += "\" data-keel-uniforms=\"" + packed + '"';
-        if (checked.is_static) html += " data-keel-shader-static";
+        html += "\" data-kovar-uniforms=\"" + packed + '"';
+        if (checked.is_static) html += " data-kovar-shader-static";
         html += "></canvas>";
     }
 
@@ -927,13 +927,13 @@ private:
         html += '<';
         html += tag;
         if (options_.enable_agent && depth == 1 && &build.view == &unit_.templates.front())
-            html += " data-keel-agent";
-        if (properties.contains(PropertyId::ShaderSource)) html += " data-keel-shader";
+            html += " data-kovar-agent";
+        if (properties.contains(PropertyId::ShaderSource)) html += " data-kovar-shader";
         emit_classes(html, node, slot, properties,
                      properties.contains(PropertyId::Direction) || reactive_styles.contains(PropertyId::Direction),
                      properties.contains(PropertyId::BorderWidth) || reactive_styles.contains(PropertyId::BorderWidth));
         if (anchor_node || dynamic_text || !node.event_bindings.empty())
-            html += " data-keel-node=\"" + number(node.structural_slot_id) + '"';
+            html += " data-kovar-node=\"" + number(node.structural_slot_id) + '"';
         emit_events(builder, node, slot);
         for (const auto& [attribute, expression] : attrs) {
             html += ' ';
@@ -1110,16 +1110,16 @@ bool read_field(const FieldImport& field, const SsrDataSource& data, const SsrRo
         case 4: result.bits = load<uint32_t>(ptr); return true;
         case 8: result.bits = load<uint64_t>(ptr); return true;
         case 24: {
-            static_assert(sizeof(keel_str_t) == 24);
-            const auto meta = load<uint8_t>(ptr + offsetof(keel_str_t, u.sso.meta));
-            switch (meta & KEEL_STR_TAG_MASK) {
-                case KEEL_STR_TAG_SSO:
-                    if (meta > KEEL_STR_INLINE_CAP) return false;
+            static_assert(sizeof(kovar_str_t) == 24);
+            const auto meta = load<uint8_t>(ptr + offsetof(kovar_str_t, u.sso.meta));
+            switch (meta & KOVAR_STR_TAG_MASK) {
+                case KOVAR_STR_TAG_SSO:
+                    if (meta > KOVAR_STR_INLINE_CAP) return false;
                     result.text = {reinterpret_cast<const char*>(ptr), meta};
                     return true;
-                case KEEL_STR_TAG_STATIC: case KEEL_STR_TAG_ISLAND: {
-                    const auto len = load<uint32_t>(ptr + offsetof(keel_str_t, u.view.len));
-                    const auto* text = load<const char*>(ptr + offsetof(keel_str_t, u.view.ptr));
+                case KOVAR_STR_TAG_STATIC: case KOVAR_STR_TAG_ISLAND: {
+                    const auto len = load<uint32_t>(ptr + offsetof(kovar_str_t, u.view.len));
+                    const auto* text = load<const char*>(ptr + offsetof(kovar_str_t, u.view.ptr));
                     if (len && !text) return false;
                     if (len) result.text = {text, len};
                     return true;
@@ -1348,7 +1348,7 @@ private:
         return evaluate_program(expression, row, result);
     }
 
-    KEEL_HTML_NOINLINE bool evaluate_program(const detail::HtmlExpression& expression,
+    KOVAR_HTML_NOINLINE bool evaluate_program(const detail::HtmlExpression& expression,
                                              const SsrRowScope* row, SsrValue& result) noexcept {
         std::array<SsrValue, kMaxViewDepth> stack;
         size_t size = 0;
@@ -1407,7 +1407,7 @@ private:
         return true;
     }
 
-    KEEL_HTML_NOINLINE bool render_css(const HtmlInstruction& instruction, SsrValue value) noexcept {
+    KOVAR_HTML_NOINLINE bool render_css(const HtmlInstruction& instruction, SsrValue value) noexcept {
         const auto css = css_property(instruction.property);
         bool began = false;
         const bool valid_or_written = write_css_value(css, value.bits, value.text, [&](std::string_view part) {
@@ -1427,11 +1427,11 @@ private:
         return true;
     }
 
-    static constexpr auto row_prefix = "<!--keel-row:"sv;
+    static constexpr auto row_prefix = "<!--kovar-row:"sv;
     static constexpr auto row_suffix = "-->"sv;
     static constexpr size_t short_key_limit = 32;
 
-    KEEL_HTML_NOINLINE bool write_long_row_start(std::string_view key) noexcept {
+    KOVAR_HTML_NOINLINE bool write_long_row_start(std::string_view key) noexcept {
         auto sink = [this](std::string_view bytes) { return write(bytes); };
         return write(row_prefix) && encode_bytes<false>(key, sink) && write(row_suffix);
     }
@@ -1486,7 +1486,7 @@ private:
                 row.key = format_key(buffer, key.bits);
             }
             if (!write_row_start<StringKeys>(*row.key, row_start) ||
-                !render_template(child.target, &row) || !write("<!--/keel-row-->")) return false;
+                !render_template(child.target, &row) || !write("<!--/kovar-row-->")) return false;
         }
         return true;
     }
@@ -1506,7 +1506,7 @@ private:
         return true;
     }
 
-    KEEL_HTML_NOINLINE bool render_child(const detail::HtmlChild& child, const SsrRowScope* row) noexcept {
+    KOVAR_HTML_NOINLINE bool render_child(const detail::HtmlChild& child, const SsrRowScope* row) noexcept {
         if (child.kind == ChildKind::View) {
             if (!data_.render_child) return false;
             const auto result = data_.render_child(data_.context, program_.child_imports[child.target], row, out_);
@@ -1577,7 +1577,7 @@ Literal fold_expression(const detail::HtmlExpression& expression) {
     }
 }
 
-#undef KEEL_HTML_NOINLINE
+#undef KOVAR_HTML_NOINLINE
 
 } // namespace
 
@@ -1681,4 +1681,4 @@ SsrRenderResult render_ssr_stream(const SsrCompiledView& view, const SsrDataSour
     return HtmlRenderer(*view.program_, data, out, scratch).render();
 }
 
-} // namespace keel::view_backend
+} // namespace kovar::view_backend

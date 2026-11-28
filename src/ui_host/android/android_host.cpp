@@ -1,8 +1,8 @@
-#include "keel/ui_host/android_host.hpp"
+#include "kovar/ui_host/android_host.hpp"
 
 #include <cmath>
 
-namespace keel::ui_host {
+namespace kovar::ui_host {
 namespace {
 
 constexpr auto max_frame_size = std::numeric_limits<int32_t>::max();
@@ -61,7 +61,7 @@ void validate_floats(std::initializer_list<float> values) {
     }
 }
 
-void encode(Frame& frame, ui::MountBatch batch, KeelMountOp op) {
+void encode(Frame& frame, ui::MountBatch batch, KovarMountOp op) {
     using enum AndroidMountOpcode;
     switch (static_cast<ui::MountOpcode>(op.opcode)) {
     case ui::MountOpcode::CreateNode: {
@@ -205,4 +205,4 @@ ui::AgentDecision AndroidNativeHost::confirm(std::string_view prompt, ui::AgentH
     return state_->confirm(prompt, deadline, cancel);
 }
 
-} // namespace keel::ui_host
+} // namespace kovar::ui_host
