@@ -166,6 +166,17 @@ void fake_tools(const fs::path& self, const fs::path& tools) {
 #endif
 }
 
+#ifdef _WIN32
+void batch_arguments_reject_cmd_expansion(const fs::path& tools) {
+    for (const auto& argument : {"%PATH%", "literal!", "embedded\"quote", "line\nbreak"}) {
+        const auto rejected = run_process(tools / "gradle.bat", {argument});
+        check(rejected.status == 126 && rejected.out.empty() &&
+              rejected.err.find("cannot run") != std::string::npos,
+              std::string("unsafe batch argument was launched: ") + argument);
+    }
+}
+#endif
+
 constexpr std::string_view test_arch() {
 #if defined(__aarch64__) || defined(_M_ARM64)
     return "aarch64";
@@ -182,6 +193,9 @@ void package_cli(const fs::path& self, const fs::path& built_tool) {
     const auto tools = root / "tool chain";
     const auto log = root / "packager-log";
     fake_tools(self, tools);
+#ifdef _WIN32
+    batch_arguments_reject_cmd_expansion(tools);
+#endif
     environment("KEEL_UI_PACKAGE_TEST_LOG", log.string());
     const auto tool = tools / built_tool.filename();
     fs::copy_file(built_tool, tool);

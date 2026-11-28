@@ -399,7 +399,13 @@ static bool process_append_cmd_arg(wchar_t* line, size_t* used, const wchar_t* a
                                    bool leading_space) {
     const size_t length = wcslen(arg);
     const size_t extra = length + (leading_space ? 1 : 0) + 2;
-    if (wcschr(arg, L'"') || extra > 32766 - *used) return false;
+    /* cmd.exe expands %VAR% even inside quotes. Delayed expansion is
+     * disabled below, but reject its marker as well so a future launcher
+     * change cannot silently regain the injection surface. Quotes and line
+     * breaks can terminate or split the /c command string. */
+    if (wcschr(arg, L'"') || wcschr(arg, L'%') || wcschr(arg, L'!') ||
+        wcschr(arg, L'\r') || wcschr(arg, L'\n') || extra > 32766 - *used)
+        return false;
     if (leading_space) line[(*used)++] = L' ';
     line[(*used)++] = L'"';
     wmemcpy(line + *used, arg, length);
@@ -462,7 +468,7 @@ static bool process_start(process_t* process, const char* const argv[], const ch
     size_t used = 0;
     if (batch) {
         if (!append_windows_arg(line, &used, command) ||
-            !process_append_text(line, &used, L" /d /s /c \"")) goto done;
+            !process_append_text(line, &used, L" /d /v:off /s /c \"")) goto done;
         wchar_t* arg = process_widen(argv[0]);
         bool ok = arg && process_append_cmd_arg(line, &used, executable, false);
         free(arg);
