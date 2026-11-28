@@ -467,6 +467,37 @@ void a_pending_approval_is_single_flight() {
     check(approvals == 1 && approval_control.writes == 0 && field.writes == 1);
 }
 
+void cross_thread_commit_callback() {
+    ViewFixture view;
+    view.input("Input", "Remote field", CodecId::GermanString24);
+    auto bridge = view.load();
+    Controller field{.state = {.value = word("before")}};
+    std::promise<void> callback_done;
+    auto callback_finished = callback_done.get_future();
+    std::thread callback;
+    auto binding = field.bind(1);
+    binding.dispatch = [&](const AgentInvocation& call, auto) {
+        auto result = field.write(call);
+        callback = std::thread([&] {
+            bridge->record_change(call.target, word("before"), word("after"),
+                                  {ChangeSource::Agent, call.change.reason, true, call.change.turn_id});
+            callback_done.set_value();
+        });
+        if (callback_finished.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+            return AgentDispatch{.committed = true, .error = "commit callback blocked"};
+        return result;
+    };
+    bridge->mount(std::move(binding));
+
+    const Reply reply(bridge->act(R"({"steps":[{"ref":"Remote field","action":"set_value","args":["after"]}]})"));
+    if (callback.joinable()) callback.join();
+    const Reply history(bridge->history());
+    check(reply.at("ok").flag() && reply.at("steps").items().size() == 1 &&
+          reply.at("steps").items()[0].at("committed").flag());
+    check(history.items().size() == 1 && history.items()[0].at("value").text() == "after");
+    check(field.writes == 1 && field.state.value == word("after"));
+}
+
 void committed_postcondition_and_simulator() {
     ViewFixture view;
     view.input("Input", "Display name", CodecId::GermanString24);
@@ -678,6 +709,7 @@ int main(int argc, char** argv) {
         preflight_and_reveal();
         approval_drift_and_partial_turns();
         a_pending_approval_is_single_flight();
+        cross_thread_commit_callback();
         committed_postcondition_and_simulator();
         undo_preserves_human_edits();
         undo_drift_and_keyed_removal();

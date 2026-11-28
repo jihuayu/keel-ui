@@ -1008,26 +1008,40 @@ struct AgentBridge::Impl {
         const auto before_revision = revision(key);
         const auto before = node.policy.mask == Secret ? std::nullopt : node.read().value;
         AgentDispatch result;
+        bool dispatched = false;
         try {
             if (node.binding.validate) result.error = node.binding.validate(call);
-            if (!result.error && !cancel.stop_requested()) result = node.binding.dispatch(call, cancel);
+            if (!result.error && !cancel.stop_requested()) {
+                dispatched = true;
+                turn.lock.unlock();
+                try {
+                    result = node.binding.dispatch(call, cancel);
+                } catch (...) {
+                    turn.lock.lock();
+                    throw;
+                }
+                turn.lock.lock();
+            }
         } catch (...) {
             result.error = "controller rejected the action";
         }
 
+        if (!dispatched && cancel.stop_requested()) return {false, failed("cancelled", node)};
+        const auto current = live(node.handle);
+        if (!current) return {result.committed, failed("stale_ref", node)};
+
         // Once authorized, acknowledge a blind write independently of its
         // private validation result, commit notification and value readback.
         if (node.policy.mask == Secret) {
-            record(node, key, {}, {}, call.change);
+            record(*current, key, {}, {}, call.change);
             return {true, {}};
         }
 
         if (!result.committed)
             return {false, failed(cancel.stop_requested() ? "cancelled" : "validation_failed", node, result.error)};
-        const auto current = live(node.handle);
-        const auto after = current ? current->read().value : std::nullopt;
-        if (before != after && revision(key) == before_revision && current)
-            record(node, key, before, after, call.change);
+        const auto after = current->read().value;
+        if (before != after && revision(key) == before_revision)
+            record(*current, key, before, after, call.change);
 
         if (result.error) return {true, failed("validation_failed", node, result.error)};
         if (step.action == "set_value" || step.action == "clear" ||
