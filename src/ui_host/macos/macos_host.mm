@@ -346,16 +346,22 @@ struct Node {
         auto* label = (KeelPreparedLabel*)field;
         const float width = std::max<CGFloat>(0, label.bounds.size.width - 2 * label.layer.borderWidth);
         if (width == legacy_width) return;
-        label->prepared = ui::prepare_native_text(utf8(label.stringValue), text_spec.font_token,
-            text_spec.font_size, width, text_spec.tabular_nums ? ui::FontVariantNumeric::TabularNums
-                                                             : ui::FontVariantNumeric::Normal);
+        const bool tabular_nums = text_spec.tabular_nums ||
+            (text_spec.font_token & apple_common::tabular_nums) != 0;
+        label->prepared = ui::prepare_native_text(
+            utf8(label.stringValue), text_spec.font_token & ~apple_common::tabular_nums,
+            text_spec.font_size, width, tabular_nums ? ui::FontVariantNumeric::TabularNums
+                                                     : ui::FontVariantNumeric::Normal);
         legacy_width = width;
         label.needsDisplay = YES;
     }
 
     void set_text(NSString* string, uint32_t font_token, float font_size) {
         if (field) {
-            NSFont* font = CFBridgingRelease(ui::create_coretext_font(font_token, font_size, ui::FontVariantNumeric::Normal));
+            const bool tabular_nums = (font_token & apple_common::tabular_nums) != 0;
+            NSFont* font = CFBridgingRelease(ui::create_coretext_font(
+                font_token & ~apple_common::tabular_nums, font_size,
+                tabular_nums ? ui::FontVariantNumeric::TabularNums : ui::FontVariantNumeric::Normal));
             if (![field.font isEqual:font]) field.font = font;
             if (![field.stringValue isEqualToString:string]) field.stringValue = string;
         } else {
@@ -1159,7 +1165,10 @@ std::string MacOsNativeHost::accessibility_tree_json() const {
 
 ui::ShapedText MacOsNativeHost::measure_text(std::string_view text, uint32_t font_token,
                                              float font_size, float width) {
-    return ui::prepare_native_text(text, font_token, font_size, width)->bounds;
+    const bool tabular_nums = (font_token & apple_common::tabular_nums) != 0;
+    return ui::prepare_native_text(
+        text, font_token & ~apple_common::tabular_nums, font_size, width,
+        tabular_nums ? ui::FontVariantNumeric::TabularNums : ui::FontVariantNumeric::Normal)->bounds;
 }
 
 namespace {
