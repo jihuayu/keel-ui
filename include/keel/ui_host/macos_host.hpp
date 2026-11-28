@@ -125,4 +125,85 @@ private:
     std::unique_ptr<State> state_;
 };
 
+struct MacOsAgentHandle {
+    uint32_t idx = 0;
+    uint64_t generation = 0;
+    bool operator==(const MacOsAgentHandle&) const = default;
+};
+
+enum class MacOsAgentDecision : uint8_t { Deny, Allow, Cancel };
+
+// Mirrors the policy-filtered semantic state consumed by the web adapter. Raw
+// Secret/Redact values may live here; snapshots, queries and receipts mask them.
+struct MacOsAgentState {
+    std::optional<view_backend::Literal> value;
+    std::optional<bool> is_set;
+    std::optional<bool> is_open;
+    std::optional<std::string> error;
+    uint64_t version = 0;
+};
+
+struct MacOsAgentInvocation {
+    MacOsAgentHandle target{};
+    size_t index = 0;
+    std::string_view action;
+    std::span<const view_backend::Literal> args;
+    uint64_t turn_id = 0;
+    bool reveal = false;
+};
+
+struct MacOsAgentDispatch {
+    bool committed = false;
+    std::optional<std::string> error;
+};
+
+// The trusted renderer installs one mount per live logical control, including
+// controls behind closed disclosures. Descriptors are already authenticated
+// against the view/sidecar pair; policy_kind may be absent only for unknown
+// origin defaults, which are treated as Allow unless origin is Sensitive.
+struct MacOsAgentMount {
+    view_backend::AgentNodeDescriptor descriptor;
+    std::optional<view_backend::AgentPolicy> output_mask;
+    std::optional<MacOsAgentHandle> parent;
+    std::string key;
+    std::function<std::string()> row_text;
+    std::function<MacOsAgentState()> read;
+    std::function<MacOsAgentDispatch(const MacOsAgentInvocation&)> dispatch;
+};
+
+struct MacOsAgentOptions {
+    // Called after generation/policy checks and before dispatch. Returning
+    // Allow consumes the approval once; Deny/Cancel map to approval_denied or
+    // cancelled. When unset, the bridge presents the host's non-activating
+    // prompt and denies the step without executing it.
+    std::function<MacOsAgentDecision(std::string_view prompt,
+                                     const MacOsAgentInvocation&)> confirm;
+    bool present_non_activating_prompt = true;
+};
+
+class MacOsAgentBridge {
+public:
+    explicit MacOsAgentBridge(MacOsNativeHost* host = nullptr,
+                              MacOsAgentOptions options = {});
+    ~MacOsAgentBridge();
+
+    MacOsAgentBridge(const MacOsAgentBridge&) = delete;
+    MacOsAgentBridge& operator=(const MacOsAgentBridge&) = delete;
+
+    MacOsAgentHandle mount(MacOsAgentMount mount);
+    bool unmount(MacOsAgentHandle handle);
+    [[nodiscard]] bool is_live(MacOsAgentHandle handle) const noexcept;
+    void set_host(MacOsNativeHost* host) noexcept;
+    void set_options(MacOsAgentOptions options);
+
+    // Wire-shaped JSON matching contracts/agent_bridge_protocol.md.
+    [[nodiscard]] std::string snapshot();
+    [[nodiscard]] std::string query(std::string_view request);
+    [[nodiscard]] std::string act(std::string_view request);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 } // namespace keel::ui_host

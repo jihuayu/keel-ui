@@ -1,5 +1,6 @@
 #include "keel/ui/sim_window.hpp"
 #include "keel/ui_host/macos_host.hpp"
+#include "keel/common/json.hpp"
 
 #import <Cocoa/Cocoa.h>
 #import <CoreText/CoreText.h>
@@ -8,14 +9,23 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <map>
 #include <source_location>
+#include <sstream>
 #include <thread>
+#include <variant>
 
 namespace {
 
 using namespace keel::ui;
 using keel::ui_host::MacOsNativeHost;
+using namespace keel::ui_host;
+using namespace keel::view_backend;
+using keel::common::Json;
+using keel::common::JsonReader;
 using enum MountOpcode;
 using enum PrimitiveKind;
 
@@ -32,6 +42,153 @@ size_t count_ops(MountBatch batch, MountOpcode opcode) {
         count += batch.op(i).opcode == static_cast<uint8_t>(opcode);
     }
     return count;
+}
+
+struct JsonReply {
+    explicit JsonReply(std::string message)
+        : wire(std::move(message)), json(JsonReader(wire).read()) {}
+    JsonReply(const JsonReply&) = delete;
+    JsonReply& operator=(const JsonReply&) = delete;
+
+    const Json::Array& items() const { return json.items(); }
+    const Json& at(std::string_view key) const { return json.at(key); }
+    std::string code() const {
+        return json.at("failed_step").at("code").text();
+    }
+    const Json* entry(std::string_view label) const {
+        for (const auto& entry : json.items()) {
+            if (entry.at("label").text() == label) return &entry;
+        }
+        return nullptr;
+    }
+
+    std::string wire;
+    Json json;
+};
+
+bool json_equal(const Json& left, const Json& right) {
+    if (left.value.index() != right.value.index()) return false;
+    if (const auto* value = std::get_if<bool>(&left.value)) {
+        return *value == std::get<bool>(right.value);
+    }
+    if (const auto* value = std::get_if<Json::Number>(&left.value)) {
+        return value->text == std::get<Json::Number>(right.value).text;
+    }
+    if (const auto* value = std::get_if<std::string>(&left.value)) {
+        return *value == std::get<std::string>(right.value);
+    }
+    if (const auto* value = std::get_if<Json::Array>(&left.value)) {
+        const auto& other = std::get<Json::Array>(right.value);
+        if (value->size() != other.size()) return false;
+        for (size_t i = 0; i < value->size(); ++i) {
+            if (!json_equal((*value)[i], other[i])) return false;
+        }
+        return true;
+    }
+    if (const auto* value = std::get_if<Json::Object>(&left.value)) {
+        const auto& other = std::get<Json::Object>(right.value);
+        if (value->size() != other.size()) return false;
+        for (const auto& [key, member] : *value) {
+            const auto found = other.find(key);
+            if (found == other.end() || !json_equal(member, found->second)) return false;
+        }
+        return true;
+    }
+    return true;
+}
+
+std::string read_text(std::string_view relative) {
+    const auto path = std::filesystem::path(KEEL_UI_SOURCE_DIR) / relative;
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("cannot open fixture " + path.string());
+    std::ostringstream contents;
+    contents << input.rdbuf();
+    return contents.str();
+}
+
+AgentPolicy parse_policy(std::string_view name) {
+    if (name == "Allow") return AgentPolicy::Allow;
+    if (name == "Confirm") return AgentPolicy::Confirm;
+    if (name == "Secret") return AgentPolicy::Secret;
+    if (name == "Hidden") return AgentPolicy::Hidden;
+    if (name == "Redact") return AgentPolicy::Redact;
+    if (name == "Deny") return AgentPolicy::Deny;
+    throw std::runtime_error("unknown fixture policy");
+}
+
+AgentNodeDescriptor parse_descriptor(const Json& json,
+                                     std::optional<AgentPolicy>& output_mask) {
+    AgentNodeDescriptor descriptor;
+    descriptor.template_id = *json.at("template_id").number<uint32_t>();
+    descriptor.structural_slot_id = *json.at("structural_slot_id").number<uint32_t>();
+    descriptor.component_kind = json.at("component_kind").text();
+    descriptor.label = json.at("label").text();
+    for (const auto& section : json.at("section_chain").items()) {
+        descriptor.section_chain.push_back(section.text());
+    }
+    descriptor.policy_kind = parse_policy(json.at("policy_kind").text());
+    descriptor.agent_flags = *json.at("agent_flags").number<uint8_t>();
+    if (json.at("confirmation_prompt").source.size()) {
+        descriptor.confirmation_prompt = json.at("confirmation_prompt").text();
+    }
+    if (json.at("output_mask").source.size()) {
+        output_mask = parse_policy(json.at("output_mask").text());
+    }
+    const auto& domain = json.at("value_domain");
+    const auto kind = domain.at("kind").text();
+    if (kind == "Bool") descriptor.value_domain.kind = AgentDomainKind::Bool;
+    else if (kind == "Text") descriptor.value_domain.kind = AgentDomainKind::Text;
+    else if (kind == "Number") descriptor.value_domain.kind = AgentDomainKind::Number;
+    else if (kind == "ClosedItems") descriptor.value_domain.kind = AgentDomainKind::ClosedItems;
+    if (descriptor.value_domain.kind == AgentDomainKind::ClosedItems) {
+        for (const auto& item : domain.at("items").items()) {
+            AgentItem parsed;
+            parsed.label = item.at("label").text();
+            const auto& value = item.at("value");
+            if (const auto* text = std::get_if<std::string>(&value.value)) {
+                parsed.value = *text;
+            } else if (const auto* flag = std::get_if<bool>(&value.value)) {
+                parsed.value = *flag;
+            } else {
+                parsed.value = *value.number<int64_t>();
+            }
+            descriptor.value_domain.items.push_back(std::move(parsed));
+        }
+    }
+    for (const auto& action : json.at("actions").items()) {
+        AgentAction parsed;
+        parsed.name = action.at("name").text();
+        parsed.callback_import = *action.at("callback_import").number<uint32_t>();
+        for (const auto& codec : action.at("args").items()) {
+            parsed.args.push_back(static_cast<CodecId>(*codec.number<uint16_t>()));
+        }
+        descriptor.actions.push_back(std::move(parsed));
+    }
+    return descriptor;
+}
+
+std::string descriptor_key(const AgentNodeDescriptor& descriptor) {
+    std::string key;
+    for (const auto& section : descriptor.section_chain) {
+        key += section;
+        key += '\x1f';
+    }
+    key += descriptor.label;
+    return key;
+}
+
+std::string entry_key(const Json& entry) {
+    std::string key;
+    for (const auto& section : entry.at("section_chain").items()) {
+        key += section.text();
+        key += '\x1f';
+    }
+    key += entry.at("label").text();
+    return key;
+}
+
+Literal text_value(std::string text) {
+    return Literal{CodecId::GermanString24, 0, std::move(text)};
 }
 
 NSView* native(const MacOsNativeHost& host, NodeId id) {
@@ -224,6 +381,11 @@ void test_native_mount_and_parity() {
     Workspace ws;
     check(ws.host.node_count() == 18);
     check_parity(ws);
+    const auto accessibility = ws.host.accessibility_tree_json();
+    check(accessibility.find("\"label\":\"Refresh\"") != std::string::npos);
+    const auto accessibility_json = JsonReader(accessibility).read();
+    check(std::holds_alternative<Json::Object>(accessibility_json.value));
+    check(!accessibility_json.at("children").items().empty());
 
     auto* label = (NSTextField*)native(ws.host, ws.title);
     check([label isKindOfClass:NSTextField.class] && !label.editable);
@@ -619,6 +781,257 @@ void test_ime_and_selection_survive_agent_updates() {
     }
 }
 
+void test_agent_settings_fixture_parity() {
+    @autoreleasepool {
+        auto manifest_json = JsonReader(read_text(
+            "conformance/fixtures/settings_page.agent.v1.json")).read();
+        std::map<std::string, std::pair<AgentNodeDescriptor,
+                                        std::optional<AgentPolicy>>> descriptors;
+        for (const auto& node : manifest_json.at("nodes").items()) {
+            std::optional<AgentPolicy> output_mask;
+            auto descriptor = parse_descriptor(node, output_mask);
+            descriptors.emplace(descriptor_key(descriptor),
+                                std::make_pair(std::move(descriptor), output_mask));
+        }
+
+        auto expected = JsonReader(read_text(
+            "conformance/fixtures/settings_snapshot.expected.json")).read();
+        MacOsAgentBridge bridge;
+        size_t visible = 0;
+        std::vector<std::shared_ptr<MacOsAgentState>> states;
+        for (const auto& entry : expected.at("entries").items()) {
+            if (entry.at("component").text() == "closed") continue;
+            ++visible;
+            const auto found = descriptors.find(entry_key(entry));
+            check(found != descriptors.end(), "expected snapshot entry lacked a descriptor");
+            const auto& [descriptor, output_mask] = found->second;
+            auto state = std::make_shared<MacOsAgentState>();
+            const auto label = descriptor.label;
+            std::string raw;
+            if (label == "API token") raw = "fixture-token-initial";
+            else if (label == "Billing email") raw = "billing@example.invalid";
+            else if (const auto& value = entry.at("value");
+                     std::holds_alternative<std::string>(value.value)) {
+                raw = value.text();
+            }
+            if (!raw.empty()) {
+                if (descriptor.value_domain.kind == AgentDomainKind::ClosedItems ||
+                    descriptor.value_domain.kind == AgentDomainKind::Text) {
+                    state->value = text_value(raw);
+                } else if (descriptor.value_domain.kind == AgentDomainKind::Bool) {
+                    state->value = Literal{CodecId::Bool, raw == "true" ? 1u : 0u, {}};
+                }
+            }
+            if (entry.at("is_set").flag()) state->is_set = true;
+            if (entry.at("is_open").flag()) state->is_open = true;
+            states.push_back(state);
+            MacOsAgentMount binding;
+            binding.descriptor = descriptor;
+            binding.output_mask = output_mask;
+            binding.read = [state] { return *state; };
+            binding.dispatch = [](const auto&) { return MacOsAgentDispatch{true, {}}; };
+            bridge.mount(std::move(binding));
+        }
+
+        JsonReply reply(bridge.snapshot());
+        check(reply.items().size() == visible, "Settings snapshot entry count diverged");
+        for (const auto& entry : expected.at("entries").items()) {
+            if (entry.at("component").text() == "closed") continue;
+            const Json* actual = nullptr;
+            for (const auto& candidate : reply.items()) {
+                if (entry_key(candidate) == entry_key(entry)) {
+                    actual = &candidate;
+                    break;
+                }
+            }
+            check(actual != nullptr, "Settings snapshot omitted a visible entry");
+            check(actual->at("component").text() == entry.at("component").text());
+            check(actual->at("policy_kind").text() == entry.at("policy_kind").text());
+            check(json_equal(actual->at("actions"), entry.at("actions")),
+                  "Settings action projection diverged");
+            if (entry.at("value").source.size()) {
+                check(json_equal(actual->at("value"), entry.at("value")),
+                      "Settings value projection diverged");
+            }
+            if (entry.at("items").source.size()) {
+                check(json_equal(actual->at("items"), entry.at("items")),
+                      "Settings closed-domain projection diverged");
+            }
+            if (entry.at("is_set").source.size()) {
+                check(actual->at("is_set").flag() == entry.at("is_set").flag());
+            }
+            if (entry.at("filled").source.size()) {
+                check(actual->at("filled").flag() == entry.at("filled").flag());
+            }
+        }
+        check(reply.wire.find("fixture-token-initial") == std::string::npos);
+        check(reply.wire.find("billing@example.invalid") == std::string::npos);
+        check(reply.entry("API token")->at("value").text() == "[redacted]");
+        check(reply.entry("Billing email")->at("value").text() == "[redacted]");
+        check(reply.entry("Reset project")->at("actions").items().empty());
+    }
+}
+
+void test_agent_actions_policies_and_generations() {
+    @autoreleasepool {
+        auto manifest_json = JsonReader(read_text(
+            "conformance/fixtures/settings_page.agent.v1.json")).read();
+        std::map<std::string, AgentNodeDescriptor> descriptors;
+        for (const auto& node : manifest_json.at("nodes").items()) {
+            std::optional<AgentPolicy> ignored;
+            auto descriptor = parse_descriptor(node, ignored);
+            descriptors.emplace(descriptor_key(descriptor), std::move(descriptor));
+        }
+        const auto& project = descriptors.at("General\x1f" "Project name");
+        const auto& secret = descriptors.at("General\x1f" "API token");
+        const auto& redact = descriptors.at("General\x1f" "Billing email");
+        const auto& deny = descriptors.at("General\x1f" "Reset project");
+        const auto& confirm = descriptors.at(
+            "Members\x1f" "Member actions\x1f" "Delete member");
+        const auto& tabs = descriptors.at("Settings");
+        const auto& hidden = descriptors.at("General\x1f" "Recovery codes");
+
+        struct Field {
+            MacOsAgentState state;
+            size_t writes = 0;
+            MacOsAgentHandle handle;
+        };
+        Field project_field{.state = {.value = text_value("Keel UI")}};
+        Field secret_field{.state = {.value = text_value("fixture-token-initial")}};
+        Field redact_field{.state = {.value = text_value("billing@example.invalid"),
+                                     .is_set = true}};
+        Field deny_field;
+        Field confirm_field;
+        Field tabs_field{.state = {.value = text_value("general")}};
+        Field hidden_field;
+
+        MacOsNativeHost host;
+        MacOsAgentBridge bridge(&host);
+        std::string confirmation_prompt;
+        size_t confirmations = 0;
+        bridge.set_options({
+            .confirm = [&](std::string_view prompt, const auto&) {
+                confirmation_prompt = std::string(prompt);
+                ++confirmations;
+                return MacOsAgentDecision::Allow;
+            },
+        });
+
+        const auto bind = [&](Field& field, const AgentNodeDescriptor& descriptor,
+                              std::string row_text = {}) {
+            MacOsAgentMount binding;
+            binding.descriptor = descriptor;
+            binding.row_text = row_text.empty() ? std::function<std::string()>{}
+                : [row_text = std::move(row_text)] { return row_text; };
+            binding.read = [&field] { return field.state; };
+            binding.dispatch = [&field](const MacOsAgentInvocation& invocation) {
+                ++field.writes;
+                ++field.state.version;
+                if (invocation.action == "clear") field.state.value.reset();
+                else if (!invocation.args.empty()) field.state.value = invocation.args.front();
+                if (invocation.action == "open") field.state.is_open = true;
+                return MacOsAgentDispatch{true, {}};
+            };
+            field.handle = bridge.mount(std::move(binding));
+            return field.handle;
+        };
+        bind(project_field, project);
+        bind(secret_field, secret);
+        bind(redact_field, redact);
+        bind(deny_field, deny);
+        bind(confirm_field, confirm, "Mateo Cruz");
+        bind(tabs_field, tabs);
+        bind(hidden_field, hidden);
+
+        JsonReply before(bridge.snapshot());
+        check(before.entry("Recovery codes") == nullptr, "Hidden descriptor leaked");
+        check(before.entry("Delete member")->at("confirmation_prompt").text() ==
+                  "Delete this project member?");
+        check(before.wire.find("fixture-token-initial") == std::string::npos);
+        auto query = JsonReader(bridge.query(R"({"text":"Project name"})")).read();
+        check(query.at("entries").items().size() == 1);
+        check(query.at("entries").items()[0].at("label").text() == "Project name");
+        query = JsonReader(bridge.query(R"({"text":"Recovery"})")).read();
+        check(query.at("entries").items().empty());
+
+        JsonReply invalid(bridge.act(R"({"steps":[
+            {"ref":"General > Project name","action":"set_value","args":["Would apply"]},
+            {"ref":"Settings","action":"set_value","args":["bogus"]}]})"));
+        check(invalid.code() == "invalid_structure");
+        check(invalid.at("failed_step").at("index").number<size_t>() == 1);
+        check(invalid.at("steps").items().empty());
+        check(project_field.writes == 0 && tabs_field.writes == 0);
+        check(bridge.act(R"({"steps":[{"ref":"Settings","action":"set_value","args":["bogus"]}]})")
+                  .find("\"code\":\"invalid_structure\"") != std::string::npos);
+
+        JsonReply denied(bridge.act(
+            R"({"steps":[{"ref":"General > Reset project","action":"press","args":[]}]})"));
+        check(denied.code() == "policy_denied" && denied.at("steps").items().empty());
+
+        JsonReply secret_expect(bridge.act(
+            R"({"steps":[{"ref":"General > API token","action":"expect","args":["fixture-token-initial"]}]})"));
+        check(secret_expect.code() == "policy_denied" && secret_field.writes == 0);
+        JsonReply secret_write(bridge.act(
+            R"({"steps":[{"ref":"General > API token","action":"set_value","args":["new-secret"]}]})"));
+        check(secret_write.at("ok").flag() && secret_field.writes == 1);
+        check(secret_write.wire.find("new-secret") == std::string::npos);
+        check(secret_write.wire.find("fixture-token-initial") == std::string::npos);
+        JsonReply secret_after(bridge.snapshot());
+        check(secret_after.wire.find("new-secret") == std::string::npos);
+        check(secret_after.entry("API token")->at("value").text() == "[redacted]");
+        JsonReply secret_clear(bridge.act(
+            R"({"steps":[{"ref":"General > API token","action":"clear","args":[]}]})"));
+        check(secret_clear.at("ok").flag() && secret_field.writes == 2);
+        check(secret_clear.wire.find("[redacted]") != std::string::npos);
+
+        JsonReply redact_predicate(bridge.act(
+            R"({"steps":[{"ref":"General > Billing email","action":"expect","args":["is_set"]}]})"));
+        check(redact_predicate.at("ok").flag());
+        check(!redact_predicate.at("steps").items()[0].at("committed").flag());
+        check(redact_predicate.at("values").source.find("[redacted]") != std::string_view::npos);
+        JsonReply redact_raw(bridge.act(
+            R"({"steps":[{"ref":"General > Billing email","action":"expect","args":["billing@example.invalid"]}]})"));
+        check(redact_raw.code() == "policy_denied");
+
+        JsonReply confirmed(bridge.act(R"({"steps":[
+            {"ref":"Mateo Cruz","action":"press","args":[]}]})"));
+        check(confirmed.at("ok").flag() && confirm_field.writes == 1);
+        check(confirmations == 1 && confirmation_prompt == "Delete this project member?");
+
+        host.set_human_editing(true);
+        JsonReply guarded(bridge.act(
+            R"({"steps":[{"ref":"General > Project name","action":"set_value","args":["agent"]}]})"));
+        check(guarded.code() == "human_editing" && project_field.writes == 0);
+        host.set_human_editing(false);
+
+        JsonReply old_snapshot(bridge.snapshot());
+        const std::string old_ref = old_snapshot.entry("Project name")->at("ref").text();
+        const auto old_handle = project_field.handle;
+        check(bridge.unmount(old_handle));
+        const auto next_handle = bind(project_field, project);
+        check(next_handle.idx == old_handle.idx && next_handle.generation != old_handle.generation);
+        JsonReply stale(bridge.act("{\"steps\":[{\"ref\":\"" + old_ref +
+            R"(","action":"set_value","args":["stale"]}]})"));
+        check(stale.code() == "stale_ref" && stale.at("steps").items().empty());
+        JsonReply descriptor_ref(bridge.act(
+            R"({"steps":[{"ref":"d:2:1","action":"set_value","args":["stale"]}]})"));
+        check(descriptor_ref.code() == "stale_ref");
+        JsonReply current(bridge.act(
+            R"({"steps":[{"ref":"General > Project name","action":"set_value","args":["current"]}]})"));
+        check(current.at("ok").flag());
+
+        bridge.set_options({});
+        JsonReply prompt(bridge.act(R"({"steps":[
+            {"ref":"Mateo Cruz","action":"press","args":[]}]})"));
+        check(prompt.code() == "approval_denied");
+        check(host.confirmation_visible());
+        check(host.confirmation_prompt() == "Delete this project member?");
+        check(!host.confirmation_can_become_key_window());
+        host.dismiss_confirmation();
+        check(!host.confirmation_visible());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -635,6 +1048,10 @@ int main() {
         std::cout << "PASS non-activating confirmation preserves focus\n";
         test_ime_and_selection_survive_agent_updates();
         std::cout << "PASS IME and selection survive agent updates\n";
-        std::cout << "6/6 macOS native host contracts passed\n";
+        test_agent_settings_fixture_parity();
+        std::cout << "PASS Settings fixture snapshot parity\n";
+        test_agent_actions_policies_and_generations();
+        std::cout << "PASS agent policies, confirmations, and generations\n";
+        std::cout << "8/8 macOS native host contracts passed\n";
     }
 }
