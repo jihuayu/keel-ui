@@ -675,6 +675,43 @@ void undo_drift_and_keyed_removal() {
     check(next.at("turn_id").number<uint64_t>() == 2);
 }
 
+void failed_undo_retries_original_baseline() {
+    ViewFixture view;
+    view.input("Slider", "Volume", CodecId::U32);
+    auto bridge = view.load();
+    Controller volume{.state = {.value = number(1)}};
+    bool fail_restore = true;
+    auto binding = volume.bind(1);
+    binding.dispatch = [&](const AgentInvocation& call, auto) {
+        if (call.change.reason == ChangeReason::Restore && fail_restore) {
+            fail_restore = false;
+            ++volume.writes;
+            ++volume.state.version;
+            volume.state.value = number(9);
+            return AgentDispatch{.committed = true};
+        }
+        return volume.write(call);
+    };
+    bridge->mount(std::move(binding));
+
+    const Reply set(bridge->act(R"({"steps":[{"ref":"Volume","action":"set_value","args":[2]}]})"));
+    check(set.at("ok").flag() && volume.state.value == number(2));
+    const Reply failed(bridge->undo_source(UndoSource::Agent));
+    check(failed.at("reverted_entry_ids").items().empty() && failed.at("skipped").items().size() == 1);
+    check(failed.at("skipped").items()[0].at("code").text() == "validation_failed");
+    check(volume.state.value == number(9) && volume.writes == 2);
+
+    const Reply retry(bridge->undo_source(UndoSource::Agent));
+    check(retry.at("skipped").items().empty() && retry.at("reverted_entry_ids").items().size() == 1);
+    check(volume.state.value == number(1) && volume.writes == 3);
+    const Reply history(bridge->history());
+    check(history.items().size() == 3);
+    check(history.items()[1].at("reason").text() == "Restore" &&
+          history.items()[1].at("value").number<int>() == 9);
+    check(history.items()[2].at("reason").text() == "Restore" &&
+          history.items()[2].at("value").number<int>() == 1);
+}
+
 void reveal_and_snapshot_limits() {
     ViewFixture view;
     for (uint32_t i = 0; i < 25; ++i)
@@ -769,6 +806,7 @@ int main(int argc, char** argv) {
         host_read_failures_are_contained();
         undo_preserves_human_edits();
         undo_drift_and_keyed_removal();
+        failed_undo_retries_original_baseline();
         reveal_and_snapshot_limits();
         return 0;
     } catch (const std::exception& error) {

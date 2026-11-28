@@ -526,6 +526,7 @@ struct Change {
     ChangeMeta meta;
     bool redacted;
     bool reverted = false;
+    bool restoration_attempt = false;
 
     std::string json() const {
         return object_json({{"id", std::to_string(id)}, {"ref_id", json_quote(ref_id)},
@@ -664,11 +665,14 @@ struct AgentBridge::Impl {
     }
 
     void record(const Node& node, Field identity, std::optional<Literal> previous,
-                std::optional<Literal> value, ChangeMeta meta, const NodePtr& owner = {}) {
+                std::optional<Literal> value, ChangeMeta meta, const NodePtr& owner = {},
+                bool restoration_attempt = false) {
         if (!meta.committed || node.policy.hidden) return;
         // Restoration is a committed controller write initiated by history.
-        if (meta.source == ChangeSource::Agent && meta.reason == ChangeReason::Restore)
+        if (meta.source == ChangeSource::Agent && meta.reason == ChangeReason::Restore) {
             meta.source = ChangeSource::Programmatic;
+            restoration_attempt = true;
+        }
         identity.presence = bool(owner);
         const bool masked = node.policy.mask.has_value();
         const auto id = uint64_t(journal.size()) + 1;
@@ -679,6 +683,7 @@ struct AgentBridge::Impl {
         journal.push_back({id, std::move(identity), owner ? std::optional(field(*owner)) : std::nullopt,
             node.handle.generation, ref(display.handle), display.descriptor().label, key,
             masked ? std::nullopt : std::move(previous), masked ? std::nullopt : std::move(value), meta, masked});
+        journal.back().restoration_attempt = restoration_attempt;
     }
 
     bool within(const Node& node, const NodePtr& root) const {
@@ -1099,7 +1104,8 @@ struct AgentBridge::Impl {
 
     std::optional<Literal> surviving_value(const Change& initial) const {
         for (const auto& change : journal | std::views::reverse) {
-            if (change.field == initial.field && !change.reverted && change.meta.source != ChangeSource::Agent)
+            if (change.field == initial.field && !change.reverted && change.meta.source != ChangeSource::Agent &&
+                !change.restoration_attempt)
                 return change.value;
         }
         return initial.previous;
@@ -1155,7 +1161,7 @@ struct AgentBridge::Impl {
                 {"ref_id", json_quote(latest.ref_id)}, {"key", json_quote(latest.field.path.back().key)},
                 {"action", json_quote("restore")}, {"generation", std::to_string(restored->handle.generation)}}));
             record(*restored, latest.field, Literal{CodecId::Bool, 0, {}}, Literal{CodecId::Bool, 1, {}},
-                   {ChangeSource::Programmatic, ChangeReason::Restore}, target);
+                   {ChangeSource::Programmatic, ChangeReason::Restore}, target, true);
         }
         return {};
     }
