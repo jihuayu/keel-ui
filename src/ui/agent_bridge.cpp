@@ -1368,7 +1368,7 @@ struct AgentBridge::Impl {
         std::string detached;
     };
 
-    struct VirtualEntries {
+    struct QueryPage {
         std::vector<CollectedEntry> entries;
         std::optional<size_t> from;
         std::optional<std::string> failure;
@@ -1383,7 +1383,7 @@ struct AgentBridge::Impl {
         return result;
     }
 
-    std::string virtual_json(VirtualEntries result) const {
+    std::string query_page_json(QueryPage result) const {
         if (result.failure) return std::move(*result.failure);
         auto entries = resolved_entries(std::move(result.entries));
         Fields fields{{"entries", array_json(entries, std::identity{})}};
@@ -1391,8 +1391,8 @@ struct AgentBridge::Impl {
         return object_json(fields);
     }
 
-    std::optional<VirtualEntries> virtual_entries(const AgentQuery& request, const NodePtr& root,
-                                                  bool probed = false) const {
+    std::optional<QueryPage> virtual_entries(const AgentQuery& request, const NodePtr& root,
+                                             bool probed = false) const {
         if (!root || !live(root->handle) || root->policy.mask ||
             !(root->binding.virtual_source || root->binding.virtual_page) ||
             !(root->descriptor().agent_flags & FLAG_VIRTUAL_SOURCE)) return {};
@@ -1404,10 +1404,10 @@ struct AgentBridge::Impl {
             page = root->binding.virtual_source ? root->binding.virtual_source->page(request.from, limit)
                                                 : root->binding.virtual_page(request.from, limit);
         } catch (...) {
-            return VirtualEntries{.failure = object_json({{"code", json_quote("source_failed")}})};
+            return QueryPage{.failure = object_json({{"code", json_quote("source_failed")}})};
         }
         const WordMatch match(request.text);
-        VirtualEntries result;
+        QueryPage result;
         if (page.from && *page.from > request.from) result.from = page.from;
         for (const auto& item : std::span(page.rows).first(std::min(limit, page.rows.size()))) {
             const auto node = item.mounted ? live(*item.mounted) : nullptr;
@@ -1678,16 +1678,21 @@ std::string AgentBridge::Impl::query(Turn& turn, const AgentQuery& request, std:
         }
         root = resolved.matches.front();
     }
-    if (auto page = virtual_entries(request, root)) return virtual_json(std::move(*page));
-    if (!request.closed && !request.probe_closed) return query_entries(request, root);
+    auto page = virtual_entries(request, root);
+    if (!request.closed && !request.probe_closed)
+        return page ? query_page_json(std::move(*page)) : query_entries(request, root);
+    if (page && page->failure) return query_page_json(std::move(*page));
 
     const WordMatch match(request.text);
-    std::vector<CollectedEntry> entries;
-    for (const auto& [generation, node] : view) {
-        if (node->policy.hidden) continue;
-        const auto state = node->read();
-        if (within(*node, root) && matches_query(*node, state, request, match))
-            entries.push_back({node->handle, entry(*node, state)});
+    bool has_virtual_page = page.has_value();
+    auto result = std::move(page).value_or(QueryPage{});
+    if (!has_virtual_page) {
+        for (const auto& [generation, node] : view) {
+            if (node->policy.hidden) continue;
+            const auto state = node->read();
+            if (within(*node, root) && matches_query(*node, state, request, match))
+                result.entries.push_back({node->handle, entry(*node, state)});
+        }
     }
     Disclosures temporary;
     // Parents mount before their children. Re-seek by generation after
@@ -1709,9 +1714,13 @@ std::string AgentBridge::Impl::query(Turn& turn, const AgentQuery& request, std:
             details.emplace_back("code", json_quote(failure->code));
             return object_json(details);
         }
-        if (auto page = virtual_entries(request, root, true)) {
-            temporary.rollback();
-            return virtual_json(std::move(*page));
+        if (!has_virtual_page) {
+            if (auto revealed = virtual_entries(request, root, true)) {
+                if (revealed->failure) return query_page_json(std::move(*revealed));
+                result = std::move(*revealed);
+                has_virtual_page = true;
+                continue;
+            }
         }
         size_t sampled = 0;
         for (const auto& [generation, child] : view) {
@@ -1721,13 +1730,15 @@ std::string AgentBridge::Impl::query(Turn& turn, const AgentQuery& request, std:
             const auto state = child->read();
             if (!include(*child, state)) continue;
             ++sampled;
-            if (matches_query(*child, state, request, match))
-                entries.push_back({child->handle, entry(*child, state), entry(*child, state, false)});
+            if (!matches_query(*child, state, request, match)) continue;
+            if (has_virtual_page && std::ranges::any_of(result.entries, [&](const auto& item) {
+                    return item.handle == child->handle;
+                })) continue;
+            result.entries.push_back({child->handle, entry(*child, state), entry(*child, state, false)});
         }
     }
     temporary.rollback();
-    auto resolved = resolved_entries(std::move(entries));
-    return object_json({{"entries", array_json(resolved, std::identity{})}});
+    return query_page_json(std::move(result));
 }
 
 std::string AgentBridge::act(std::string_view request, std::stop_token cancel) {

@@ -571,6 +571,63 @@ void closed_virtual_probe_keeps_live_refs() {
           entries.front().at("actions").items().front().text() == "press");
 }
 
+void open_virtual_list_probes_closed_descendants() {
+    ViewFixture view;
+    view.add("VirtualList", "Directory").agent_flags = FLAG_VIRTUAL_SOURCE;
+    view.add("Text", "Contact", 1);
+    view.add("Accordion", "Row details", 1).agent_flags = FLAG_REVEALS_CHILDREN;
+    view.add("Accordion", "More details", 3).agent_flags = FLAG_REVEALS_CHILDREN;
+    view.add("Text", "Detail entry", 4);
+
+    Panel outer, inner;
+    Controller row, detail;
+    AgentHandle row_handle{}, inner_handle{};
+    bool allow = false;
+    size_t approvals = 0, page_reads = 0;
+    auto bridge = view.load({.allow = [&](const AgentInvocation& call, auto, auto, auto) {
+        check(call.reveal);
+        ++approvals;
+        return allow ? AgentDecision::Allow : AgentDecision::Deny;
+    }});
+    const auto root = bridge->mount({.template_id = ViewFixture::root, .structural_slot_id = 1,
+        .read = [] { return AgentState{.is_open = true}; },
+        .virtual_page = [&](size_t from, size_t limit) {
+            check(from == 7 && limit == VirtualDataSource::page_size);
+            ++page_reads;
+            return AgentVirtualPage{{{ViewFixture::root, 2, "Mounted row", row_handle},
+                                     {ViewFixture::root, 2, "Off-page row", {}}}, from + 2};
+        }});
+    row_handle = bridge->mount(row.bind(2, root));
+    const auto outer_handle = bridge->mount(outer.bind(3, root));
+    auto inner_mount = inner.bind(4, outer_handle);
+    inner_mount.disclose = [&, open = std::move(inner_mount.disclose)](const AgentInvocation& call) {
+        auto restore = open(call);
+        const auto transient = bridge->mount(detail.bind(5, inner_handle));
+        return [&, transient, restore = std::move(restore)] {
+            bridge->unmount(transient);
+            restore();
+        };
+    };
+    inner_handle = bridge->mount(std::move(inner_mount));
+
+    const Reply ordinary(bridge->query(R"({"within":"Directory","from":7})"));
+    check(ordinary.at("entries").items().size() == 2 && approvals == 0);
+    const Reply denied(bridge->query(R"({"within":"Directory","from":7,"closed":true})"));
+    check(denied.at("code").text() == "approval_denied" && approvals == 1 && !outer.open);
+
+    allow = true;
+    const Reply probed(bridge->query(R"({"within":"Directory","from":7,"probe_closed":true})"));
+    check(approvals == 3 && page_reads == 3 && !outer.open && !inner.open);
+    check(probed.at("from").number<size_t>() == 9);
+    const auto& entries = probed.at("entries").items();
+    check(entries.size() == 4);
+    check(entries[0].at("ref").text() == "c" + std::to_string(row_handle.generation));
+    check(entries[1].at("label").text() == "Off-page row" && entries[1].at("off_page").flag());
+    check(entries[2].at("label").text() == "More details");
+    check(entries[3].at("label").text() == "Detail entry" && entries[3].at("off_page").flag() &&
+          entries[3].at("ref").source.empty());
+}
+
 void cross_thread_commit_callback() {
     ViewFixture view;
     view.input("Input", "Remote field", CodecId::GermanString24);
@@ -935,6 +992,7 @@ int main(int argc, char** argv) {
         a_pending_approval_is_single_flight();
         closed_query_drops_retired_refs();
         closed_virtual_probe_keeps_live_refs();
+        open_virtual_list_probes_closed_descendants();
         cross_thread_commit_callback();
         committed_postcondition_and_simulator();
         host_read_failures_are_contained();
