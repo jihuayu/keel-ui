@@ -1,8 +1,10 @@
 #include "keel/common/json.hpp"
+#include "keel/obs/mcp_bridge.hpp"
 #include "keel/ui/sim_window.hpp"
 
 #include <iostream>
 #include <source_location>
+#include <sstream>
 #include <stdexcept>
 
 using namespace keel::ui;
@@ -348,6 +350,64 @@ void closed_probes() {
     check(filtered.json.at("entries").items().empty() && open == std::array<bool, 3>{});
 }
 
+void mcp_roundtrip() {
+    Fixture fixture;
+    const auto slot = fixture.add("Button", "Save");
+    fixture.action(slot, "press");
+    SimWindow sim({640, 480});
+    fixture.attach(sim);
+    size_t presses = 0;
+    sim.mount_agent({.template_id = 1, .structural_slot_id = slot,
+        .dispatch = [&](const AgentInvocation& call, std::stop_token) {
+            check(call.change.source == ChangeSource::Agent);
+            ++presses;
+            return AgentDispatch{.committed = true};
+        },
+        .commands = {{"press", {.id = "save", .label = "Save", .invoke = [](const ChangeMeta&) { return true; }}}}});
+    bool authorized = true;
+    keel::obs::McpBridge mcp(sim.agent(), [&](std::string_view) { return authorized; });
+    std::istringstream requests(
+        R"({"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}})" "\n"
+        R"({"jsonrpc":"2.0","method":"notifications/initialized"})" "\n"
+        R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})" "\n"
+        R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ui.snapshot"}})" "\n"
+        R"({"jsonrpc":"2.0","id":4,"method":"ui.query","params":{"text":"Save"}})" "\n"
+        R"({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ui.commands","arguments":{"text":"save"}}})" "\n"
+        R"({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ui.act","arguments":{"steps":[{"ref":"Save","action":"press","args":[]}]}}})" "\n"
+        R"({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ui.act","arguments":{"steps":[{"ref":"Absent","action":"press","args":[]}]}}})" "\n");
+    std::ostringstream wire;
+    mcp.serve(requests, wire);
+    std::istringstream replies(wire.str());
+    std::vector<std::string> frames;
+    for (std::string line; std::getline(replies, line);) frames.push_back(std::move(line));
+    check(frames.size() == 7);
+    const Reply init(frames[0]);
+    check(init.json.at("id").text() == "init" &&
+          init.json.at("result").at("protocolVersion").text() == "2025-11-25");
+    const Reply listed(frames[1]);
+    const auto& tools = listed.json.at("result").at("tools").items();
+    check(tools.size() == 4 && tools[0].at("name").text() == "ui.snapshot" &&
+          tools[2].at("annotations").at("consequentialHint").flag() &&
+          tools[3].at("name").text() == "ui.commands");
+    const Reply snapshot(frames[2]);
+    const Reply snapshot_entries(snapshot.json.at("result").at("content").items().front().at("text").text());
+    check(snapshot_entries.json.items().size() == 1 && snapshot_entries.json.items().front().at("label").text() == "Save");
+    const Reply query(frames[3]);
+    check(query.json.at("result").at("entries").items().size() == 1);
+    const Reply commands(frames[4]);
+    const auto& matches = commands.json.at("result").at("structuredContent").at("commands").items();
+    check(matches.size() == 1 && matches.front().at("id").text() == "save");
+    const Reply acted(frames[5]);
+    check(acted.json.at("result").at("structuredContent").at("ok").flag() && presses == 1);
+    const Reply failed(frames[6]);
+    check(failed.json.at("result").at("isError").flag());
+    const Reply malformed(mcp.handle("{").value());
+    check(malformed.json.at("error").at("code").number<int>() == -32700);
+    authorized = false;
+    const Reply denied(mcp.handle(R"({"jsonrpc":"2.0","id":8,"method":"ui.snapshot"})").value());
+    check(denied.json.at("error").at("code").number<int>() == -32001);
+}
+
 } // namespace
 
 int main() {
@@ -357,6 +417,7 @@ int main() {
         focus_scoped_commands();
         offscreen_virtual_query();
         closed_probes();
+        mcp_roundtrip();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

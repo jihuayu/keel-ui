@@ -956,9 +956,11 @@ test("WebMCP requires explicit authorization and rechecks editing after approval
   const edit = state.nodes.get("edit")
   const request = {steps: [{ref: "save", action: "press", args: []}]}
   let commits = 0, reads = 0
+  let saveEnabled = true
   const agent = await createAgent(state, {
     snapshot: () => ++reads,
     query: () => ++reads,
+    commands: ({text}) => ({commands: saveEnabled && text === "save" ? [{id: "save"}] : []}),
     prepareAct: () => ({
       steps: [{
         ref: "save", policy_kind: "Confirm", confirmation_prompt: "Save changes?",
@@ -989,10 +991,11 @@ test("WebMCP requires explicit authorization and rechecks editing after approval
       })
     },
   })
-  assert.deepEqual([...tools.keys()], ["keel_snapshot", "keel_query", "keel_act"])
+  assert.deepEqual([...tools.keys()], ["keel_snapshot", "keel_query", "keel_act", "keel_commands"])
   assert.equal(tools.get("keel_act").annotations.consequentialHint, true)
   assert.equal(tools.get("keel_snapshot").annotations.readOnlyHint, true)
   assert.equal(tools.get("keel_query").annotations.untrustedContentHint, true)
+  assert.equal(tools.get("keel_query").annotations.readOnlyHint, false)
   assert.deepEqual(await tools.get("keel_snapshot").execute({}), {ok: false, code: "policy_denied"})
   assert.deepEqual(await tools.get("keel_query").execute({closed: true}), {ok: false, code: "approval_denied"})
   assert.equal(reads, 0)
@@ -1024,6 +1027,13 @@ test("WebMCP requires explicit authorization and rechecks editing after approval
   assert.equal(receipt.ok, true)
   assert.deepEqual(receipt.steps, [{index: 0, ref: "save", action: "press", committed: true}])
   assert.equal(commits, 1)
+  const commands = tools.get("keel_commands")
+  assert.equal(commands.annotations.readOnlyHint, true)
+  assert.deepEqual(await commands.execute({text: "save"}), {commands: [{id: "save"}]})
+  saveEnabled = false
+  assert.deepEqual(await commands.execute({text: "save"}), {commands: []})
+  assert.deepEqual(await commands.execute({text: 7}), {ok: false, code: "invalid_structure"})
+  assert.deepEqual(await tools.get("keel_query").execute({probe_closed: true}), {ok: false, code: "approval_denied"})
   unregister()
   assert.equal(tools.size, 0)
   assert.deepEqual(await act.execute(request), {ok: false, code: "cancelled"})
