@@ -28,6 +28,8 @@ No build step, package install, CDN, remote font, or network API is required.
   `Cmd+Enter` starts a run.
 - Editing source after a result invalidates all displayed diagnostics and
   preview state and advances to a new draft revision.
+- The mock compiler accepts only the unmodified fixture source. Other edits
+  fail explicitly without inheriting preset diagnostics or preview output.
 
 ## Revision invariants
 

@@ -23,6 +23,7 @@
   --code-panel: #0d1310;
   --code-ink: #eee9dc;
   --code-muted: #708078;
+  --editor-line-height: 20px;
   --mono: "SFMono-Regular", "Cascadia Code", "Roboto Mono", Menlo, Consolas, monospace;
   --sans: "Avenir Next", "Segoe UI", "Helvetica Neue", system-ui, sans-serif;
   --shadow-sm: 0 1px 2px rgba(32, 30, 22, 0.06), 0 10px 30px rgba(62, 49, 29, 0.06);
@@ -640,7 +641,7 @@ button {
   background: rgba(0, 0, 0, 0.14);
   font-family: var(--mono);
   font-size: 0.72rem;
-  line-height: 1.7;
+  line-height: var(--editor-line-height);
   text-align: right;
   user-select: none;
 }
@@ -659,7 +660,7 @@ button {
   font-family: var(--mono);
   font-size: 0.78rem;
   font-weight: 440;
-  line-height: 1.7;
+  line-height: var(--editor-line-height);
   tab-size: 4;
   white-space: pre;
 }

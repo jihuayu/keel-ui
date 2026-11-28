@@ -188,6 +188,10 @@ export class PlaygroundController {
       this.#postCancel(superseded, "superseded");
     }
 
+    if (!this.#isRequestActive(revision, requestId)) {
+      return { revision, requestId, dispatched: false };
+    }
+
     try {
       this.#worker.postMessage(
         createCompileRequest({
@@ -208,16 +212,19 @@ export class PlaygroundController {
       throw error;
     }
 
-    if (watchdogMs > 0) {
+    if (
+      this.#isRequestActive(revision, requestId) &&
+      watchdogMs > 0
+    ) {
       this.#watchdogTimer = this.#scheduler.setTimeout(() => {
         this.#watchdogTimer = null;
-        if (this.#gate.active && this.#gate.requestId === requestId) {
+        if (this.#isRequestActive(revision, requestId)) {
           this.stop("watchdog");
         }
       }, watchdogMs);
     }
 
-    return { revision, requestId };
+    return { revision, requestId, dispatched: true };
   }
 
   stop(reason = "manual") {
@@ -334,16 +341,10 @@ export class PlaygroundController {
   handleWorkerMessage(message) {
     const inspection = inspectMessage(message);
     if (!inspection.valid || !isWorkerMessage(message.kind)) {
-      this.#transition({
-        rejectedMessages: this.state.rejectedMessages + 1,
-      }, {
-        kind: "protocol_reject",
-        revision: Number.isInteger(message?.revision)
-          ? message.revision
-          : this.state.revision,
-        message: `Rejected malformed worker message (${inspection.issues[0] ?? "wrong direction"}).`,
-      });
-      return false;
+      return this.#rejectMalformedWorkerMessage(
+        message,
+        inspection.issues[0] ?? "wrong direction",
+      );
     }
 
     if (!ANALYZED_MESSAGE_KINDS.has(message.kind)) {
@@ -370,10 +371,18 @@ export class PlaygroundController {
     }
 
     if (message.kind === MESSAGE_KIND.DIAGNOSTICS) {
-      const diagnostics = normalizeDiagnostics(
-        message.payload.diagnostics,
-        message.revision,
-      );
+      let diagnostics;
+      try {
+        diagnostics = normalizeDiagnostics(
+          message.payload.diagnostics,
+          message.revision,
+        );
+      } catch (error) {
+        return this.#rejectMalformedWorkerMessage(
+          message,
+          `diagnostics: ${error.message}`,
+        );
+      }
       this.#transition(
         {
           diagnostics,
@@ -427,7 +436,9 @@ export class PlaygroundController {
       const status =
         message.payload.status === "success"
           ? RUN_STATUS.SUCCESS
-          : RUN_STATUS.DIAGNOSTICS;
+          : this.state.diagnostics.length > 0
+            ? RUN_STATUS.DIAGNOSTICS
+            : RUN_STATUS.ERROR;
       this.#transition(
         {
           status,
@@ -462,16 +473,24 @@ export class PlaygroundController {
   }
 
   #acceptTermination(message) {
-    if (
-      message.revision !== this.state.revision ||
-      message.requestId !== this.state.requestId
-    ) {
-      this.#recordIgnored(message, "termination belongs to an older run");
+    const active = this.#isRequestActive(
+      message.revision,
+      message.requestId,
+    );
+    const awaitingAcknowledgment =
+      this.state.status === RUN_STATUS.CANCELLED &&
+      this.state.cancellation?.revision === message.revision &&
+      this.state.cancellation?.requestId === message.requestId &&
+      this.state.cancellation.acknowledged === false;
+    if (!active && !awaitingAcknowledgment) {
+      this.#recordIgnored(
+        message,
+        "termination does not match an active or awaited run",
+      );
       return false;
     }
 
-    const wasActive = this.#gate.active;
-    if (wasActive) {
+    if (active) {
       this.#clearWatchdog();
       this.#gate.settle(message.requestId);
     }
@@ -482,7 +501,7 @@ export class PlaygroundController {
       acknowledged: message.payload.acknowledged !== false,
     });
     const diagnostics =
-      this.state.status === RUN_STATUS.CANCELLED
+      awaitingAcknowledgment
         ? this.state.diagnostics
         : Object.freeze([
             ...this.state.diagnostics,
@@ -509,6 +528,27 @@ export class PlaygroundController {
       },
     );
     return true;
+  }
+
+  #isRequestActive(revision, requestId) {
+    return (
+      this.#gate.active &&
+      this.#gate.revision === revision &&
+      this.#gate.requestId === requestId
+    );
+  }
+
+  #rejectMalformedWorkerMessage(message, issue) {
+    this.#transition({
+      rejectedMessages: this.state.rejectedMessages + 1,
+    }, {
+      kind: "protocol_reject",
+      revision: Number.isInteger(message?.revision)
+        ? message.revision
+        : this.state.revision,
+      message: `Rejected malformed worker message (${issue}).`,
+    });
+    return false;
   }
 
   #postCancel({ revision, requestId }, reason) {

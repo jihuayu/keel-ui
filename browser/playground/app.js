@@ -3,6 +3,7 @@ import {
   RUN_STATUS,
 } from "./controller.js";
 import {
+  diagnosticsViewChanged,
   formatDiagnosticMode,
   formatDiagnosticSeverity,
   formatModalState,
@@ -86,7 +87,7 @@ const controller = new PlaygroundController({ worker });
 
 let currentFixture = null;
 let lastPreviewKey = null;
-let lastDiagnosticsKey = null;
+let lastDiagnosticsRender = null;
 let lastActivityKey = null;
 
 function createElement(tag, className, text) {
@@ -256,6 +257,9 @@ function sourceStateCopy(state) {
   if (state.status === RUN_STATUS.CANCELLED) {
     return { label: `Rev #${state.revision} cancelled`, tone: "warning" };
   }
+  if (state.status === RUN_STATUS.ERROR) {
+    return { label: `Rev #${state.revision} failed`, tone: "error" };
+  }
   return { label: "Fixture source", tone: "idle" };
 }
 
@@ -333,7 +337,7 @@ function previewEmptyCopy(state) {
   if (state.status === RUN_STATUS.ERROR) {
     return {
       title: "Preview unavailable",
-      text: "The worker could not dispatch this revision. Check the activity trace.",
+      text: "The worker could not complete this revision. Check the run summary or activity trace.",
     };
   }
   return {
@@ -430,7 +434,7 @@ function diagnosticEmptyCopy(state) {
   }
   if (state.status === RUN_STATUS.ERROR) {
     return {
-      title: "Dispatch failed",
+      title: "Run failed",
       text: "No revision-bound diagnostics were produced by the worker.",
     };
   }
@@ -554,19 +558,15 @@ function renderDiagnostics(state) {
     `${state.rejectedMessages} malformed worker message` +
     `${state.rejectedMessages === 1 ? "" : "s"} rejected`;
 
-  const key = [
-    state.status,
-    state.revision,
-    state.diagnosticsRevision,
-    ...diagnostics.map(
-      (diagnostic) =>
-        `${diagnostic.revision}:${diagnostic.code}:${diagnostic.severity}:${diagnostic.mode}:${diagnostic.message}`,
-    ),
-  ].join("|");
-  if (key === lastDiagnosticsKey) {
+  if (!diagnosticsViewChanged(lastDiagnosticsRender, state)) {
     return;
   }
-  lastDiagnosticsKey = key;
+  lastDiagnosticsRender = {
+    status: state.status,
+    revision: state.revision,
+    diagnosticsRevision: state.diagnosticsRevision,
+    diagnostics,
+  };
 
   elements.diagnosticsSummary.hidden = !hasDiagnostics;
   elements.diagnosticsSummary.replaceChildren();

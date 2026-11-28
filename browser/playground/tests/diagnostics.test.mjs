@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   createCancellationDiagnostic,
+  diagnosticsViewChanged,
   formatDiagnosticMode,
   formatDiagnosticSeverity,
   formatModalState,
@@ -109,6 +110,40 @@ test("diagnostic summaries prioritize errors and count modal entries", () => {
   assert.equal(summary.modal, 1);
   assert.equal(summary.hasModal, true);
   assert.equal(summary.highestSeverity, "error");
+});
+
+test("diagnostic view rebuilds for new arrays and run-state changes", () => {
+  const diagnostics = normalizeDiagnostics(
+    [modalDiagnosticFixture.diagnostics[0]],
+    5,
+  );
+  const view = {
+    status: "diagnostics",
+    revision: 5,
+    diagnosticsRevision: 5,
+    diagnostics,
+  };
+
+  assert.equal(diagnosticsViewChanged(null, view), true);
+  assert.equal(diagnosticsViewChanged({ ...view }, view), false);
+
+  const corrected = normalizeDiagnostics(
+    [
+      {
+        ...modalDiagnosticFixture.diagnostics[0],
+        span: { line: 13, column: 2, endLine: 13, endColumn: 9 },
+      },
+    ],
+    5,
+  );
+  assert.equal(
+    diagnosticsViewChanged({ ...view }, { ...view, diagnostics: corrected }),
+    true,
+  );
+  assert.equal(
+    diagnosticsViewChanged({ ...view }, { ...view, status: "success" }),
+    true,
+  );
 });
 
 test("cancellation diagnostics are host lifetime records tied to a revision", () => {

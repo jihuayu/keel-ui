@@ -12,6 +12,7 @@ import {
   createCompileResult,
   createDiagnosticsMessage,
   createPreviewPatch,
+  createTerminated,
 } from "../worker_protocol.js";
 
 class ManualWorker {
@@ -200,6 +201,145 @@ test("modal fixture yields a revision-exact blocking diagnostic", async (t) => {
   assert.equal(state.diagnostics[0].code, "KUI-2104");
   assert.equal(state.diagnostics[0].modal.state, "open");
   assert.equal(state.preview, null);
+});
+
+test("edited source cannot inherit diagnostics from a preset fixture", async (t) => {
+  const worker = new MockWorker({
+    compileDelayMs: 1,
+    stepDelayMs: 2,
+  });
+  const controller = new PlaygroundController({ worker, watchdogMs: 0 });
+  t.after(() => {
+    controller.dispose();
+    worker.dispose();
+  });
+
+  const { revision } = controller.run({
+    source: "package playground.edited\n\npub fn edited() {}",
+    presetId: modalDiagnosticFixture.id,
+    watchdogMs: 0,
+  });
+  const state = await waitForState(
+    controller,
+    (candidate) => !candidate.active && candidate.revision === revision,
+  );
+
+  assert.equal(state.status, RUN_STATUS.ERROR);
+  assert.equal(state.diagnostics.length, 0);
+  assert.equal(state.diagnosticsRevision, null);
+  assert.equal(state.preview, null);
+  assert.match(state.summary, /Edited source is not supported/);
+  assert.equal(worker.stats.compileRequests, 1);
+});
+
+test("cancellation while publishing RUNNING prevents guest dispatch", async (t) => {
+  const worker = new MockWorker({
+    heartbeatMs: 2,
+    compileDelayMs: 1,
+    stepDelayMs: 1,
+  });
+  const controller = new PlaygroundController({ worker, watchdogMs: 0 });
+  t.after(() => {
+    controller.dispose();
+    worker.dispose();
+  });
+
+  let requestedStop = false;
+  const unsubscribe = controller.subscribe((state) => {
+    if (!requestedStop && state.status === RUN_STATUS.RUNNING) {
+      requestedStop = true;
+      assert.equal(controller.stop("manual"), true);
+    }
+  });
+
+  const first = controller.run(runOptions(infiniteGuestFixture, 50));
+  unsubscribe();
+
+  assert.equal(first.dispatched, false);
+  assert.equal(worker.stats.compileRequests, 0);
+  assert.equal(worker.stats.activeRequestId, null);
+  assert.equal(controller.state.status, RUN_STATUS.CANCELLED);
+  assert.equal(controller.state.cancellation.reason, "manual");
+
+  const recovery = controller.run(runOptions(counterFixture, 0));
+  assert.ok(recovery.dispatched);
+  assert.ok(recovery.revision > first.revision);
+  const state = await waitForState(
+    controller,
+    (candidate) => candidate.status === RUN_STATUS.SUCCESS,
+  );
+  assert.equal(state.revision, recovery.revision);
+});
+
+test("malformed diagnostics use the malformed-message rejection path", (t) => {
+  const worker = new ManualWorker();
+  const controller = new PlaygroundController({ worker, watchdogMs: 0 });
+  t.after(() => controller.dispose());
+
+  const run = controller.run(runOptions(modalDiagnosticFixture));
+  const reversedSpan = createDiagnosticsMessage({
+    revision: run.revision,
+    requestId: run.requestId,
+    diagnostics: [
+      {
+        ...modalDiagnosticFixture.diagnostics[0],
+        span: {
+          line: 12,
+          column: 8,
+          endLine: 12,
+          endColumn: 3,
+        },
+      },
+    ],
+  });
+  assert.equal(controller.handleWorkerMessage(reversedSpan), false);
+  assert.equal(controller.state.rejectedMessages, 1);
+  assert.equal(controller.state.diagnostics.length, 0);
+  assert.equal(controller.state.lastEvent.kind, "protocol_reject");
+
+  const emptyModalState = createDiagnosticsMessage({
+    revision: run.revision,
+    requestId: run.requestId,
+    diagnostics: [
+      {
+        ...modalDiagnosticFixture.diagnostics[0],
+        modal: {
+          ...modalDiagnosticFixture.diagnostics[0].modal,
+          state: "",
+        },
+      },
+    ],
+  });
+  assert.equal(controller.handleWorkerMessage(emptyModalState), false);
+  assert.equal(controller.state.rejectedMessages, 2);
+  assert.equal(controller.state.diagnostics.length, 0);
+});
+
+test("late termination cannot overwrite a completed result", (t) => {
+  const worker = new ManualWorker();
+  const controller = new PlaygroundController({ worker, watchdogMs: 0 });
+  t.after(() => controller.dispose());
+
+  const run = controller.run(runOptions(counterFixture));
+  const result = createCompileResult({
+    revision: run.revision,
+    requestId: run.requestId,
+    status: "success",
+    summary: "Completed.",
+  });
+  assert.equal(controller.handleWorkerMessage(result), true);
+  assert.equal(controller.state.status, RUN_STATUS.SUCCESS);
+
+  const lateTermination = createTerminated({
+    revision: run.revision,
+    requestId: run.requestId,
+    reason: "manual",
+    acknowledged: true,
+  });
+  assert.equal(controller.handleWorkerMessage(lateTermination), false);
+  assert.equal(controller.state.status, RUN_STATUS.SUCCESS);
+  assert.equal(controller.state.compiledRevision, run.revision);
+  assert.equal(controller.state.ignoredMessages, 1);
 });
 
 test("manual cancellation terminates an infinite guest and recovers", async (t) => {

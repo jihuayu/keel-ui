@@ -184,6 +184,18 @@ export function summarizeDiagnostics(diagnostics) {
   return Object.freeze(summary);
 }
 
+export function diagnosticsViewChanged(previous, state) {
+  if (!previous) {
+    return true;
+  }
+  return (
+    previous.status !== state.status ||
+    previous.revision !== state.revision ||
+    previous.diagnosticsRevision !== state.diagnosticsRevision ||
+    previous.diagnostics !== state.diagnostics
+  );
+}
+
 export function createCancellationDiagnostic({
   reason,
   revision,

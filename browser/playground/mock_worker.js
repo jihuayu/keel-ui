@@ -11,6 +11,8 @@ import {
 } from "./worker_protocol.js";
 
 const CANCELLATION_REASONS = new Set(["manual", "superseded", "watchdog"]);
+const FIXTURE_SOURCE_MISMATCH_SUMMARY =
+  "Edited source is not supported by the mock compiler. Restore the fixture source before running this preset.";
 
 function defaultScheduler() {
   return {
@@ -163,6 +165,26 @@ export class MockWorker {
         sequence: active.heartbeatSequence,
       }),
     );
+
+    if (message.payload.source !== fixture.source) {
+      this.#scheduleRun(() => {
+        if (this.#active !== active) {
+          return;
+        }
+        this.#emit(
+          createCompileResult({
+            revision: active.revision,
+            requestId: active.requestId,
+            status: "failure",
+            summary: FIXTURE_SOURCE_MISMATCH_SUMMARY,
+          }),
+        );
+        if (this.#active === active) {
+          this.#active = null;
+        }
+      }, this.#compileDelayMs);
+      return;
+    }
 
     if (fixture.behavior === "runaway") {
       this.#scheduleHeartbeat(active);

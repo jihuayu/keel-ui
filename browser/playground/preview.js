@@ -32,6 +32,9 @@ const ALLOWED_ATTRIBUTES = new Set([
   "aria-hidden",
 ]);
 
+const SAFE_EXTENDED_ATTRIBUTE =
+  /^(?:aria|data)-[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
 const ALLOWED_PATCH_OPERATIONS = new Set([
   "set-text",
   "set-attribute",
@@ -59,8 +62,7 @@ function isRecord(value) {
 function isAllowedAttribute(name) {
   return (
     ALLOWED_ATTRIBUTES.has(name) ||
-    name.startsWith("aria-") ||
-    name.startsWith("data-")
+    SAFE_EXTENDED_ATTRIBUTE.test(name)
   );
 }
 
@@ -305,6 +307,9 @@ function escapeHtml(value) {
 function renderAttributes(node) {
   const attributes = [];
   for (const [name, value] of Object.entries(node.attrs ?? {})) {
+    if (!isAllowedAttribute(name)) {
+      throw new PreviewTreeError(`forbidden attribute ${name}`);
+    }
     if (value === null || value === false) {
       continue;
     }

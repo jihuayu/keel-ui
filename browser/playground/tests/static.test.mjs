@@ -302,6 +302,21 @@ test("all HTML, CSS, and module references are relative and present", () => {
   }
 });
 
+test("editor gutter and source textarea share an explicit line height", () => {
+  const css = read(path.join(ROOT, "styles.css"));
+  assert.match(css, /--editor-line-height:\s*\d+px;/);
+  for (const selector of [".line-numbers", ".source-editor"]) {
+    const escaped = selector.replace(".", "\\.");
+    const block = new RegExp(`${escaped}\\s*\\{([\\s\\S]*?)\\}`).exec(css);
+    assert.ok(block, `missing ${selector} rule`);
+    assert.match(
+      block[1],
+      /line-height:\s*var\(--editor-line-height\);/,
+      `${selector} must use the shared explicit line height`,
+    );
+  }
+});
+
 test("runtime assets contain no remote URLs or network APIs", () => {
   const textAssets = [
     indexFile,

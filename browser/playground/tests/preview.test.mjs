@@ -128,4 +128,55 @@ test("preview patches reject stale bases and unsafe trees", () => {
       }),
     PreviewTreeError,
   );
+
+  for (const name of [
+    'data-note" onload="alert(1)',
+    "aria-label><script>alert(1)</script>",
+    "data-",
+    "aria- uppercase",
+  ]) {
+    assert.throws(
+      () =>
+        validateRenderTree({
+          version: 1,
+          root: {
+            type: "element",
+            tag: "div",
+            attrs: { [name]: "value" },
+            children: [],
+          },
+        }),
+      PreviewTreeError,
+    );
+  }
+
+  assert.doesNotThrow(() =>
+    validateRenderTree({
+      version: 1,
+      root: {
+        type: "element",
+        tag: "div",
+        attrs: { "data-safe-name": "value", "aria-describedby": "help" },
+        children: [],
+      },
+    }),
+  );
+
+  assert.throws(
+    () =>
+      applyPreviewPatch(first, {
+        mode: "patch",
+        baseVersion: 1,
+        treeVersion: 2,
+        operations: [
+          {
+            op: "set-attribute",
+            key: "counter-value",
+            name: 'data-note" onload="alert(1)',
+            value: "value",
+          },
+        ],
+      }),
+    PreviewPatchError,
+  );
 });
