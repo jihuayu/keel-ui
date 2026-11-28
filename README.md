@@ -95,3 +95,20 @@ matrix, and each cell reports mean, P95, and maximum pixel ΔE00:
 
 Directories expand to their sorted `*.ppm` files. The command exits nonzero
 when any cell's maximum ΔE00 exceeds the threshold.
+
+## Benchmarks
+
+The bundled harnesses exercise the production SSR emitter, Fast Refresh
+daemon, simulator, shader compositor, and GpuView render thread:
+
+```sh
+python3 benchmarks/bench_ui_b9.py --ssr-budget-us 50 --refresh-budget-ms 10
+./build/benchmarks/keel_ui_runtime_bench --json
+KEELC=/path/to/keelc /path/to/keelc run benchmarks/bench_ui_reactive_10k.keel
+```
+
+`keel_ui_runtime_bench` reports 10,000-label reactive text/paint fan-out,
+layout/diff operations, and Canvas, shader-submission, and `GpuViewHost`
+frame throughput with P50/P95/max frame times. The Keel harness reports
+10,000-row direct signal fan-out and sparse selector switching. CTest runs
+short smoke variants of all three.

@@ -1,0 +1,54 @@
+# UI benchmarks
+
+All workloads are deterministic and use public repository pipelines rather
+than pre-recorded timings. Numeric budgets are reported, not silently tuned.
+
+## B9: SSR and 50-package Fast Refresh
+
+```sh
+python3 benchmarks/bench_ui_b9.py --bench build/benchmarks/keel_ui_b9_bench \
+  --iterations 301 --warmup 64 --refresh-iterations 21 --packages 50
+```
+
+The native harness renders a 1,000-row keyed dynamic SSR view per sample and
+drives a 50-package `DevPatchEngine`. Fast Refresh samples measure the complete
+Path 0 save-to-publish step: watcher scan, one-view relower, SSR/CSS/KView
+cache update, atomic patch publication, and cache-hit validation. The Python
+wrapper enforces the default 50 us SSR P95 and 10 ms refresh P95 budgets unless
+`--no-check` is supplied.
+
+## 10,000-node reactive and frame workloads
+
+```sh
+./build/benchmarks/keel_ui_runtime_bench \
+  --samples 31 --warmup 4 --frames 121 --json
+```
+
+The simulator workload mounts 10,000 reactive text labels and forces both
+text (diff + full layout) and background paint fan-out. The frame section
+measures:
+
+- a software 512x512 Canvas through `GpuViewHost`;
+- static shader frame submission through `ShaderCompositor`;
+- the `GpuViewHost` render-thread and mailbox path, including tick-to-frame
+  latency.
+
+Every frame result includes FPS, mean, P50, P95, and maximum frame
+milliseconds.
+
+## Selector propagation
+
+```sh
+"/path/to/keelc" run benchmarks/bench_ui_reactive_10k.keel
+```
+
+This Keel harness binds 10,000 direct state subscribers and 10,000 selector
+rows. It verifies 150,000 direct callback deliveries across 15 frames and two
+writer deliveries per sparse selector switch, then prints nanoseconds per
+frame/switch.
+
+## CTest
+
+```sh
+ctest --test-dir build -R 'b9|runtime_bench|reactive_10k' --output-on-failure
+```
