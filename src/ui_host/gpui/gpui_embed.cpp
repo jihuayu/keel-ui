@@ -376,14 +376,16 @@ void GpuiEmbedSurface::set_canvas(NodeId id, std::span<const CanvasOp> ops) {
 }
 
 void GpuiEmbedSurface::set_texture(NodeId id, GpuView texture) {
-    impl_->check_mutation();
-    auto& dst = impl_->scene.get(id).texture;
+    auto& s = *impl_;
+    s.check_mutation();
+    auto& node = s.scene.get(id);
     if (!texture.handle) {
-        dst.reset();
+        node.texture.reset();
         return;
     }
     require(texture.kind <= KEEL_GPUI_TEXTURE_WGPU && texture.width && texture.height &&
             bool(texture.retain) == bool(texture.release), "invalid GPUI texture");
+    const auto generation = node.generation;
     struct RetainedTexture {
         GpuView value;
         explicit RetainedTexture(GpuView texture) : value(texture) {
@@ -394,7 +396,9 @@ void GpuiEmbedSurface::set_texture(NodeId id, GpuView texture) {
         }
     };
     const auto owner = std::make_shared<RetainedTexture>(texture);
-    dst = std::shared_ptr<const GpuView>(owner, &owner->value);
+    const auto current = s.scene.nodes.find(id);
+    if (current == s.scene.nodes.end() || current->second.generation != generation) return;
+    current->second.texture = std::shared_ptr<const GpuView>(owner, &owner->value);
 }
 
 void GpuiEmbedSurface::paint(const KeelGpuiPainter& painter) {

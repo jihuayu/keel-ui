@@ -304,6 +304,43 @@ void test_input() {
     check(keel_gpui_view_key(view.get(), &key) == KEEL_GPUI_UNHANDLED);
 }
 
+void test_texture_retain_reentrancy() {
+    auto view = new_view();
+    auto& surface = gpui_embed_surface(*view);
+    check(keel_gpui_view_set_bounds(view.get(), {0, 0, 80, 60}) == KEEL_GPUI_OK);
+    FrameArena frame;
+    create(frame, 1, 0, PrimitiveKind::View);
+    bounds(frame, 1, {0, 0, 60, 40});
+    create(frame, 2, 1, PrimitiveKind::Image);
+    bounds(frame, 2, {5, 5, 20, 20});
+    check(apply(view.get(), frame.seal()) == KEEL_GPUI_OK);
+
+    FrameArena replace;
+    replace.push({.opcode = KEEL_MOUNT_REMOVE_NODE, .node_id = 2});
+    create(replace, 2, 1, PrimitiveKind::Image);
+    bounds(replace, 2, {20, 5, 20, 20});
+    (void)replace.seal();
+    struct RetainContext {
+        GpuiEmbedSurface* surface;
+        FrameArena* frame;
+        int refs = 0;
+    } retained{&surface, &replace};
+    const GpuView texture{0x1122334455667788, KEEL_GPUI_TEXTURE_CV_PIXEL_BUFFER, 40, 40, &retained,
+                          [](void* p) {
+                              auto& context = *static_cast<RetainContext*>(p);
+                              ++context.refs;
+                              context.surface->apply(context.frame->last_batch());
+                          },
+                          [](void* p) { --static_cast<RetainContext*>(p)->refs; }};
+    check(keel_gpui_view_set_texture(view.get(), 2, &texture) == KEEL_GPUI_OK);
+    check(retained.refs == 0);
+
+    Recorder recorder;
+    recorder.render(view.get());
+    check(std::ranges::none_of(recorder.draws, [](const Draw& draw) { return draw.kind == 'g'; }));
+    check(surface.hit_test(25, 10) == 2);
+}
+
 ViewHirUnit view_fixture() {
     ViewHirUnit view;
     view.view_id = 142;
@@ -467,5 +504,6 @@ void test_agent_conformance() {
 int main() {
     test_mount_and_paint();
     test_input();
+    test_texture_retain_reentrancy();
     test_agent_conformance();
 }
