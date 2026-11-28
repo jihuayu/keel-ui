@@ -575,6 +575,17 @@ def check_image(temp):
     assert {prop["value"]["text"] for prop in node["props"]} >= {"image.png", "An image"}
 
 
+def check_gpu_view(temp):
+    source = FIXTURES / "ui_gpu_view.keel"
+    unit, = emit_view(source, temp / "gpu.jsonl")
+    node, = unit["templates"][0]["nodes"]
+    assert node["primitive"] == 6
+    web = temp / "gpu-web"
+    compile_source("ui", "build", source, "--target=web", "-o", web)
+    html = (web / "index.html").read_text()
+    assert "<canvas" in html
+
+
 with TemporaryDirectory(prefix="keel-ui-views-") as work:
     temp = Path(work)
     check_basic(temp)
@@ -593,3 +604,4 @@ with TemporaryDirectory(prefix="keel-ui-views-") as work:
     check_reactive_fields(temp)
     check_each(temp)
     check_image(temp)
+    check_gpu_view(temp)

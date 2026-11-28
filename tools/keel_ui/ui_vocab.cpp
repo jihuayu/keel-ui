@@ -24,12 +24,17 @@ VirtualList(VirtualListProps {items, row_height, overscan, key, render_row, styl
 platform bags, on_click}).
 Input(InputProps {value, placeholder, style, role, platform bags, on_click, on_input}).
 Canvas(CanvasProps {style, role, platform bags, on_click}).
+GpuView(CanvasProps) from std.ui.gpu_view. Bind a renderer to the mounted surface.
 Overlay(OverlayProps {style, role, platform bags, on_click, children}).
 When(WhenProps {cond, then_view, else_view}).
 Each(EachProps {items, key, render}).
 
 ## Controls
 Button(ButtonProps {label, disabled, style, role, platform bags, on_click}).
+Switch(SwitchProps {label, checked, disabled, controller, on_change, style}).
+Field(FieldProps {label, input, description, error, disabled, read_only, control, style}).
+Select(SelectProps {label, open, disabled, options, open_controller, on_open_change}).
+RadioList(MenuProps) renders mutually exclusive options.
 Dialog(DialogProps {open, title, modal, style, platform bags, on_close, children}).
 Popover(PopoverProps {open, anchor_id, style, platform bags, on_close, children}).
 Menu(MenuProps {items: []MenuItem{id, label, shortcut, disabled, on_select}, selected_index,

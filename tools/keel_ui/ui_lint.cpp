@@ -382,7 +382,7 @@ bool known_control(std::string_view name) {
 bool layout_primitive(std::string_view name) {
     constexpr std::string_view controls[] = {
         "View", "Column", "Row", "Container", "Text", "Image", "Scroll", "VirtualList",
-        "Canvas", "Overlay", "When", "Each", "Field", "FieldSet", "Section",
+        "Canvas", "GpuView", "Overlay", "When", "Each", "Field", "FieldSet", "Section",
     };
     return std::ranges::find(controls, name) != std::end(controls);
 }
