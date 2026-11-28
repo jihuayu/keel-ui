@@ -7,6 +7,11 @@
 #import <QuartzCore/QuartzCore.h>
 #endif
 
+#if defined(KEEL_HAVE_GTK4)
+#include "keel/ui_host/gtk4_host.hpp"
+#include <gtk/gtk.h>
+#endif
+
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -325,6 +330,73 @@ void test_macos_composition() {
 }
 #endif
 
+#if defined(KEEL_HAVE_GTK4)
+class GtkRenderer final : public GpuRenderer {
+public:
+    void resize(GpuViewport viewport) noexcept override { viewport_ = viewport; }
+    std::shared_ptr<const GpuSurface> render(std::stop_token) noexcept override {
+        auto memory = std::make_shared<keel::ui_host::Gtk4MemorySurface>();
+        memory->stride = viewport_.pixel_width * 4;
+        memory->bytes.resize(memory->stride * viewport_.pixel_height, std::byte{0xff});
+        auto frame = std::make_shared<keel::ui_host::Gtk4DmaBufSurface>();
+        frame->fallback = std::move(memory);
+        return frame;
+    }
+
+private:
+    GpuViewport viewport_;
+};
+
+void test_gtk4_composition() {
+    using namespace keel::ui_host;
+    Gtk4NativeHost gtk;
+    if (!gtk.initialize_native()) {
+        std::cout << "GTK4 presentation test skipped because no display is available\n";
+        return;
+    }
+    FrameArena arena;
+    for (const NodeId id : {1u, 2u}) {
+        KeelMountOp create{};
+        create.opcode = static_cast<uint8_t>(MountOpcode::CreateNode);
+        create.node_id = id;
+        create.payload.create.placement.parent = id == 1 ? kNoNode : 1;
+        arena.push(create);
+        KeelMountOp bounds{};
+        bounds.node_id = id;
+        bounds.opcode = static_cast<uint8_t>(MountOpcode::SetBounds);
+        bounds.payload.bounds.rect = {0, 0, 24, 12};
+        arena.push(bounds);
+    }
+    gtk.apply(arena.seal());
+    auto renderer = std::make_shared<GpuViewHost>(std::make_unique<GtkRenderer>());
+    gtk.set_gpu_view(1, renderer);
+    const auto deadline = std::chrono::steady_clock::now() + 4s;
+    while (!gtk.present_gpu_frames() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    GtkWidget* node = gtk.native_widget(1);
+    GtkWidget* picture = gtk_widget_get_first_child(node);
+    check(GTK_IS_PICTURE(picture) && gtk_widget_get_next_sibling(picture) ==
+              gtk_widget_get_parent(gtk.native_widget(2)), "GTK4 GPU view covered a native child");
+    GdkPaintable* texture = gtk_picture_get_paintable(GTK_PICTURE(picture));
+    const int scale = gtk_widget_get_scale_factor(picture);
+    check(GDK_IS_MEMORY_TEXTURE(texture) && gdk_texture_get_width(GDK_TEXTURE(texture)) == 24 * scale &&
+              gdk_texture_get_height(GDK_TEXTURE(texture)) == 12 * scale, "GTK4 lost the DMA-BUF fallback");
+    const auto hatch = gtk.hatch(1);
+    check(HatchRegistry::with_view(hatch, [&](auto view) {
+        check(gtk4_view(view) == node, "GTK4 hatch resolved a different widget");
+    }), "GTK4 hatch failed to acquire");
+
+    gtk.set_gpu_view(1, nullptr);
+    auto gl = std::make_shared<GpuViewHost>(std::make_unique<GtkRenderer>());
+    gtk.set_gpu_view(1, gl, Gtk4GpuPresentation::GlArea);
+    check(GTK_IS_GL_AREA(gtk_widget_get_first_child(node)), "GTK4 did not mount a GLArea");
+    gtk.shutdown_native();
+    check(!HatchRegistry::with_view(hatch, [](auto) {}) && !gl->take_frame(),
+          "GTK4 shutdown left a hatch or renderer active");
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -333,5 +405,8 @@ int main() {
     test_win32_layer_plan();
 #ifdef __APPLE__
     @autoreleasepool { test_macos_composition(); }
+#endif
+#if defined(KEEL_HAVE_GTK4)
+    test_gtk4_composition();
 #endif
 }

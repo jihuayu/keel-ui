@@ -78,6 +78,9 @@ set_tests_properties(keel_ui_clock_controller_tests PROPERTIES
     TIMEOUT 60 ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
 keel_ui_test(keel_ui_gpu_view_tests test_ui_gpu_view.cpp keel_ui_host_win32 Threads::Threads)
 set_tests_properties(keel_ui_gpu_view_tests PROPERTIES TIMEOUT 20)
+if(KEEL_ENABLE_GTK4_NATIVE)
+    target_link_libraries(keel_ui_gpu_view_tests PRIVATE keel_ui_host_gtk4)
+endif()
 keel_ui_test(keel_ui_host_gtk4_tests test_ui_host_gtk4.cpp keel_ui_host_gtk4)
 keel_ui_test(keel_ui_host_win32_tests test_ui_host_win32.cpp keel_ui_host_win32)
 target_compile_definitions(keel_ui_host_win32_tests PRIVATE
