@@ -41,3 +41,22 @@ KEELC=/path/to/keelc ./scripts/test.sh
 
 The script builds in a temporary directory, runs CTest, and checks the CLI.
 At runtime, `KEELC_BIN` overrides the compiler used by `keel-ui`.
+
+## Conformance verification
+
+`keel-ui verify` cross-checks the Settings view, agent sidecar, snapshot,
+trajectory and platform-parity fixtures as one policy-bound suite. It can also
+generate and validate `keel.ui.evidence.v1` records:
+
+```sh
+./build/keel-ui verify --format=json
+./build/keel-ui verify \
+  --evidence build/.keel-cache/ui-evidence.jsonl \
+  --record-host sim --require-hosts sim --format=json
+```
+
+Evidence is bound to the exact host executable and Settings input digests.
+Changing a view policy, sidecar digest, or host build makes the old sidecar,
+approval coverage, and evidence stale until regenerated. A publication check
+with `--require-hosts sim,web,macos,windows` also fails when a host's build
+credentials or case records are absent.

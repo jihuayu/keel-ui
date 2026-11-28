@@ -25,6 +25,14 @@ keel_ui="$build_dir/keel-ui"
 if [ ! -x "$keel_ui" ]; then
     keel_ui="$build_dir/Debug/keel-ui"
 fi
+verify_status=0
+"$keel_ui" verify --fixtures "$repo_dir/conformance/fixtures" \
+    --evidence "$build_dir/.keel-cache/ui-evidence.jsonl" \
+    --record-host sim --require-hosts sim --format=json || verify_status=$?
 help=$("$keel_ui" --help)
 printf '%s\n' "$help" | grep -F 'usage: keel-ui <command>'
-exit "$test_status"
+printf '%s\n' "$help" | grep -F 'verify  Verify RFC-0010/0011'
+if [ "$test_status" -ne 0 ]; then
+    exit "$test_status"
+fi
+exit "$verify_status"

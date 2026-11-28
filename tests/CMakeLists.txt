@@ -16,6 +16,13 @@ target_link_libraries(test_ui_verify_cli PRIVATE keel_ui_compiler_client)
 add_dependencies(test_ui_verify_cli keel-ui)
 add_test(NAME keel_ui_verify_cli COMMAND test_ui_verify_cli "$<TARGET_FILE:keel-ui>")
 
+add_test(NAME keel_ui_verify_settings COMMAND "$<TARGET_FILE:keel-ui>" verify
+    --fixtures "${PROJECT_SOURCE_DIR}/conformance/fixtures"
+    --evidence "${PROJECT_BINARY_DIR}/.keel-cache/ui-evidence.jsonl"
+    --record-host sim --require-hosts sim --format=json)
+set_tests_properties(keel_ui_verify_settings PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+
 foreach(suite IN ITEMS dev_redbox_stream dev_fast_refresh dev_daemon)
     keel_ui_test(keelc_${suite}_tests test_${suite}.cpp keel_dev Threads::Threads)
 endforeach()
