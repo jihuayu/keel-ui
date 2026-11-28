@@ -5,6 +5,20 @@ export const DIRTY_COMPOSITE = 0, DIRTY_PAINT = 1, DIRTY_LAYOUT = 2, DIRTY_TREE 
 export const OP_SET_COMPOSITE = 0, OP_SET_PAINT = 1, OP_SET_TEXT = 2, OP_SET_ATTR = 3
 export const OP_REPLACE_SLOT = 4, OP_INSERT_NODE = 5, OP_MOVE_NODE = 6, OP_REMOVE_NODE = 7
 
+const string = {type: "string"}
+const array = items => ({type: "array", items})
+const object = (properties, required = []) => ({type: "object", properties, required})
+export const WEB_MCP_SCHEMAS = {
+  snapshot: object({}),
+  query: object({text: string, kind: string, within: string, closed: {type: "boolean"}, from: {}}),
+  act: object({steps: array(object({ref: string, action: string, args: array({})}, ["ref", "action", "args"]))}, ["steps"]),
+}
+export const WEB_MCP_DESCRIPTIONS = {
+  snapshot: "Read the current Keel view",
+  query: "Search the Keel view by text, kind, or section",
+  act: "Apply a sequence of semantic actions to the Keel view",
+}
+
 const unsafe = /^(?:__proto__|constructor|prototype)$/
 const eventPrefix = "data-keel-on-"
 const legacyEvent = "data-keel-msg"

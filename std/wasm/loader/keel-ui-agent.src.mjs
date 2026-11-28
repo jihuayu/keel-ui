@@ -1,5 +1,10 @@
 // npx --yes terser@5.51.4 std/wasm/loader/keel-ui-agent.src.mjs --module -c passes=3 -m -o std/wasm/loader/keel-ui-agent.mjs
 
+import {
+  WEB_MCP_DESCRIPTIONS as descriptions,
+  WEB_MCP_SCHEMAS as schemas,
+} from "./keel-ui-resume.mjs"
+
 const bridges = new WeakMap()
 const failure = code => ({ok: false, code})
 
@@ -13,12 +18,13 @@ const failure = code => ({ok: false, code})
 // An expect step only reads through commit. The allow callback is focus-neutral.
 // Confirmation leases default to five minutes and abort temporary preparation.
 export function createAgent(state, {
-  snapshot, query, prepareAct, allow, approvalTimeoutMs = 300000,
+  snapshot, query, prepareAct, allow, isLive, approvalTimeoutMs = 300000,
 } = {}) {
   if (![snapshot, query, prepareAct, state?.isHumanEditing].every(fn => typeof fn === "function"))
     throw new TypeError("keel: resumed root and semantic agent adapter required")
   let tail = Promise.resolve(), nextTurn = 0
   const guard = action => state.guardHumanFocus?.(action) ?? action()
+  const alive = ref => !isLive || isLive(ref)
 
   async function act(request, authorize, stopped, signal) {
     const turn = new AbortController()
@@ -27,7 +33,11 @@ export function createAgent(state, {
     try {
       const turn_id = ++nextTurn
       const receipt = {turn_id, ok: true, steps: [], reveals: [], values: Object.create(null)}
-      const fail = (index, code) => ({...receipt, ok: false, failed_step: {index, code}})
+      const finish = result => {
+        for (const ref in result.values) if (!alive(ref)) delete result.values[ref]
+        return result
+      }
+      const fail = (index, code) => finish({...receipt, ok: false, failed_step: {index, code}})
       if (!Array.isArray(request?.steps)) return fail(null, "invalid_structure")
       for (const [index, step] of request.steps.entries())
         if (typeof step?.ref !== "string" || typeof step.action !== "string" || !Array.isArray(step.args))
@@ -41,6 +51,7 @@ export function createAgent(state, {
         if (stopped()) return fail(index, "cancelled")
         if (plan.policy_kind === "Hidden") return fail(index, "target_not_found")
         if (plan.policy_kind === "Deny") return fail(index, "policy_denied")
+        if (!alive(ref)) return fail(index, "stale_ref")
         if (!expects && state.isHumanEditing()) return fail(index, "human_editing")
         if (plan.policy_kind === "Confirm" || plan.confirmation_prompt) {
           if (expects) return fail(index, "approval_denied")
@@ -57,7 +68,7 @@ export function createAgent(state, {
         if (value !== undefined) receipt.values[ref] = value
       }
       complete = true
-      return receipt
+      return finish(receipt)
     } finally {
       if (!complete) turn.abort()
     }
@@ -73,10 +84,10 @@ export function createAgent(state, {
       const lifetime = AbortSignal.any([deadline, lease.signal, leaseSignal].filter(Boolean))
       try {
         const answer = await Promise.race([
-          Promise.resolve().then(() => gate?.({
+          gate?.({
             operation, reason, request: structuredClone(request), signal: lifetime,
             ...structuredClone(detail),
-          })),
+          }),
           new Promise((_, reject) => {
             const abort = () => reject(deadline.aborted ? "approval_expired" : "cancelled")
             if (lifetime.aborted) abort()
@@ -121,20 +132,6 @@ export function createAgent(state, {
   }
   bridges.set(agent, {invoke, document: state.root.ownerDocument})
   return agent
-}
-
-const string = {type: "string"}
-const array = items => ({type: "array", items})
-const object = (properties, required = []) => ({type: "object", properties, required})
-const schemas = {
-  snapshot: object({}),
-  query: object({text: string, kind: string, within: string, closed: {type: "boolean"}, from: {}}),
-  act: object({steps: array(object({ref: string, action: string, args: array({})}, ["ref", "action", "args"]))}, ["steps"]),
-}
-const descriptions = {
-  snapshot: "Read the current Keel view",
-  query: "Search the Keel view by text, kind, or section",
-  act: "Apply a sequence of semantic actions to the Keel view",
 }
 
 export async function registerWebMcpTools(agent, {allow, modelContext} = {}) {

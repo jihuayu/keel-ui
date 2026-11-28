@@ -1099,6 +1099,55 @@ test("Confirm leases time out or cancel, restore preparation, and release the qu
   state.dispose()
 })
 
+test("agent receipts reject stale refs and omit values for refs that expire", async () => {
+  const root = parseHTML(`<main><button data-keel-node="save">Save</button></main>`)
+  const state = resumeKeelRoot(root)
+  const live = new Set(["first", "second"])
+  let commits = 0
+  const agent = await createAgent(state, {
+    snapshot: () => [],
+    query: () => [],
+    isLive: ref => live.has(ref),
+    prepareAct: request => ({
+      steps: request.steps.map(step => ({
+        ref: step.ref,
+        policy_kind: "Allow",
+        commit() {
+          commits++
+          if (step.ref === "second") live.delete("first")
+          return {value: step.ref}
+        },
+      })),
+    }),
+  })
+  const receipt = await agent.act({
+    steps: [
+      {ref: "first", action: "press", args: []},
+      {ref: "second", action: "press", args: []},
+    ],
+  })
+  assert.equal(receipt.ok, true)
+  assert.deepEqual(receipt.steps.map(step => step.ref), ["first", "second"])
+  assert.deepEqual(Object.entries(receipt.values), [["second", "second"]])
+
+  const beforeStale = commits
+  const stale = await agent.act({steps: [{ref: "missing", action: "press", args: []}]})
+  assert.deepEqual(stale.failed_step, {index: 0, code: "stale_ref"})
+  assert.equal(commits, beforeStale)
+
+  live.add("first")
+  const partial = await agent.act({
+    steps: [
+      {ref: "first", action: "press", args: []},
+      {ref: "missing", action: "press", args: []},
+    ],
+  })
+  assert.deepEqual(partial.failed_step, {index: 1, code: "stale_ref"})
+  assert.deepEqual(Object.entries(partial.values), [["first", "first"]])
+  assert.equal(commits, beforeStale + 1)
+  state.dispose()
+})
+
 test("gzip byte budgets for the resume module and on-demand agent", () => {
   for (const [name, budget] of [["keel-ui-resume", 5500], ["keel-ui-agent", 1800]]) {
     const source = readFileSync(new URL(`../../std/wasm/loader/${name}.mjs`, import.meta.url))
