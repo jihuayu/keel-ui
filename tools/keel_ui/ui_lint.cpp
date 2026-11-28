@@ -5,7 +5,10 @@
 #include "keel/sema/json.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdint>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <set>
 #include <tuple>
@@ -41,6 +44,7 @@ struct Warning {
     std::string_view rule, code;
     std::string message;
     size_t offset, length;
+    bool error = false;
 };
 
 size_t skip_group(const Tokens& tokens, size_t i) {
@@ -142,6 +146,368 @@ size_t find_token(const Tokens& tokens, const Field& field, std::string_view wor
     return npos;
 }
 
+struct PropsLiteral {
+    std::string_view type_name, owner_name;
+    size_t type_index, open, close;
+    std::vector<Field> fields;
+};
+
+std::vector<PropsLiteral> find_props_literals(const Tokens& tokens, size_t begin, size_t end) {
+    std::vector<PropsLiteral> literals;
+    for (auto i = begin; i < end; ++i) {
+        const auto& type = tokens[i];
+        if (type.kind != SourceTokenKind::Word || !type.text.ends_with("Props") ||
+            i + 1 >= tokens.size())
+            continue;
+        auto open = i + 1;
+        if ((tokens[open].text == "[" || tokens[open].text == "<") && tokens[open].match != npos)
+            open = tokens[open].match + 1;
+        if (open >= tokens.size() || tokens[open].text != "{" || tokens[open].match == npos)
+            continue;
+        PropsLiteral literal;
+        literal.type_name = type.text;
+        literal.type_index = i;
+        literal.open = open;
+        literal.close = tokens[open].match;
+        if (i > 1 && tokens[i - 1].text == "(" && tokens[i - 2].kind == SourceTokenKind::Word)
+            literal.owner_name = tokens[i - 2].text;
+        literal.fields = collect_fields(tokens, literal.open, literal.close);
+        literals.push_back(std::move(literal));
+    }
+    return literals;
+}
+
+std::optional<size_t> call_open(const Tokens& tokens, size_t i) {
+    if (tokens[i].kind != SourceTokenKind::Word) return {};
+    auto open = i + 1;
+    if (open < tokens.size() && (tokens[open].text == "[" || tokens[open].text == "<") &&
+        tokens[open].match != npos)
+        open = tokens[open].match + 1;
+    if (open >= tokens.size() || tokens[open].text != "(" || tokens[open].match == npos) return {};
+    return open;
+}
+
+const Field* named_field(const Tokens& tokens, const std::vector<Field>& fields, std::string_view name) {
+    const auto found = std::ranges::find_if(fields, [&](const auto& field) {
+        return tokens[field.name].text == name;
+    });
+    return found == fields.end() ? nullptr : &*found;
+}
+
+std::string_view trim_label(std::string_view text) {
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.remove_suffix(1);
+    return text;
+}
+
+struct DecodedString {
+    std::string text;
+    bool formatted = false;
+};
+
+DecodedString decode_string(std::string_view token) {
+    DecodedString result;
+    if (token.starts_with("f\"") || token.starts_with("f'")) {
+        result.formatted = true;
+        token.remove_prefix(1);
+    }
+    if (token.size() < 2 || (token.front() != '"' && token.front() != '\'')) return result;
+    const auto quote = token.front();
+    if (token.back() != quote) return result;
+    token.remove_prefix(1);
+    token.remove_suffix(1);
+    result.text.reserve(token.size());
+    for (size_t i = 0; i < token.size(); ++i) {
+        if (token[i] != '\\' || i + 1 == token.size()) {
+            result.text += token[i];
+            continue;
+        }
+        switch (token[++i]) {
+            case 'n': result.text += '\n'; break;
+            case 'r': result.text += '\r'; break;
+            case 't': result.text += '\t'; break;
+            case '\\': result.text += '\\'; break;
+            case '"': result.text += '"'; break;
+            case '\'': result.text += '\''; break;
+            default:
+                result.text += '\\';
+                result.text += token[i];
+                break;
+        }
+    }
+    if (result.formatted || result.text.find('{') != std::string::npos) result.formatted = true;
+    return result;
+}
+
+struct LabelValue {
+    std::string text;
+    size_t token = npos;
+    bool present = false;
+    bool literal = false;
+};
+
+LabelValue static_label(const Tokens& tokens, const Field& field) {
+    LabelValue result;
+    std::optional<size_t> string_token;
+    for (auto i = field.first; i < field.end; ++i) {
+        if (tokens[i].kind != SourceTokenKind::Literal) continue;
+        const auto decoded = decode_string(tokens[i].text);
+        if (decoded.text.empty() && !tokens[i].text.starts_with("\"") &&
+            !tokens[i].text.starts_with("f\""))
+            continue;
+        if (string_token) {
+            result.present = true;
+            result.literal = false;
+            return result;
+        }
+        string_token = i;
+        result.text = decoded.text;
+        result.token = i;
+        result.present = !trim_label(result.text).empty();
+        result.literal = !decoded.formatted;
+    }
+    if (!string_token) {
+        result.present = field.first < field.end;
+        return result;
+    }
+    for (auto i = field.first; i < field.end; ++i) {
+        constexpr std::string_view dynamic[] = {"++", "if", "match", "for", "while", "||"};
+        if (std::ranges::find(dynamic, tokens[i].text) != std::end(dynamic)) result.literal = false;
+    }
+    return result;
+}
+
+LabelValue named_label(const Tokens& tokens, const std::vector<Field>& fields,
+                       std::initializer_list<std::string_view> names) {
+    for (const auto name : names) {
+        if (const auto* field = named_field(tokens, fields, name)) return static_label(tokens, *field);
+    }
+    return {};
+}
+
+bool accessibility_name(const Tokens& tokens, const PropsLiteral& literal) {
+    constexpr std::string_view names[] = {
+        "aria_label", "a11y_label", "accessibility_label", "accessible_name",
+    };
+    for (const auto& field : literal.fields) {
+        const auto field_name = tokens[field.name].text;
+        if (field_name == "children") continue;
+        if (std::ranges::find(names, field_name) != std::end(names)) {
+            if (static_label(tokens, field).present) return true;
+        }
+        for (auto i = field.first; i < field.end; ++i) {
+            if (std::ranges::find(names, tokens[i].text) == std::end(names)) continue;
+            const auto colon = find_token(tokens, {i, i + 1, field.end}, ":", false);
+            if (colon == npos) continue;
+            auto end = colon + 1;
+            while (end < field.end && tokens[end].text != ",") ++end;
+            if (static_label(tokens, {i, colon + 1, end}).present) return true;
+        }
+    }
+    return false;
+}
+
+bool known_control(std::string_view name) {
+    constexpr std::string_view controls[] = {
+        "Button", "Input", "Select", "Switch", "Tabs", "Dialog", "Menu", "Popover",
+        "Tree", "DataTable", "Checkbox", "RadioGroup", "Slider", "Combobox", "ComboBox",
+        "PasswordInput", "OtpInput",
+    };
+    return std::ranges::find(controls, name) != std::end(controls);
+}
+
+bool layout_primitive(std::string_view name) {
+    constexpr std::string_view controls[] = {
+        "View", "Column", "Row", "Container", "Text", "Image", "Scroll", "VirtualList",
+        "Canvas", "Overlay", "When", "Each", "Field", "FieldSet", "Section",
+    };
+    return std::ranges::find(controls, name) != std::end(controls);
+}
+
+bool action_field(std::string_view name) { return name.starts_with("on_"); }
+
+bool has_action(const Tokens& tokens, const PropsLiteral& literal) {
+    return std::ranges::any_of(literal.fields, [&](const auto& field) {
+        return action_field(tokens[field.name].text);
+    });
+}
+
+std::optional<size_t> policy_token(const Tokens& tokens, const std::vector<Field>& fields,
+                                   std::string_view policy) {
+    for (const auto& field : fields) {
+        const auto name = tokens[field.name].text;
+        if (name != "agent" && name != "agent_policy" && name != "policy") continue;
+        for (auto i = field.first; i < field.end; ++i) {
+            if (tokens[i].text == policy) return i;
+        }
+    }
+    return {};
+}
+
+bool hidden_policy(const Tokens& tokens, const std::vector<Field>& fields) {
+    return policy_token(tokens, fields, "Hidden").has_value();
+}
+
+bool section_owner(std::string_view owner, std::string_view type) {
+    constexpr std::string_view sections[] = {
+        "FieldSet", "FieldSetProps", "Section", "SectionProps", "Accordion", "AccordionProps",
+        "Tabs", "TabsProps",
+    };
+    return std::ranges::find(sections, owner) != std::end(sections) ||
+        std::ranges::find(sections, type) != std::end(sections);
+}
+
+bool field_owner(std::string_view owner, std::string_view type) {
+    constexpr std::string_view fields[] = {
+        "Field", "FieldProps", "FieldSet", "FieldSetProps", "FormField", "FormFieldProps",
+        "Section", "SectionProps",
+    };
+    return std::ranges::find(fields, owner) != std::end(fields) ||
+        std::ranges::find(fields, type) != std::end(fields);
+}
+
+bool keyed_row_owner(std::string_view owner, std::string_view type) {
+    return owner == "Each" || owner == "VirtualList" ||
+        type == "EachProps" || type.starts_with("VirtualListProps");
+}
+
+char fold_latin1(uint32_t codepoint) {
+    if (codepoint >= 0x00c0 && codepoint <= 0x00c5) return 'a';
+    if (codepoint >= 0x00c8 && codepoint <= 0x00cb) return 'e';
+    if (codepoint >= 0x00cc && codepoint <= 0x00cf) return 'i';
+    if (codepoint >= 0x00d2 && codepoint <= 0x00d6) return 'o';
+    if (codepoint >= 0x00d9 && codepoint <= 0x00dc) return 'u';
+    if (codepoint >= 0x00e0 && codepoint <= 0x00e5) return 'a';
+    if (codepoint >= 0x00e8 && codepoint <= 0x00eb) return 'e';
+    if (codepoint >= 0x00ec && codepoint <= 0x00ef) return 'i';
+    if (codepoint >= 0x00f2 && codepoint <= 0x00f6) return 'o';
+    if (codepoint >= 0x00f9 && codepoint <= 0x00fc) return 'u';
+    switch (codepoint) {
+        case 0x00c7: case 0x00e7: return 'c';
+        case 0x00d0: case 0x00f0: return 'd';
+        case 0x00d1: case 0x00f1: return 'n';
+        case 0x00d8: case 0x00f8: return 'o';
+        case 0x00dd: case 0x00fd: case 0x00ff: return 'y';
+        case 0x00de: case 0x00fe: return 't';
+        case 0x00df: return 's';
+        case 0x00c6: case 0x00e6: return 'a';
+        case 0x00d7: case 0x00f7: return 0;
+        default: return 0;
+    }
+}
+
+std::string normalize_label(std::string_view text) {
+    std::string normalized;
+    normalized.reserve(text.size());
+    bool separator = false;
+    for (size_t i = 0; i < text.size();) {
+        const auto ch = static_cast<unsigned char>(text[i]);
+        if (ch < 0x80) {
+            if (std::isalnum(ch)) {
+                if (separator && !normalized.empty()) normalized += ' ';
+                separator = false;
+                normalized += static_cast<char>(std::tolower(ch));
+            } else {
+                separator = !normalized.empty();
+            }
+            ++i;
+            continue;
+        }
+        const auto length = (ch & 0xe0) == 0xc0 ? 2 : (ch & 0xf0) == 0xe0 ? 3 : 4;
+        if (i + length > text.size()) break;
+        const auto codepoint =
+            length == 2 ? ((ch & 0x1f) << 6) | (static_cast<unsigned char>(text[i + 1]) & 0x3f)
+            : length == 3 ? ((ch & 0x0f) << 12) |
+                ((static_cast<unsigned char>(text[i + 1]) & 0x3f) << 6) |
+                (static_cast<unsigned char>(text[i + 2]) & 0x3f)
+            : 0;
+        if (length == 2 && codepoint >= 0x00c0 && codepoint <= 0x00ff) {
+            const auto folded = fold_latin1(codepoint);
+            if (folded) {
+                if (separator && !normalized.empty()) normalized += ' ';
+                separator = false;
+                normalized += folded;
+                i += length;
+                continue;
+            }
+        }
+        if (codepoint >= 0x0300 && codepoint <= 0x036f) {
+            i += length;
+            continue;
+        }
+        if (separator && !normalized.empty()) normalized += ' ';
+        separator = false;
+        normalized.append(text.substr(i, length));
+        i += length;
+    }
+    return normalized;
+}
+
+bool has_key(const Tokens& tokens, const PropsLiteral& literal) {
+    return named_field(tokens, literal.fields, "key") != nullptr;
+}
+
+struct SensitiveFacts {
+    std::set<std::string, std::less<>> fields, types;
+};
+
+SensitiveFacts sensitive_facts(const Tokens& tokens) {
+    SensitiveFacts facts;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (tokens[i].text != "@" || i + 1 >= tokens.size()) continue;
+        auto marker = i + 1;
+        while (marker + 2 < tokens.size() &&
+               (tokens[marker + 1].text == "." || tokens[marker + 1].text == "::") &&
+               tokens[marker + 2].kind == SourceTokenKind::Word)
+            marker += 2;
+        if (tokens[marker].text != "sensitive") continue;
+        for (auto j = marker + 1; j < tokens.size() && j <= marker + 8; ++j) {
+            if (tokens[j].text == "struct" || tokens[j].text == "enum") {
+                if (j + 1 < tokens.size() && tokens[j + 1].kind == SourceTokenKind::Word)
+                    facts.types.emplace(tokens[j + 1].text);
+                break;
+            }
+            if (tokens[j].text == ":") {
+                if (j > marker + 1 && tokens[j - 1].kind == SourceTokenKind::Word)
+                    facts.fields.emplace(tokens[j - 1].text);
+                break;
+            }
+            if (tokens[j].text == "," || tokens[j].text == ";" || tokens[j].text == "}") break;
+        }
+    }
+    return facts;
+}
+
+bool references_sensitive(const Tokens& tokens, const PropsLiteral& literal,
+                          const SensitiveFacts& facts) {
+    for (const auto& field : literal.fields) {
+        for (auto i = field.first; i < field.end; ++i) {
+            if (tokens[i].kind != SourceTokenKind::Word) continue;
+            if (facts.fields.contains(tokens[i].text) || facts.types.contains(tokens[i].text))
+                return true;
+        }
+    }
+    return false;
+}
+
+std::pair<size_t, size_t> policy_span(const Tokens& tokens, const std::vector<Field>& fields) {
+    for (const auto& field : fields) {
+        const auto name = tokens[field.name].text;
+        if (name != "agent" && name != "agent_policy" && name != "policy") continue;
+        for (auto i = field.first; i < field.end; ++i) {
+            if (tokens[i].text != "Allow") continue;
+            auto first = i;
+            if (i >= 2 && tokens[i - 1].text == "." && tokens[i - 2].kind == SourceTokenKind::Word)
+                first = i - 2;
+            else if (i >= 1 && tokens[i - 1].text == ".")
+                first = i - 1;
+            return {tokens[first].offset,
+                    tokens[i].offset + tokens[i].text.size() - tokens[first].offset};
+        }
+    }
+    return {npos, 0};
+}
+
 bool keyed_list(std::string_view name) { return name == "EachProps" || name == "VirtualListProps"; }
 
 bool has_key(const Tokens& tokens, const std::vector<Field>& fields) {
@@ -149,8 +515,14 @@ bool has_key(const Tokens& tokens, const std::vector<Field>& fields) {
 }
 
 void add_warning(std::vector<Warning>& warnings, std::string_view rule, std::string_view code,
-                 std::string message, const SourceToken& token, size_t length = 0) {
-    warnings.push_back({rule, code, std::move(message), token.offset, length ? length : token.text.size()});
+                 std::string message, const SourceToken& token, size_t length = 0, bool error = false) {
+    warnings.push_back(
+        {rule, code, std::move(message), token.offset, length ? length : token.text.size(), error});
+}
+
+void add_span(std::vector<Warning>& warnings, std::string_view rule, std::string_view code,
+              std::string message, size_t offset, size_t length, bool error = false) {
+    warnings.push_back({rule, code, std::move(message), offset, length, error});
 }
 
 void lint_handlers(const Tokens& tokens, const std::vector<Field>& fields, std::vector<Warning>& warnings) {
@@ -202,6 +574,283 @@ void lint_props(const Tokens& tokens, const Literal& literal, std::vector<Warnin
         }
     }
     lint_handlers(tokens, fields, warnings);
+}
+
+LabelValue nested_collection_label(const Tokens& tokens, const PropsLiteral& literal) {
+    for (const auto& field : literal.fields) {
+        const auto name = tokens[field.name].text;
+        if (name != "items" && name != "columns" && name != "nodes" && name != "options") continue;
+        for (auto i = field.first; i < field.end; ++i) {
+            if (tokens[i].text != "label" && tokens[i].text != "title") continue;
+            if (i + 1 >= field.end || tokens[i + 1].text != ":") continue;
+            auto end = i + 2;
+            while (end < field.end && tokens[end].text != ",") ++end;
+            auto label = static_label(tokens, {i, i + 2, end});
+            if (label.present) return label;
+        }
+    }
+    return {};
+}
+
+LabelValue control_label(const Tokens& tokens, const PropsLiteral& literal) {
+    auto label = named_label(tokens, literal.fields, {"label", "title"});
+    if (!label.present) label = nested_collection_label(tokens, literal);
+    return label;
+}
+
+struct CallableIndex {
+    std::set<std::string, std::less<>> functions;
+    std::map<std::string, std::set<std::string, std::less<>>, std::less<>> impl_methods;
+};
+
+CallableIndex collect_callables(const Tokens& tokens) {
+    CallableIndex result;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (tokens[i].text == "fn" && i + 1 < tokens.size() &&
+            tokens[i + 1].kind == SourceTokenKind::Word) {
+            result.functions.emplace(tokens[i + 1].text);
+            continue;
+        }
+        if (tokens[i].text != "impl") continue;
+        auto type = i + 1;
+        if (type < tokens.size() && tokens[type].text == "[" && tokens[type].match != npos)
+            type = tokens[type].match + 1;
+        while (type < tokens.size() && tokens[type].text == "[") {
+            if (tokens[type].match == npos) break;
+            type = tokens[type].match + 1;
+        }
+        if (type >= tokens.size() || tokens[type].kind != SourceTokenKind::Word) continue;
+        const auto type_name = tokens[type].text;
+        auto open = type + 1;
+        while (open < tokens.size() && tokens[open].text != "{") ++open;
+        if (open >= tokens.size() || tokens[open].match == npos) continue;
+        auto& methods = result.impl_methods[std::string(type_name)];
+        for (auto j = open + 1; j < tokens[open].match; ++j) {
+            if (tokens[j].text == "fn" && j + 1 < tokens.size() &&
+                tokens[j + 1].kind == SourceTokenKind::Word)
+                methods.emplace(tokens[j + 1].text);
+        }
+    }
+    return result;
+}
+
+struct ActionRef {
+    std::string name;
+    std::string qualifier;
+    size_t token = npos;
+};
+
+std::vector<ActionRef> action_refs(const Tokens& tokens, const Field& field) {
+    std::vector<ActionRef> actions;
+    auto first = field.first;
+    auto end = field.end;
+    for (auto i = first; i < end; ++i) {
+        if (tokens[i].text != "[") continue;
+        first = i + 1;
+        end = tokens[i].match == npos ? end : tokens[i].match;
+        break;
+    }
+    for (auto start = first; start < end;) {
+        auto close = start;
+        while (close < end && tokens[close].text != ",") close = skip_group(tokens, close);
+        ActionRef action;
+        std::vector<size_t> words;
+        for (auto i = start; i < close; ++i) {
+            if (tokens[i].kind == SourceTokenKind::Literal && tokens[i].text.starts_with("\"")) {
+                const auto decoded = decode_string(tokens[i].text);
+                action.name = decoded.text;
+                action.token = i;
+            } else if (tokens[i].kind == SourceTokenKind::Word && tokens[i].text != "Some" &&
+                       tokens[i].text != "Option" && tokens[i].text != "AgentAction") {
+                words.push_back(i);
+            }
+        }
+        if (action.name.empty() && !words.empty()) {
+            action.name = tokens[words.back()].text;
+            action.token = words.back();
+            if (words.size() >= 2 &&
+                (tokens[words[words.size() - 2] + 1].text == "." ||
+                 tokens[words[words.size() - 2] + 1].text == "::"))
+                action.qualifier = tokens[words[words.size() - 2]].text;
+        }
+        if (!action.name.empty()) actions.push_back(std::move(action));
+        start = close < end ? close + 1 : end;
+    }
+    return actions;
+}
+
+bool field_has_reader(const Tokens& tokens, const Field& field) {
+    for (auto i = field.first; i < field.end; ++i) {
+        const auto& text = tokens[i].text;
+        if (text == "None" || text == "null" || text == "Some" || text == "Option") continue;
+        if (tokens[i].kind == SourceTokenKind::Word || tokens[i].kind == SourceTokenKind::Literal ||
+            text == "|")
+            return true;
+    }
+    return false;
+}
+
+void lint_agent_specs(const Tokens& tokens, std::vector<Warning>& warnings) {
+    const auto callables = collect_callables(tokens);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        bool annotation = false;
+        if (tokens[i].text == "agent" || tokens[i].text == "agent_spec") {
+            auto path = i;
+            while (path >= 2 && (tokens[path - 1].text == "." || tokens[path - 1].text == "::") &&
+                   tokens[path - 2].kind == SourceTokenKind::Word)
+                path -= 2;
+            annotation = path > 0 && tokens[path - 1].text == "@" && i + 1 < tokens.size() &&
+                (tokens[i + 1].text == "(" || tokens[i + 1].text == "{");
+        }
+        const bool named = tokens[i].text == "AgentSpec" || tokens[i].text.ends_with("AgentSpec");
+        if (!annotation && !named) continue;
+        if (i > 1 && (tokens[i - 1].text == "struct" ||
+                      (tokens[i - 2].text == "struct" && tokens[i - 1].text == "pub")))
+            continue;
+        auto open = annotation ? i + 1 : i + 1;
+        if (open >= tokens.size() || (tokens[open].text != "{" && tokens[open].text != "(") ||
+            tokens[open].match == npos)
+            continue;
+        const auto close = tokens[open].match;
+        const auto fields = collect_fields(tokens, open, close);
+        const Field* actions = named_field(tokens, fields, "actions");
+        if (!actions) actions = named_field(tokens, fields, "action_names");
+        if (!actions) actions = named_field(tokens, fields, "agent_actions");
+        if (actions) {
+            for (const auto& action : action_refs(tokens, *actions)) {
+                bool valid = false;
+                if (!action.qualifier.empty() && callables.impl_methods.contains(action.qualifier)) {
+                    valid = callables.impl_methods.at(action.qualifier).contains(action.name);
+                } else {
+                    valid = callables.functions.contains(action.name);
+                    if (!valid) {
+                        valid = std::ranges::any_of(callables.impl_methods, [&](const auto& impl) {
+                            return impl.second.contains(action.name);
+                        });
+                    }
+                }
+                if (valid || action.token == npos) continue;
+                add_warning(warnings, "ui-agent-invalid-spec", "W1227",
+                    "`AgentSpec` action `" + action.name +
+                    "` is not declared by the associated `Controller`.",
+                    tokens[action.token]);
+            }
+        }
+        if (const auto* closed = named_field(tokens, fields, "closed")) {
+            bool is_closed = false;
+            for (auto j = closed->first; j < closed->end; ++j)
+                is_closed |= tokens[j].text == "true";
+            if (!is_closed) continue;
+            bool domain = false;
+            for (const auto name : {"domain", "value_domain", "enum_domain", "enum_values",
+                                    "closed_domain", "options", "values"}) {
+                if (const auto* field = named_field(tokens, fields, name)) {
+                    domain |= field_has_reader(tokens, *field);
+                }
+            }
+            if (const auto* items = named_field(tokens, fields, "items"))
+                domain |= field_has_reader(tokens, *items);
+            if (const auto* items = named_field(tokens, fields, "items_reader"))
+                domain |= field_has_reader(tokens, *items);
+            if (!domain) {
+                add_warning(warnings, "ui-agent-invalid-spec", "W1227",
+                    "`AgentSpec.closed` requires a static enum domain or an `items` reader.",
+                    tokens[closed->name]);
+            }
+        }
+    }
+}
+
+struct LabelOccurrence {
+    size_t control_token;
+    size_t label_token;
+    std::string canonical;
+    std::string section;
+};
+
+void lint_agent_surface(const Tokens& tokens, const UiDeclarations& declarations,
+                        std::vector<Warning>& warnings) {
+    const auto sensitive = sensitive_facts(tokens);
+    for (const auto& view : declarations.views) {
+        const auto literals = find_props_literals(tokens, view.open + 1, view.close);
+        for (const auto& literal : literals) {
+            const auto policy = policy_span(tokens, literal.fields);
+            if (policy.first == npos) continue;
+            const bool password =
+                literal.owner_name == "PasswordInput" || literal.owner_name == "OtpInput";
+            if (!password && !references_sensitive(tokens, literal, sensitive)) continue;
+            add_span(warnings, "ui-sensitive-exposed", "E_UI_SENSITIVE_EXPOSED",
+                "sensitive UI data cannot use an explicit `AgentPolicy.Allow`; "
+                "use `Secret` or `Hidden`.",
+                policy.first, policy.second, true);
+        }
+        std::vector<LabelOccurrence> labelled;
+        for (auto i = view.open + 1; i < view.close; ++i) {
+            const auto open = call_open(tokens, i);
+            if (!open) continue;
+            const auto props = std::ranges::find_if(literals, [&](const auto& literal) {
+                return literal.type_index == *open + 1;
+            });
+            if (props == literals.end()) continue;
+            const auto name = tokens[i].text;
+            if (!known_control(name) && (layout_primitive(name) || !has_action(tokens, *props)))
+                continue;
+
+            std::vector<const PropsLiteral*> ancestors;
+            for (const auto& literal : literals) {
+                if (literal.open < i && i < literal.close) ancestors.push_back(&literal);
+            }
+            std::ranges::sort(ancestors, {}, &PropsLiteral::open);
+
+            bool hidden = hidden_policy(tokens, props->fields);
+            bool in_keyed_rows = false;
+            LabelValue field_label;
+            std::string section;
+            for (const auto* ancestor : ancestors) {
+                hidden |= hidden_policy(tokens, ancestor->fields);
+                if (keyed_row_owner(ancestor->owner_name, ancestor->type_name) && has_key(tokens, *ancestor))
+                    in_keyed_rows = true;
+                if (field_owner(ancestor->owner_name, ancestor->type_name)) {
+                    const auto label = named_label(tokens, ancestor->fields, {"label", "title"});
+                    if (label.present) field_label = label;
+                }
+                if (section_owner(ancestor->owner_name, ancestor->type_name)) {
+                    const auto label = named_label(tokens, ancestor->fields, {"label", "title"});
+                    if (!section.empty()) section += '/';
+                    section += label.present ? normalize_label(label.text) : std::string{"<section>"};
+                }
+            }
+
+            auto label = control_label(tokens, *props);
+            if (!label.present) label = field_label;
+            if (!hidden && !label.present) {
+                add_warning(warnings, "ui-agent-unnamed-control", "W1225",
+                    "`" + std::string(name) +
+                    "` has no visible label, accessibility name, or named `Field`; "
+                    "add a semantic label or mark it `AgentPolicy.Hidden`.",
+                    tokens[i]);
+            }
+            if (label.present && label.literal && !in_keyed_rows) {
+                labelled.push_back({i, label.token, normalize_label(label.text), section});
+            }
+        }
+
+        std::map<std::tuple<size_t, std::string, std::string>, std::vector<const LabelOccurrence*>> groups;
+        for (const auto& occurrence : labelled) {
+            if (occurrence.canonical.empty()) continue;
+            groups[{view.open, occurrence.section, occurrence.canonical}].push_back(&occurrence);
+        }
+        for (const auto& [key, group] : groups) {
+            if (group.size() < 2) continue;
+            for (const auto* occurrence : group) {
+                add_warning(warnings, "ui-agent-ambiguous-label", "W1226",
+                    "multiple interactive controls in this section share the label `" +
+                    occurrence->canonical + "`; add a verb or object qualifier.",
+                    tokens[occurrence->label_token]);
+            }
+        }
+    }
+    lint_agent_specs(tokens, warnings);
 }
 
 void load_effects(const KeelcClient& client, const fs::path& file, const fs::path& analysis, UiDeclarations& ui) {
@@ -261,6 +910,7 @@ std::vector<Warning> lint_source(const KeelcClient& client, const fs::path& file
             }
         }
     }
+    lint_agent_surface(tokens, declarations, warnings);
     std::ranges::stable_sort(warnings, {}, &Warning::offset);
     return warnings;
 }
@@ -270,16 +920,21 @@ std::string warning_json(const Warning& warning, std::string_view file, const st
     const auto line = std::upper_bound(lines.begin(), lines.end(), warning.offset);
     const auto line_number = static_cast<size_t>(line - lines.begin());
     const auto col = warning.offset - *(line - 1) + 1;
+    const auto end = warning.offset + warning.length;
+    const auto end_line = std::upper_bound(lines.begin(), lines.end(), end);
+    const auto end_line_number = static_cast<size_t>(end_line - lines.begin());
+    const auto end_col = end - *(end_line - 1) + 1;
     return JsonValue::object({
         {"rule", JsonValue::string(std::string(warning.rule))},
         {"code", JsonValue::string(std::string(warning.code))},
-        {"message", JsonValue::string(warning.message)}, {"severity", JsonValue::string("warning")},
+        {"message", JsonValue::string(warning.message)},
+        {"severity", JsonValue::string(warning.error ? "error" : "warning")},
         {"file", JsonValue::string(std::string(file))},
         {"offset", JsonValue::integer(warning.offset)}, {"length", JsonValue::integer(warning.length)},
         {"line", JsonValue::integer(line_number)}, {"col", JsonValue::integer(col)},
-        {"end_line", JsonValue::integer(line_number)}, {"end_col", JsonValue::integer(col + warning.length)},
+        {"end_line", JsonValue::integer(end_line_number)}, {"end_col", JsonValue::integer(end_col)},
         {"fixable", JsonValue::boolean(false)}, {"fix_title", JsonValue::string({})},
-        {"ack_status", JsonValue::string("unacked")},
+        {"ack_status", JsonValue::string(warning.error ? "unwaivable" : "unacked")},
     }).serialize();
 }
 
@@ -344,9 +999,17 @@ int run_lint(const KeelcClient& client, const Arguments& args) {
                      warning.at("offset").number<size_t>().value_or(npos),
                      warning.at("length").number<size_t>().value_or(0));
     }
-    const auto core_count = warnings.size();
+    std::set<WarningKey> seen_errors;
+    std::vector<std::string> errors;
+    for (const auto& error : report.at("errors").items()) {
+        errors.emplace_back(error.source);
+        seen_errors.emplace(error.at("file").text(), error.at("code").text(),
+                            error.at("offset").number<size_t>().value_or(npos),
+                            error.at("length").number<size_t>().value_or(0));
+    }
     const ScratchDirectory scratch;
     const auto analysis = scratch.path() / "analysis.json";
+    size_t local_warning_count = 0, local_error_count = 0;
     for (const auto& target : report.at("targets").items()) {
         const auto file = target.at("path").text();
         const auto source = read_file(file);
@@ -357,40 +1020,58 @@ int run_lint(const KeelcClient& client, const Arguments& args) {
             if (source[i] == '\n') lines.push_back(i + 1);
         }
         for (const auto& warning : local) {
-            if (seen.emplace(file, std::string(warning.code), warning.offset, warning.length).second)
+            if (warning.error) {
+                if (seen_errors.emplace(file, std::string(warning.code), warning.offset,
+                                        warning.length).second) {
+                    errors.push_back(warning_json(warning, file, lines));
+                    ++local_error_count;
+                }
+            } else if (seen.emplace(file, std::string(warning.code), warning.offset,
+                                    warning.length).second) {
                 warnings.push_back(warning_json(warning, file, lines));
+                ++local_warning_count;
+            }
         }
     }
 
-    const auto& errors = report.at("errors").items();
+    const bool clean = report.at("clean").flag() && local_error_count == 0 &&
+        local_warning_count == 0;
     if (json) {
         const auto& members = std::get<Json::Object>(report.value);
         std::cout << '{';
         bool comma = false;
         for (const auto& [name, value] : members) {
-            if (name == "warnings" || name == "warning_count" || name == "clean") continue;
+            if (name == "warnings" || name == "warning_count" || name == "errors" ||
+                name == "error_count" || name == "clean")
+                continue;
             if (comma) std::cout << ',';
             comma = true;
             std::cout << obs::json_quote(name) << ':' << value.source;
         }
         if (comma) std::cout << ',';
-        std::cout << "\"warning_count\":" << warnings.size() << ",\"clean\":"
-                  << (warnings.size() == core_count && report.at("clean").flag() ? "true" : "false")
+        std::cout << "\"error_count\":" << errors.size() << ",\"warning_count\":"
+                  << warnings.size() << ",\"clean\":" << (clean ? "true" : "false")
                   << ",\"warnings\":[";
         for (size_t i = 0; i < warnings.size(); ++i) {
             if (i) std::cout << ',';
             std::cout << warnings[i];
         }
+        std::cout << "],\"errors\":[";
+        for (size_t i = 0; i < errors.size(); ++i) {
+            if (i) std::cout << ',';
+            std::cout << errors[i];
+        }
         std::cout << "]}\n";
     } else {
-        for (const auto& error : errors) print_lint(error);
+        for (const auto& error : errors) print_lint(sema::JsonReader(error).read());
         for (const auto& warning : warnings) print_lint(sema::JsonReader(warning).read());
         std::cout << "lint: checked " << report.at("targets").items().size() << " target(s), "
                   << errors.size() << " error(s), " << warnings.size() << " warning(s), "
                   << report.at("acked_count").number<size_t>().value_or(0) << " acknowledged\n";
     }
     if (base.status != 0) return base.status;
-    return !errors.empty() || (deny_warnings && warnings.size() > core_count) ? 1 : 0;
+    if (!errors.empty()) return 1;
+    return deny_warnings && local_warning_count > 0 ? 1 : 0;
 }
 
 } // namespace keel::ui_tool

@@ -39,6 +39,8 @@ add_test(NAME test_keel_ui_cli_mock COMMAND test_keel_ui_cli --mock "$<TARGET_FI
 
 add_executable(keelc_ui_fmt_lint_tests test_ui_fmt_lint.cpp)
 target_include_directories(keelc_ui_fmt_lint_tests PRIVATE "${PROJECT_SOURCE_DIR}/include")
+target_compile_definitions(keelc_ui_fmt_lint_tests PRIVATE
+    KEEL_UI_SOURCE_ROOT="${PROJECT_SOURCE_DIR}")
 target_link_libraries(keelc_ui_fmt_lint_tests PRIVATE keel_ui_compiler_client)
 add_dependencies(keelc_ui_fmt_lint_tests keel-ui)
 
@@ -52,6 +54,7 @@ if(KEEL_UI_KEELC)
     set_tests_properties(test_keel_ui_cli PROPERTIES TIMEOUT 120)
     add_test(NAME keelc_ui_fmt_lint_tests COMMAND keelc_ui_fmt_lint_tests
         "${KEEL_UI_KEELC}" "$<TARGET_FILE:keel-ui>")
+set_tests_properties(keelc_ui_fmt_lint_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
     add_test(NAME keelc_stage1_ui_views COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/test_stage1_ui_views.py"
         "${KEEL_UI_KEELC}" "$<TARGET_FILE:keelc_view_wire_tests>"

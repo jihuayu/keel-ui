@@ -3,11 +3,13 @@
 #include "keel/sema/json.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <random>
+#include <set>
 #include <source_location>
 #include <string>
 #include <string_view>
@@ -17,6 +19,10 @@ namespace {
 namespace fs = std::filesystem;
 using keel::sema::JsonReader;
 using keel::ui_tool::run_process;
+
+#ifndef KEEL_UI_SOURCE_ROOT
+#define KEEL_UI_SOURCE_ROOT "."
+#endif
 
 void check(bool condition, const std::source_location location = std::source_location::current()) {
     if (condition) return;
@@ -88,6 +94,286 @@ struct PanelProps { on_click: fn() -> bool }
     check(warning != warnings.end());
     check(warning->at("offset").number<std::size_t>() == source.find("on_click"));
     check(warning->at("length").number<std::size_t>() == std::string_view("on_click").size());
+}
+
+std::size_t position_of(const std::string& source, std::string_view needle);
+
+const keel::sema::Json* diagnostic(const keel::sema::Json& report, std::string_view section,
+                                   std::string_view code) {
+    for (const auto& item : report.at(section).items()) {
+        if (item.at("code").text() == code) return &item;
+    }
+    return nullptr;
+}
+
+std::size_t diagnostic_count(const keel::sema::Json& report, std::string_view section,
+                             std::string_view code) {
+    return static_cast<std::size_t>(std::ranges::count_if(
+        report.at(section).items(), [&](const auto& item) { return item.at("code").text() == code; }));
+}
+
+void test_agent_lint_spans(const fs::path& tool, const TempDirectory& fixture) {
+    constexpr std::string_view source = R"(
+package fixture.agent_lints
+
+import x.ui
+
+struct ButtonProps {
+    label: String = "",
+    on_click: Option[fn() -> void] = None,
+}
+
+fn Button(props: ButtonProps) -> UiNode {
+    return Container(ContainerProps { children: [] })
+}
+
+@view struct AgentSpec {
+    actions: []String,
+    closed: bool = false,
+    domain: Option[i64] = None,
+    items: Option[fn() -> i64] = None,
+}
+
+fn save() {}
+
+@x.ui.view fn panel() -> UiNode {
+    let _unnamed = Button(ButtonProps { on_click: None })
+    let _first = Button(ButtonProps { label: "Delete", on_click: None })
+    let _second = Button(ButtonProps { label: "delete", on_click: None })
+    let _spec = AgentSpec { actions: ["save", "missing"], closed: true }
+    return Column(ColumnProps { children: [] })
+}
+
+fn main() {
+    let _ = panel()
+}
+)";
+    const auto file = fixture.write("agent_lints.keel", source);
+    const auto result = run_process(tool, {"lint", "--format=json", file.string()});
+    check(result.status == 0, std::source_location::current());
+    const auto report = JsonReader(result.out).read();
+
+    const auto* unnamed = diagnostic(report, "warnings", "W1225");
+    check(unnamed != nullptr, std::source_location::current());
+    const auto button = std::string_view(source).find("let _unnamed = Button(") +
+        std::string_view("let _unnamed = ").size();
+    check(unnamed->at("offset").number<std::size_t>() == button);
+    check(unnamed->at("length").number<std::size_t>() == std::string_view("Button").size());
+
+    const auto delete_at = position_of(std::string(source), "\"Delete\"");
+    const auto delete_lower_at = position_of(std::string(source), "\"delete\"");
+    check(diagnostic_count(report, "warnings", "W1226") == 2);
+    check(std::ranges::any_of(report.at("warnings").items(), [&](const auto& item) {
+        return item.at("code").text() == "W1226" &&
+            item.at("offset").template number<std::size_t>() == delete_at &&
+            item.at("length").template number<std::size_t>() == std::string_view("\"Delete\"").size();
+    }));
+    check(std::ranges::any_of(report.at("warnings").items(), [&](const auto& item) {
+        return item.at("code").text() == "W1226" &&
+            item.at("offset").template number<std::size_t>() == delete_lower_at &&
+            item.at("length").template number<std::size_t>() == std::string_view("\"delete\"").size();
+    }));
+
+    const auto missing_at = position_of(std::string(source), "\"missing\"");
+    const auto closed_at = position_of(std::string(source), "closed: true");
+    check(diagnostic_count(report, "warnings", "W1227") == 2);
+    check(std::ranges::any_of(report.at("warnings").items(), [&](const auto& item) {
+        return item.at("code").text() == "W1227" &&
+            item.at("offset").template number<std::size_t>() == missing_at &&
+            item.at("length").template number<std::size_t>() == std::string_view("\"missing\"").size();
+    }));
+    check(std::ranges::any_of(report.at("warnings").items(), [&](const auto& item) {
+        return item.at("code").text() == "W1227" &&
+            item.at("offset").template number<std::size_t>() == closed_at &&
+            item.at("length").template number<std::size_t>() == std::string_view("closed").size();
+    }));
+}
+
+void test_sensitive_error_is_non_waivable(const fs::path& tool, const TempDirectory& fixture) {
+    constexpr std::string_view source = R"(
+package fixture.sensitive
+
+import x.ui
+
+@annotation(targets: [.struct, .field])
+struct sensitive {}
+
+enum AgentPolicy {
+    Allow,
+    Secret,
+    Hidden,
+}
+
+pub struct Credential {
+    @sensitive pub secret: String,
+}
+
+struct InputProps {
+    value: String,
+    agent: AgentPolicy = AgentPolicy.Secret,
+}
+
+fn Input(props: InputProps) -> UiNode {
+    return Container(ContainerProps { children: [] })
+}
+
+@allow(E_UI_SENSITIVE_EXPOSED, reason: "this acknowledgement must not suppress a safety error")
+@x.ui.view fn login(credential: Credential) -> UiNode {
+    return Input(InputProps {
+        value: credential.secret,
+        agent: AgentPolicy.Allow,
+    })
+}
+)";
+    const auto file = fixture.write("sensitive.keel", source);
+    const auto baseline = fixture.write("keel.baseline.json", R"({
+  "schema_version": 1,
+  "entries": [
+    {
+      "id": "b2sensitive",
+      "rule": "ui-sensitive-exposed",
+      "file": "sensitive.keel",
+      "symbol": "login",
+      "status": "confirmed_ok",
+      "reason": "attempted suppression",
+      "confirmed_at": "2026-11-28"
+    },
+    {
+      "id": "b2sensitivecode",
+      "rule": "E_UI_SENSITIVE_EXPOSED",
+      "file": "sensitive.keel",
+      "symbol": "login",
+      "status": "confirmed_ok",
+      "reason": "attempted suppression",
+      "confirmed_at": "2026-11-28"
+    }
+  ]
+}
+)");
+    const auto result = run_process(tool,
+        {"lint", "--format=json", "--baseline", baseline.string(), file.string()});
+    check(result.status == 1, std::source_location::current());
+    const auto report = JsonReader(result.out).read();
+    const auto* error = diagnostic(report, "errors", "E_UI_SENSITIVE_EXPOSED");
+    check(error != nullptr, std::source_location::current());
+    check(error->at("severity").text() == "error");
+    check(error->at("ack_status").text() == "unwaivable");
+    check(report.at("clean").flag() == false);
+
+    const auto policy = position_of(std::string(source), "AgentPolicy.Allow");
+    check(error->at("offset").number<std::size_t>() == policy);
+    check(error->at("length").number<std::size_t>() ==
+          std::string_view("AgentPolicy.Allow").size());
+}
+
+std::size_t token_count(std::string_view text) {
+    std::size_t count = 0;
+    bool word = false;
+    for (const auto ch : text) {
+        const bool space = std::isspace(static_cast<unsigned char>(ch));
+        if (!space && !word) ++count;
+        word = !space;
+    }
+    return count;
+}
+
+std::set<std::string> public_node_controls(std::string_view source) {
+    std::set<std::string> controls;
+    for (std::size_t position = 0;
+         (position = source.find("pub fn ", position)) != std::string_view::npos;) {
+        if (position > 0 && source[position - 1] != '\n') {
+            position += 7;
+            continue;
+        }
+        const auto line_end = source.find('\n', position);
+        const auto line = source.substr(position, line_end - position);
+        position += 7;
+        if (line.find("-> UiNode") == std::string_view::npos) continue;
+        auto name_end = position;
+        while (name_end < source.size() &&
+               (std::isalnum(static_cast<unsigned char>(source[name_end])) ||
+                source[name_end] == '_'))
+            ++name_end;
+        if (name_end > position) controls.emplace(source.substr(position, name_end - position));
+    }
+    return controls;
+}
+
+std::set<std::string> enum_variants(std::string_view source, std::string_view name) {
+    std::set<std::string> variants;
+    const auto marker = "pub enum " + std::string(name);
+    const auto begin = source.find(marker);
+    check(begin != std::string_view::npos, std::source_location::current());
+    const auto open = source.find('{', begin);
+    const auto close = source.find('}', open);
+    check(open != std::string_view::npos && close != std::string_view::npos);
+    auto body = source.substr(open + 1, close - open - 1);
+    for (std::size_t position = 0; position < body.size();) {
+        const auto comma = body.find(',', position);
+        auto item = body.substr(position, comma == std::string_view::npos
+            ? body.size() - position : comma - position);
+        const auto comment = item.find("//");
+        if (comment != std::string_view::npos) item = item.substr(0, comment);
+        while (!item.empty() && std::isspace(static_cast<unsigned char>(item.front())))
+            item.remove_prefix(1);
+        auto end = item.find_first_of(" ({<\n");
+        if (end == std::string_view::npos) end = item.size();
+        if (end > 0) variants.emplace(item.substr(0, end));
+        if (comma == std::string_view::npos) break;
+        position = comma + 1;
+    }
+    return variants;
+}
+
+void test_vocab(const fs::path& tool) {
+    const auto first = run_process(tool, {"vocab"});
+    const auto second = run_process(tool, {"vocab"});
+    check(first.status == 0 && second.status == 0, std::source_location::current());
+    check(first.out == second.out);
+    check(token_count(first.out) <= 3500, std::source_location::current());
+    check(first.out.find("AgentPolicy") != std::string::npos);
+    check(first.out.find("set_value") != std::string::npos);
+    check(first.out.find("restore") != std::string::npos);
+    check(first.out.find("E_UI_SENSITIVE_EXPOSED") != std::string::npos);
+    check(first.out.find("non-waivable") != std::string::npos);
+
+    const fs::path root = KEEL_UI_SOURCE_ROOT;
+    const auto ui_source = TempDirectory::read(root / "x/ui/ui.keel") +
+        TempDirectory::read(root / "x/ui/base.keel");
+    const auto controls = public_node_controls(ui_source);
+    check(!controls.empty());
+    for (const auto& control : controls)
+        check(first.out.find(control + "(") != std::string::npos,
+              std::source_location::current());
+
+    const auto style = TempDirectory::read(root / "x/ui/style.keel");
+    for (const auto name : {"Role", "ColorToken", "FontToken", "ShadowToken", "FlexDir",
+                            "Align", "Justify", "Overflow"}) {
+        const auto variants = enum_variants(style, name);
+        check(!variants.empty());
+        for (const auto& variant : variants)
+            check(first.out.find(variant) != std::string::npos,
+                  std::source_location::current());
+    }
+
+    const auto actions = TempDirectory::read(
+        root / "conformance/fixtures/settings_page.agent.v1.json");
+    std::set<std::string> action_names;
+    for (std::size_t position = 0;
+         (position = actions.find("\"name\": \"", position)) != std::string::npos;) {
+        position += std::string_view("\"name\": \"").size();
+        const auto end = actions.find('"', position);
+        check(end != std::string::npos);
+        action_names.insert(actions.substr(position, end - position));
+        position = end + 1;
+    }
+    check(!action_names.empty());
+    for (const auto& action : action_names)
+        check(first.out.find(action) != std::string::npos, std::source_location::current());
+
+    const auto json = run_process(tool, {"vocab", "--format=json"});
+    check(json.status == 0);
+    check(JsonReader(json.out).read().at("vocab").text() == first.out);
 }
 
 std::size_t position_of(const std::string& source, std::string_view needle) {
@@ -222,11 +508,17 @@ fn panel() -> UiNode {
 
 int main(int argc, char** argv) {
     check(argc == 3);
+    std::error_code error;
+    fs::current_path(KEEL_UI_SOURCE_ROOT, error);
+    check(!error);
     const fs::path compiler = fs::absolute(argv[1]);
     const fs::path tool = fs::absolute(argv[2]);
     TempDirectory fixture;
 
     test_ui_handler_lint(compiler, tool, fixture);
+    test_agent_lint_spans(tool, fixture);
+    test_sensitive_error_is_non_waivable(tool, fixture);
+    test_vocab(tool);
     test_formatter_canonical_order(tool, fixture);
     test_formatter_nested_order(tool, fixture);
     test_formatter_preserves_effectful_children(tool, fixture);
