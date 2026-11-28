@@ -6,7 +6,6 @@
 #include <charconv>
 #include <cstring>
 #include <map>
-#include <set>
 #include <stdexcept>
 
 namespace keel::view_backend {
@@ -138,19 +137,26 @@ uint32_t integer(Token token) {
     return value;
 }
 
-bool builtin(std::string_view name) {
-    constexpr std::string_view functions[] = {
-        "abs", "acos", "acosh", "all", "any", "asin", "asinh", "atan", "atan2", "atanh",
-        "ceil", "clamp", "cos", "cosh", "countLeadingZeros", "countOneBits", "countTrailingZeros",
-        "cross", "degrees", "determinant", "distance", "dot", "dpdx", "dpdxCoarse", "dpdxFine",
-        "dpdy", "dpdyCoarse", "dpdyFine", "exp", "exp2", "extractBits", "faceForward",
-        "firstLeadingBit", "firstTrailingBit", "floor", "fma", "fract", "fwidth", "fwidthCoarse",
-        "fwidthFine", "insertBits", "inverseSqrt", "ldexp", "length", "log", "log2", "max",
-        "min", "mix", "normalize", "pow", "quantizeToF16", "radians", "reflect", "refract",
-        "reverseBits", "round", "saturate", "select", "sign", "sin", "sinh", "smoothstep", "sqrt",
-        "step", "tan", "tanh", "transpose", "trunc",
+unsigned builtin_arity(std::string_view name) {
+    constexpr std::string_view one[] = {
+        "abs", "acos", "acosh", "all", "any", "asin", "asinh", "atan", "atanh",
+        "ceil", "cos", "cosh", "countLeadingZeros", "countOneBits", "countTrailingZeros",
+        "degrees", "determinant", "dpdx", "dpdxCoarse", "dpdxFine", "dpdy", "dpdyCoarse", "dpdyFine",
+        "exp", "exp2", "firstLeadingBit", "firstTrailingBit", "floor", "fract", "fwidth",
+        "fwidthCoarse", "fwidthFine", "inverseSqrt", "length", "log", "log2", "normalize",
+        "quantizeToF16", "radians", "reverseBits", "round", "saturate", "sign", "sin", "sinh", "sqrt",
+        "tan", "tanh", "transpose", "trunc",
     };
-    return std::ranges::find(functions, name) != std::end(functions);
+    constexpr std::string_view two[] = {
+        "atan2", "cross", "distance", "dot", "ldexp", "max", "min", "pow", "reflect", "step",
+    };
+    constexpr std::string_view three[] = {
+        "clamp", "extractBits", "faceForward", "fma", "mix", "refract", "select", "smoothstep",
+    };
+    if (std::ranges::find(one, name) != std::end(one)) return 1;
+    if (std::ranges::find(two, name) != std::end(two)) return 2;
+    if (std::ranges::find(three, name) != std::end(three)) return 3;
+    return name == "insertBits" ? 4 : 0;
 }
 
 int precedence(std::string_view op) {
@@ -181,16 +187,30 @@ public:
     explicit Parser(std::span<const Token> tokens) : tokens_(tokens) {}
 
     WgslValidation run() {
+        // WGSL names have module scope. Read the uniform layout before
+        // checking function bodies even when its declaration comes later.
+        size_t uniform_start = tokens_.size(), uniform_end = 0;
+        unsigned braces = 0;
+        for (size_t i = 0; i < tokens_.size(); ++i) {
+            const auto token = tokens_[i];
+            if (token.text == "{") ++braces;
+            else if (token.text == "}") --braces;
+            else if (braces == 0 && token.text == "struct") {
+                if (uniform_end) reject(token, "duplicate struct Uniforms");
+                uniform_start = i;
+                pos_ = i + 1;
+                uniforms();
+                uniform_end = pos_;
+                i = pos_ - 1;
+            }
+        }
+        pos_ = 0;
         while (!peek().text.empty()) {
-            if (take("struct")) uniforms();
+            if (pos_ == uniform_start) pos_ = uniform_end;
             else if (take("fn")) function();
             else reject(peek(), "expected a WGSL function or struct Uniforms");
         }
         if (!functions_.contains("shade")) reject(peek(), "expected fn shade(uv: vec2f) -> vec4f");
-        for (const auto& field : reads_) {
-            if (!fields_.contains(field.text))
-                reject(field, "unknown member of uniforms");
-        }
         return std::move(result_);
     }
 
@@ -243,8 +263,6 @@ private:
 
     void uniforms() {
         const auto declaration = expect("Uniforms");
-        if (has_uniforms_) reject(declaration, "duplicate struct Uniforms");
-        has_uniforms_ = true;
         expect("{");
         uint32_t offset = 0, struct_align = 16;
         while (!take("}")) {
@@ -261,11 +279,12 @@ private:
                 else reject(attribute, "invalid or duplicate WGSL uniform attribute");
             }
             const auto field = name();
-            if (!fields_.insert(field.text).second) reject(field, "duplicate WGSL uniform field");
             expect(":");
             const bool array = take("array");
             if (array) expect("<");
             const auto element = type(false);
+            if (!fields_.emplace(field.text, UniformType{element.text, array}).second)
+                reject(field, "duplicate WGSL uniform field");
             const auto kind = *shader_type(element.text);
             const auto index = static_cast<size_t>(kind);
             const auto required_align = type_alignments[index];
@@ -304,7 +323,7 @@ private:
             "bool", "ptr", "array",
         };
         if (id.text.starts_with("_keel") || id.text.starts_with("__") || id.text == "_"
-            || shader_type(id.text) || builtin(id.text)
+            || shader_type(id.text) || builtin_arity(id.text)
             || std::ranges::find(reserved, id.text) != std::end(reserved))
             reject(id, "reserved WGSL identifier");
         if (scopes_.back().contains(id.text)) reject(id, "duplicate WGSL declaration");
@@ -322,17 +341,21 @@ private:
             scopes_.back().clear();
         }
         expect("(");
+        std::vector<std::string_view> params;
         if (shade) {
             const auto uv = expect("uv");
             expect(":");
             expect("vec2f");
             declare(uv, "vec2f");
+            params.push_back("vec2f");
             take(",");
         } else if (peek().text != ")") {
             do {
                 const auto parameter = name();
                 expect(":");
-                declare(parameter, type().text);
+                const auto param_type = type().text;
+                declare(parameter, param_type);
+                params.push_back(param_type);
             } while (take(",") && peek().text != ")");
         }
         expect(")");
@@ -341,7 +364,7 @@ private:
         if (!block()) reject(fn, "WGSL function must return a value on every path");
         scopes_.pop_back();
         // Earlier definitions may be called. This also forbids recursive calls.
-        functions_.emplace(fn.text, return_type_);
+        functions_.emplace(fn.text, Function{return_type_, std::move(params)});
     }
 
     bool block() {
@@ -473,25 +496,44 @@ private:
     }
 
     std::string_view call(Token callee) {
-        if (!shader_type(callee.text) && callee.text != "bool" && !builtin(callee.text)
-            && !functions_.contains(callee.text))
+        const auto constructor = shader_type(callee.text);
+        const auto arity = builtin_arity(callee.text);
+        const auto function = functions_.find(callee.text);
+        if (!constructor && callee.text != "bool" && !arity && function == functions_.end())
             reject(callee, "unknown or recursive WGSL function or constructor");
         expect("(");
         unsigned args = 0, components = 0;
         std::string_view first;
+        bool types_known = true;
+        const auto width = vector_width(callee.text);
         if (peek().text != ")") {
             do {
+                const auto token = peek();
                 const auto arg = expression();
-                if (!args++) first = arg;
+                if (!args) first = arg;
+                if (function != functions_.end() && (args >= function->second.params.size()
+                    || !converts(arg, function->second.params[args])))
+                    reject(token, "argument does not match the WGSL function parameter");
+                if (width && !vector_width(arg) && !converts(arg, "f32"))
+                    reject(token, "WGSL float vector constructor requires float components");
+                types_known &= !arg.empty();
                 components += std::max(1u, vector_width(arg));
+                ++args;
             } while (take(",") && peek().text != ")");
         }
         expect(")");
-        if (const auto width = vector_width(callee.text);
-            width && args && components != width && (args != 1 || vector_width(first)))
+        if (width && types_known && args && components != width && (args != 1 || vector_width(first)))
             reject(callee, "wrong number of components in WGSL vector constructor");
-        if (shader_type(callee.text) || callee.text == "bool") return callee.text;
-        if (const auto it = functions_.find(callee.text); it != functions_.end()) return it->second;
+        if (constructor || callee.text == "bool") {
+            if (!width && callee.text != "mat4x4f" && args > 1)
+                reject(callee, "WGSL scalar constructor takes at most one argument");
+            return callee.text;
+        }
+        if (function != functions_.end()) {
+            if (args != function->second.params.size()) reject(callee, "wrong number of WGSL function arguments");
+            return function->second.result;
+        }
+        if (args != arity) reject(callee, "wrong number of WGSL builtin arguments");
         if (callee.text == "all" || callee.text == "any") return "bool";
         if (callee.text == "dot" || callee.text == "length" || callee.text == "distance"
             || callee.text == "determinant") return "f32";
@@ -554,8 +596,16 @@ private:
                 else if (id.text == "keel" || id.text == "uniforms") {
                     expect(".");
                     const auto member = name();
-                    if (id.text == "uniforms") reads_.push_back(member);
-                    else if (member.text == "size") value = "vec2f";
+                    if (id.text == "uniforms") {
+                        const auto field = fields_.find(member.text);
+                        if (field == fields_.end()) reject(member, "unknown member of uniforms");
+                        if (field->second.array) {
+                            expect("[");
+                            expression();
+                            expect("]");
+                        }
+                        value = field->second.element;
+                    } else if (member.text == "size") value = "vec2f";
                     else if (member.text == "time" || member.text == "scale") {
                         value = "f32";
                         if (member.text == "time") result_.is_static = false;
@@ -583,13 +633,13 @@ private:
     std::span<const Token> tokens_;
     size_t pos_ = 0;
     unsigned depth_ = 0;
-    bool has_uniforms_ = false;
     std::string_view return_type_;
-    std::set<std::string_view> fields_;
-    std::map<std::string_view, std::string_view> functions_;
+    struct UniformType { std::string_view element; bool array; };
+    struct Function { std::string_view result; std::vector<std::string_view> params; };
+    std::map<std::string_view, UniformType> fields_;
+    std::map<std::string_view, Function> functions_;
     std::vector<std::map<std::string_view, Variable>> scopes_;
     std::vector<std::string_view> counters_;
-    std::vector<Token> reads_;
     WgslValidation result_;
 };
 
