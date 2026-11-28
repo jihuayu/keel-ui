@@ -1534,6 +1534,10 @@ struct MacOsAgentBridge::Impl {
     }
 
     MacOsAgentHandle mount(MacOsAgentMount binding) {
+        if (binding.descriptor.origin == view_backend::AgentValueOrigin::Sensitive &&
+            binding.descriptor.policy_kind == AgentPolicy::Allow) {
+            throw std::invalid_argument("E_UI_SENSITIVE_EXPOSED");
+        }
         const auto policy = policy_for(binding);
         const uint32_t idx = free_indices.empty() ? next_idx++ : free_indices.back();
         if (!free_indices.empty()) free_indices.pop_back();

@@ -918,9 +918,11 @@ void test_agent_actions_policies_and_generations() {
         });
 
         const auto bind = [&](Field& field, const AgentNodeDescriptor& descriptor,
-                              std::string row_text = {}) {
+                              std::string row_text = {},
+                              std::optional<MacOsAgentHandle> parent = std::nullopt) {
             MacOsAgentMount binding;
             binding.descriptor = descriptor;
+            binding.parent = parent;
             binding.row_text = row_text.empty() ? std::function<std::string()>{}
                 : [row_text = std::move(row_text)] { return row_text; };
             binding.read = [&field] { return field.state; };
@@ -1019,6 +1021,43 @@ void test_agent_actions_policies_and_generations() {
         JsonReply current(bridge.act(
             R"({"steps":[{"ref":"General > Project name","action":"set_value","args":["current"]}]})"));
         check(current.at("ok").flag());
+
+        AgentNodeDescriptor sensitive = project;
+        sensitive.origin = AgentValueOrigin::Sensitive;
+        sensitive.policy_kind = AgentPolicy::Allow;
+        bool sensitive_rejected = false;
+        try {
+            MacOsAgentMount binding;
+            binding.descriptor = sensitive;
+            bridge.mount(std::move(binding));
+        } catch (const std::invalid_argument& error) {
+            sensitive_rejected = std::string_view(error.what()) == "E_UI_SENSITIVE_EXPOSED";
+        }
+        check(sensitive_rejected, "sensitive descriptor with Allow was accepted");
+
+        AgentNodeDescriptor scoped_parent;
+        scoped_parent.template_id = 900;
+        scoped_parent.structural_slot_id = 1;
+        scoped_parent.component_kind = "section";
+        scoped_parent.label = "Security";
+        scoped_parent.policy_kind = AgentPolicy::Confirm;
+        scoped_parent.confirmation_prompt = "Approve security changes?";
+        const auto parent = bridge.mount(MacOsAgentMount{.descriptor = scoped_parent});
+        AgentNodeDescriptor scoped = project;
+        scoped.template_id = 900;
+        scoped.structural_slot_id = 2;
+        scoped.label = "Scoped project";
+        scoped.section_chain = {"Security"};
+        scoped.policy_kind = AgentPolicy::Allow;
+        scoped.confirmation_prompt.clear();
+        Field scoped_field{.state = {.value = text_value("initial")}};
+        bind(scoped_field, scoped, {}, parent);
+        const auto confirmations_before = confirmations;
+        JsonReply scoped_result(bridge.act(R"({"steps":[
+            {"ref":"Security > Scoped project","action":"set_value","args":["scoped"]}]})"));
+        check(scoped_result.at("ok").flag() && scoped_field.writes == 1);
+        check(confirmations == confirmations_before + 1);
+        check(confirmation_prompt == "Approve security changes?");
 
         bridge.set_options({});
         JsonReply prompt(bridge.act(R"({"steps":[
