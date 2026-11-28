@@ -58,6 +58,7 @@ if(KEEL_UI_KEELC)
         ENVIRONMENT "KEELC_BIN=${KEEL_UI_KEELC};KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
     set_property(TEST test_keel_ui_cli APPEND PROPERTY
         ENVIRONMENT "KEEL_TOOL_PATH=$<TARGET_FILE_DIR:keel-ui>")
+    add_test(NAME keelc_stage1_ui_rx_selector COMMAND "${CMAKE_COMMAND}" -E env "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache" "${KEEL_UI_KEELC}" run "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_rx_selector.keel")
 endif()
 
 find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)
