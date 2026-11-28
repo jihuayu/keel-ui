@@ -401,6 +401,7 @@ struct SimWindow::State {
     SimClock clock;
     HirHostBindings host;
     std::shared_ptr<AgentBridge> agent;
+    uint64_t next_agent_generation = 1;
     std::unordered_map<NodeId, NodeState> runtime;
     std::vector<Signal> signals;
     std::unordered_map<SubscriptionId, Subscription> subscriptions;
@@ -993,7 +994,8 @@ const SimClock& SimWindow::clock() const noexcept { return state_->clock; }
 
 void SimWindow::attach_agent(std::string_view trusted_view_hir, std::string_view sidecar, AgentHost host) {
     require(!state_->agent, "SimWindow already has an AgentBridge");
-    state_->agent = std::make_shared<AgentBridge>(trusted_view_hir, sidecar, std::move(host));
+    state_->agent = std::make_shared<AgentBridge>(
+        trusted_view_hir, sidecar, std::move(host), state_->next_agent_generation);
 }
 
 void SimWindow::attach_agent(const ViewHirUnit& trusted_view, std::string_view sidecar, AgentHost host) {
@@ -1001,7 +1003,13 @@ void SimWindow::attach_agent(const ViewHirUnit& trusted_view, std::string_view s
     attach_agent(trusted, sidecar, std::move(host));
 }
 
-void SimWindow::detach_agent() noexcept { state_->agent.reset(); }
+void SimWindow::detach_agent() noexcept {
+    if (state_->agent) {
+        state_->next_agent_generation = std::max(
+            state_->next_agent_generation, state_->agent->next_generation());
+        state_->agent.reset();
+    }
+}
 
 bool SimWindow::has_agent() const noexcept { return bool(state_->agent); }
 

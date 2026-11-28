@@ -570,8 +570,9 @@ AgentSidecar load_hir(std::string_view hir, std::string_view sidecar) {
 } // namespace
 
 struct AgentBridge::Impl {
-    Impl(AgentSidecar sidecar, AgentHost callbacks)
-        : schema(std::move(sidecar.nodes)), host(std::move(callbacks)) {
+    Impl(AgentSidecar sidecar, AgentHost callbacks, uint64_t generation_base)
+        : schema(std::move(sidecar.nodes)), host(std::move(callbacks)), next_generation(generation_base) {
+        if (next_generation == 0) throw std::invalid_argument("agent generation space exhausted");
         if (!host.monotonic_now) host.monotonic_now = std::chrono::steady_clock::now;
         host.max_approval_age = std::clamp(host.max_approval_age, std::chrono::milliseconds(0),
                                           std::chrono::milliseconds(std::chrono::minutes(5)));
@@ -611,7 +612,7 @@ struct AgentBridge::Impl {
     std::vector<NodePtr> slots;
     std::vector<uint32_t> free_slots;
     std::map<uint64_t, NodePtr> view;
-    uint64_t next_generation = 1;
+    uint64_t next_generation;
     std::vector<Change> journal;
     std::map<Field, uint64_t> revisions;
 
@@ -1250,12 +1251,15 @@ struct AgentBridge::Impl {
     }
 };
 
-AgentBridge::AgentBridge(std::string_view hir, std::string_view sidecar, AgentHost host)
-    : impl_(std::make_unique<Impl>(load_hir(hir, sidecar), std::move(host))) {}
+AgentBridge::AgentBridge(std::string_view hir, std::string_view sidecar, AgentHost host,
+                         uint64_t generation_base)
+    : impl_(std::make_unique<Impl>(load_hir(hir, sidecar), std::move(host), generation_base)) {}
 
 AgentBridge::AgentBridge(std::span<const uint8_t> kview, const ViewHostRegistry& registry,
-                         bool sandbox_mode, std::string_view sidecar, AgentHost host)
-    : impl_(std::make_unique<Impl>(load_kview(kview, registry, sandbox_mode, sidecar), std::move(host))) {}
+                         bool sandbox_mode, std::string_view sidecar, AgentHost host,
+                         uint64_t generation_base)
+    : impl_(std::make_unique<Impl>(load_kview(kview, registry, sandbox_mode, sidecar),
+                                   std::move(host), generation_base)) {}
 
 AgentBridge::~AgentBridge() = default;
 
@@ -1299,6 +1303,11 @@ bool AgentBridge::unmount(AgentHandle handle) {
         impl_->free_slots.push_back(old.idx);
     }
     return true;
+}
+
+uint64_t AgentBridge::next_generation() const {
+    const std::lock_guard lock(impl_->mutex);
+    return impl_->next_generation;
 }
 
 void AgentBridge::record_change(AgentHandle handle, std::optional<Literal> previous,

@@ -1190,6 +1190,27 @@ void test_sim_agent_detach_during_callbacks() {
     }
 }
 
+void test_sim_agent_generation_across_attachments() {
+    AgentLifecycleFixture fixture;
+    fixture.attach();
+    const auto first = fixture.mount();
+    const auto stale_ref = agent_ref(first);
+
+    fixture.sim.detach_agent();
+    fixture.attach();
+    const auto second = fixture.mount();
+    check(second.generation > first.generation);
+    check(agent_ref(second) != stale_ref);
+
+    Reply stale(fixture.sim.act(R"({"steps":[{"ref":")" + stale_ref +
+                                  R"(","action":"press","args":[]}]})"));
+    check(stale.code() == "stale_ref" && fixture.dispatches == 0);
+
+    Reply fresh(fixture.sim.act(R"({"steps":[{"ref":")" + agent_ref(second) +
+                                  R"(","action":"press","args":[]}]})"));
+    check(fresh.at("ok").flag() && fixture.dispatches == 1);
+}
+
 void test_settings_agent_full_loop() {
     SettingsPage page(ApprovalMode::Allow);
     page.during_approval = [&] {
@@ -1643,6 +1664,7 @@ int main() {
     test_sim_clock();
     test_sim_agent_generation_scope();
     test_sim_agent_detach_during_callbacks();
+    test_sim_agent_generation_across_attachments();
     test_settings_agent_full_loop();
     test_settings_agent_denied_and_expired();
     test_settings_agent_secret_and_policy();
