@@ -997,7 +997,11 @@ struct Gtk4NativeHost::Impl {
         if (node.primitive != PrimitiveKind::Text) return;
 
         GdkRGBA color;
+#if GTK_CHECK_VERSION(4, 10, 0)
         gtk_widget_get_color(widget, &color);
+#else
+        gtk_style_context_get_color(gtk_widget_get_style_context(widget), &color);
+#endif
         if (node.paint.color) {
             const auto rgba = ui::rgba8_from_rrggbbaa(node.paint.color);
             color = {rgba.r / 255.0f, rgba.g / 255.0f, rgba.b / 255.0f, rgba.a / 255.0f};

@@ -55,11 +55,16 @@ PreparedTextHandle shape_pango_text(std::string_view text, uint32_t font, float 
         if (!run || !run->item->analysis.font) continue;
         PangoRectangle rect{};
         pango_layout_iter_get_run_extents(iter.get(), nullptr, &rect);
+#if PANGO_VERSION_CHECK(1, 50, 0)
+        const int baseline = pango_layout_iter_get_run_baseline(iter.get());
+#else
+        const int baseline = pango_layout_iter_get_baseline(iter.get());
+#endif
         auto* face = static_cast<PangoFont*>(g_object_ref(run->item->analysis.font));
         runs->push_back({std::shared_ptr<PangoFont>(face, g_object_unref),
                          std::shared_ptr<PangoGlyphString>(pango_glyph_string_copy(run->glyphs),
                                                            pango_glyph_string_free),
-                         rect.x / scale, pango_layout_iter_get_run_baseline(iter.get()) / scale});
+                         rect.x / scale, baseline / scale});
     } while (pango_layout_iter_next_run(iter.get()));
     prepared->platform_runs = std::move(runs);
     return prepared;
