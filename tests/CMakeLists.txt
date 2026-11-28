@@ -19,6 +19,8 @@ keel_ui_test(keelc_rt_kview_vm_tests test_rt_kview_vm.cpp keel_kview_rt keel_vie
 keel_ui_test(keelc_ed25519_sandbox_tests test_ed25519_sandbox.cpp keel_kview_rt)
 keel_ui_test(test_keel_ui_lowerer test_keel_ui_lowerer.cpp keel_ui_lowerer keel_ui keel_kview_rt)
 keel_ui_test(keel_ui_sim_pipeline_tests test_ui_sim_pipeline.cpp keel_ui)
+target_compile_definitions(keel_ui_sim_pipeline_tests PRIVATE
+    KEEL_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 add_executable(keel_ui_sim_agent_cli_tests
     test_ui_sim_agent_cli.cpp "${PROJECT_SOURCE_DIR}/tools/keel_ui/ui_sim.cpp")
 target_compile_definitions(keel_ui_sim_agent_cli_tests PRIVATE KEEL_HAS_UI_SIM=1)
