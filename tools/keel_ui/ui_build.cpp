@@ -72,17 +72,54 @@ void print_diagnostics(const std::vector<Diagnostic>& diagnostics, bool json) {
                   << '\n';
 }
 
-std::string compiler_target(const std::string& target) {
+constexpr std::string_view compiler_arch() {
 #if defined(__aarch64__) || defined(_M_ARM64)
-    constexpr std::string_view arch = "aarch64";
+    return "aarch64";
+#elif defined(__i386__) || defined(_M_IX86)
+    return "i686";
 #else
-    constexpr std::string_view arch = "x86_64";
+    return "x86_64";
 #endif
+}
+
+std::string compiler_target(const std::string& target) {
+    const auto arch = compiler_arch();
     if (target == "web") return "wasm32-unknown-unknown";
     if (target == "macos") return std::string(arch) + "-apple-darwin";
     if (target == "linux") return std::string(arch) + "-unknown-linux-gnu";
     if (target == "windows") return std::string(arch) + "-pc-windows-msvc";
     return target;
+}
+
+fs::path runtime_archive(const fs::path& tool_directory, std::string target) {
+    constexpr std::string_view built_targets[] = {KEEL_UI_RUNTIME_TARGETS};
+    if (target.empty()) {
+        target = built_targets[0];
+        if (std::size(built_targets) > 1) {
+            const auto prefix = std::string(compiler_arch()) + '-';
+            const auto host = std::ranges::find_if(built_targets, [&](auto triple) { return triple.starts_with(prefix); });
+            if (host == std::end(built_targets)) throw std::runtime_error("cannot identify the native KView runtime target");
+            target = *host;
+        }
+    }
+    if (target.starts_with("arm64-")) target.replace(0, 5, "aarch64");
+    if (target.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.") != target.npos ||
+        target == "." || target == "..")
+        throw std::invalid_argument("invalid native target '" + target + "'");
+
+    constexpr auto name = "libkeel_kview_rt.a";
+    const auto relative = fs::path("lib") / target / name;
+    for (const auto& base : {tool_directory, tool_directory.parent_path()}) {
+        const auto candidate = base / relative;
+        if (fs::is_regular_file(candidate)) return candidate;
+    }
+    // CMake places the archive beside the CLI in the build tree.
+    if (std::ranges::find(built_targets, target) != std::end(built_targets)) {
+        const auto candidate = tool_directory / name;
+        if (fs::is_regular_file(candidate)) return candidate;
+    }
+    throw std::runtime_error("missing KView runtime archive for target '" + target + "' (expected " +
+                             (tool_directory.parent_path() / relative).string() + ')');
 }
 
 struct WebView {
@@ -234,6 +271,7 @@ int run_build(const KeelcClient& client, const Arguments& args, const fs::path& 
     const auto opts = parse_options(args, true);
     const auto target = compiler_target(opts.target);
     const bool web = opts.target == "web";
+    const auto runtime = web ? fs::path{} : runtime_archive(tool_directory, target);
     if (web || !opts.view_hir.empty()) {
         const ScratchDirectory scratch;
         const auto analysis = scratch.path() / "analysis.json";
@@ -258,9 +296,7 @@ int run_build(const KeelcClient& client, const Arguments& args, const fs::path& 
         build.emplace_back("-o");
         build.push_back(opts.output.string());
     }
-    auto runtime = tool_directory / "libkeel_kview_rt.a";
-    if (!fs::is_regular_file(runtime)) runtime = tool_directory.parent_path() / "lib/libkeel_kview_rt.a";
-    if (fs::is_regular_file(runtime)) build.push_back("--link-lib=" + runtime.string());
+    build.push_back("--link-lib=" + runtime.string());
     build.insert(build.end(), opts.extra.begin(), opts.extra.end());
     const auto result = client.run(build);
     std::cout << result.out;

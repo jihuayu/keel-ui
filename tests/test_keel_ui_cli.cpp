@@ -62,6 +62,10 @@ private:
 };
 
 int mock_keelc(std::string_view command, const Arguments& args) {
+    if (command == "build") {
+        for (const auto& arg : args) std::cout << arg << '\n';
+        return 0;
+    }
     if (command == "fmt") return 0; // Leave Props ordering to keel-ui.
     if (command == "lint") {
         const bool directory = fs::is_directory(args.back());
@@ -768,13 +772,43 @@ void test_sim_child_views(const fs::path& tool, const fs::path& fixture) {
     require(single.out.find("Mounted child") != single.out.npos, single.out);
 }
 
+void test_native_runtime_selection(const fs::path& tool, const fs::path& fixture) {
+    const auto source = fixture / "native.keel";
+    write_file(source, "pub fn main() -> void {}\n");
+    const auto native = run_process(tool, {"build", source.string()});
+    status(native, 0);
+    require(native.out.find("--link-lib=") != native.out.npos &&
+            native.out.find("libkeel_kview_rt.a") != native.out.npos, native.out);
+
+    const auto prefix = fixture / "install";
+    const auto bin = prefix / "bin";
+    fs::create_directories(bin);
+    const auto installed = bin / tool.filename();
+    fs::copy_file(tool, installed);
+    constexpr auto archive = "libkeel_kview_rt.a";
+    constexpr auto target = "riscv64-unknown-linux-gnu";
+    write_file(bin / archive, "host archive");
+    const Arguments build{"build", source.string(), std::string("--target=") + target};
+    const auto missing = run_process(installed, build);
+    status(missing, 1);
+    require(missing.out.empty() && missing.err.find(target) != missing.err.npos &&
+            missing.err.find(archive) != missing.err.npos, missing.err);
+
+    const auto runtime = prefix / "lib" / target / archive;
+    fs::create_directories(runtime.parent_path());
+    write_file(runtime, "target archive");
+    const auto cross = run_process(installed, build);
+    status(cross, 0);
+    require(cross.out.find("--link-lib=" + fs::canonical(runtime).string() + '\n') != cross.out.npos, cross.out);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         if (argc >= 2) {
             const std::string_view mode = argv[1];
-            if (mode == "fmt" || mode == "lint" || mode == "check")
+            if (mode == "build" || mode == "fmt" || mode == "lint" || mode == "check")
                 return mock_keelc(mode, Arguments(argv + 2, argv + argc));
             if (mode == "--mock" && argc == 3) {
                 const ScratchDirectory fixture;
@@ -785,6 +819,7 @@ int main(int argc, char** argv) {
                 test_format_closure_parameters(fs::absolute(argv[2]), fixture.path());
                 test_format(fs::absolute(argv[2]), fixture.path(), true);
                 test_sim_child_views(fs::absolute(argv[2]), fixture.path());
+                test_native_runtime_selection(fs::absolute(argv[2]), fixture.path());
                 return 0;
             }
         }

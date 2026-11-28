@@ -20,6 +20,13 @@ The native build uses the sources in this checkout. Set
 `-DKEEL_ENABLE_GTK4_NATIVE=ON` to link GTK 4 and Pango via pkg-config.
 CTest includes the web resume suite when Node.js is available.
 
+Native builds link a KView runtime archive for the requested target. The
+installed CLI looks for `lib/<target>/libkeel_kview_rt.a` under its installation
+prefix. To add a cross-target runtime, configure CMake with the matching
+toolchain, build the `keel_kview_rt` target, and install the `KViewRuntime`
+component into the same prefix. Set `-DKEEL_UI_RUNTIME_TARGET=<triple>` when the
+toolchain needs an explicit archive target label.
+
 ## Test with the Keel compiler
 
 Use a Stage-1 toolchain compatible with the pinned Keel revision, including
