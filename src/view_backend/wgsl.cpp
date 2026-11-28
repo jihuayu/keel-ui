@@ -137,26 +137,114 @@ uint32_t integer(Token token) {
     return value;
 }
 
-unsigned builtin_arity(std::string_view name) {
-    constexpr std::string_view one[] = {
-        "abs", "acos", "acosh", "all", "any", "asin", "asinh", "atan", "atanh",
-        "ceil", "cos", "cosh", "countLeadingZeros", "countOneBits", "countTrailingZeros",
-        "degrees", "determinant", "dpdx", "dpdxCoarse", "dpdxFine", "dpdy", "dpdyCoarse", "dpdyFine",
-        "exp", "exp2", "firstLeadingBit", "firstTrailingBit", "floor", "fract", "fwidth",
-        "fwidthCoarse", "fwidthFine", "inverseSqrt", "length", "log", "log2", "normalize",
-        "quantizeToF16", "radians", "reverseBits", "round", "saturate", "sign", "sin", "sinh", "sqrt",
-        "tan", "tanh", "transpose", "trunc",
-    };
-    constexpr std::string_view two[] = {
-        "atan2", "cross", "distance", "dot", "ldexp", "max", "min", "pow", "reflect", "step",
-    };
-    constexpr std::string_view three[] = {
-        "clamp", "extractBits", "faceForward", "fma", "mix", "refract", "select", "smoothstep",
-    };
-    if (std::ranges::find(one, name) != std::end(one)) return 1;
-    if (std::ranges::find(two, name) != std::end(two)) return 2;
-    if (std::ranges::find(three, name) != std::end(three)) return 3;
-    return name == "insertBits" ? 4 : 0;
+enum class BuiltinRule {
+    FloatUnary,
+    FloatVectorUnary,
+    NumericUnary,
+    SignedUnary,
+    IntegerUnary,
+    BoolReduction,
+    FloatBinary,
+    NumericBinary,
+    Cross,
+    Dot,
+    Distance,
+    FloatToScalar,
+    MatrixToScalar,
+    MatrixUnary,
+    FloatTernary,
+    VectorBinary,
+    VectorTernary,
+    Clamp,
+    Mix,
+    Refract,
+    Select,
+    ExtractBits,
+    InsertBits,
+    Ldexp,
+};
+
+struct Builtin {
+    std::string_view name;
+    unsigned arity;
+    BuiltinRule rule;
+};
+
+constexpr Builtin builtins[] = {
+    {"abs", 1, BuiltinRule::NumericUnary},
+    {"acos", 1, BuiltinRule::FloatUnary},
+    {"acosh", 1, BuiltinRule::FloatUnary},
+    {"all", 1, BuiltinRule::BoolReduction},
+    {"any", 1, BuiltinRule::BoolReduction},
+    {"asin", 1, BuiltinRule::FloatUnary},
+    {"asinh", 1, BuiltinRule::FloatUnary},
+    {"atan", 1, BuiltinRule::FloatUnary},
+    {"atan2", 2, BuiltinRule::FloatBinary},
+    {"atanh", 1, BuiltinRule::FloatUnary},
+    {"ceil", 1, BuiltinRule::FloatUnary},
+    {"clamp", 3, BuiltinRule::Clamp},
+    {"cos", 1, BuiltinRule::FloatUnary},
+    {"cosh", 1, BuiltinRule::FloatUnary},
+    {"countLeadingZeros", 1, BuiltinRule::IntegerUnary},
+    {"countOneBits", 1, BuiltinRule::IntegerUnary},
+    {"countTrailingZeros", 1, BuiltinRule::IntegerUnary},
+    {"cross", 2, BuiltinRule::Cross},
+    {"degrees", 1, BuiltinRule::FloatUnary},
+    {"determinant", 1, BuiltinRule::MatrixToScalar},
+    {"distance", 2, BuiltinRule::Distance},
+    {"dot", 2, BuiltinRule::Dot},
+    {"dpdx", 1, BuiltinRule::FloatUnary},
+    {"dpdxCoarse", 1, BuiltinRule::FloatUnary},
+    {"dpdxFine", 1, BuiltinRule::FloatUnary},
+    {"dpdy", 1, BuiltinRule::FloatUnary},
+    {"dpdyCoarse", 1, BuiltinRule::FloatUnary},
+    {"dpdyFine", 1, BuiltinRule::FloatUnary},
+    {"exp", 1, BuiltinRule::FloatUnary},
+    {"exp2", 1, BuiltinRule::FloatUnary},
+    {"extractBits", 3, BuiltinRule::ExtractBits},
+    {"faceForward", 3, BuiltinRule::VectorTernary},
+    {"firstLeadingBit", 1, BuiltinRule::IntegerUnary},
+    {"firstTrailingBit", 1, BuiltinRule::IntegerUnary},
+    {"floor", 1, BuiltinRule::FloatUnary},
+    {"fma", 3, BuiltinRule::FloatTernary},
+    {"fract", 1, BuiltinRule::FloatUnary},
+    {"fwidth", 1, BuiltinRule::FloatUnary},
+    {"fwidthCoarse", 1, BuiltinRule::FloatUnary},
+    {"fwidthFine", 1, BuiltinRule::FloatUnary},
+    {"insertBits", 4, BuiltinRule::InsertBits},
+    {"inverseSqrt", 1, BuiltinRule::FloatUnary},
+    {"ldexp", 2, BuiltinRule::Ldexp},
+    {"length", 1, BuiltinRule::FloatToScalar},
+    {"log", 1, BuiltinRule::FloatUnary},
+    {"log2", 1, BuiltinRule::FloatUnary},
+    {"max", 2, BuiltinRule::NumericBinary},
+    {"min", 2, BuiltinRule::NumericBinary},
+    {"mix", 3, BuiltinRule::Mix},
+    {"normalize", 1, BuiltinRule::FloatVectorUnary},
+    {"pow", 2, BuiltinRule::FloatBinary},
+    {"quantizeToF16", 1, BuiltinRule::FloatUnary},
+    {"radians", 1, BuiltinRule::FloatUnary},
+    {"reflect", 2, BuiltinRule::VectorBinary},
+    {"refract", 3, BuiltinRule::Refract},
+    {"reverseBits", 1, BuiltinRule::IntegerUnary},
+    {"round", 1, BuiltinRule::FloatUnary},
+    {"saturate", 1, BuiltinRule::FloatUnary},
+    {"select", 3, BuiltinRule::Select},
+    {"sign", 1, BuiltinRule::SignedUnary},
+    {"sin", 1, BuiltinRule::FloatUnary},
+    {"sinh", 1, BuiltinRule::FloatUnary},
+    {"smoothstep", 3, BuiltinRule::FloatTernary},
+    {"sqrt", 1, BuiltinRule::FloatUnary},
+    {"step", 2, BuiltinRule::FloatBinary},
+    {"tan", 1, BuiltinRule::FloatUnary},
+    {"tanh", 1, BuiltinRule::FloatUnary},
+    {"transpose", 1, BuiltinRule::MatrixUnary},
+    {"trunc", 1, BuiltinRule::FloatUnary},
+};
+
+const Builtin* builtin(std::string_view name) {
+    const auto found = std::ranges::find(builtins, name, &Builtin::name);
+    return found == std::end(builtins) ? nullptr : &*found;
 }
 
 int precedence(std::string_view op) {
@@ -180,6 +268,173 @@ bool converts(std::string_view from, std::string_view to) {
     if (from.empty() || to.empty() || from == to) return true;
     if (from == "abstract-int") return to == "f32" || to == "u32" || to == "i32" || to == "abstract-float";
     return from == "abstract-float" && to == "f32";
+}
+
+bool float_type(std::string_view type) {
+    return type == "f32" || type == "abstract-float" || type == "abstract-int" || vector_width(type);
+}
+
+bool numeric_type(std::string_view type) {
+    return float_type(type) || type == "u32" || type == "i32";
+}
+
+bool integer_type(std::string_view type) {
+    return type == "u32" || type == "i32" || type == "abstract-int";
+}
+
+bool signed_type(std::string_view type) {
+    return float_type(type) || type == "i32";
+}
+
+bool u32_type(std::string_view type) {
+    return type == "u32" || type == "abstract-int";
+}
+
+bool i32_type(std::string_view type) {
+    return type == "i32" || type == "abstract-int";
+}
+
+std::string_view float_result(std::string_view type) {
+    return type == "abstract-int" ? "abstract-float" : type;
+}
+
+std::string_view unify(std::string_view first, std::string_view second) {
+    if (first.empty()) return second;
+    if (second.empty() || first == second) return first;
+    if (converts(first, second)) return second;
+    if (converts(second, first)) return first;
+    return {};
+}
+
+std::string_view builtin_result(const Builtin& function, std::span<const std::string_view> args,
+                                Token callee) {
+    const auto fail = [&] { reject(callee, "no matching WGSL builtin overload for `" +
+                                         std::string(callee.text) + "`"); };
+    const auto types = [&](std::initializer_list<size_t> indices, bool (*predicate)(std::string_view)) {
+        for (const auto index : indices)
+            if (!args[index].empty() && !predicate(args[index])) fail();
+    };
+    const auto same = [&](std::initializer_list<size_t> indices) -> std::optional<std::string_view> {
+        std::string_view result;
+        for (const auto index : indices) {
+            const auto type = args[index];
+            if (type.empty()) continue;
+            if (result.empty()) {
+                result = type;
+                continue;
+            }
+            result = unify(result, type);
+            if (result.empty()) return {};
+        }
+        return result;
+    };
+    const auto require_same = [&](std::initializer_list<size_t> indices) {
+        const auto result = same(indices);
+        if (!result) fail();
+        return *result;
+    };
+    const auto require_vector = [&](size_t index) {
+        if (!args[index].empty() && !vector_width(args[index])) fail();
+    };
+
+    using enum BuiltinRule;
+    switch (function.rule) {
+    case FloatUnary:
+        types({0}, float_type);
+        return float_result(args[0]);
+    case FloatVectorUnary:
+        types({0}, float_type);
+        require_vector(0);
+        return float_result(args[0]);
+    case NumericUnary:
+        types({0}, numeric_type);
+        return args[0];
+    case SignedUnary:
+        types({0}, signed_type);
+        return args[0];
+    case IntegerUnary:
+        types({0}, integer_type);
+        return args[0];
+    case BoolReduction:
+        types({0}, [](std::string_view type) { return type == "bool"; });
+        return "bool";
+    case FloatBinary:
+        types({0, 1}, float_type);
+        return float_result(require_same({0, 1}));
+    case NumericBinary:
+        types({0, 1}, numeric_type);
+        return require_same({0, 1});
+    case Cross:
+        types({0, 1}, [](std::string_view type) { return type == "vec3f"; });
+        return "vec3f";
+    case Dot:
+        types({0, 1}, float_type);
+        require_vector(0);
+        require_vector(1);
+        (void)require_same({0, 1});
+        return "f32";
+    case Distance:
+        types({0, 1}, float_type);
+        (void)require_same({0, 1});
+        return "f32";
+    case FloatToScalar:
+        types({0}, float_type);
+        return "f32";
+    case MatrixToScalar:
+        types({0}, [](std::string_view type) { return type == "mat4x4f"; });
+        return "f32";
+    case MatrixUnary:
+        types({0}, [](std::string_view type) { return type == "mat4x4f"; });
+        return "mat4x4f";
+    case FloatTernary:
+        types({0, 1, 2}, float_type);
+        return float_result(require_same({0, 1, 2}));
+    case VectorBinary:
+        types({0, 1}, float_type);
+        require_vector(0);
+        require_vector(1);
+        return float_result(require_same({0, 1}));
+    case VectorTernary:
+        types({0, 1, 2}, float_type);
+        require_vector(0);
+        require_vector(1);
+        require_vector(2);
+        return float_result(require_same({0, 1, 2}));
+    case Clamp:
+        types({0, 1, 2}, numeric_type);
+        return require_same({0, 1, 2});
+    case Mix: {
+        types({0, 1, 2}, float_type);
+        const auto value = require_same({0, 1});
+        if (!args[2].empty() && vector_width(args[2]))
+            (void)require_same({0, 2});
+        return float_result(value);
+    }
+    case Refract:
+        types({0, 1, 2}, float_type);
+        require_vector(0);
+        require_vector(1);
+        if (!args[2].empty() && vector_width(args[2])) fail();
+        return float_result(require_same({0, 1}));
+    case Select: {
+        const auto value = require_same({0, 1});
+        types({2}, [](std::string_view type) { return type == "bool"; });
+        return value;
+    }
+    case ExtractBits:
+        types({0}, integer_type);
+        types({1, 2}, u32_type);
+        return args[0];
+    case InsertBits:
+        types({0, 1}, integer_type);
+        types({2, 3}, u32_type);
+        return require_same({0, 1});
+    case Ldexp:
+        types({0}, float_type);
+        types({1}, i32_type);
+        return float_result(args[0]);
+    }
+    return {};
 }
 
 class Parser {
@@ -323,7 +578,7 @@ private:
             "bool", "ptr", "array",
         };
         if (id.text.starts_with("_keel") || id.text.starts_with("__") || id.text == "_"
-            || shader_type(id.text) || builtin_arity(id.text)
+            || shader_type(id.text) || builtin(id.text)
             || std::ranges::find(reserved, id.text) != std::end(reserved))
             reject(id, "reserved WGSL identifier");
         if (scopes_.back().contains(id.text)) reject(id, "duplicate WGSL declaration");
@@ -497,13 +752,14 @@ private:
 
     std::string_view call(Token callee) {
         const auto constructor = shader_type(callee.text);
-        const auto arity = builtin_arity(callee.text);
+        const auto builtin_function = builtin(callee.text);
         const auto function = functions_.find(callee.text);
-        if (!constructor && callee.text != "bool" && !arity && function == functions_.end())
+        if (!constructor && callee.text != "bool" && !builtin_function && function == functions_.end())
             reject(callee, "unknown or recursive WGSL function or constructor");
         expect("(");
         unsigned args = 0, components = 0;
         std::string_view first;
+        std::vector<std::string_view> arg_types;
         bool types_known = true;
         const auto width = vector_width(callee.text);
         if (peek().text != ")") {
@@ -511,6 +767,7 @@ private:
                 const auto token = peek();
                 const auto arg = expression();
                 if (!args) first = arg;
+                arg_types.push_back(arg);
                 if (function != functions_.end() && (args >= function->second.params.size()
                     || !converts(arg, function->second.params[args])))
                     reject(token, "argument does not match the WGSL function parameter");
@@ -533,13 +790,8 @@ private:
             if (args != function->second.params.size()) reject(callee, "wrong number of WGSL function arguments");
             return function->second.result;
         }
-        if (args != arity) reject(callee, "wrong number of WGSL builtin arguments");
-        if (callee.text == "all" || callee.text == "any") return "bool";
-        if (callee.text == "dot" || callee.text == "length" || callee.text == "distance"
-            || callee.text == "determinant") return "f32";
-        if (callee.text == "atan2" || callee.text == "sin" || callee.text == "cos")
-            return vector_width(first) ? first : "f32";
-        return {};
+        if (args != builtin_function->arity) reject(callee, "wrong number of WGSL builtin arguments");
+        return builtin_result(*builtin_function, arg_types, callee);
     }
 
     std::string_view postfix(std::string_view type) {

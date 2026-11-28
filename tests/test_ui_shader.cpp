@@ -60,6 +60,10 @@ void validation() {
     rejects("fn shade(uv: vec2f) -> vec4f { return vec4f(keel.speed); }");
     rejects("fn shade(uv: vec2f) -> vec4f { return vec4f(true); }");
     rejects("fn shade(uv: vec2f) -> vec4f { return vec4f(clamp(uv)); }");
+    rejects("fn shade(uv: vec2f) -> vec4f { return vec4f(sin(true), 0.0, 0.0, 1.0); }");
+    rejects("fn shade(uv: vec2f) -> vec4f { return vec4f(sin(1u), 0.0, 0.0, 1.0); }");
+    rejects("fn shade(uv: vec2f) -> vec4f { return vec4f(abs(true), 0.0, 0.0, 1.0); }");
+    rejects("fn shade(uv: vec2f) -> vec4f { return vec4f(clamp(uv, 0.0, 1.0), 0.0, 0.0); }");
     rejects("fn shade(uv: vec2f) -> vec4f { let u: vec5f = uv; return vec4f(0); }");
     rejects("fn shade(uv: vec2f) -> vec4f { loop {} return vec4f(0); }");
     rejects("fn shade(uv: vec2f) -> vec4f { while true {} return vec4f(0); }");
@@ -80,6 +84,9 @@ void validation() {
     require(static_cast<bool>(validate_wgsl(
         "fn shade(uv: vec2f) -> vec4f { return vec4f(mix(uv, vec2f(1), 0.25), 0.0, 1.0); }")),
         "valid WGSL builtin overload");
+    require(static_cast<bool>(validate_wgsl(
+        "fn shade(uv: vec2f) -> vec4f { return vec4f(sin(uv), 0.0, 1.0); }")),
+        "vector WGSL builtin overload");
     const auto max_uniforms = validate_wgsl(std::string("struct Uniforms { a: array<mat4x4f, 64> }") +
                                            animated_shader);
     require(max_uniforms && max_uniforms.uniform_size == kMaxShaderUniformBytes, "4096-byte boundary");
