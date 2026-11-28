@@ -59,21 +59,27 @@ fn check_sparse_switch(mut graph: WriteCtx, ctx: i64) {
     let owner = graph.push_owner()
     let first = 31
     let second = 9876
+    let layout_first = 7
+    let layout_second = 9998
     let source = graph.create_i64(row_key(first))
     let selector = graph.create_selector(source)
     let rows = Vec[BindingHandle].with_capacity(10000)
     unsafe { ptr_store[Writes](ctx, 0, Writes { first: first as u32, second: second as u32 }) }
     let mut row = 0
     while row < 10000 {
-        rows.push(bind_row(graph, selector, UiKey.Signed(row_key(row)), row as u32, DIRTY_PAINT, ctx))
+        let tier = if row == layout_first || row == layout_second { DIRTY_LAYOUT } else { DIRTY_PAINT }
+        rows.push(bind_row(graph, selector, UiKey.Signed(row_key(row)), row as u32, tier, ctx))
         row += 1
     }
     assert(graph.flush_frame())
-    let mounted = unsafe { ptr_load[Writes](ctx, 0) }
+    let mut mounted = unsafe { ptr_load[Writes](ctx, 0) }
     assert_eq(mounted.first_writes, 1)
     assert_eq(mounted.second_writes, 1)
     assert_eq(mounted.unrelated_writes, 9998)
+    assert_eq(mounted.layout_writes, 2)
     assert(mounted.first_selected && !mounted.second_selected)
+    mounted.layout_writes = 0
+    unsafe { ptr_store[Writes](ctx, 0, mounted) }
 
     let before = unsafe { keel_rt_audit_alloc_total() }
     assert(before > before_mount)
@@ -115,8 +121,13 @@ fn check_shared_bucket(mut graph: WriteCtx, ctx: i64) {
     unsafe { ptr_store[Writes](ctx, 0, Writes { first: 0, second: 1 }) }
     let first_owner = graph.push_owner()
     let first = bind_row(graph, selector, UiKey.Signed(same_key), 0, DIRTY_PAINT, ctx)
+    let layout = bind_row(graph, selector, UiKey.Signed(7), 2, DIRTY_LAYOUT, ctx)
     graph.pop_owner()
     assert(graph.flush_frame())
+    let mut mounted = unsafe { ptr_load[Writes](ctx, 0) }
+    assert_eq(mounted.layout_writes, 1)
+    mounted.layout_writes = 0
+    unsafe { ptr_store[Writes](ctx, 0, mounted) }
     let second = bind_row(graph, selector, UiKey.Signed(same_key), 1, DIRTY_COMPOSITE, ctx)
     assert(graph.set_i64(source, same_key))
     assert(graph.flush_frame())
@@ -140,6 +151,11 @@ fn check_shared_bucket(mut graph: WriteCtx, ctx: i64) {
     assert_eq(deselected.first_writes, 3)
     assert_eq(deselected.second_writes, 2)
     assert_eq(deselected.layout_writes, 0)
+    let layout_slot = graph.binding_slot(layout) orelse {
+        assert_msg(false, "missing layout observer slot")
+        return
+    }
+    assert_eq(layout_slot.last_seen_version, 1)
 
     assert(graph.set_i64(source, same_key))
     assert(graph.dispose_owner(first_owner))
@@ -162,6 +178,64 @@ fn check_shared_bucket(mut graph: WriteCtx, ctx: i64) {
         .LivePaint(handle) => handle.idx == source.idx && handle.generation == source.generation,
         _ => false,
     })
+    assert(graph.dispose_owner(owner))
+    assert_eq(graph.active_edges(), 0)
+    assert_eq(graph.active_nodes(), 0)
+}
+
+fn check_text_selector(mut graph: WriteCtx, ctx: i64) {
+    let owner = graph.push_owner()
+    let first_key = "row-aaa"
+    let second_key = "row-bbb"
+    let layout_key = "row-ccc"
+    let missing_key = "row-zzz"
+    let source = graph.create_str(first_key)
+    let selector = graph.create_selector(source)
+    unsafe { ptr_store[Writes](ctx, 0, Writes { first: 0, second: 1 }) }
+    let first = bind_row(graph, selector, UiKey.Text(first_key), 0, DIRTY_PAINT, ctx)
+    let second = bind_row(graph, selector, UiKey.Text(second_key), 1, DIRTY_PAINT, ctx)
+    let layout = bind_row(graph, selector, UiKey.Text(layout_key), 2, DIRTY_LAYOUT, ctx)
+    assert(graph.flush_frame())
+    let mut mounted = unsafe { ptr_load[Writes](ctx, 0) }
+    assert(mounted.first_selected && !mounted.second_selected)
+    assert_eq(mounted.first_writes, 1)
+    assert_eq(mounted.second_writes, 1)
+    assert_eq(mounted.unrelated_writes, 1)
+    assert_eq(mounted.layout_writes, 1)
+    mounted.layout_writes = 0
+    unsafe { ptr_store[Writes](ctx, 0, mounted) }
+
+    assert(graph.set_str(source, second_key))
+    assert(graph.flush_frame())
+    let switched = unsafe { ptr_load[Writes](ctx, 0) }
+    assert(!switched.first_selected && switched.second_selected)
+    assert_eq(switched.first_writes, 2)
+    assert_eq(switched.second_writes, 2)
+    assert_eq(switched.layout_writes, 0)
+
+    assert(graph.set_str(source, missing_key))
+    assert(graph.flush_frame())
+    let missing = unsafe { ptr_load[Writes](ctx, 0) }
+    assert(!missing.first_selected && !missing.second_selected)
+    assert_eq(missing.first_writes, 2)
+    assert_eq(missing.second_writes, 3)
+    assert_eq(missing.layout_writes, 0)
+
+    assert(graph.set_str(source, first_key))
+    assert(graph.flush_frame())
+    let restored = unsafe { ptr_load[Writes](ctx, 0) }
+    assert(restored.first_selected && !restored.second_selected)
+    assert_eq(restored.first_writes, 3)
+    assert_eq(restored.second_writes, 3)
+    assert_eq(restored.layout_writes, 0)
+
+    let layout_slot = graph.binding_slot(layout) orelse {
+        assert_msg(false, "missing text layout observer slot")
+        return
+    }
+    assert_eq(layout_slot.last_seen_version, 1)
+    assert(graph.binding_slot(first).is_some())
+    assert(graph.binding_slot(second).is_some())
     assert(graph.dispose_owner(owner))
     assert_eq(graph.active_edges(), 0)
     assert_eq(graph.active_nodes(), 0)
@@ -217,6 +291,7 @@ fn main() {
     graph.with_write(|write: WriteCtx| {
         check_sparse_switch(write, ctx)
         check_shared_bucket(write, ctx)
+        check_text_selector(write, ctx)
         check_selector_lifetimes(write, ctx)
     })
     graph.destroy()
