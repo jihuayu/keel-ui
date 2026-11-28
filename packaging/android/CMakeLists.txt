@@ -17,9 +17,11 @@ target_link_libraries(keel_android PRIVATE android)
 # embedding engine can also link keel_ui_host_android with its own ICU.
 if(KEEL_ANDROID_ICU_ROOT)
     set(ICU_ROOT "${KEEL_ANDROID_ICU_ROOT}/${ANDROID_ABI}")
-    set(ICU_USE_STATIC_LIBS ON)
     list(PREPEND CMAKE_FIND_ROOT_PATH "${ICU_ROOT}")
-    find_package(ICU REQUIRED COMPONENTS uc i18n)
+    set(keel_library_suffixes "${CMAKE_FIND_LIBRARY_SUFFIXES}")
+    set(CMAKE_FIND_LIBRARY_SUFFIXES .a)
+    find_package(ICU REQUIRED COMPONENTS i18n uc data)
+    set(CMAKE_FIND_LIBRARY_SUFFIXES "${keel_library_suffixes}")
     target_sources(keel_android PRIVATE
         "${KEEL_SOURCE_ROOT}/src/ui_host/android/android_agent.cpp"
         "${KEEL_SOURCE_ROOT}/src/ui/agent_bridge.cpp"
@@ -28,5 +30,5 @@ if(KEEL_ANDROID_ICU_ROOT)
         "${KEEL_SOURCE_ROOT}/src/view_backend/view_hir.cpp"
         "${KEEL_SOURCE_ROOT}/src/view_backend/kview_wire.cpp"
         "${KEEL_SOURCE_ROOT}/src/view_backend/kview_verifier.cpp")
-    target_link_libraries(keel_android PRIVATE ICU::uc ICU::i18n)
+    target_link_libraries(keel_android PRIVATE ICU::i18n ICU::uc ICU::data)
 endif()

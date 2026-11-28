@@ -36,8 +36,10 @@ ships the mounter, measurement, confirmation UI, and JNI bindings.
 `AndroidAgentBridge` uses the same native policy engine as SimWindow. Link it
 from the embedding Keel engine, or include it in the AAR with
 `-PkeelIcuRoot=/path/to/icu`. That directory must contain PIC static ICU
-installations for both ABIs, each with its own `include` and `lib` directories.
-Run agent requests that can prompt for confirmation on an engine thread.
+installations for both ABIs, each with its own `include` and `lib` directories
+and the static ICU data archive. For `keelc ui package --target android`, pass
+the same setting through the `ORG_GRADLE_PROJECT_keelIcuRoot` environment
+variable. Run agent requests that can prompt for confirmation on an engine thread.
 
 To check the JNI and host C++ sources directly without Gradle:
 
