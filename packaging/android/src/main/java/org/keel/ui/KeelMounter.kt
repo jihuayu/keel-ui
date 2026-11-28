@@ -126,7 +126,7 @@ internal class KeelMounter(private val owner: KeelView) {
 
     private inner class Node(val create: MountCommand.Create) {
         val children = PixelLayout(themed)
-        val holder = FrameLayout(themed)
+        val holder = AffineFrameLayout(themed)
         val widget: View = when {
             create.kind == 5 -> KeelEditText(themed) { text ->
                 if (text != null) owner.onInput?.invoke(create.id, text)

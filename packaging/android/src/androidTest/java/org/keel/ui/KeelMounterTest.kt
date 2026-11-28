@@ -2,9 +2,14 @@ package org.keel.ui
 
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.hardware.HardwareBuffer
 import android.os.Build
+import android.os.SystemClock
 import android.text.Editable
+import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.inputmethod.BaseInputConnection
 import android.widget.EditText
@@ -218,6 +223,42 @@ class KeelMounterTest {
         } finally {
             instrumentation.runOnMainSync { screen.finish() }
         }
+    }
+
+    @Test
+    fun pureShearRendersAndHitTestsThroughTheLegacyAffinePath() {
+        val context = instrumentation.targetContext
+        lateinit var layout: PixelLayout
+        lateinit var holder: AffineFrameLayout
+        var touches = 0
+        instrumentation.runOnMainSync {
+            layout = PixelLayout(context)
+            holder = AffineFrameLayout(context).apply {
+                setBackgroundColor(Color.RED)
+                setOnTouchListener { _, _ -> ++touches; true }
+            }
+            layout.addView(holder, PixelLayout.Box(0, 0, 100, 100))
+            holder.setAffineMatrix(floatArrayOf(1f, 0.75f, 0f, 0f, 1f, 0f, 0f, 0f, 1f))
+            layout.measure(exact(200), exact(200))
+            layout.layout(0, 0, 200, 200)
+        }
+
+        val bitmap = Bitmap.createBitmap(200, 200, Bitmap.Config.ARGB_8888)
+        instrumentation.runOnMainSync { layout.draw(Canvas(bitmap)) }
+        assertEquals(Color.RED, bitmap.getPixel(125, 50))
+        assertNotEquals(Color.RED, bitmap.getPixel(10, 150))
+
+        val downTime = SystemClock.uptimeMillis()
+        val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, 125f, 50f, 0)
+        val up = MotionEvent.obtain(downTime, downTime + 1, MotionEvent.ACTION_UP, 125f, 50f, 0)
+        instrumentation.runOnMainSync {
+            assertTrue(layout.dispatchTouchEvent(down))
+            assertTrue(layout.dispatchTouchEvent(up))
+        }
+        down.recycle()
+        up.recycle()
+        assertEquals(2, touches)
+        bitmap.recycle()
     }
 
     private fun extension(view: KeelView, opcode: Int, payloadSize: Int, payload: ByteBuffer.() -> Unit) {

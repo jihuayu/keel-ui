@@ -7,13 +7,16 @@ import android.graphics.Matrix
 import android.os.Build
 import android.text.Editable
 import android.text.TextWatcher
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.Transformation
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputConnectionWrapper
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ScrollView
 import kotlin.math.roundToInt
@@ -21,6 +24,10 @@ import kotlin.math.roundToInt
 internal class PixelLayout(context: Context) : ViewGroup(context) {
     class Box(var left: Int = 0, var top: Int = 0, width: Int = 0, height: Int = 0) :
         LayoutParams(width, height)
+
+    private var affineTouchTarget: View? = null
+
+    init { setStaticTransformationsEnabled(true) }
 
     override fun generateDefaultLayoutParams() = Box()
 
@@ -54,6 +61,71 @@ internal class PixelLayout(context: Context) : ViewGroup(context) {
             val box = child.layoutParams as Box
             child.layout(box.left, box.top, box.left + box.width, box.top + box.height)
         }
+    }
+
+    override fun getChildStaticTransformation(child: View, t: Transformation): Boolean {
+        val affine = (child as? AffineFrameLayout)?.affine ?: return false
+        t.matrix.set(affine)
+        return true
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        val target = affineTouchTarget
+        if (target != null) {
+            val handled = dispatchAffineTouch(target, event)
+            if (event.actionMasked == MotionEvent.ACTION_UP ||
+                event.actionMasked == MotionEvent.ACTION_CANCEL) affineTouchTarget = null
+            return handled
+        }
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            for (index in childCount - 1 downTo 0) {
+                val child = getChildAt(index)
+                if (child.visibility != View.VISIBLE ||
+                    (child as? AffineFrameLayout)?.affine == null) continue
+                if (!affineHit(child, event.x, event.y)) continue
+                if (dispatchAffineTouch(child, event)) {
+                    affineTouchTarget = child
+                    return true
+                }
+            }
+        }
+        return super.dispatchTouchEvent(event)
+    }
+
+    private fun affineHit(child: View, x: Float, y: Float): Boolean {
+        val affine = (child as? AffineFrameLayout)?.affine ?: return false
+        val inverse = Matrix()
+        if (!affine.invert(inverse)) return false
+        val point = floatArrayOf(x + scrollX - child.left, y + scrollY - child.top)
+        inverse.mapPoints(point)
+        return point[0] >= 0f && point[1] >= 0f && point[0] < child.width && point[1] < child.height
+    }
+
+    private fun dispatchAffineTouch(child: View, event: MotionEvent): Boolean {
+        val transformed = MotionEvent.obtain(event)
+        transformed.offsetLocation((scrollX - child.left).toFloat(), (scrollY - child.top).toFloat())
+        val affine = (child as? AffineFrameLayout)?.affine
+        if (affine != null) {
+            val inverse = Matrix()
+            if (!affine.invert(inverse)) {
+                transformed.recycle()
+                return false
+            }
+            transformed.transform(inverse)
+        }
+        val handled = child.dispatchTouchEvent(transformed)
+        transformed.recycle()
+        return handled
+    }
+}
+
+internal class AffineFrameLayout(context: Context) : FrameLayout(context) {
+    var affine: Matrix? = null
+        internal set
+
+    fun setAffineMatrix(values: FloatArray) {
+        affine = Matrix().apply { setValues(values) }
+        invalidate()
     }
 }
 
@@ -188,21 +260,11 @@ internal class PixelScroll(context: Context, val content: PixelLayout) : ScrollV
     }
 }
 
-internal fun View.applyAffine(values: FloatArray) {
+internal fun AffineFrameLayout.applyAffine(values: FloatArray) {
     if (Build.VERSION.SDK_INT >= 29) {
+        affine = null
         animationMatrix = Matrix().apply { setValues(values) }
     } else {
-        // API 28 exposes individual transform properties.
-        pivotX = 0f
-        pivotY = 0f
-        val a = values[0]
-        val b = values[3]
-        val scale = kotlin.math.hypot(a, b)
-        scaleX = scale
-        scaleY = if (scale == 0f) kotlin.math.hypot(values[1], values[4])
-                 else (a * values[4] - b * values[1]) / scale
-        rotation = Math.toDegrees(kotlin.math.atan2(b, a).toDouble()).toFloat()
-        translationX = values[2]
-        translationY = values[5]
+        setAffineMatrix(values)
     }
 }
