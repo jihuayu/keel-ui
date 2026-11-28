@@ -18,6 +18,7 @@
 #include <vector>
 
 #if defined(KEEL_HAVE_GTK4)
+#include "../src/ui_host/gtk4/gtk4_agent_bridge.hpp"
 #include <gtk/gtk.h>
 #if defined(__linux__) && GTK_CHECK_VERSION(4, 14, 0) && __has_include(<linux/dma-heap.h>)
 #include <fcntl.h>
@@ -1334,7 +1335,8 @@ void test_agent_bridge() {
     const auto input = sim.create_node(kNoNode, primitive_box(Input, 200, 40, Role::TextBox));
     (void)sim.commit();
     host.apply(sim.last_batch());
-    Gtk4AgentBridge bridge(view, generate_view_hir_agent_sidecar(view));
+    const auto sidecar = generate_view_hir_agent_sidecar(view);
+    Gtk4AgentBridge bridge(view, sidecar);
     bridge.set_host(&host);
     const auto word = [](std::string text) { return Literal{GermanString24, 0, std::move(text)}; };
     bool open = false;
@@ -1459,6 +1461,37 @@ void test_agent_bridge() {
         if (!approved) g_source_remove(click);
         check(approved && !host.confirmation_visible() &&
               gtk_window_get_focus(GTK_WINDOW(host.native_window())) == approval.focused);
+
+        AgentBridge timed(view, sidecar, {
+            .allow = [&](const AgentInvocation&, std::string_view prompt, AgentHost::Time deadline,
+                         std::stop_token cancel) {
+                return keel::ui_host::detail::confirm_native_approval(host, prompt, deadline, cancel);
+            },
+            .max_approval_age = std::chrono::milliseconds(250),
+        });
+        timed.mount({
+            .template_id = 1, .structural_slot_id = 5,
+            .read = [&] { return value; },
+            .dispatch = [](const AgentInvocation&, std::stop_token) {
+                check(false, "an expired or cancelled approval dispatched an action");
+                return AgentDispatch{};
+            },
+        });
+        check(code(timed.act(write)) == "approval_expired" && !host.confirmation_visible() &&
+              gtk_window_get_focus(GTK_WINDOW(host.native_window())) == approval.focused);
+
+        std::stop_source stop;
+        g_idle_add(+[](gpointer data) -> gboolean {
+            static_cast<std::stop_source*>(data)->request_stop();
+            return G_SOURCE_REMOVE;
+        }, &stop);
+        check(code(timed.act(write, stop.get_token())) == "cancelled" && !host.confirmation_visible());
+
+        g_idle_add(+[](gpointer window) -> gboolean {
+            gtk_widget_set_visible(GTK_WIDGET(window), FALSE);
+            return G_SOURCE_REMOVE;
+        }, host.native_window());
+        check(code(timed.act(write)) == "cancelled" && !host.confirmation_visible());
     }
 #endif
 }

@@ -1,4 +1,4 @@
-#include "keel/ui_host/gtk4_host.hpp"
+#include "gtk4_agent_bridge.hpp"
 
 #include <map>
 #include <utility>
@@ -8,6 +8,42 @@
 #endif
 
 namespace keel::ui_host {
+
+#if defined(KEEL_HAVE_GTK4)
+ui::AgentDecision detail::confirm_native_approval(Gtk4NativeHost& host, std::string_view prompt,
+                                                 ui::AgentHost::Time deadline, std::stop_token cancel) {
+    const auto mapped = [&] {
+        return host.native_ready() && gtk_widget_get_mapped(host.native_window());
+    };
+    if (!mapped()) return ui::AgentDecision::Deny;
+
+    std::optional<ui::AgentDecision> decision;
+    if (!host.present_confirmation(
+            prompt.empty() ? "Allow the agent to open this section?" : std::string(prompt),
+            [&](ui::AgentDecision result) { decision = result; })) {
+        return ui::AgentDecision::Deny;
+    }
+
+    // The heartbeat wakes the GTK loop for cancellation and the deadline.
+    auto* heartbeat = g_timeout_source_new(10);
+    g_source_set_callback(heartbeat, +[](gpointer) -> gboolean { return G_SOURCE_CONTINUE; },
+                          nullptr, nullptr);
+    g_source_attach(heartbeat, nullptr);
+    while (!decision && !cancel.stop_requested() && mapped() &&
+           std::chrono::steady_clock::now() < deadline) {
+        g_main_context_iteration(nullptr, TRUE);
+    }
+    g_source_destroy(heartbeat);
+    g_source_unref(heartbeat);
+    if (!decision) {
+        // AgentBridge checks its deadline after an ordinary decision.
+        const bool expired = !cancel.stop_requested() && mapped() &&
+                             std::chrono::steady_clock::now() >= deadline;
+        host.resolve_confirmation(expired ? ui::AgentDecision::Deny : ui::AgentDecision::Cancel);
+    }
+    return decision.value_or(ui::AgentDecision::Cancel);
+}
+#endif
 
 struct Gtk4AgentBridge::Impl {
     Gtk4NativeHost* host;
@@ -36,30 +72,8 @@ struct Gtk4AgentBridge::Impl {
     ui::AgentDecision confirm_native(std::string_view prompt, ui::AgentHost::Time deadline,
                                     std::stop_token cancel) {
 #if defined(KEEL_HAVE_GTK4)
-        auto* target = host;
-        if (options.present_non_activating_prompt && target && target->native_ready() &&
-            gtk_widget_get_mapped(target->native_window())) {
-            std::optional<ui::AgentDecision> decision;
-            if (target->present_confirmation(
-                    prompt.empty() ? "Allow the agent to open this section?" : std::string(prompt),
-                    [&](ui::AgentDecision result) { decision = result; })) {
-                // Pump GTK input while awaiting a decision. The heartbeat also
-                // wakes the loop when a caller cancels or approval expires.
-                auto* heartbeat = g_timeout_source_new(10);
-                g_source_set_callback(heartbeat, +[](gpointer) -> gboolean {
-                    return G_SOURCE_CONTINUE;
-                }, nullptr, nullptr);
-                g_source_attach(heartbeat, nullptr);
-                while (!decision && !cancel.stop_requested() &&
-                       std::chrono::steady_clock::now() < deadline &&
-                       gtk_widget_get_mapped(target->native_window())) {
-                    g_main_context_iteration(nullptr, TRUE);
-                }
-                g_source_destroy(heartbeat);
-                g_source_unref(heartbeat);
-                if (!decision) target->resolve_confirmation(ui::AgentDecision::Cancel);
-                return decision.value_or(ui::AgentDecision::Cancel);
-            }
+        if (options.present_non_activating_prompt && host) {
+            return detail::confirm_native_approval(*host, prompt, deadline, cancel);
         }
 #else
         (void)prompt;
