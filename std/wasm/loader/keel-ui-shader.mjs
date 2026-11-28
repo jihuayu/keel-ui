@@ -27,8 +27,12 @@ struct _keel_vertex_output { @builtin(position) position: vec4f, @location(0) uv
 `
 }
 
+function validUniforms(text) {
+    return text.length <= 8192 && text.length % 32 === 0 && !/[^0-9a-f]/i.test(text)
+}
+
 function unpackUniforms(text) {
-    if (text.length > 8192 || text.length % 32 || /[^0-9a-f]/i.test(text))
+    if (!validUniforms(text))
         throw new Error('Invalid shader uniform buffer')
     const bytes = new Uint8Array(text.length / 2)
     for (let i = 0; i < bytes.length; ++i) bytes[i] = parseInt(text.slice(i * 2, i * 2 + 2), 16)
@@ -36,9 +40,11 @@ function unpackUniforms(text) {
 }
 
 async function prepare(layer) {
+    const revision = layer.revision
     try {
         const device = await (devicePromise ??= requestDevice())
-        if (!device || !layer.canvas.isConnected) return
+        if (!device || !layer.canvas.isConnected || layers.get(layer.canvas) !== layer ||
+            layer.revision !== revision) return
         const uniformText = layer.uniforms
         const uniforms = unpackUniforms(uniformText)
         const format = navigator.gpu.getPreferredCanvasFormat()
@@ -52,7 +58,7 @@ async function prepare(layer) {
             vertex: { module, entryPoint: '_keel_vertex' },
             fragment: { module, entryPoint: '_keel_fragment', targets: [{ format }] },
         })
-        if (layers.get(layer.canvas) !== layer) return
+        if (layers.get(layer.canvas) !== layer || layer.revision !== revision) return
         const context = layer.canvas.getContext('webgpu')
         if (!context) return
         context.configure({ device, format, alphaMode: 'premultiplied' })
@@ -69,6 +75,23 @@ async function prepare(layer) {
     } catch (error) {
         console.error('ShaderView pipeline could not be created', error)
     }
+}
+
+function releaseGpu(layer) {
+    if (layer.gpu) {
+        layer.gpu.context.unconfigure()
+        for (const buffer of layer.gpu.buffers) buffer.destroy()
+    }
+    Object.assign(layer, {
+        gpu: undefined, setup: undefined, uploaded: undefined,
+        frameWidth: undefined, frameHeight: undefined, scale: undefined,
+    })
+}
+
+function rebuild(layer) {
+    releaseGpu(layer)
+    layer.revision++
+    wake(layer)
 }
 
 function cornerPath(width, height, radius) {
@@ -163,13 +186,16 @@ const resize = new ResizeObserver(entries => {
 })
 
 function mount(canvas) {
-    if (layers.has(canvas)) return
-    layers.set(canvas, {
+    const existing = layers.get(canvas)
+    if (existing) return existing
+    const layer = {
         canvas, source: canvas.dataset.keelWgsl, uniforms: canvas.dataset.keelUniforms ?? '',
-        isStatic: canvas.hasAttribute('data-keel-shader-static'), visible: false,
-    })
+        isStatic: canvas.hasAttribute('data-keel-shader-static'), visible: false, revision: 0,
+    }
+    layers.set(canvas, layer)
     intersection.observe(canvas)
     resize.observe(canvas)
+    return layer
 }
 
 function unmount(canvas) {
@@ -180,15 +206,23 @@ function unmount(canvas) {
     resize.unobserve(canvas)
     pending.delete(layer)
     layers.delete(canvas)
-    if (layer.gpu) {
-        layer.gpu.context.unconfigure()
-        for (const buffer of layer.gpu.buffers) buffer.destroy()
-    }
+    releaseGpu(layer)
 }
 
 function forCanvases(node, visit) {
     if (node.matches?.(selector)) visit(node)
     node.querySelectorAll?.(selector).forEach(visit)
+}
+
+function updateShader(canvas, layer) {
+    const source = canvas.dataset.keelWgsl ?? ''
+    const uniforms = canvas.dataset.keelUniforms ?? ''
+    const isStatic = canvas.hasAttribute('data-keel-shader-static')
+    if (source === layer.source && uniforms === layer.uniforms && isStatic === layer.isStatic) return
+    const pipeline = source !== layer.source || uniforms.length !== layer.uniforms.length
+    Object.assign(layer, { source, uniforms, isStatic })
+    if (pipeline) rebuild(layer)
+    else wake(layer)
 }
 
 if (navigator.gpu) {
@@ -198,12 +232,16 @@ if (navigator.gpu) {
             if (record.type === 'childList') {
                 record.removedNodes.forEach(node => forCanvases(node, unmount))
                 record.addedNodes.forEach(node => forCanvases(node, mount))
-            } else if (record.attributeName === 'data-keel-uniforms') {
+            } else if (record.attributeName === 'data-keel-wgsl' ||
+                record.attributeName === 'data-keel-uniforms' ||
+                record.attributeName === 'data-keel-shader-static') {
                 const layer = layers.get(record.target)
-                const uniforms = record.target.dataset.keelUniforms ?? ''
-                if (layer && uniforms.length === layer.uniforms.length && !/[^0-9a-f]/i.test(uniforms)) {
-                    layer.uniforms = uniforms
-                    wake(layer)
+                if (layer) {
+                    if (record.attributeName === 'data-keel-uniforms' &&
+                        !validUniforms(record.target.dataset.keelUniforms ?? '')) continue
+                    updateShader(record.target, layer)
+                } else if (record.attributeName === 'data-keel-wgsl') {
+                    forCanvases(record.target, mount)
                 }
             } else if (!layers.has(record.target)) {
                 forCanvases(record.target, canvas => wake(layers.get(canvas)))
@@ -211,7 +249,8 @@ if (navigator.gpu) {
         }
     }).observe(document, {
         subtree: true, childList: true, attributes: true,
-        attributeFilter: ['class', 'style', 'hidden', 'data-keel-uniforms'],
+        attributeFilter: ['class', 'style', 'hidden', 'data-keel-wgsl', 'data-keel-uniforms',
+            'data-keel-shader-static'],
     })
     const wakeAll = () => layers.forEach(wake)
     document.addEventListener('visibilitychange', wakeAll)
