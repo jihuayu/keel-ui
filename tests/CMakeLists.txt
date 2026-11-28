@@ -32,6 +32,8 @@ keel_ui_test(keel_ui_host_win32_tests test_ui_host_win32.cpp keel_ui_host_win32)
 if(APPLE)
     keel_ui_test(keel_ui_host_macos_tests test_ui_host_macos.mm keel_ui_host_macos)
     target_compile_options(keel_ui_host_macos_tests PRIVATE -fobjc-arc)
+    target_compile_definitions(keel_ui_host_macos_tests PRIVATE
+        KEEL_UI_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 endif()
 
 add_executable(test_keel_ui_cli test_keel_ui_cli.cpp)
