@@ -1138,6 +1138,37 @@ void test_sim_clock() {
     check(clock.settle(1) == 0 && reentrant_rejected);
 }
 
+void test_sim_clock_callback_cap() {
+    for (const bool use_advance : {false, true}) {
+        SimClock clock;
+        size_t fired = 0;
+        std::vector<uint64_t> observed;
+        for (size_t i = 0; i < 513; ++i) {
+            (void)clock.schedule(1, [&] {
+                ++fired;
+                if (fired == 513) observed.push_back(clock.now_ms());
+            });
+        }
+        if (use_advance) {
+            clock.advance(10);
+            check(clock.settle(10) == 0);
+        } else {
+            check(clock.settle(10) == 1);
+            (void)clock.settle(0);
+        }
+        check(fired == 513 && observed == std::vector<uint64_t>{1});
+        check(clock.now_ms() == 1);
+        check(clock.is_quiescent() && !clock.callback_limit_reached());
+    }
+
+    SimClock capped;
+    size_t fired = 0;
+    for (size_t i = 0; i < 513; ++i) (void)capped.schedule(1, [&] { ++fired; });
+    check(capped.settle(10) == 1);
+    check(fired == 512 && capped.now_ms() == 1);
+    check(capped.callback_limit_reached() && !capped.is_quiescent());
+}
+
 void test_sim_agent_generation_scope() {
     SettingsPage page(ApprovalMode::Allow);
     check(page.sim.has_agent());
@@ -1662,6 +1693,7 @@ int main() {
     test_text_run();
     test_sim_events_and_invariants();
     test_sim_clock();
+    test_sim_clock_callback_cap();
     test_sim_agent_generation_scope();
     test_sim_agent_detach_during_callbacks();
     test_sim_agent_generation_across_attachments();

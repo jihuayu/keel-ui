@@ -77,6 +77,9 @@ public:
     void advance(uint64_t delta_ms);
     [[nodiscard]] uint64_t settle(uint64_t max_budget_ms);
     [[nodiscard]] bool is_quiescent() const noexcept;
+    // True when the last drive stopped at its callback cap with due work left.
+    // The clock then remains at the last completed callback deadline.
+    [[nodiscard]] bool callback_limit_reached() const noexcept;
     void film(uint64_t duration_ms, uint64_t step_ms, const FilmSample& sample);
 
 private:

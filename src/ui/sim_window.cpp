@@ -234,6 +234,7 @@ struct SimClock::State {
     uint64_t now = 0;
     uint64_t next_id = 0;
     bool driving = false;
+    bool callback_limit_reached = false;
     std::map<Key, TimerCallback> timers;
     std::unordered_map<uint64_t, Key> by_id;
 
@@ -252,12 +253,13 @@ struct SimClock::State {
         State& state;
     };
 
-    void drain(uint64_t until, bool seek) {
+    bool drain(uint64_t until, bool seek) {
         size_t callbacks = 0;
-        while (callbacks < max_callbacks_per_drive) {
-            if (timers.empty()) return;
+        while (true) {
+            if (timers.empty()) return false;
             auto timer = timers.begin();
-            if (timer->first.first > until) return;
+            if (timer->first.first > until) return false;
+            if (callbacks == max_callbacks_per_drive) return true;
             auto callback = std::move(timer->second);
             const auto key = timer->first;
             timers.erase(timer);
@@ -268,9 +270,11 @@ struct SimClock::State {
         }
     }
 
-    void advance_to(uint64_t target) {
-        drain(target, true);
+    bool advance_to(uint64_t target) {
+        callback_limit_reached = drain(target, true);
+        if (callback_limit_reached) return false;
         now = target;
+        return true;
     }
 };
 
@@ -302,29 +306,32 @@ bool SimClock::cancel(TimerHandle handle) {
 
 void SimClock::advance(uint64_t delta_ms) {
     State::Drive drive(*state_);
-    state_->advance_to(State::saturated_add(state_->now, delta_ms));
+    (void)state_->advance_to(State::saturated_add(state_->now, delta_ms));
 }
 
 uint64_t SimClock::settle(uint64_t max_budget_ms) {
     State::Drive drive(*state_);
     const auto start = state_->now;
     const auto limit = State::saturated_add(start, max_budget_ms);
-    state_->drain(limit, true);
-    if (!state_->timers.empty() && limit > state_->now) state_->now = limit;
+    state_->callback_limit_reached = state_->drain(limit, true);
+    if (!state_->callback_limit_reached && !state_->timers.empty() && limit > state_->now)
+        state_->now = limit;
     return state_->now > start ? state_->now - start : 0;
 }
 
 bool SimClock::is_quiescent() const noexcept { return state_->timers.empty(); }
 
+bool SimClock::callback_limit_reached() const noexcept { return state_->callback_limit_reached; }
+
 void SimClock::film(uint64_t duration_ms, uint64_t step_ms, const FilmSample& sample) {
     require(step_ms != 0, "SimClock film step must be positive");
     require(bool(sample), "SimClock film requires a sampler");
     State::Drive drive(*state_);
-    state_->advance_to(state_->now);
+    if (!state_->advance_to(state_->now)) return;
     sample(0);
     for (uint64_t elapsed = 0; elapsed < duration_ms;) {
         const auto step = std::min(step_ms, duration_ms - elapsed);
-        state_->advance_to(State::saturated_add(state_->now, step));
+        if (!state_->advance_to(State::saturated_add(state_->now, step))) return;
         elapsed += step;
         sample(elapsed);
     }
