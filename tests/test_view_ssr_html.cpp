@@ -692,7 +692,7 @@ void test_streaming_budget() {
     for (uint32_t i = 0; i < count; ++i) list.rows[i] = 70000 + i;
     std::vector<char> arena(320 * 1024);
     const auto scratch = std::span(arena).first(96 * 1024);
-    SsrBuffer out(std::span(arena).subspan(scratch.size()));
+    SsrBuffer out{std::span(arena).subspan(scratch.size())};
     const SsrDataSource source{
         .context = &list,
         .read_field = [](void* context, const FieldImport& field, const SsrRowScope* row) noexcept {

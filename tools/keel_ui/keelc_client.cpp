@@ -109,13 +109,23 @@ ProcessOutput run_process(const fs::path& executable, const Arguments& args, con
 }
 
 KeelcClient::KeelcClient(const fs::path& tool_directory) {
-    if (const auto* env = std::getenv("KEELC_BIN"); env && *env) executable_ = env;
-    else executable_ = tool_directory /
+    if (const auto* env = std::getenv("KEELC_BIN"); env && *env) {
+        executable_ = env;
+        return;
+    }
+    constexpr auto compiler =
 #if defined(_WIN32)
         "keelc.exe";
 #else
         "keelc";
 #endif
+    executable_ = tool_directory / compiler;
+    if (fs::is_regular_file(executable_)) return;
+#ifdef KEEL_UI_DEFAULT_KEELC
+    executable_ = KEEL_UI_DEFAULT_KEELC;
+    if (fs::is_regular_file(executable_)) return;
+#endif
+    executable_ = compiler;
 }
 
 ProcessOutput KeelcClient::run(const Arguments& args) const {

@@ -1,0 +1,135 @@
+cmake_minimum_required(VERSION 3.20)
+project(keel-ui LANGUAGES C CXX)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(KEEL_ENABLE_GTK4_NATIVE "Enable native GTK 4 and Pango rendering" OFF)
+if(NOT DEFINED KEEL_UI_KEELC)
+    if(NOT "$ENV{KEELC}" STREQUAL "")
+        set(KEEL_UI_KEELC "$ENV{KEELC}" CACHE FILEPATH "Path to an external keelc executable")
+    else()
+        find_program(KEEL_UI_KEELC NAMES keelc DOC "Path to an external keelc executable")
+    endif()
+endif()
+if(KEEL_UI_KEELC)
+    get_filename_component(KEEL_UI_KEELC "${KEEL_UI_KEELC}" ABSOLUTE)
+endif()
+
+include(CTest)
+find_package(Threads REQUIRED)
+
+add_library(keel_obs STATIC src/obs/agent_stream.cpp)
+target_include_directories(keel_obs PUBLIC include)
+target_link_libraries(keel_obs PRIVATE Threads::Threads)
+
+# The CLI process runner and state migration use the upstream host runtime ABI.
+add_library(keel_ui_runtime STATIC
+    src/runtime/keel_rt.c
+    src/runtime/rt_bytes.c
+    src/runtime/rt_carrier.c
+    src/runtime/rt_core.c
+    src/runtime/rt_coro.c
+    src/runtime/rt_debug.c
+    src/runtime/rt_err_cold.c
+    src/runtime/rt_io.c
+    src/runtime/rt_mem_arena.c
+    src/runtime/rt_mem_legacy.c
+    src/runtime/rt_net_public.c
+    src/runtime/rt_os_crypto.c
+    src/runtime/rt_sched.c
+    src/runtime/rt_stack.c
+    src/runtime/rt_stackless.c
+    src/runtime/rt_sync.c
+    src/runtime/rt_types_core.c
+    src/runtime/rt_wasm_debug.c
+)
+target_include_directories(keel_ui_runtime PUBLIC include)
+target_link_libraries(keel_ui_runtime PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+if(WIN32)
+    target_compile_definitions(keel_ui_runtime PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(keel_ui_runtime PRIVATE ws2_32)
+    if(MSVC)
+        target_compile_options(keel_ui_runtime PRIVATE /utf-8 /experimental:c11atomics)
+        target_compile_definitions(keel_ui_runtime PRIVATE _CRT_SECURE_NO_WARNINGS)
+    endif()
+endif()
+
+# keelc consumes this archive directly, so bundle the signature verifier in it.
+add_library(keel_kview_rt STATIC
+    src/runtime/rt_kview_vm.c
+    src/runtime/rt_view_sandbox.c
+    src/runtime/rt_ed25519.c
+)
+target_include_directories(keel_kview_rt PUBLIC include)
+set_target_properties(keel_kview_rt PROPERTIES
+    OUTPUT_NAME keel_kview_rt PREFIX lib SUFFIX .a POSITION_INDEPENDENT_CODE ON)
+if(UNIX)
+    target_link_libraries(keel_kview_rt PRIVATE m)
+endif()
+
+add_library(keel_view_backend STATIC
+    src/view_backend/view_hir.cpp
+    src/view_backend/html_emitter.cpp
+    src/view_backend/kview_wire.cpp
+    src/view_backend/kview_verifier.cpp
+)
+target_include_directories(keel_view_backend PUBLIC include)
+target_compile_features(keel_view_backend PUBLIC cxx_std_20)
+
+add_library(keel_dev STATIC
+    src/dev/redbox_stream.cpp
+    src/dev/fast_refresh.cpp
+    src/dev/dev_daemon.cpp
+)
+target_link_libraries(keel_dev PUBLIC keel_view_backend keel_obs
+    PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+if(WIN32)
+    target_link_libraries(keel_dev PRIVATE ws2_32)
+endif()
+
+add_library(keel_ui STATIC src/ui/layout_pipeline.cpp src/ui/sim_window.cpp)
+target_link_libraries(keel_ui PUBLIC keel_view_backend)
+
+add_library(keel_ui_host_gtk4 STATIC src/ui_host/gtk4/gtk4_host.cpp)
+target_link_libraries(keel_ui_host_gtk4 PUBLIC keel_ui)
+if(KEEL_ENABLE_GTK4_NATIVE)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(KEEL_GTK4 REQUIRED IMPORTED_TARGET gtk4)
+    target_link_libraries(keel_ui_host_gtk4 PUBLIC PkgConfig::KEEL_GTK4)
+    target_compile_definitions(keel_ui_host_gtk4 PUBLIC KEEL_HAVE_GTK4=1)
+endif()
+
+add_library(keel_ui_host_win32 STATIC src/ui_host/win32/win32_host.cpp)
+target_link_libraries(keel_ui_host_win32 PUBLIC keel_ui)
+if(WIN32)
+    target_link_libraries(keel_ui_host_win32 PRIVATE d2d1 dwrite dcomp dwmapi ole32)
+endif()
+
+if(APPLE)
+    enable_language(OBJCXX)
+    set(CMAKE_OBJCXX_STANDARD 20)
+    set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+    set(CMAKE_OBJCXX_EXTENSIONS OFF)
+    add_library(keel_ui_host_macos STATIC src/ui_host/macos/macos_host.mm)
+    target_compile_options(keel_ui_host_macos PRIVATE -fobjc-arc)
+    target_link_libraries(keel_ui_host_macos PUBLIC keel_ui
+        PRIVATE "-framework Cocoa" "-framework QuartzCore" "-framework CoreText")
+endif()
+
+add_executable(keel_ui_sim src/ui/sim_main.cpp)
+target_link_libraries(keel_ui_sim PRIVATE keel_ui)
+
+add_subdirectory(tools/keel_ui)
+
+install(TARGETS keel_kview_rt ARCHIVE DESTINATION lib)
+install(FILES std/wasm/loader/keel-ui-resume.mjs std/wasm/loader/keel-ui-resume.src.mjs
+    DESTINATION std/wasm/loader)
+install(DIRECTORY x/ui DESTINATION x)
+
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()

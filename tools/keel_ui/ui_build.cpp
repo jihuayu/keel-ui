@@ -189,9 +189,9 @@ void emit_web(const LowerResult& lowered, const fs::path& output, const fs::path
 
 } // namespace
 
-fs::path resume_loader(const KeelcClient& client) {
+fs::path resume_loader() {
     const fs::path relative = "std/wasm/loader/keel-ui-resume.mjs";
-    const auto installed = fs::weakly_canonical(client.executable()).parent_path().parent_path() / relative;
+    const auto installed = executable_directory("keel-ui").parent_path() / relative;
     if (fs::is_regular_file(installed)) return installed;
     return fs::path(KEEL_UI_SOURCE_ROOT) / relative;
 }
@@ -245,7 +245,7 @@ int run_build(const KeelcClient& client, const Arguments& args, const fs::path& 
             print_diagnostics(lowered.diagnostics, false);
             return 1;
         }
-        if (web) emit_web(lowered, opts.output.empty() ? fs::path("keel-out/web") : opts.output, resume_loader(client));
+        if (web) emit_web(lowered, opts.output.empty() ? fs::path("keel-out/web") : opts.output, resume_loader());
         if (!opts.view_hir.empty()) write_file(opts.view_hir, lowered.view_hir_jsonl);
         if (web) return 0;
     }

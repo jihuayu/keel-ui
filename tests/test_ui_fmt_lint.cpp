@@ -1,5 +1,8 @@
-#include "keel/build/lint_tool.hpp"
+#include "keelc_client.hpp"
 
+#include "keel/sema/json.hpp"
+
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -12,8 +15,8 @@
 namespace {
 
 namespace fs = std::filesystem;
-using keel::driver::detail::run_process;
 using keel::sema::JsonReader;
+using keel::ui_tool::run_process;
 
 void check(bool condition, const std::source_location location = std::source_location::current()) {
     if (condition) return;

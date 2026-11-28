@@ -15,8 +15,10 @@ COMPILER = Path(sys.argv[1]).resolve()
 if len(sys.argv) == 2:
     WIRE_TEST = COMPILER.with_name("keelc_view_wire_tests" + COMPILER.suffix)
     FIXTURES = Path(__file__).resolve().with_name("stage1_conformance")
+    UI_TOOL = COMPILER.with_name("keel-ui" + COMPILER.suffix)
 else:
-    WIRE_TEST, FIXTURES = map(Path, sys.argv[2:])
+    WIRE_TEST, FIXTURES = map(Path, sys.argv[2:4])
+    UI_TOOL = Path(sys.argv[4]) if len(sys.argv) > 4 else COMPILER.with_name("keel-ui" + COMPILER.suffix)
 
 
 def compile_source(*args, expected=0, env=None, compiler=COMPILER):
@@ -416,9 +418,9 @@ def check_bare_view_refresh(temp):
 }
 """
     source.write_text(before)
-    tool = COMPILER.with_name("keel-ui" + COMPILER.suffix)
-    with subprocess.Popen([tool, "dev", project, "--agent-stream"],
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+    with subprocess.Popen([UI_TOOL, "dev", project, "--agent-stream"],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          env={**os.environ, "KEELC_BIN": str(COMPILER)}) as process:
         line = Queue()
         reader = Thread(target=lambda: line.put(process.stdout.readline()), daemon=True)
         reader.start()

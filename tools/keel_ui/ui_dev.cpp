@@ -158,7 +158,7 @@ int run_preview(const KeelcClient& client, const fs::path& root, uint16_t port, 
     dev::DevPatchEngine engine(std::move(watcher), std::move(options));
     engine.initialize(initial_views);
     if (stop_requested) return 0;
-    dev::DevPreviewServer preview(engine, {.resume_module = resume_loader(client)});
+    dev::DevPreviewServer preview(engine, {.resume_module = resume_loader()});
     const auto bound = preview.start(port);
     if (agent_stream) {
         (void)stream.emit("dev_ready", JsonValue::object({{"port", JsonValue::integer(bound)},

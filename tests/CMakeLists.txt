@@ -1,0 +1,64 @@
+function(keel_ui_test target source)
+    add_executable(${target} ${source})
+    target_link_libraries(${target} PRIVATE ${ARGN})
+    add_test(NAME ${target} COMMAND ${target})
+endfunction()
+
+foreach(suite IN ITEMS dev_redbox_stream dev_fast_refresh dev_daemon)
+    keel_ui_test(keelc_${suite}_tests test_${suite}.cpp keel_dev Threads::Threads)
+endforeach()
+set_tests_properties(keelc_dev_daemon_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+
+keel_ui_test(keelc_view_wire_tests test_view_wire.cpp keel_view_backend)
+keel_ui_test(keelc_view_ssr_html_tests test_view_ssr_html.cpp keel_view_backend)
+target_compile_definitions(keelc_view_ssr_html_tests PRIVATE $<$<CONFIG:Release>:KEEL_SSR_BENCHMARK>)
+keel_ui_test(keelc_rt_kview_vm_tests test_rt_kview_vm.cpp keel_kview_rt keel_view_backend Threads::Threads)
+keel_ui_test(keelc_ed25519_sandbox_tests test_ed25519_sandbox.cpp keel_kview_rt)
+keel_ui_test(test_keel_ui_lowerer test_keel_ui_lowerer.cpp keel_ui_lowerer keel_ui keel_kview_rt)
+keel_ui_test(keel_ui_sim_pipeline_tests test_ui_sim_pipeline.cpp keel_ui)
+keel_ui_test(keel_ui_host_gtk4_tests test_ui_host_gtk4.cpp keel_ui_host_gtk4)
+keel_ui_test(keel_ui_host_win32_tests test_ui_host_win32.cpp keel_ui_host_win32)
+if(APPLE)
+    keel_ui_test(keel_ui_host_macos_tests test_ui_host_macos.mm keel_ui_host_macos)
+    target_compile_options(keel_ui_host_macos_tests PRIVATE -fobjc-arc)
+endif()
+
+add_executable(test_keel_ui_cli test_keel_ui_cli.cpp)
+target_link_libraries(test_keel_ui_cli PRIVATE keel_ui_compiler_client keel_view_backend keel_obs Threads::Threads)
+add_dependencies(test_keel_ui_cli keel-ui keel_ui_sim)
+
+add_executable(keelc_ui_fmt_lint_tests test_ui_fmt_lint.cpp)
+target_link_libraries(keelc_ui_fmt_lint_tests PRIVATE keel_ui_compiler_client keel_view_backend)
+add_dependencies(keelc_ui_fmt_lint_tests keel-ui)
+
+add_executable(keel_stage1_state_snap_migration test_stage1_state_snap_migration.cpp)
+target_link_libraries(keel_stage1_state_snap_migration PRIVATE keel_dev keel_ui_runtime)
+
+if(KEEL_UI_KEELC)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME test_keel_ui_cli COMMAND test_keel_ui_cli
+        "$<TARGET_FILE:keel-ui>" "${KEEL_UI_KEELC}" "$<TARGET_FILE:keel_ui_sim>")
+    set_tests_properties(test_keel_ui_cli PROPERTIES TIMEOUT 120)
+    add_test(NAME keelc_ui_fmt_lint_tests COMMAND keelc_ui_fmt_lint_tests "${KEEL_UI_KEELC}")
+    add_test(NAME keelc_stage1_ui_views COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/test_stage1_ui_views.py"
+        "${KEEL_UI_KEELC}" "$<TARGET_FILE:keelc_view_wire_tests>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance" "$<TARGET_FILE:keel-ui>")
+    add_test(NAME keelc_stage1_state_snap COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/test_stage1_state_snap.py"
+        "${KEEL_UI_KEELC}" "$<TARGET_FILE:keel_stage1_state_snap_migration>")
+    add_test(NAME keelc_kview_runtime_link COMMAND "${KEEL_UI_KEELC}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/kview_runtime_link.keel"
+        "--link-lib=$<TARGET_FILE:keel_kview_rt>")
+    set_tests_properties(test_keel_ui_cli keelc_ui_fmt_lint_tests keelc_stage1_ui_views
+        keelc_stage1_state_snap keelc_kview_runtime_link PROPERTIES
+        ENVIRONMENT "KEEL_TOOL_PATH=$<TARGET_FILE_DIR:keel-ui>;KEELC_BIN=${KEEL_UI_KEELC};KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
+endif()
+
+find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)
+if(KEEL_NODE_EXECUTABLE)
+    add_test(NAME keelc_wasm_ui_resume COMMAND "${KEEL_NODE_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_wasm_ui_resume.mjs")
+    set_tests_properties(keelc_wasm_ui_resume PROPERTIES
+        ENVIRONMENT "KEEL_SSR_TEST_BINARY=$<TARGET_FILE:keelc_view_ssr_html_tests>")
+endif()
