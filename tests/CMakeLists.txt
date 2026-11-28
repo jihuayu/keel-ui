@@ -16,6 +16,12 @@ keel_ui_test(keelc_rt_kview_vm_tests test_rt_kview_vm.cpp keel_kview_rt keel_vie
 keel_ui_test(keelc_ed25519_sandbox_tests test_ed25519_sandbox.cpp keel_kview_rt)
 keel_ui_test(test_keel_ui_lowerer test_keel_ui_lowerer.cpp keel_ui_lowerer keel_ui keel_kview_rt)
 keel_ui_test(keel_ui_sim_pipeline_tests test_ui_sim_pipeline.cpp keel_ui)
+add_executable(keel_ui_clock_controller_tests test_ui_clock_controller.cpp)
+target_link_libraries(keel_ui_clock_controller_tests PRIVATE keel_ui_compiler_client)
+add_test(NAME keel_ui_clock_controller_tests COMMAND keel_ui_clock_controller_tests
+    "${PROJECT_SOURCE_DIR}" "${KEEL_UI_KEELC}")
+set_tests_properties(keel_ui_clock_controller_tests PROPERTIES
+    TIMEOUT 60 ENVIRONMENT "KEEL_CACHE_DIR=${PROJECT_BINARY_DIR}/.keel-cache")
 keel_ui_test(keel_ui_host_gtk4_tests test_ui_host_gtk4.cpp keel_ui_host_gtk4)
 keel_ui_test(keel_ui_host_win32_tests test_ui_host_win32.cpp keel_ui_host_win32)
 if(APPLE)
