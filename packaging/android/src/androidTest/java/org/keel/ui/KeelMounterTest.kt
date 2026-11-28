@@ -8,6 +8,7 @@ import android.text.Editable
 import android.view.SurfaceHolder
 import android.view.inputmethod.BaseInputConnection
 import android.widget.EditText
+import android.widget.FrameLayout
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.*
@@ -174,6 +175,46 @@ class KeelMounterTest {
             }
             extension(view, 10, 1) { put(0) }
             instrumentation.runOnMainSync { assertNull(view.gpuView(1)) }
+        } finally {
+            instrumentation.runOnMainSync { screen.finish() }
+        }
+    }
+
+    @Test
+    fun initialDialogStateSurvivesUntilAttachedAndCloseArrives() {
+        val screen = instrumentation.startActivitySync(
+            Intent(instrumentation.targetContext, KeelTestActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        try {
+            lateinit var view: KeelView
+            instrumentation.runOnMainSync { view = KeelView(screen) }
+            view.mountBatch(batch(0 to 1, 0 to 2, 5 to 1, 5 to 2, 6 to 2, text = "Native content"))
+            extension(view, 9, 10) { put(1).putInt(5).put("Title".toByteArray()) }
+
+            lateinit var label: KeelLabel
+            instrumentation.runOnMainSync {
+                label = checkNotNull(view.hatch(2, KeelLabel::class.java))
+                assertSame(view, label.rootView)
+                screen.setContentView(view)
+            }
+            instrumentation.waitForIdleSync()
+            instrumentation.runOnMainSync {
+                assertNotSame(screen.window.decorView, label.rootView)
+                screen.setContentView(FrameLayout(screen))
+            }
+            instrumentation.waitForIdleSync()
+            instrumentation.runOnMainSync { screen.setContentView(view) }
+            instrumentation.waitForIdleSync()
+            instrumentation.runOnMainSync {
+                assertNotSame(screen.window.decorView, label.rootView)
+                screen.setContentView(FrameLayout(screen))
+            }
+            instrumentation.waitForIdleSync()
+            extension(view, 9, 5) { put(0).putInt(0) }
+            instrumentation.runOnMainSync { screen.setContentView(view) }
+            instrumentation.waitForIdleSync()
+            instrumentation.runOnMainSync { assertSame(screen.window.decorView, label.rootView) }
         } finally {
             instrumentation.runOnMainSync { screen.finish() }
         }

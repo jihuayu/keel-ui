@@ -143,6 +143,7 @@ internal class KeelMounter(private val owner: KeelView) {
         var gpu: KeelGpuView? = null
         var dialog: Dialog? = null
         var dialogContent: FrameLayout? = null
+        var requestedDialog: MountCommand.Dialog? = null
         var pending: MountCommand.Text? = null
         var paint: MountCommand.Paint? = null
         var border = 0f
@@ -240,8 +241,20 @@ internal class KeelMounter(private val owner: KeelView) {
         }
 
         fun showDialog(command: MountCommand.Dialog) {
+            if (command.mode == 0) requestedDialog = null
+            else requestedDialog = command
             closeDialog()
             if (command.mode == 0 || !owner.isAttachedToWindow) return
+            presentDialog(command)
+        }
+
+        fun restoreDialog() {
+            val command = requestedDialog ?: return
+            if (owner.isAttachedToWindow) presentDialog(command)
+        }
+
+        private fun presentDialog(command: MountCommand.Dialog) {
+            closeDialog()
             val content = FrameLayout(themed)
             (children.parent as? ViewGroup)?.removeView(children)
             content.addView(children)
@@ -256,7 +269,12 @@ internal class KeelMounter(private val owner: KeelView) {
             dialog = shown
             dialogContent = content
             dialogs.add(this)
-            shown.setOnDismissListener { if (dialog === shown) closeDialog() }
+            shown.setOnDismissListener {
+                if (dialog === shown) {
+                    requestedDialog = null
+                    closeDialog()
+                }
+            }
             try {
                 shown.show()
             } catch (_: android.view.WindowManager.BadTokenException) {
@@ -297,6 +315,7 @@ internal class KeelMounter(private val owner: KeelView) {
             views.remove(node.create.id)
             deferred.remove(node)
             inputs.remove(node)
+            node.requestedDialog = null
             node.closeDialog()
         }
         (subtree.holder.parent as? ViewGroup)?.removeView(subtree.holder)
@@ -344,6 +363,10 @@ internal class KeelMounter(private val owner: KeelView) {
 
     fun closeDialogs() {
         for (node in dialogs.toList()) node.closeDialog()
+    }
+
+    fun restoreDialogs() {
+        for (node in views.values.toList()) node.restoreDialog()
     }
 
     fun editingChanged() {

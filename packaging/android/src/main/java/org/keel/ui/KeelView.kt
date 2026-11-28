@@ -55,6 +55,11 @@ class KeelView @JvmOverloads constructor(context: Context, attributes: Attribute
         mounter.editingChanged()
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        mounter.restoreDialogs()
+    }
+
     override fun onDetachedFromWindow() {
         confirmation?.complete(0)
         confirmationDialog?.dismiss()
