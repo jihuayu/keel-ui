@@ -76,8 +76,8 @@ ActionResolved, Timeout, Unmount, Imperative.
 UiClock: now_ms(), schedule(delay_ms, callback), cancel(handle).
 SystemFrameClock.create(start_ms), on_frame(timestamp_ms); SeekableClock.create(start_ms),
 advance(delta_ms), settle(max_budget_ms), is_quiescent(), film(duration_ms, step_ms, sample).
-ApprovalLease.start()/with_max_age(max_age_ms); is_expired(). Tests use virtual time, not physical
-sleeps; approval binds generation, action, arguments, policy.
+ApprovalLease.start()/with_max_age(max_age_ms); is_expired(). Tests use virtual time; approval
+binds generation, action, arguments, policy.
 
 ## Style
 Style fields: width, height, min_width, min_height, max_width, max_height, flex, gap,
