@@ -346,6 +346,51 @@ void command_entry_on_ui_thread() {
     check(Reply(result.get()).json.at("ok").flag() && calls == 1 && ui_policy_reads == 2);
 }
 
+void live_confirm_command_guards_expect() {
+    Fixture fixture;
+    const auto toggle = fixture.add("Toggle", "Read protected setting");
+    fixture.action(toggle, "expect", {CodecId::Bool});
+    const auto restrict = fixture.add("Button", "Require confirmation");
+    fixture.action(restrict, "press");
+    SimWindow sim({640, 480});
+    CommandState command;
+    bool authorized = false;
+    size_t checks = 0, prompts = 0;
+    fixture.attach(sim, {
+        .allow = [&](const AgentInvocation&, std::string_view, AgentHost::Time, std::stop_token) {
+            ++prompts;
+            return AgentDecision::Allow;
+        },
+        .authorize_expect = [&](const AgentInvocation& call) {
+            check(call.action == "expect" && call.args.size() == 1 && call.args.front().bits == 1);
+            ++checks;
+            return authorized;
+        },
+    });
+    sim.mount_agent({.template_id = 1, .structural_slot_id = toggle,
+        .read = [] { return AgentState{.value = Literal{CodecId::Bool, 1, {}}}; },
+        .value_codec = CodecId::Bool,
+        .commands = {{"expect", {.id = "read.setting", .label = "Read protected setting",
+            .read = [&] { return command; }, .invoke = [](const ChangeMeta&) { return true; }}}}});
+    sim.mount_agent({.template_id = 1, .structural_slot_id = restrict,
+        .dispatch = [&](const AgentInvocation&, std::stop_token) {
+            command.policy = AgentPolicy::Confirm;
+            return AgentDispatch{.committed = true};
+        }});
+
+    const Reply denied(sim.act(R"({"steps":[
+        {"ref":"Require confirmation","action":"press","args":[]},
+        {"ref":"Read protected setting","action":"expect","args":[true]}]})"));
+    check(denied.json.at("failed_step").at("index").number<size_t>() == 1);
+    check(denied.json.at("failed_step").at("code").text() == "policy_denied");
+    check(checks == 1 && prompts == 0);
+
+    authorized = true;
+    const Reply allowed(sim.act(R"({"steps":[{"ref":"Read protected setting","action":"expect","args":[true]}]})"));
+    check(allowed.json.at("ok").flag() && !allowed.json.at("steps").items().front().at("committed").flag());
+    check(checks == 2 && prompts == 0);
+}
+
 void offscreen_virtual_query() {
     Fixture fixture;
     const auto list_slot = fixture.add("VirtualList", "Directory");
@@ -589,6 +634,7 @@ int main() {
         focus_scoped_commands();
         command_scope_is_rechecked_at_dispatch();
         command_entry_on_ui_thread();
+        live_confirm_command_guards_expect();
         offscreen_virtual_query();
         closed_probes();
         mcp_roundtrip();

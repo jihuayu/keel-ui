@@ -1097,7 +1097,9 @@ struct AgentBridge::Impl {
         if (const auto* failure = std::get_if<Failure>(&access)) return {false, *failure};
 
         if (step.action == "expect") {
-            if ((!node.policy.prompt.empty() || host.require_approval) &&
+            const bool guarded = !node.policy.prompt.empty() || host.require_approval ||
+                                 std::get<CommandState>(access).policy == Confirm;
+            if (guarded &&
                 (!host.authorize_expect || !host.authorize_expect(invocation(step, turn, index, reason)))) {
                 return {false, failed("policy_denied", node)};
             }
