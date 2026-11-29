@@ -1,0 +1,35 @@
+package conformance.ui_shaped_paragraph
+
+import x.ui.text_layout.{ByteRange, InlineBoxSpec, ShapedParagraph, TextBackend, TextSpan}
+
+fn main() -> void {
+    let spans = [
+        TextSpan { byte_range: ByteRange { start: 0, end: 1 }, font_size: 10.0, weight: 700 },
+        TextSpan { byte_range: ByteRange { start: 1, end: 4 }, font_size: 20.0, italic: true },
+        TextSpan { byte_range: ByteRange { start: 4, end: 9 }, font_token: 4, font_size: 10.0,
+                   strikethrough: true, tabular_nums: true },
+    ]
+    let boxes = [InlineBoxSpec { byte_offset: 4, width: 8.0, ascent: 24.0, descent: 3.0 }]
+    let paragraph = ShapedParagraph.shape_with_backend("A中🙂B", spans, boxes, 43.0, TextBackend.Deterministic)
+        catch |_| { assert_msg(false, "could not shape paragraph"); return }
+    defer paragraph.destroy()
+
+    let lines = paragraph.lines()
+    defer lines.destroy()
+    assert_eq(lines.len(), 2)
+    let first = lines.get(0) orelse { return }
+    let second = lines.get(1) orelse { return }
+    assert_eq(first.utf16_end, 4)
+    assert_eq(second.utf16_start, 4)
+    let hit = paragraph.hit_test(42.0, 20.0)
+    assert_eq(hit.utf16_offset, 4)
+    assert_eq(hit.line_index, 0)
+    assert_msg(hit.trailing_affinity, "expected trailing edge")
+    let caret = paragraph.caret_metrics(4, true)
+    assert_msg(caret.baseline == first.baseline, "caret should use the preceding line baseline")
+    let box = paragraph.inline_box_rect(0)
+    assert_msg(box.x == 25.0 && box.y == 0.0 && box.w == 8.0 && box.h == 27.0, "wrong inline box")
+    let selection = paragraph.selection_rects(1, 5)
+    defer selection.destroy()
+    assert_eq(selection.len(), 4)
+}

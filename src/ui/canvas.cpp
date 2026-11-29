@@ -1,4 +1,5 @@
 #include "kovar/ui/canvas.hpp"
+#include "kovar/ui/prepared_text.hpp"
 
 #include "../view_backend/utf8.hpp"
 
@@ -336,3 +337,115 @@ Path2D Path2D::from_svg(std::string_view svg) {
 }
 
 } // namespace kovar::ui
+
+#if defined(_WIN32)
+#define TEXT_ABI extern "C" __declspec(dllexport)
+#else
+#define TEXT_ABI extern "C" __attribute__((visibility("default")))
+#endif
+
+namespace {
+using namespace kovar::ui;
+
+struct NativeSpan {
+    uint32_t start, end, font_token;
+    float font_size;
+    uint32_t weight, flags;
+};
+
+struct NativeCaretHit {
+    uint32_t utf16_offset, trailing_affinity, line_index;
+};
+
+struct SelectionRects {
+    std::vector<TextRect> rects;
+};
+
+static_assert(sizeof(NativeSpan) == 24 && sizeof(InlineBoxSpec) == 16 && sizeof(NativeCaretHit) == 12);
+static_assert(sizeof(LineMetrics) == 24 && sizeof(CaretMetrics) == 28 && sizeof(TextRect) == 16);
+
+template<class F, class R>
+R text_call(F operation, R failure) noexcept {
+    try { return operation(); }
+    catch (...) { return failure; }
+}
+} // namespace
+
+TEXT_ABI void kovar_paragraph_write_span(NativeSpan* out, size_t i, uint32_t start, uint32_t end,
+                                         uint32_t font, float size, uint32_t weight, uint32_t flags) noexcept {
+    out[i] = {start, end, font, size, weight, flags};
+}
+
+TEXT_ABI void kovar_paragraph_write_box(InlineBoxSpec* out, size_t i, uint32_t offset,
+                                        float width, float ascent, float descent) noexcept {
+    out[i] = {offset, width, ascent, descent};
+}
+
+TEXT_ABI ShapedParagraphHandle* kovar_paragraph_shape(
+    const char* text, size_t length, const NativeSpan* spans, size_t count,
+    const InlineBoxSpec* boxes, size_t box_count, float width, uint32_t deterministic) noexcept {
+    return text_call([&] {
+        if ((!text && length) || (!spans && count) || (!boxes && box_count) ||
+            length > INT32_MAX || count > INT32_MAX || box_count > INT32_MAX)
+            throw std::invalid_argument("invalid paragraph inputs");
+        std::vector<TextSpan> styles;
+        styles.reserve(count);
+        for (const auto& span : std::span(spans, count)) {
+            styles.push_back({{span.start, span.end}, span.font_token, span.font_size, span.weight,
+                              (span.flags & 1) != 0, (span.flags & 2) != 0, (span.flags & 4) != 0});
+        }
+        static std::mutex mutex;
+        static ShapedParagraphCache native(512, TextBackend::Native), sim;
+        const std::lock_guard lock(mutex);
+        auto& cache = deterministic ? sim : native;
+        return new ShapedParagraphHandle(cache.shape({text ? text : "", length}, styles,
+                                                       {boxes, box_count}, width));
+    }, static_cast<ShapedParagraphHandle*>(nullptr));
+}
+
+TEXT_ABI void kovar_paragraph_destroy(ShapedParagraphHandle* handle) noexcept { delete handle; }
+
+TEXT_ABI int32_t kovar_paragraph_hit(const ShapedParagraphHandle* handle, float x, float y,
+                                    NativeCaretHit* out) noexcept {
+    return text_call([&] {
+        const auto hit = (*handle)->hit_test(x, y);
+        *out = {hit.utf16_offset, hit.trailing_affinity ? 1u : 0u, hit.line_index};
+        return int32_t{1};
+    }, int32_t{0});
+}
+
+TEXT_ABI void kovar_paragraph_caret(const ShapedParagraphHandle* handle, uint32_t offset,
+                                   uint32_t trailing, CaretMetrics* out) noexcept {
+    *out = (*handle)->caret_metrics(offset, trailing != 0);
+}
+
+TEXT_ABI int32_t kovar_paragraph_box(const ShapedParagraphHandle* handle, size_t i, TextRect* out) noexcept {
+    return text_call([&] {
+        *out = (*handle)->inline_box_rect(i);
+        return int32_t{1};
+    }, int32_t{0});
+}
+
+TEXT_ABI size_t kovar_paragraph_line_count(const ShapedParagraphHandle* handle) noexcept {
+    return (*handle)->lines().size();
+}
+
+TEXT_ABI void kovar_paragraph_line(const ShapedParagraphHandle* handle, size_t i, LineMetrics* out) noexcept {
+    *out = (*handle)->lines()[i];
+}
+
+TEXT_ABI SelectionRects* kovar_paragraph_select(const ShapedParagraphHandle* handle,
+                                               uint32_t start, uint32_t end) noexcept {
+    return text_call([&] { return new SelectionRects{(*handle)->selection_rects(start, end)}; },
+                     static_cast<SelectionRects*>(nullptr));
+}
+
+TEXT_ABI size_t kovar_paragraph_selection_count(const SelectionRects* selection) noexcept {
+    return selection->rects.size();
+}
+
+TEXT_ABI void kovar_paragraph_selection_rect(const SelectionRects* selection, size_t i, TextRect* out) noexcept {
+    *out = selection->rects[i];
+}
+
+TEXT_ABI void kovar_paragraph_selection_destroy(SelectionRects* selection) noexcept { delete selection; }

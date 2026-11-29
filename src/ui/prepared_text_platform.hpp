@@ -2,6 +2,8 @@
 
 #include "kovar/ui/prepared_text.hpp"
 
+struct _cairo;
+
 namespace kovar::ui {
 
 PreparedTextHandle shape_platform_text(std::string_view text, uint32_t font, float size, float width,
@@ -18,6 +20,12 @@ struct Cluster {
     bool newline, space, break_before;
 };
 
+struct Segment {
+    uint32_t byte_start, byte_end;
+    uint32_t utf16_start, utf16_end;
+    uint32_t span_index, box_index;
+};
+
 struct ParagraphInput {
     ParagraphInput(std::string_view text, std::span<const TextSpan> spans,
                    std::span<const InlineBoxSpec> boxes, float width);
@@ -26,6 +34,7 @@ struct ParagraphInput {
     std::string utf8;
     std::u16string utf16;
     std::vector<Cluster> clusters;
+    std::vector<Segment> segments;
     std::vector<uint32_t> original_offsets; // Indexed by augmented UTF-16 offset.
     std::span<const TextSpan> spans;
     std::span<const InlineBoxSpec> boxes;
@@ -47,8 +56,16 @@ struct ParagraphData {
     std::vector<LineMetrics> lines;
     std::vector<ParagraphCell> cells;
     std::vector<TextRect> boxes;
+    std::vector<TextOutline> outlines;
     uint32_t length;
+    size_t span_count;
 };
+
+// The shapers record unhinted paragraph-local contours and discard their
+// mutable layout objects before handing the paragraph to paint consumers.
+std::shared_ptr<ParagraphData> shape_platform_paragraph(const ParagraphInput& input);
+std::shared_ptr<ParagraphData> shape_pango_paragraph(const ParagraphInput& input);
+void append_cairo_outline(_cairo* cr, TextOutline& outline, float x = 0, float y = 0, float x_scale = 1);
 
 } // namespace text_detail
 

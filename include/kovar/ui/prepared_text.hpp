@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -88,6 +89,18 @@ struct LineMetrics {
     float baseline, ascent, descent, width;
 };
 
+enum class TextOutlineVerb : uint8_t { Move, Line, Cubic, Close };
+
+struct TextOutlineElement {
+    TextOutlineVerb verb;
+    std::array<float, 6> points{};
+};
+
+struct TextOutline {
+    uint32_t span_index; // UINT32_MAX uses the canvas fill style.
+    std::vector<TextOutlineElement> elements;
+};
+
 namespace text_detail { struct ParagraphData; }
 
 // Coordinates are paragraph-local DIPs. Offsets refer to the original text,
@@ -100,6 +113,8 @@ public:
     [[nodiscard]] TextRect inline_box_rect(size_t box_index) const;
     [[nodiscard]] std::span<const LineMetrics> lines() const noexcept;
     [[nodiscard]] ShapedText bounds() const noexcept;
+    [[nodiscard]] std::span<const TextOutline> outlines() const noexcept;
+    [[nodiscard]] size_t span_count() const noexcept;
 
 private:
     friend class ShapedParagraphCache;

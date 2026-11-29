@@ -3,6 +3,7 @@
 #include "kovar/ui/layout_pipeline.hpp"
 
 #include <unicode/ubrk.h>
+#include <pango/pangocairo.h>
 #if defined(KOVAR_HAVE_GTK4)
 #include "prepared_text_pango.hpp"
 #endif
@@ -14,6 +15,7 @@
 #include <deque>
 #include <future>
 #include <list>
+#include <mutex>
 #include <unordered_map>
 #include <thread>
 
@@ -235,20 +237,17 @@ PreparedTextHandle PreparedTextCache::prepare(std::string_view text, TextFingerp
     return prepared;
 }
 
-#if defined(__APPLE__) || defined(_WIN32) || defined(KOVAR_HAVE_GTK4)
 namespace {
-
-using PlatformShaper = decltype(&shape_platform_text);
 
 class TextEngine {
 public:
-    PreparedTextHandle prepare(std::string_view text, uint32_t font, float size, float width,
-                               FontVariantNumeric numeric, PlatformShaper shaper) {
-        Job job([=] { return shaper(text, font, size, width, numeric); });
+    template<class Function>
+    auto run(Function function) {
+        std::packaged_task<std::invoke_result_t<Function>()> job(std::move(function));
         auto result = job.get_future();
         {
             std::lock_guard lock(mutex_);
-            jobs_.push_back(std::move(job));
+            jobs_.emplace_back(std::move(job));
         }
         ready_.notify_one();
         return result.get();
@@ -264,7 +263,7 @@ public:
     }
 
 private:
-    using Job = std::packaged_task<PreparedTextHandle()>;
+    using Job = std::packaged_task<void()>;
     std::mutex mutex_;
     std::condition_variable ready_;
     bool stopping_ = false;
@@ -289,12 +288,11 @@ TextEngine& text_engine() {
 }
 
 } // namespace
-#endif
 
 #if defined(KOVAR_HAVE_GTK4)
 PreparedTextHandle prepare_pango_text(std::string_view text, uint32_t font, float size, float width,
                                      FontVariantNumeric numeric) {
-    return text_engine().prepare(text, font, size, width, numeric, shape_pango_text);
+    return text_engine().run([=] { return shape_pango_text(text, font, size, width, numeric); });
 }
 #endif
 
@@ -303,7 +301,7 @@ PreparedTextHandle prepare_native_text(std::string_view text, uint32_t font, flo
     if (!std::isfinite(size) || size <= 0 || std::isnan(width) || width < 0)
         throw std::invalid_argument("invalid prepared text dimensions");
 #if defined(__APPLE__) || defined(_WIN32) || defined(KOVAR_HAVE_GTK4)
-    if (auto prepared = text_engine().prepare(text, font, size, width, numeric, shape_platform_text))
+    if (auto prepared = text_engine().run([=] { return shape_platform_text(text, font, size, width, numeric); }))
         return prepared;
 #endif
     return PreparedTextCache::prepare_fallback(text, font, size, width);
@@ -388,6 +386,17 @@ ParagraphInput::ParagraphInput(std::string_view text, std::span<const TextSpan> 
     positions.push_back({static_cast<uint32_t>(utf8.size()), no_index, no_index});
     original_offsets.push_back(original);
 
+    for (uint32_t start = 0; start < utf16.size();) {
+        const auto pos = positions[start];
+        uint32_t end = start + 1;
+        if (pos.box == no_index) {
+            while (end < utf16.size() && positions[end].box == no_index && positions[end].span == pos.span)
+                ++end;
+        }
+        segments.push_back({pos.byte, positions[end].byte, start, end, pos.span, pos.box});
+        start = end;
+    }
+
     const auto graphemes = breaks(UBRK_CHARACTER, utf16);
     const auto wrap = breaks(UBRK_LINE, utf16);
     std::vector<bool> line_breaks(utf16.size() + 1);
@@ -417,19 +426,181 @@ const TextSpan& ParagraphInput::style(uint32_t span) const noexcept {
 }
 
 ParagraphData::ParagraphData(const ParagraphInput& input)
-    : boxes(input.boxes.size()), length(input.original_offsets.back()) {}
+    : boxes(input.boxes.size()), length(input.original_offsets.back()), span_count(input.spans.size()) {}
 
 void ParagraphData::add_cell(const ParagraphInput& input, const Cluster& cluster, float leading,
                              float trailing, float ascent, float descent) {
     const auto line = static_cast<uint32_t>(lines.size() - 1);
     const auto start = input.original_offsets[cluster.utf16_start];
     const auto end = input.original_offsets[cluster.utf16_end];
-    cells.push_back({start, end, line, leading, trailing, ascent, descent});
     if (cluster.box_index != no_index) {
         const auto& box = input.boxes[cluster.box_index];
+        ascent = box.ascent;
+        descent = box.descent;
         boxes[cluster.box_index] = {std::min(leading, trailing), lines.back().baseline - box.ascent,
                                     box.width, box.ascent + box.descent};
     }
+    cells.push_back({start, end, line, leading, trailing, ascent, descent});
+}
+
+namespace {
+
+constexpr float pango_scale = PANGO_SCALE;
+
+int pango_units(float value) {
+    return static_cast<int>(std::clamp(double{value} * pango_scale, -double{G_MAXINT}, double{G_MAXINT}));
+}
+
+auto new_pango_layout() {
+    // Both deterministic ink and Pango-native layout use this map on the text worker.
+    static const std::shared_ptr<PangoFontMap> fonts(pango_cairo_font_map_new(), g_object_unref);
+    const std::shared_ptr<PangoContext> context(pango_font_map_create_context(fonts.get()), g_object_unref);
+    pango_context_set_round_glyph_positions(context.get(), FALSE);
+    return std::shared_ptr<PangoLayout>(pango_layout_new(context.get()), g_object_unref);
+}
+
+void pango_style(PangoAttrList* attributes, const TextSpan& style, uint32_t start, uint32_t end) {
+    const auto add = [&](PangoAttribute* attr) {
+        attr->start_index = start;
+        attr->end_index = end;
+        pango_attr_list_insert(attributes, attr);
+    };
+    add(pango_attr_family_new(style.font_token == 4 ? "monospace" : "sans-serif"));
+    add(pango_attr_size_new_absolute(pango_units(style.font_size)));
+    add(pango_attr_weight_new(static_cast<PangoWeight>(style.weight)));
+    if (style.italic) add(pango_attr_style_new(PANGO_STYLE_ITALIC));
+    if (style.tabular_nums) add(pango_attr_font_features_new("tnum=1,kern=0"));
+    if (style.strikethrough) add(pango_attr_strikethrough_new(TRUE));
+}
+
+auto outline_context() {
+    const std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)> surface(
+        cairo_recording_surface_create(CAIRO_CONTENT_ALPHA, nullptr), cairo_surface_destroy);
+    auto* cr = cairo_create(surface.get());
+    cairo_font_options_t* options = cairo_font_options_create();
+    cairo_font_options_set_hint_style(options, CAIRO_HINT_STYLE_NONE);
+    cairo_font_options_set_hint_metrics(options, CAIRO_HINT_METRICS_OFF);
+    cairo_set_font_options(cr, options);
+    cairo_font_options_destroy(options);
+    return std::unique_ptr<cairo_t, decltype(&cairo_destroy)>(cr, cairo_destroy);
+}
+
+} // namespace
+
+void append_cairo_outline(cairo_t* cr, TextOutline& outline, float x, float y, float x_scale) {
+    const std::unique_ptr<cairo_path_t, decltype(&cairo_path_destroy)> path(cairo_copy_path(cr), cairo_path_destroy);
+    if (path->status != CAIRO_STATUS_SUCCESS) throw std::runtime_error("could not capture text outline");
+    for (int i = 0; i < path->num_data; i += path->data[i].header.length) {
+        const auto& header = path->data[i].header;
+        TextOutlineElement element;
+        switch (header.type) {
+        case CAIRO_PATH_MOVE_TO: element.verb = TextOutlineVerb::Move; break;
+        case CAIRO_PATH_LINE_TO: element.verb = TextOutlineVerb::Line; break;
+        case CAIRO_PATH_CURVE_TO: element.verb = TextOutlineVerb::Cubic; break;
+        case CAIRO_PATH_CLOSE_PATH: element.verb = TextOutlineVerb::Close; break;
+        }
+        for (int n = 1; n < header.length; ++n) {
+            element.points[2 * (n - 1)] = x + static_cast<float>(path->data[i + n].point.x) * x_scale;
+            element.points[2 * (n - 1) + 1] = y + static_cast<float>(path->data[i + n].point.y);
+        }
+        outline.elements.push_back(element);
+    }
+    cairo_new_path(cr);
+}
+
+std::shared_ptr<ParagraphData> shape_pango_paragraph(const ParagraphInput& input) {
+    auto output = std::make_shared<ParagraphData>(input);
+    const auto layout = new_pango_layout();
+    const auto cr = outline_context();
+    const std::unique_ptr<PangoAttrList, decltype(&pango_attr_list_unref)> attributes(
+        pango_attr_list_new(), pango_attr_list_unref);
+    const auto* text = input.utf8.data();
+    pango_layout_set_text(layout.get(), text, static_cast<int>(input.utf8.size()));
+    pango_layout_set_width(layout.get(), std::isfinite(input.width) ? pango_units(input.width) : -1);
+    pango_layout_set_wrap(layout.get(), PANGO_WRAP_WORD_CHAR);
+    for (const auto& segment : input.segments) {
+        pango_style(attributes.get(), input.style(segment.span_index), segment.byte_start, segment.byte_end);
+        if (segment.box_index == no_index) {
+            // Pango preserves paint boundaries when it itemizes. The marker
+            // carries a span index only and never reaches the recorded ink.
+            auto* boundary = pango_attr_foreground_new(segment.span_index & 0xffff,
+                                                       segment.span_index >> 16, 0);
+            boundary->start_index = segment.byte_start;
+            boundary->end_index = segment.byte_end;
+            pango_attr_list_insert(attributes.get(), boundary);
+            continue;
+        }
+        const auto& box = input.boxes[segment.box_index];
+        const PangoRectangle rect{0, -pango_units(box.ascent), pango_units(box.width),
+                                   pango_units(box.ascent + box.descent)};
+        const PangoRectangle empty{};
+        auto* shape = pango_attr_shape_new(&empty, &rect);
+        shape->start_index = segment.byte_start;
+        shape->end_index = segment.byte_end;
+        pango_attr_list_insert(attributes.get(), shape);
+    }
+    pango_layout_set_attributes(layout.get(), attributes.get());
+
+    const std::unique_ptr<PangoLayoutIter, decltype(&pango_layout_iter_free)> iter(
+        pango_layout_get_iter(layout.get()), pango_layout_iter_free);
+    auto cluster = input.clusters.begin();
+    auto segment = input.segments.begin();
+    PangoLayoutLine* previous = nullptr;
+    do {
+        auto* line = pango_layout_iter_get_line_readonly(iter.get());
+        const float baseline = pango_layout_iter_get_baseline(iter.get()) / pango_scale;
+        if (line != previous) {
+            previous = line;
+            PangoRectangle rect{};
+            pango_layout_iter_get_line_extents(iter.get(), nullptr, &rect);
+            uint32_t start = cluster != input.clusters.end()
+                ? input.original_offsets[cluster->utf16_start] : output->length;
+            uint32_t end = start;
+            output->lines.push_back({start, end, baseline, baseline - rect.y / pango_scale,
+                std::max(0.0f, (static_cast<float>(rect.y) + rect.height) / pango_scale - baseline),
+                rect.width / pango_scale});
+            while (cluster != input.clusters.end() &&
+                   cluster->byte_start < static_cast<uint32_t>(line->start_index + line->length)) {
+                if (!cluster->newline) {
+                    PangoRectangle cell{};
+                    pango_layout_index_to_pos(layout.get(), cluster->byte_start, &cell);
+                    output->add_cell(input, *cluster, cell.x / pango_scale,
+                        (static_cast<float>(cell.x) + cell.width) / pango_scale,
+                        std::max(0.0f, baseline - cell.y / pango_scale),
+                        std::max(0.0f, (static_cast<float>(cell.y) + cell.height) / pango_scale - baseline));
+                    output->lines.back().utf16_end = input.original_offsets[cluster->utf16_end];
+                }
+                ++cluster;
+            }
+            // Pango excludes the paragraph separator from the line byte range.
+            if (cluster != input.clusters.end() && cluster->newline &&
+                cluster->byte_start == static_cast<uint32_t>(line->start_index + line->length)) ++cluster;
+            output->bounds.w = std::max(output->bounds.w, rect.width / pango_scale);
+            output->bounds.h = (static_cast<float>(rect.y) + rect.height) / pango_scale;
+        }
+        auto* run = pango_layout_iter_get_run_readonly(iter.get());
+        if (!run || !run->item->analysis.font) continue;
+        // Runs are in visual order. Locate the logical segment independently.
+        segment = std::upper_bound(input.segments.begin(), input.segments.end(), run->item->offset,
+            [](int offset, const Segment& value) { return offset < static_cast<int>(value.byte_end); });
+        if (segment == input.segments.end() || segment->box_index != no_index) continue;
+        PangoRectangle logical{};
+        pango_layout_iter_get_run_extents(iter.get(), nullptr, &logical);
+        cairo_move_to(cr.get(), logical.x / pango_scale, baseline);
+        pango_cairo_glyph_string_path(cr.get(), run->item->analysis.font, run->glyphs);
+        if (input.style(segment->span_index).strikethrough) {
+            auto* metrics = pango_font_get_metrics(run->item->analysis.font, nullptr);
+            cairo_rectangle(cr.get(), logical.x / pango_scale,
+                baseline - pango_font_metrics_get_strikethrough_position(metrics) / pango_scale,
+                logical.width / pango_scale, pango_font_metrics_get_strikethrough_thickness(metrics) / pango_scale);
+            pango_font_metrics_unref(metrics);
+        }
+        TextOutline outline{segment->span_index, {}};
+        append_cairo_outline(cr.get(), outline);
+        if (!outline.elements.empty()) output->outlines.push_back(std::move(outline));
+    } while (pango_layout_iter_next_run(iter.get()));
+    output->bounds.lines = output->lines.size();
+    return output;
 }
 
 } // namespace text_detail
@@ -460,6 +631,8 @@ std::shared_ptr<ParagraphData> shape_sim_paragraph(const ParagraphInput& input) 
         }
     }
 
+    const auto layout = text_detail::new_pango_layout();
+    const auto cr = text_detail::outline_context();
     const auto emit = [&](size_t first, size_t end, uint32_t end_offset, float width) {
         float ascent = 0, descent = 0;
         for (size_t i = first; i < end; ++i) {
@@ -480,7 +653,28 @@ std::shared_ptr<ParagraphData> shape_sim_paragraph(const ParagraphInput& input) 
         float x = 0;
         for (size_t i = first; i < end; ++i) {
             const auto& m = metrics[i];
-            output->add_cell(input, input.clusters[i], x, x + m.advance, m.ascent, m.descent);
+            const auto& cluster = input.clusters[i];
+            output->add_cell(input, cluster, x, x + m.advance, m.ascent, m.descent);
+            if (cluster.box_index == text_detail::no_index && m.advance > 0) {
+                const auto& style = input.style(cluster.span_index);
+                const auto length = cluster.byte_end - cluster.byte_start;
+                const std::unique_ptr<PangoAttrList, decltype(&pango_attr_list_unref)> attrs(
+                    pango_attr_list_new(), pango_attr_list_unref);
+                text_detail::pango_style(attrs.get(), style, 0, length);
+                pango_layout_set_text(layout.get(), input.utf8.data() + cluster.byte_start, length);
+                pango_layout_set_attributes(layout.get(), attrs.get());
+                int w = 0;
+                pango_layout_get_size(layout.get(), &w, nullptr);
+                if (w > 0) {
+                    const float scale = m.advance / (w / text_detail::pango_scale);
+                    const float baseline = output->lines.back().baseline;
+                    cairo_move_to(cr.get(), 0, -pango_layout_get_baseline(layout.get()) / text_detail::pango_scale);
+                    pango_cairo_layout_path(cr.get(), layout.get());
+                    TextOutline outline{cluster.span_index, {}};
+                    text_detail::append_cairo_outline(cr.get(), outline, x, baseline, scale);
+                    if (!outline.elements.empty()) output->outlines.push_back(std::move(outline));
+                }
+            }
             x += m.advance;
         }
     };
@@ -528,6 +722,8 @@ ShapedParagraph::ShapedParagraph(std::shared_ptr<const ParagraphData> data) : da
 std::span<const LineMetrics> ShapedParagraph::lines() const noexcept { return data_->lines; }
 
 ShapedText ShapedParagraph::bounds() const noexcept { return data_->bounds; }
+std::span<const TextOutline> ShapedParagraph::outlines() const noexcept { return data_->outlines; }
+size_t ShapedParagraph::span_count() const noexcept { return data_->span_count; }
 
 TextRect ShapedParagraph::inline_box_rect(size_t index) const { return data_->boxes.at(index); }
 
@@ -655,7 +851,14 @@ ShapedParagraphHandle ShapedParagraphCache::shape(std::string_view text, std::sp
     }
     const ParagraphInput input(text, spans, boxes, width);
     ++cache.misses;
-    auto handle = ShapedParagraphHandle(new ShapedParagraph(shape_sim_paragraph(input)));
+    auto data = text_engine().run([&] {
+        if (cache.backend == TextBackend::Deterministic) return shape_sim_paragraph(input);
+#if defined(__APPLE__) || defined(_WIN32)
+        if (auto native = text_detail::shape_platform_paragraph(input)) return native;
+#endif
+        return text_detail::shape_pango_paragraph(input);
+    });
+    auto handle = ShapedParagraphHandle(new ShapedParagraph(std::move(data)));
     if (cache.capacity == 0) return handle;
 
     cache.lru.push_front({hash, std::string(text), {spans.begin(), spans.end()},

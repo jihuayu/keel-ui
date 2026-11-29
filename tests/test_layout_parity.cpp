@@ -1,6 +1,7 @@
 #include "kovar/ui/layout_pipeline.hpp"
 #include "kovar/common/sha256.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -299,6 +300,35 @@ void test_shaped_paragraph_geometry() {
         (void)cache.shape(text, {}, std::array{InlineBoxSpec{2, 4, 4, 4}});
         check(false, "accepted an inline offset inside a UTF-8 scalar");
     } catch (const std::invalid_argument&) {}
+}
+
+void test_native_paragraph_geometry() {
+    ShapedParagraphCache cache(4, TextBackend::Native);
+    const std::string_view text = "A中ffi\r\n🙂";
+    const TextSpan spans[]{
+        {{0, 1}, 0, 16, 700},
+        {{1, 4}, 0, 24, 400, true},
+        {{4, 7}, 4, 13, 400, false, true, true},
+    };
+    const InlineBoxSpec inline_box{4, 17, 37, 6};
+    const auto paragraph = cache.shape(text, spans, std::span(&inline_box, 1));
+    const auto lines = paragraph->lines();
+    check(lines.size() == 2 && lines[0].utf16_end == 5);
+    check(lines[1].utf16_start == 7 && lines[1].utf16_end == 9);
+    check(lines[0].ascent >= inline_box.ascent && lines[0].descent >= inline_box.descent);
+    const auto box = paragraph->inline_box_rect(0);
+    check(box.x > 0 && std::abs(box.y + inline_box.ascent - lines[0].baseline) < 0.01f);
+    check(box.w == inline_box.width && box.h == inline_box.ascent + inline_box.descent);
+    const auto hit = paragraph->hit_test(box.x + box.w * 0.5f, lines[0].baseline);
+    check(hit.utf16_offset == 2 && hit.line_index == 0);
+    check(paragraph->caret_metrics(2, true).baseline == lines[0].baseline);
+    check(!paragraph->selection_rects(1, 8).empty());
+    for (uint32_t span = 0; span < 3; ++span) {
+        check(std::ranges::any_of(paragraph->outlines(), [=](const auto& outline) {
+            return outline.span_index == span && !outline.elements.empty();
+        }));
+    }
+    check(cache.shape("a\n", {}, {})->lines().size() == 2);
 }
 
 void test_sim_font_metrics() {
@@ -606,6 +636,7 @@ int main(int argc, char** argv) {
         test_prepared_cache();
         test_sim_font_metrics();
         test_shaped_paragraph_geometry();
+        test_native_paragraph_geometry();
         test_text_measure_bridge();
         test_native_wrapped_paragraph(nullptr);
         test_native_wrapped_paragraph([](std::string_view, uint32_t, float, float) {
