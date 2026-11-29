@@ -430,6 +430,31 @@ void test_native_wrapped_paragraph(TextMeasure measure) {
     check(layout.has_layout_overflow(), "a short text box clips the mounted runs and reports overflow");
 }
 
+void test_stack_shrinks_native_text() {
+    LayoutPipeline layout({30, 100}, 16, nullptr, TextBackend::Native);
+    NodeSpec row;
+    row.style.direction = Direction::Row;
+    row.style.align = Align::Start;
+    const auto root = layout.create_node(kNoNode, row);
+    NodeSpec spec;
+    spec.primitive = PrimitiveKind::Text;
+    spec.text = "0123456789";
+    spec.style.font_size = 10;
+    spec.style.width = 100;
+    spec.style.flex_shrink = 1;
+    const auto label = layout.create_node(root, spec);
+    const auto mount = layout.commit();
+    PreparedTextHandle prepared;
+    for (uint32_t i = 0; i < mount.size(); ++i) {
+        const auto op = mount.op(i);
+        if (op.node_id == label && op.opcode == KOVAR_MOUNT_SET_TEXT)
+            prepared = mount.prepared_text(op.payload.text);
+    }
+    check(prepared && prepared->bounds.lines > 1, "native text wraps at the shrunken width");
+    check(layout.node(label).bounds == Rect{0, 0, 30, prepared->bounds.h} && !layout.has_layout_overflow(),
+          "a shrinking Stack item fits every mounted line");
+}
+
 void test_sim_tabular_paragraph() {
     LayoutPipeline layout({100, 100});
     const auto root = layout.create_node(kNoNode, {});
@@ -521,6 +546,7 @@ int main(int argc, char** argv) {
         test_native_wrapped_paragraph([](std::string_view, uint32_t, float, float) {
             return ShapedText{10, 10, 1};
         });
+        test_stack_shrinks_native_text();
         test_sim_tabular_paragraph();
         for (bool formatted : {false, true}) {
             test_counter(TextBackend::Deterministic, formatted);

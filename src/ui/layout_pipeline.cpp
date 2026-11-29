@@ -2037,13 +2037,17 @@ Viewport LayoutPipeline::layout_flex(NodeId id, Rect inner, bool arrange,
         line.main = fixed;
         float below_baseline = 0;
         for (auto& item : members) {
-            const auto& cs = get(item.id).style;
+            const auto& child = get(item.id);
+            const auto& cs = child.style;
             line.main += item.main;
             const bool stretches = alignment(s, cs) == Align::Stretch && axis.cross({cs.width, cs.height}) < 0;
             if (!wrap && definite_cross && stretches) {
                 item.cross = axis.cross(clamp_size(cs, axis.size(0, cross_offer(cs))));
             } else {
-                const auto forced = css ? axis.size(item.main, -1) : Viewport{-1, -1};
+                // Text height in a Stack row must reflect the width it will mount at.
+                const bool force_text_width = axis.row && cs.height < 0 && cs.width >= 0 &&
+                                              item.main != cs.width && has_text(child.primitive);
+                const auto forced = css || force_text_width ? axis.size(item.main, -1) : Viewport{-1, -1};
                 item.cross = axis.cross(measure(item.id, axis.size(item.main, cross_offer(cs)), forced));
             }
             if (css && axis.row && alignment(s, cs) == Align::Baseline) {
