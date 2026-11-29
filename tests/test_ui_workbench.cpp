@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <iostream>
+#include <memory>
 #include <source_location>
 #include <stdexcept>
 
@@ -296,6 +297,42 @@ void dock_close_unmounts_on_blur_exception() {
             removed_panel |= op.node_id == panel;
         }
         check(removed_button && removed_panel);
+    }
+}
+
+void dock_close_when_blur_destroys_dock() {
+    for (const bool throw_on_blur : {true, false}) {
+        SimWindow window({400, 300});
+        auto dock = std::make_unique<DockArea>(window, kNoNode, Viewport{400, 300});
+        const auto group = dock->root_group();
+        const auto tab = dock->add_tab(group, "Closing");
+        const auto root = dock->node();
+        const auto group_node = window.layout().node(root).first_child;
+        const auto bar = window.layout().node(group_node).first_child;
+        const auto button = window.layout().node(bar).first_child;
+        window.on_input_event(button, [&](SimWindow&, NodeId, const InputEvent& event) {
+            if (const auto* focus = std::get_if<FocusEvent>(&event); focus && !focus->focused) {
+                dock.reset();
+                if (throw_on_blur) throw std::invalid_argument("blur destroyed dock");
+            }
+            return false;
+        });
+        (void)window.commit();
+        check(window.focus_input(button));
+
+        try {
+            check(dock->close(tab) && !throw_on_blur);
+        } catch (const std::invalid_argument& error) {
+            check(throw_on_blur && std::string_view(error.what()) == "blur destroyed dock");
+        }
+        check(!dock && window.layout().root() == kNoNode);
+        const auto batch = window.commit();
+        bool removed_root = false;
+        for (uint32_t i = 0; i < batch.size(); ++i) {
+            const auto op = batch.op(i);
+            removed_root |= op.opcode == KOVAR_MOUNT_REMOVE_NODE && op.node_id == root;
+        }
+        check(removed_root);
     }
 }
 
@@ -664,6 +701,7 @@ int main() {
         dock_move_focus();
         dock_close_during_blur();
         dock_close_unmounts_on_blur_exception();
+        dock_close_when_blur_destroys_dock();
         dock_area();
         code_editor();
         code_editor_long_line();

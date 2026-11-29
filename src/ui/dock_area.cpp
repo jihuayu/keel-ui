@@ -2,6 +2,7 @@
 
 #include <exception>
 #include <list>
+#include <memory>
 #include <unordered_map>
 #include <variant>
 
@@ -267,7 +268,7 @@ std::optional<DockTabId> DockArea::Impl::next(const Group& group, const Tab& tab
 }
 
 DockArea::DockArea(SimWindow& window, NodeId parent, Viewport viewport, DockFocusHooks focus)
-    : impl_(std::make_unique<Impl>(window, *this, viewport, std::move(focus))) {
+    : impl_(std::make_shared<Impl>(window, *this, viewport, std::move(focus))) {
     validate_viewport(viewport);
     auto& d = *impl_;
     d.root = mount(window, parent, PrimitiveKind::View, Role::Group, box(viewport.w, viewport.h));
@@ -390,18 +391,28 @@ bool DockArea::close(DockTabId id) {
     if (d.dragged == id) d.dragged.reset();
     // Unregister before unmount can dispatch blur, while keeping the content alive.
     const auto closing = d.tabs.extract(it);
-    // Input handlers can throw after a node has been removed.
+    // Input handlers can destroy this dock or throw after a node has been removed.
+    const std::weak_ptr<Impl> alive = impl_;
+    SimWindow* const window = &d.window;
     std::exception_ptr unmount_error;
     const auto remove_tab_node = [&](NodeId node) {
         try {
-            unmount(d.window, node);
+            unmount(*window, node);
         } catch (...) {
             if (!unmount_error) unmount_error = std::current_exception();
         }
     };
+    const auto finish_if_destroyed = [&] {
+        if (!alive.expired()) return false;
+        if (unmount_error) std::rethrow_exception(unmount_error);
+        return true;
+    };
     remove_tab_node(closing.mapped().mount.button);
+    if (finish_if_destroyed()) return true;
     remove_tab_node(closing.mapped().mount.panel);
+    if (finish_if_destroyed()) return true;
     if (const auto* remaining = d.group(group_id); remaining && remaining->tabs.empty()) d.prune(group_id);
+    if (finish_if_destroyed()) return true;
     d.layout();
     if (unmount_error) std::rethrow_exception(unmount_error);
     if (held_focus) d.recover_focus(active_tab(group_id));
