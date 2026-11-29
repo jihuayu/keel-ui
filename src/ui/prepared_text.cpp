@@ -18,6 +18,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <thread>
+#include <type_traits>
 
 namespace kovar::ui {
 namespace {
@@ -453,7 +454,7 @@ int pango_units(float value) {
 
 auto new_pango_layout() {
     // Both deterministic ink and Pango-native layout use this map on the text worker.
-    static const std::shared_ptr<PangoFontMap> fonts(pango_cairo_font_map_new(), g_object_unref);
+    thread_local const std::shared_ptr<PangoFontMap> fonts(pango_cairo_font_map_new(), g_object_unref);
     const std::shared_ptr<PangoContext> context(pango_font_map_create_context(fonts.get()), g_object_unref);
     pango_context_set_round_glyph_positions(context.get(), FALSE);
     return std::shared_ptr<PangoLayout>(pango_layout_new(context.get()), g_object_unref);
@@ -485,11 +486,11 @@ auto outline_context() {
     return std::unique_ptr<cairo_t, decltype(&cairo_destroy)>(cr, cairo_destroy);
 }
 
-} // namespace
-
-void append_cairo_outline(cairo_t* cr, TextOutline& outline, float x, float y, float x_scale) {
+void append_cairo_outline(cairo_t* cr, TextOutline& outline, float x = 0, float y = 0, float x_scale = 1) {
     const std::unique_ptr<cairo_path_t, decltype(&cairo_path_destroy)> path(cairo_copy_path(cr), cairo_path_destroy);
     if (path->status != CAIRO_STATUS_SUCCESS) throw std::runtime_error("could not capture text outline");
+    cairo_new_path(cr);
+    if (path->num_data <= 2) return;
     for (int i = 0; i < path->num_data; i += path->data[i].header.length) {
         const auto& header = path->data[i].header;
         TextOutlineElement element;
@@ -505,7 +506,26 @@ void append_cairo_outline(cairo_t* cr, TextOutline& outline, float x, float y, f
         }
         outline.elements.push_back(element);
     }
-    cairo_new_path(cr);
+}
+
+} // namespace
+
+void append_grapheme_outline(TextOutline& outline, std::string_view text, const TextSpan& style,
+                             float x, float baseline, float advance) {
+    if (advance <= 0 || text.empty()) return;
+    thread_local const auto layout = new_pango_layout();
+    thread_local const auto cr = outline_context();
+    const std::unique_ptr<PangoAttrList, decltype(&pango_attr_list_unref)> attrs(
+        pango_attr_list_new(), pango_attr_list_unref);
+    pango_style(attrs.get(), style, 0, static_cast<uint32_t>(text.size()));
+    pango_layout_set_text(layout.get(), text.data(), static_cast<int>(text.size()));
+    pango_layout_set_attributes(layout.get(), attrs.get());
+    int width = 0;
+    pango_layout_get_size(layout.get(), &width, nullptr);
+    if (width <= 0) return;
+    cairo_move_to(cr.get(), 0, -pango_layout_get_baseline(layout.get()) / pango_scale);
+    pango_cairo_layout_path(cr.get(), layout.get());
+    append_cairo_outline(cr.get(), outline, x, baseline, advance / (width / pango_scale));
 }
 
 std::shared_ptr<ParagraphData> shape_pango_paragraph(const ParagraphInput& input) {
@@ -631,8 +651,6 @@ std::shared_ptr<ParagraphData> shape_sim_paragraph(const ParagraphInput& input) 
         }
     }
 
-    const auto layout = text_detail::new_pango_layout();
-    const auto cr = text_detail::outline_context();
     const auto emit = [&](size_t first, size_t end, uint32_t end_offset, float width) {
         float ascent = 0, descent = 0;
         for (size_t i = first; i < end; ++i) {
@@ -657,23 +675,11 @@ std::shared_ptr<ParagraphData> shape_sim_paragraph(const ParagraphInput& input) 
             output->add_cell(input, cluster, x, x + m.advance, m.ascent, m.descent);
             if (cluster.box_index == text_detail::no_index && m.advance > 0) {
                 const auto& style = input.style(cluster.span_index);
-                const auto length = cluster.byte_end - cluster.byte_start;
-                const std::unique_ptr<PangoAttrList, decltype(&pango_attr_list_unref)> attrs(
-                    pango_attr_list_new(), pango_attr_list_unref);
-                text_detail::pango_style(attrs.get(), style, 0, length);
-                pango_layout_set_text(layout.get(), input.utf8.data() + cluster.byte_start, length);
-                pango_layout_set_attributes(layout.get(), attrs.get());
-                int w = 0;
-                pango_layout_get_size(layout.get(), &w, nullptr);
-                if (w > 0) {
-                    const float scale = m.advance / (w / text_detail::pango_scale);
-                    const float baseline = output->lines.back().baseline;
-                    cairo_move_to(cr.get(), 0, -pango_layout_get_baseline(layout.get()) / text_detail::pango_scale);
-                    pango_cairo_layout_path(cr.get(), layout.get());
-                    TextOutline outline{cluster.span_index, {}};
-                    text_detail::append_cairo_outline(cr.get(), outline, x, baseline, scale);
-                    if (!outline.elements.empty()) output->outlines.push_back(std::move(outline));
-                }
+                const auto text = std::string_view(input.utf8).substr(cluster.byte_start,
+                                                                     cluster.byte_end - cluster.byte_start);
+                TextOutline outline{cluster.span_index, {}};
+                text_detail::append_grapheme_outline(outline, text, style, x, output->lines.back().baseline, m.advance);
+                if (!outline.elements.empty()) output->outlines.push_back(std::move(outline));
             }
             x += m.advance;
         }

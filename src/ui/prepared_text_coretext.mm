@@ -113,7 +113,8 @@ CGFloat box_ascent(void* p) { return static_cast<const InlineBoxSpec*>(p)->ascen
 CGFloat box_descent(void* p) { return static_cast<const InlineBoxSpec*>(p)->descent; }
 CGFloat box_width(void* p) { return static_cast<const InlineBoxSpec*>(p)->width; }
 
-void append_coretext_glyphs(TextOutline& outline, CTRunRef run, CTFontRef font, float baseline) {
+void append_coretext_glyphs(TextOutline& outline, CTRunRef run, CTFontRef font, float baseline,
+                            const ParagraphInput& input, size_t first, size_t end) {
     // CoreText loads CoreGraphics, whose path visitor is not re-exported
     // by the CoreText framework linked by kovar_ui.
     static const auto apply = reinterpret_cast<decltype(&CGPathApply)>(dlsym(RTLD_DEFAULT, "CGPathApply"));
@@ -126,7 +127,26 @@ void append_coretext_glyphs(TextOutline& outline, CTRunRef run, CTFontRef font, 
     for (CFIndex i = 0; i < count; ++i) {
         const auto transform = CGAffineTransformMake(1, 0, 0, -1, positions[i].x, baseline - positions[i].y);
         CGPathRef path = CTFontCreatePathForGlyph(font, glyphs[i], &transform);
-        if (!path) continue;
+        if (!path) {
+            // Some fonts only provide bitmap glyphs. Use an outline fallback
+            // at the native run position without changing its measured advance.
+            CGSize advance{};
+            CTRunGetAdvances(run, CFRangeMake(i, 1), &advance);
+            if (advance.width <= 0) continue;
+            CFIndex offset = 0;
+            CTRunGetStringIndices(run, CFRangeMake(i, 1), &offset);
+            const auto begin = input.clusters.begin() + first;
+            const auto next = std::upper_bound(begin, input.clusters.begin() + end, offset,
+                [](CFIndex at, const Cluster& cluster) { return at < cluster.utf16_start; });
+            if (next == begin) continue;
+            const auto& cluster = *std::prev(next);
+            auto style = input.style(cluster.span_index);
+            style.strikethrough = false;
+            append_grapheme_outline(outline, std::string_view(input.utf8).substr(
+                cluster.byte_start, cluster.byte_end - cluster.byte_start),
+                style, positions[i].x, baseline - positions[i].y, advance.width);
+            continue;
+        }
         // Reserve before the path visitor so C++ exceptions cannot cross CoreGraphics.
         const std::shared_ptr<const void> owner(path, CFRelease);
         size_t elements = 0;
@@ -298,7 +318,7 @@ std::shared_ptr<ParagraphData> shape_platform_paragraph(const ParagraphInput& in
                 }
                 if (box || !font) continue;
                 TextOutline outline{span, {}};
-                append_coretext_glyphs(outline, run, font, baseline);
+                append_coretext_glyphs(outline, run, font, baseline, input, first, end);
                 if (input.style(span).strikethrough && advance > 0) {
                     const float y = baseline - CTFontGetXHeight(font) * 0.55;
                     const float bottom = y + CTFontGetUnderlineThickness(font);

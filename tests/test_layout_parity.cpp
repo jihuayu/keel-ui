@@ -335,6 +335,9 @@ void test_native_paragraph_geometry() {
         }));
     }
     check(cache.shape("a\n", {}, {})->lines().size() == 2);
+#if defined(__APPLE__)
+    check(!cache.shape("🙂", {}, {})->outlines().empty(), "bitmap-only glyph should retain recolorable ink");
+#endif
 }
 
 void test_sim_font_metrics() {

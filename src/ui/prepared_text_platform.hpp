@@ -2,8 +2,6 @@
 
 #include "kovar/ui/prepared_text.hpp"
 
-struct _cairo;
-
 namespace kovar::ui {
 
 PreparedTextHandle shape_platform_text(std::string_view text, uint32_t font, float size, float width,
@@ -65,7 +63,8 @@ struct ParagraphData {
 // mutable layout objects before handing the paragraph to paint consumers.
 std::shared_ptr<ParagraphData> shape_platform_paragraph(const ParagraphInput& input);
 std::shared_ptr<ParagraphData> shape_pango_paragraph(const ParagraphInput& input);
-void append_cairo_outline(_cairo* cr, TextOutline& outline, float x = 0, float y = 0, float x_scale = 1);
+void append_grapheme_outline(TextOutline& outline, std::string_view text, const TextSpan& style,
+                             float x, float baseline, float advance);
 
 } // namespace text_detail
 
