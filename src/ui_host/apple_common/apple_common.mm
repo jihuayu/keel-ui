@@ -1,4 +1,8 @@
 #include "kovar/ui_host/apple_common.hpp"
+#include "kovar/ui/accessibility_json.hpp"
+
+#include <locale>
+#include <sstream>
 
 #import <ImageIO/ImageIO.h>
 
@@ -232,6 +236,17 @@ std::string accessibility_tree_json(
             out += ",\"w\":" + std::to_string(w);
             out += ",\"h\":" + std::to_string(h) + "},\"children\":[";
             self(node.children, self);
+            if (!node.fragments.empty()) {
+                std::ostringstream fragments;
+                fragments.imbue(std::locale::classic());
+                bool comma = !node.children.empty();
+                for (const auto& fragment : node.fragments) {
+                    if (comma) fragments << ',';
+                    ui::write_virtual_accessibility(fragments, fragment);
+                    comma = true;
+                }
+                out += fragments.str();
+            }
             out += "]}";
         }
     };
