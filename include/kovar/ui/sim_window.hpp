@@ -5,6 +5,7 @@
 
 #include <functional>
 #include <iosfwd>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -35,7 +36,39 @@ using view_backend::WheelPhase;
 
 class SimWindow;
 using SignalId = uint32_t;
-using InputEvent = std::variant<KeyEvent, PointerEvent, WheelEvent, ContextMenuEvent>;
+
+// Each MIME representation contains its original bytes. Representations of a
+// single item are alternatives, and the item order is preserved.
+using TransferBytes = std::vector<uint8_t>;
+struct TransferItem {
+    std::map<std::string, TransferBytes, std::less<>> formats;
+    bool operator==(const TransferItem&) const = default;
+};
+using TransferData = std::vector<TransferItem>;
+
+enum class DropPhase : uint8_t { Hover, Drop, Leave };
+struct DropEvent {
+    float x, y;
+    DropPhase phase;
+    // During Hover, values are empty and the MIME keys advertise the offer.
+    TransferData items;
+};
+
+using TransferRead = std::function<void(std::optional<TransferData>)>;
+struct Transfer {
+    std::function<bool(const TransferData&)> write_clipboard;
+    // Invokes the completion once on the UI thread. An empty optional signals
+    // failure. A successful read may contain zero matching items.
+    std::function<void(TransferRead)> read_clipboard;
+};
+
+inline constexpr std::string_view kTransferEnvelope = "application/x-keel-transfer-v1";
+inline constexpr size_t kMaxTransferBytes = 64 * 1024 * 1024;
+[[nodiscard]] bool transfer_mime_supported(std::string_view mime) noexcept;
+[[nodiscard]] std::optional<TransferBytes> encode_transfer(const TransferData& data);
+[[nodiscard]] std::optional<TransferData> decode_transfer(std::span<const uint8_t> bytes);
+
+using InputEvent = std::variant<KeyEvent, PointerEvent, WheelEvent, ContextMenuEvent, DropEvent>;
 using InputHandler = std::function<bool(SimWindow&, NodeId, const InputEvent&)>;
 
 // The mounted surface owns the document, selection and rendering of preedit.
@@ -214,6 +247,10 @@ public:
     bool wheel_event(float x, float y, WheelEvent event);
     bool context_menu(float x, float y);
     bool context_menu();
+    bool drop_event(DropEvent event);
+    // Returns an isolated in-memory clipboard. A retained service can outlive
+    // the simulator that created it.
+    [[nodiscard]] Transfer transfer();
 
     // An empty binding detaches the client. Focus is explicitly driven by the
     // simulator and is independent of any virtual agent focus.
@@ -294,3 +331,14 @@ bool bind_input(Win32NativeHost& host, std::weak_ptr<ui::SimWindow> scene);
 bool bind_input(Gtk4NativeHost& host, std::weak_ptr<ui::SimWindow> scene);
 
 } // namespace kovar::ui_host
+
+// The application passes a borrowed pointer to a UI-thread Transfer endpoint
+// when constructing x.ui.Transfer. Each read returns an independently owned
+// ticket which can outlive the endpoint and be polled or discarded.
+extern "C" {
+int32_t kovar_transfer_write(const kovar::ui::Transfer* endpoint, const uint8_t* data, size_t size) noexcept;
+uintptr_t kovar_transfer_read(const kovar::ui::Transfer* endpoint) noexcept;
+int64_t kovar_transfer_poll(uintptr_t ticket) noexcept;
+int32_t kovar_transfer_copy(uintptr_t ticket, uint8_t* out, size_t size) noexcept;
+void kovar_transfer_destroy(uintptr_t ticket) noexcept;
+}

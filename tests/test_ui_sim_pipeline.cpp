@@ -1535,6 +1535,54 @@ void test_rich_input() {
     check(!sim.has_pointer_capture() && other_pointers == 0);
 }
 
+void test_transfer_service() {
+    SimWindow sim({80, 40});
+    const auto root = sim.create_node(kNoNode, {});
+    (void)sim.commit();
+    const TransferData data{
+        {{{"text/plain", {'h', 'i'}}, {"text/html", {'<', 'b', '>'}},
+          {"text/tab-separated-values", {'a', '\t', 'b'}}, {"application/x-keel-grid", {0, 12, 0}}}},
+        {{{"image/png", {0x89, 0x50, 0, 0xff}}, {"image/webp", {0, 0xab}}, {"image/jpeg", {0xff, 0xd8}}}},
+    };
+    auto wire = encode_transfer(data);
+    check(wire && decode_transfer(*wire) == data);
+    for (size_t length = 0; length < wire->size(); ++length)
+        check(!decode_transfer(std::span(*wire).first(length)));
+    const auto transfer = sim.transfer();
+    check(kovar_transfer_write(&transfer, wire->data(), wire->size()) == 1);
+    const auto ticket = kovar_transfer_read(&transfer);
+    check(kovar_transfer_poll(ticket) == static_cast<int64_t>(wire->size()));
+    TransferBytes result(wire->size());
+    check(!kovar_transfer_copy(ticket, result.data(), result.size() - 1));
+    check(kovar_transfer_copy(ticket, result.data(), result.size()) && result == *wire);
+    kovar_transfer_destroy(ticket);
+    check(!transfer.write_clipboard({{{{"unsupported/type", {}}}}}));
+    transfer.read_clipboard([&](auto read) { check(read == data); });
+
+    TransferRead complete;
+    const Transfer async{.read_clipboard = [&](TransferRead read) { complete = std::move(read); }};
+    const auto pending = kovar_transfer_read(&async);
+    check(kovar_transfer_poll(pending) == -1);
+    kovar_transfer_destroy(pending);
+    complete(data);
+
+    std::vector<DropPhase> seen;
+    sim.on_input_event(root, [&](SimWindow&, NodeId id, const InputEvent& event) {
+        check(id == root);
+        const auto& drop = std::get<DropEvent>(event);
+        seen.push_back(drop.phase);
+        if (drop.phase == DropPhase::Hover)
+            check(drop.items[0].formats.contains("text/plain") && drop.items[0].formats.at("text/plain").empty());
+        if (drop.phase == DropPhase::Drop) check(drop.items == data);
+        return true;
+    });
+    check(sim.drop_event({10, 10, DropPhase::Hover, {{{{"text/plain", {}}}}}}));
+    check(sim.drop_event({10, 10, DropPhase::Drop, data}));
+    check(sim.drop_event({10, 10, DropPhase::Hover, {{{{"text/plain", {}}}}}}));
+    check(!sim.drop_event({100, 10, DropPhase::Leave, {}}));
+    check((seen == std::vector{DropPhase::Hover, DropPhase::Drop, DropPhase::Hover, DropPhase::Leave}));
+}
+
 void test_cursor_composition() {
     SimWindow sim({80, 40});
     const auto root = sim.create_node(kNoNode, {.style = {.direction = Direction::Row}});
@@ -2275,6 +2323,7 @@ int main(int argc, char** argv) {
     test_rich_input();
     test_rich_hir_input();
     test_cursor_composition();
+    test_transfer_service();
     test_sim_text_input();
     test_settings_agent_full_loop();
     test_settings_agent_denied_and_expired();

@@ -151,7 +151,7 @@ struct ReactiveBinding {
 };
 
 enum class BuiltinEventId : uint32_t {
-    Click = 0, Input = 1, Key = 2, Pointer = 3, Wheel = 4, ContextMenu = 5,
+    Click = 0, Input = 1, Key = 2, Pointer = 3, Wheel = 4, ContextMenu = 5, Drop = 6,
 };
 
 // Printable logical keys are Unicode scalar values. Named keys start above Unicode.

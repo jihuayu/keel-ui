@@ -211,6 +211,94 @@ void accessibility_json(std::ostream& out, const SimWindow& window, NodeId id) {
 
 } // namespace
 
+bool transfer_mime_supported(std::string_view mime) noexcept {
+    constexpr std::string_view types[] = {"text/html", "text/plain", "text/tab-separated-values",
+        "image/png", "image/webp", "image/jpeg"};
+    if (std::ranges::find(types, mime) != std::end(types)) return true;
+    constexpr std::string_view prefix = "application/x-keel-";
+    if (mime == kTransferEnvelope || mime.size() <= prefix.size() || mime.size() > 127 ||
+        !mime.starts_with(prefix)) return false;
+    return std::ranges::all_of(mime.substr(prefix.size()), [](char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.';
+    });
+}
+
+namespace {
+constexpr size_t max_transfer_items = 256, max_transfer_formats = 64;
+constexpr uint8_t transfer_magic[] = {'K', 'V', 'T', '1'};
+
+std::optional<size_t> transfer_size(const TransferData& data) {
+    if (data.size() > max_transfer_items) return {};
+    size_t size = 8;
+    for (const auto& item : data) {
+        if (item.formats.empty() || item.formats.size() > max_transfer_formats) return {};
+        size += 4;
+        for (const auto& [mime, bytes] : item.formats) {
+            if (!transfer_mime_supported(mime) || bytes.size() > kMaxTransferBytes) return {};
+            size += 8 + mime.size() + bytes.size();
+            if (size > kMaxTransferBytes) return {};
+        }
+    }
+    return size;
+}
+} // namespace
+
+std::optional<TransferBytes> encode_transfer(const TransferData& data) {
+    const auto size = transfer_size(data);
+    if (!size) return {};
+    TransferBytes out;
+    out.reserve(*size);
+    out.insert(out.end(), std::begin(transfer_magic), std::end(transfer_magic));
+    const auto put = [&](size_t value) {
+        for (unsigned shift = 0; shift < 32; shift += 8)
+            out.push_back(static_cast<uint8_t>(value >> shift));
+    };
+    put(data.size());
+    for (const auto& item : data) {
+        put(item.formats.size());
+        for (const auto& [mime, bytes] : item.formats) {
+            put(mime.size());
+            put(bytes.size());
+            out.insert(out.end(), mime.begin(), mime.end());
+            out.insert(out.end(), bytes.begin(), bytes.end());
+        }
+    }
+    return out;
+}
+
+std::optional<TransferData> decode_transfer(std::span<const uint8_t> bytes) {
+    if (bytes.size() < 8 || bytes.size() > kMaxTransferBytes ||
+        !std::ranges::equal(bytes.first(4), transfer_magic)) return {};
+    bytes = bytes.subspan(4);
+    const auto take_u32 = [&]() -> std::optional<uint32_t> {
+        if (bytes.size() < 4) return {};
+        const uint32_t value = bytes[0] | uint32_t{bytes[1]} << 8 |
+            uint32_t{bytes[2]} << 16 | uint32_t{bytes[3]} << 24;
+        bytes = bytes.subspan(4);
+        return value;
+    };
+    const auto items = take_u32();
+    if (!items || *items > max_transfer_items) return {};
+    TransferData out(*items);
+    for (auto& item : out) {
+        const auto count = take_u32();
+        if (!count || *count == 0 || *count > max_transfer_formats) return {};
+        for (uint32_t index = 0; index < *count; ++index) {
+            const auto mime_length = take_u32();
+            const auto data_length = take_u32();
+            if (!mime_length || !data_length || *mime_length > bytes.size() ||
+                *data_length > bytes.size() - *mime_length) return {};
+            std::string mime(reinterpret_cast<const char*>(bytes.data()), *mime_length);
+            if (!transfer_mime_supported(mime) || item.formats.contains(mime)) return {};
+            bytes = bytes.subspan(*mime_length);
+            item.formats.emplace(std::move(mime), TransferBytes(bytes.begin(), bytes.begin() + *data_length));
+            bytes = bytes.subspan(*data_length);
+        }
+    }
+    if (!bytes.empty()) return {};
+    return out;
+}
+
 struct SimClock::State {
     static constexpr uint64_t max_callbacks_per_drive = 512;
     using Key = std::pair<uint64_t, uint64_t>;
@@ -412,6 +500,8 @@ struct SimWindow::State {
     NodeId text_focus = kNoNode;
     NodeId input_focus = kNoNode;
     NodeId pointer_hover = kNoNode;
+    NodeId drop_hover = kNoNode;
+    std::shared_ptr<TransferData> clipboard;
     NodeId pointer_capture = kNoNode;
     PointerButton capture_button = PointerButton::None;
     HirHostBindings host;
@@ -649,7 +739,7 @@ SimWindow::State::PlannedNode SimWindow::State::plan_node(
         const auto& import = unit->callback_imports.at(event.callback_idx);
         const bool legacy = std::ranges::find(host.event_ids, event.event_id) != host.event_ids.end();
         const bool rich = !legacy && event.event_id >= static_cast<uint32_t>(BuiltinEventId::Key) &&
-            event.event_id <= static_cast<uint32_t>(BuiltinEventId::ContextMenu);
+            event.event_id <= static_cast<uint32_t>(BuiltinEventId::Drop);
         require(import.role == CallbackRole::EventInput ? rich && bool(host.dispatch_input) :
                 import.role == CallbackRole::EventVoid && bool(host.dispatch_event),
                 "unbound HIR event import");
@@ -1253,6 +1343,37 @@ bool SimWindow::context_menu() {
     return handled;
 }
 
+bool SimWindow::drop_event(DropEvent event) {
+    auto& s = *state_;
+    require(!s.dispatching && !s.updating_frame, "nested SimWindow event");
+    if (!transfer_size(event.items)) return false;
+    const auto start = std::chrono::steady_clock::now();
+    const auto hit = event.phase == DropPhase::Leave ? kNoNode : hit_test(event.x, event.y);
+    const auto previous = std::exchange(s.drop_hover, event.phase == DropPhase::Hover ? hit : kNoNode);
+    if (previous == kNoNode && hit == kNoNode) return false;
+    if (previous != kNoNode && previous != hit)
+        s.dispatch_input(*this, previous, BuiltinEventId::Drop,
+                         DropEvent{event.x, event.y, DropPhase::Leave, {}});
+    bool accepted = false;
+    if (hit != kNoNode) accepted = s.dispatch_input(*this, hit, BuiltinEventId::Drop, std::move(event));
+    (void)s.finish_frame(start);
+    return accepted;
+}
+
+Transfer SimWindow::transfer() {
+    auto& clipboard = state_->clipboard;
+    if (!clipboard) clipboard = std::make_shared<TransferData>();
+    return {
+        .write_clipboard = [clipboard](const TransferData& data) {
+            if (data.empty() || !transfer_size(data)) return false;
+            auto copy = data;
+            clipboard->swap(copy);
+            return true;
+        },
+        .read_clipboard = [clipboard](TransferRead complete) { complete(*clipboard); },
+    };
+}
+
 void SimWindow::bind_text_input(NodeId id, std::shared_ptr<const TextInputClient> client) {
     const auto kind = layout().node(id).primitive;
     require(kind == PrimitiveKind::Canvas || kind == PrimitiveKind::View,
@@ -1550,3 +1671,57 @@ void write_trace(std::ostream& out, const SimWindow& sim) {
 }
 
 } // namespace kovar::ui
+
+namespace {
+struct TransferTicket {
+    int64_t status = -1; // -1 pending, -2 failed, otherwise the encoded length.
+    kovar::ui::TransferBytes bytes;
+};
+using SharedTransferTicket = std::shared_ptr<TransferTicket>;
+} // namespace
+
+extern "C" int32_t kovar_transfer_write(const kovar::ui::Transfer* endpoint,
+                                        const uint8_t* data, size_t size) noexcept {
+    if (!endpoint || !endpoint->write_clipboard || !data) return 0;
+    try {
+        auto decoded = kovar::ui::decode_transfer({data, size});
+        return decoded && !decoded->empty() && endpoint->write_clipboard(*decoded);
+    } catch (...) { return 0; }
+}
+
+extern "C" uintptr_t kovar_transfer_read(const kovar::ui::Transfer* endpoint) noexcept {
+    if (!endpoint || !endpoint->read_clipboard) return 0;
+    try {
+        auto ticket = std::make_unique<SharedTransferTicket>(std::make_shared<TransferTicket>());
+        endpoint->read_clipboard([weak = std::weak_ptr<TransferTicket>(*ticket)](auto data) {
+            const auto live = weak.lock();
+            if (!live || live->status != -1) return;
+            live->status = -2;
+            if (data) {
+                try {
+                    if (auto bytes = kovar::ui::encode_transfer(*data)) {
+                        live->bytes = std::move(*bytes);
+                        live->status = static_cast<int64_t>(live->bytes.size());
+                    }
+                } catch (...) {}
+            }
+        });
+        return reinterpret_cast<uintptr_t>(ticket.release());
+    } catch (...) { return 0; }
+}
+
+extern "C" int64_t kovar_transfer_poll(uintptr_t ticket) noexcept {
+    return ticket ? (*reinterpret_cast<SharedTransferTicket*>(ticket))->status : -2;
+}
+
+extern "C" int32_t kovar_transfer_copy(uintptr_t ticket, uint8_t* out, size_t size) noexcept {
+    if (!ticket || !out) return 0;
+    const auto& request = **reinterpret_cast<SharedTransferTicket*>(ticket);
+    if (request.status < 0 || size != request.bytes.size()) return 0;
+    std::ranges::copy(request.bytes, out);
+    return 1;
+}
+
+extern "C" void kovar_transfer_destroy(uintptr_t ticket) noexcept {
+    delete reinterpret_cast<SharedTransferTicket*>(ticket);
+}

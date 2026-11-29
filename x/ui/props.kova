@@ -19,6 +19,7 @@ package x.ui
     pub on_wheel: Option[fn(WheelEvent) -> bool] = None,
     pub cursor: Option[Rx[CursorStyle]] = None,
     pub on_context_menu: Option[fn(f32, f32) -> bool] = None,
+    pub on_drop: Option[fn(DropEvent) -> bool] = None,
     pub children: []UiNode,
 }
 
@@ -38,6 +39,7 @@ package x.ui
     pub on_wheel: Option[fn(WheelEvent) -> bool] = None,
     pub cursor: Option[Rx[CursorStyle]] = None,
     pub on_context_menu: Option[fn(f32, f32) -> bool] = None,
+    pub on_drop: Option[fn(DropEvent) -> bool] = None,
     pub children: []UiNode,
 }
 
@@ -57,6 +59,7 @@ package x.ui
     pub on_wheel: Option[fn(WheelEvent) -> bool] = None,
     pub cursor: Option[Rx[CursorStyle]] = None,
     pub on_context_menu: Option[fn(f32, f32) -> bool] = None,
+    pub on_drop: Option[fn(DropEvent) -> bool] = None,
     pub children: []UiNode,
 }
 
@@ -74,6 +77,7 @@ package x.ui
     pub on_wheel: Option[fn(WheelEvent) -> bool] = None,
     pub cursor: Option[Rx[CursorStyle]] = None,
     pub on_context_menu: Option[fn(f32, f32) -> bool] = None,
+    pub on_drop: Option[fn(DropEvent) -> bool] = None,
     pub on_click_ctx: Option[fn(WriteCtx) -> void] = None,
     pub children: []UiNode,
 }
@@ -95,6 +99,7 @@ pub struct TextProps {
     pub on_wheel: Option[fn(WheelEvent) -> bool] = None,
     pub cursor: Option[Rx[CursorStyle]] = None,
     pub on_context_menu: Option[fn(f32, f32) -> bool] = None,
+    pub on_drop: Option[fn(DropEvent) -> bool] = None,
 }
 
 pub struct ImageProps {
@@ -113,6 +118,7 @@ pub struct ImageProps {
     pub on_wheel: Option[fn(WheelEvent) -> bool] = None,
     pub cursor: Option[Rx[CursorStyle]] = None,
     pub on_context_menu: Option[fn(f32, f32) -> bool] = None,
+    pub on_drop: Option[fn(DropEvent) -> bool] = None,
 }
 
 @view pub struct ScrollProps {
@@ -131,6 +137,7 @@ pub struct ImageProps {
     pub on_wheel: Option[fn(WheelEvent) -> bool] = None,
     pub cursor: Option[Rx[CursorStyle]] = None,
     pub on_context_menu: Option[fn(f32, f32) -> bool] = None,
+    pub on_drop: Option[fn(DropEvent) -> bool] = None,
     pub children: []UiNode,
 }
 
@@ -153,6 +160,7 @@ pub struct VirtualListProps[T, K] {
     pub on_wheel: Option[fn(WheelEvent) -> bool] = None,
     pub cursor: Option[Rx[CursorStyle]] = None,
     pub on_context_menu: Option[fn(f32, f32) -> bool] = None,
+    pub on_drop: Option[fn(DropEvent) -> bool] = None,
 }
 
 pub struct InputProps {
@@ -171,6 +179,7 @@ pub struct InputProps {
     pub on_wheel: Option[fn(WheelEvent) -> bool] = None,
     pub cursor: Option[Rx[CursorStyle]] = None,
     pub on_context_menu: Option[fn(f32, f32) -> bool] = None,
+    pub on_drop: Option[fn(DropEvent) -> bool] = None,
     pub on_input: Option[fn(String) -> void] = None,
 }
 
@@ -188,6 +197,7 @@ pub struct CanvasProps {
     pub on_wheel: Option[fn(WheelEvent) -> bool] = None,
     pub cursor: Option[Rx[CursorStyle]] = None,
     pub on_context_menu: Option[fn(f32, f32) -> bool] = None,
+    pub on_drop: Option[fn(DropEvent) -> bool] = None,
 }
 
 @view pub struct OverlayProps {
@@ -204,6 +214,7 @@ pub struct CanvasProps {
     pub on_wheel: Option[fn(WheelEvent) -> bool] = None,
     pub cursor: Option[Rx[CursorStyle]] = None,
     pub on_context_menu: Option[fn(f32, f32) -> bool] = None,
+    pub on_drop: Option[fn(DropEvent) -> bool] = None,
     pub children: []UiNode,
 }
 
