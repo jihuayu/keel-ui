@@ -1,5 +1,8 @@
 #include "kovar/ui/layout_pipeline.hpp"
+#include "kovar/common/sha256.hpp"
 
+#include <atomic>
+#include <bit>
 #include <cmath>
 #include <iostream>
 #include <initializer_list>
@@ -16,6 +19,12 @@ void check(bool condition, std::source_location location = std::source_location:
                                              std::to_string(location.line()));
 }
 
+void check(bool condition, std::string_view message,
+           std::source_location location = std::source_location::current()) {
+    if (!condition) throw std::runtime_error(std::string(message) + " at line " +
+                                             std::to_string(location.line()));
+}
+
 void expect_rect(const LayoutPipeline& layout, NodeId node, Rect expected,
                  std::source_location location = std::source_location::current()) {
     const auto rect = layout.node(node).bounds;
@@ -26,6 +35,13 @@ void expect_rect(const LayoutPipeline& layout, NodeId node, Rect expected,
         std::cerr << "actual rect " << rect.x << ' ' << rect.y << ' ' << rect.w << ' ' << rect.h << '\n';
         check(false, location);
     }
+}
+
+std::atomic<uint64_t> host_measure_calls = 0;
+
+ShapedText host_measure(std::string_view text, uint32_t font, float size, float width) {
+    ++host_measure_calls;
+    return {width + static_cast<float>(text.size()), size, font + 1};
 }
 
 void browser_rects(std::ostream* out, const LayoutPipeline& layout,
@@ -245,6 +261,122 @@ void test_prepared_cache() {
     check(first->glyphs.back().y == 12);
 }
 
+void test_sim_font_metrics() {
+    using kovar::ui::SimFontMetrics;
+    check(SimFontMetrics::unicode_version == "15.1.0", "Unicode version is pinned");
+    check(SimFontMetrics::is_east_asian_wide(U'界'), "CJK ideographs are wide");
+    check(SimFontMetrics::is_east_asian_wide(0x1f469), "emoji are wide");
+    check(!SimFontMetrics::is_east_asian_wide(U'e'), "Latin text is narrow");
+    check(SimFontMetrics::measure("界", 0, 10, 100) == ShapedText{10, 12, 1}, "wide CJK advance");
+    check(SimFontMetrics::measure("👩‍💻", 0, 10, 100) == ShapedText{10, 12, 1},
+          "ZWJ emoji is one grapheme cluster");
+    check(SimFontMetrics::measure("e\u0301", 0, 10, 100) == ShapedText{5, 12, 1},
+          "combining sequence uses one base advance");
+    check(SimFontMetrics::measure("\t", 0, 10, 100) == ShapedText{20, 12, 1}, "tab advance");
+    check(SimFontMetrics::measure("a\r\nb", 0, 10, 100).lines == 2, "CRLF is one mandatory break");
+    check(SimFontMetrics::measure("中文👩‍💻", 0, 10, 20) == ShapedText{20, 24, 2},
+          "mixed CJK and emoji wrap at wide break opportunities");
+    check(SimFontMetrics::measure("ab👩‍💻cd", 0, 10, 20) == ShapedText{20, 24, 2},
+          "mixed Latin and emoji wrap without clipping an emoji cluster");
+    check(SimFontMetrics::measure("👩‍💻", 0, 10, 1).w == 10,
+          "a single oversized grapheme cluster advances instead of clipping");
+    check(SimFontMetrics::measure("🇨🇳🏳️‍🌈1️⃣", 0, 10, 10) == ShapedText{10, 36, 3},
+          "flags, variation selectors and keycaps stay in whole clusters");
+    check(SimFontMetrics::measure("中（文", 0, 10, 20) == ShapedText{20, 24, 2},
+          "opening punctuation wraps with the following ideograph");
+    check(SimFontMetrics::measure("中  文", 0, 10, 10) == ShapedText{10, 24, 2},
+          "trailing spaces fit at an otherwise full break");
+    check(SimFontMetrics::measure("a\v\u2028b", 0, 10, 100).lines == 3,
+          "all mandatory line breaks count, including empty lines");
+    check(SimFontMetrics::measure("a\u200bb", 0, 10, 10) == ShapedText{10, 12, 1},
+          "zero-width space contributes no advance");
+}
+
+void test_text_measure_bridge() {
+    host_measure_calls = 0;
+    TextMeasureBridge bridge(2, host_measure);
+    const auto first = bridge.measure("alpha", 0, 10, 80);
+    check(host_measure_calls == 1 && bridge.cache_misses() == 1 && bridge.cache_hits() == 0,
+          "cold measurement delegates to the host");
+    check(bridge.measure("alpha", 0, 10, 80) == first, "cache hit result");
+    check(host_measure_calls == 1 && bridge.cache_hits() == 1, "warm measurement skips the host");
+    (void)bridge.measure("alpha", 0, 10, 81);
+    (void)bridge.measure("beta", 0, 10, 80);
+    check(bridge.evictions() == 1 && bridge.size() == 2, "bounded LRU eviction");
+    (void)bridge.measure("alpha", 0, 10, 80);
+    check(host_measure_calls == 4, "evicted measurement is delegated again");
+
+    host_measure_calls = 0;
+    TextMeasureBridge keys(8, host_measure);
+    (void)keys.measure("text", 0, 10, 80);
+    const auto cached = keys.measure("text", 0, 10, 80);
+    check(cached == keys.measure("text", 0, 10, 80), "same-key cache reuse");
+    (void)keys.measure("text", 1, 10, 80);
+    (void)keys.measure("text", 0, 11, 80);
+    (void)keys.measure("text", 0, 10, 81);
+    check(host_measure_calls == 4 && keys.cache_hits() == 2,
+          "font token, size and exact maximum width all participate in the key");
+
+    const auto old_generation = keys.generation();
+    keys.invalidate();
+    check(keys.generation() == old_generation + 1 && keys.size() == 0,
+          "invalidation advances the metrics generation and clears entries");
+    (void)keys.measure("text", 0, 10, 80);
+    check(host_measure_calls == 5, "invalidation forces remeasurement");
+
+    host_measure_calls = 0;
+    LayoutPipeline layout({120, 60}, 8);
+    NodeSpec root_spec;
+    root_spec.style.width = 120;
+    root_spec.style.height = 60;
+    const auto root = layout.create_node(kNoNode, root_spec);
+    NodeSpec first_spec;
+    first_spec.primitive = PrimitiveKind::Text;
+    first_spec.text = "中文👩‍💻";
+    first_spec.style.font_size = 10;
+    first_spec.style.width = 20;
+    first_spec.style.paint.bg = 0x112233ff;
+    const auto first_node = layout.create_node(root, first_spec);
+    NodeSpec second_spec = first_spec;
+    second_spec.style.paint.bg = 0x445566ff;
+    const auto second_node = layout.create_node(root, second_spec);
+    (void)layout.commit();
+    check(layout.node(first_node).bounds.h == 24 && layout.node(second_node).bounds.h == 24,
+          "simulator paragraph wraps mixed scripts in layout");
+    check(!layout.has_layout_overflow(), "wrapped mixed-script text fits without clipping");
+    const auto digest = [&] {
+        std::string bytes;
+        for (const auto id : {root, first_node, second_node}) {
+            const auto rect = layout.node(id).bounds;
+            for (float field : {rect.x, rect.y, rect.w, rect.h}) {
+                const auto bits = std::bit_cast<uint32_t>(field);
+                for (unsigned i = 0; i < 32; i += 8) bytes.push_back(static_cast<char>(bits >> i));
+            }
+        }
+        return kovar::common::sha256_hex(bytes);
+    };
+    const auto first_digest = digest();
+    check(first_digest == "55d5ba68e0cd0dbe746c1be287455fe47cf462d07449f4951467cf060fc6f539",
+          "mixed text layout matches the platform-independent geometry digest");
+    auto& bridge_after_layout = layout.text_measure_bridge();
+    check(bridge_after_layout.measurement_calls() == 1 && bridge_after_layout.cache_hits() > 0,
+          "equal layout keys reuse a measurement across nodes with different colors");
+    const auto generation = bridge_after_layout.generation();
+    const auto calls = bridge_after_layout.measurement_calls();
+    const auto hits = bridge_after_layout.cache_hits();
+    auto style = layout.node(first_node).style;
+    style.paint.bg = 0x778899ff;
+    layout.set_style(first_node, style);
+    const auto paint = layout.commit();
+    check(paint.size() > 0 && layout.trace().relayout_nodes == 0 &&
+          bridge_after_layout.generation() == generation && bridge_after_layout.measurement_calls() == calls &&
+          digest() == first_digest,
+          "a paint update leaves paragraph geometry and its cache generation stable");
+    check(layout.measure_text(first_spec.text, FontToken::Body, 10, 20) == ShapedText{20, 24, 2} &&
+          bridge_after_layout.cache_hits() == hits + 1 && bridge_after_layout.measurement_calls() == calls,
+          "direct measurement after repaint hits the same cache entry");
+}
+
 void test_counter(TextBackend backend, bool formatted) {
     LayoutPipeline layout({250, 100}, 32, nullptr, backend);
     NodeSpec row;
@@ -301,6 +433,8 @@ int main(int argc, char** argv) {
         test_grid_intrinsic_and_implicit_rows();
         test_environment_insets(oracle);
         test_prepared_cache();
+        test_sim_font_metrics();
+        test_text_measure_bridge();
         for (bool formatted : {false, true}) {
             test_counter(TextBackend::Deterministic, formatted);
             test_counter(TextBackend::Native, formatted);
