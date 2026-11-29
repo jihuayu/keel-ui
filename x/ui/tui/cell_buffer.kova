@@ -682,14 +682,18 @@ impl CellBuffer {
     }
 
     pub fn copy(self) -> CellBuffer {
-        let mut result = CellBuffer.create(self.columns, self.rows)
+        let result = CellBuffer.create(self.columns, self.rows)
+        result.copy_cells(self)
+        return result
+    }
+
+    fn copy_cells(self, source: CellBuffer) -> void {
         let mut index = 0
         let count = self.cells.len()
         while index < count {
-            let _ = result.cells.set(index, self.cells.index_get(index))
+            let _ = self.cells.set(index, source.cells.index_get(index))
             index += 1
         }
-        return result
     }
 }
 
@@ -901,7 +905,12 @@ impl TerminalEmitter {
     }
 
     pub fn resize(mut self, columns: i32, rows: i32) -> void {
-        self.front = CellBuffer.create(columns, rows)
+        if self.front.columns != columns || self.front.rows != rows {
+            let front = CellBuffer.create(columns, rows)
+            let previous = self.front
+            self.front = front
+            previous.destroy()
+        }
         self.has_front = false
         self.current_style = CellStyle {}
         self.cursor_x = 0
@@ -1014,14 +1023,15 @@ impl TerminalEmitter {
     // Returns the minimal ANSI update for back. The first frame, a resize and
     // explicit invalidation clear the screen and redraw visible cells.
     pub fn emit(mut self, back: CellBuffer) -> String {
-        let dimensions_changed = !self.has_front ||
-        self.front.columns != back.columns || self.front.rows != back.rows
-        let output = if dimensions_changed {
-            self.emit_full(back)
-        } else {
-            self.emit_diff(back)
+        if self.front.columns != back.columns || self.front.rows != back.rows {
+            self.resize(back.columns, back.rows)
         }
-        self.front = back.copy()
+        let output = if self.has_front {
+            self.emit_diff(back)
+        } else {
+            self.emit_full(back)
+        }
+        self.front.copy_cells(back)
         self.has_front = true
         return output
     }
