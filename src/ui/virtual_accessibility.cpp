@@ -30,17 +30,28 @@ VirtualAccessibilityScene::VirtualAccessibilityScene()
 VirtualAccessibilityScene::VirtualAccessibilityScene(std::shared_ptr<State> state, GeometryMap geometry)
     : state_(std::move(state)), geometry_(std::move(geometry)) {}
 
-std::shared_ptr<VirtualAccessibilityScene> VirtualAccessibilityScene::snapshot() const {
+std::shared_ptr<VirtualAccessibilityScene> VirtualAccessibilityScene::prepare_snapshot(bool geometry_may_change) const {
     const std::lock_guard lock(state_->mutex);
-    if (auto committed = state_->committed.lock()) return committed;
+    if (!geometry_may_change || state_->surfaces.empty()) {
+        if (auto committed = state_->committed.lock()) return committed;
+    }
     GeometryMap geometry;
     for (const auto& [id, surface] : state_->surfaces) {
-        geometry.emplace_hint(geometry.end(), id, surface.geometry);
+        geometry.try_emplace(geometry.end(), id);
     }
-    auto committed = std::shared_ptr<VirtualAccessibilityScene>(
+    return std::shared_ptr<VirtualAccessibilityScene>(
         new VirtualAccessibilityScene(state_, std::move(geometry)));
-    state_->committed = committed;
-    return committed;
+}
+
+std::shared_ptr<VirtualAccessibilityScene> VirtualAccessibilityScene::finish_snapshot(
+    std::shared_ptr<VirtualAccessibilityScene> prepared) const {
+    const std::lock_guard lock(state_->mutex);
+    if (auto committed = state_->committed.lock()) return committed;
+    for (auto& [id, geometry] : *prepared->geometry_) {
+        geometry = state_->surfaces.at(id).geometry;
+    }
+    state_->committed = prepared;
+    return prepared;
 }
 
 bool VirtualAccessibilityScene::active() const noexcept {

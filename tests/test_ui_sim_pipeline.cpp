@@ -1114,6 +1114,45 @@ void test_owned_virtual_accessibility_clipping() {
           "the scrolled batch must retain its clipping");
 }
 
+void test_layout_commit_retries_after_snapshot_allocation_failure() {
+    LayoutPipeline layout({100, 80});
+    const auto surface = layout.create_node(kNoNode, {.primitive = PrimitiveKind::Canvas,
+        .virtual_accessibility = [] {
+            return std::vector<VirtualAccessNode>{{.stable_key = "content", .role = Role::Text,
+                .bounds_in_surface = {0, 0, 100, 20}}};
+        }});
+    const OwnedMountBatch original(layout.commit());
+    const auto scene = original.view().virtual_accessibility();
+    scene->set_active(true);
+
+    layout.resize({60, 80});
+    layout.set_name(surface, "Updated");
+    layout.create_node(surface, box(10, 10));
+    // The frame has reserved storage and no text shaping. The next allocation
+    // belongs to the snapshot needed for the resized surface.
+    fail_next_allocation = true;
+    bool failed = false;
+    try {
+        (void)layout.commit();
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    check(failed, "expected accessibility snapshot allocation to fail");
+    const auto last = layout.last_batch();
+    check(std::ranges::equal(last.bytes(), original.view().bytes()) && last.virtual_accessibility() == scene,
+          "a failed commit must preserve the previous mount batch and its snapshot");
+    const auto previous = scene->project(surface);
+    check(previous.size() == 1 && previous.front().bounds == Rect{0, 0, 100, 20});
+
+    const auto retry = layout.commit();
+    check(count_ops(retry, CreateNode) == 1 && count_ops(retry, SetBounds) == 2 &&
+          count_ops(retry, SetName) == 1, "retry must emit the pending tree, bounds and name changes");
+    const auto fragments = retry.virtual_accessibility()->project(surface);
+    check(fragments.size() == 1 && fragments.front().bounds == Rect{0, 0, 60, 20},
+          "retry must publish geometry for the resized surface");
+    check(layout.commit().size() == 0, "the next commit must have no pending changes");
+}
+
 void test_owned_virtual_accessibility_lifetime() {
     std::shared_ptr<VirtualAccessibilityScene> scene;
     {
@@ -2814,6 +2853,7 @@ int main(int argc, char** argv) {
     test_accessibility_metadata();
     test_virtual_accessibility();
     test_owned_virtual_accessibility_clipping();
+    test_layout_commit_retries_after_snapshot_allocation_failure();
     test_owned_virtual_accessibility_lifetime();
     test_agent_virtual_accessibility();
     test_hir_virtual_accessibility();

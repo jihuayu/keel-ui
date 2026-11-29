@@ -52,14 +52,16 @@ private:
     struct State;
 
     VirtualAccessibilityScene(std::shared_ptr<State> state, GeometryMap geometry);
-    [[nodiscard]] std::shared_ptr<VirtualAccessibilityScene> snapshot() const;
+    [[nodiscard]] std::shared_ptr<VirtualAccessibilityScene> prepare_snapshot(bool geometry_may_change) const;
+    [[nodiscard]] std::shared_ptr<VirtualAccessibilityScene> finish_snapshot(
+        std::shared_ptr<VirtualAccessibilityScene> prepared) const;
     void close();
     void set_provider(NodeId surface, VirtualAccessibilityProvider provider);
     void remove_provider(NodeId surface);
     void update_geometry(NodeId surface, Composite transform, Rect clip);
 
     const std::shared_ptr<State> state_;
-    const std::optional<GeometryMap> geometry_;
+    std::optional<GeometryMap> geometry_; // Populated before the snapshot is published.
 };
 
 } // namespace kovar::ui

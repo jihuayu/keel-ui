@@ -1448,6 +1448,10 @@ void LayoutPipeline::check_overlap(NodeId id) {
 }
 
 MountBatch LayoutPipeline::commit() {
+    const bool geometry_may_change = !prepaint_.empty() || !dirty_[static_cast<size_t>(DIRTY_TREE)].empty() ||
+                                     !dirty_[static_cast<size_t>(DIRTY_LAYOUT)].empty();
+    // Allocate before emitting ops invalidates the last batch and consumes dirty flags.
+    auto accessibility = accessibility_->prepare_snapshot(geometry_may_change);
     const size_t allocations = frame_memory_.allocations;
     ++frame_;
     trace_frame_ = frame_;
@@ -1512,6 +1516,7 @@ MountBatch LayoutPipeline::commit() {
         if (!get(id).removed) emit(id, SetComposite);
     }
 
+    accessibility = accessibility_->finish_snapshot(std::move(accessibility));
     const auto batch = arena_.seal();
     trace_.mount_ops = batch.size();
     for (auto& queue : dirty_) {
@@ -1528,7 +1533,7 @@ MountBatch LayoutPipeline::commit() {
     prepaint_.clear();
     overlap_.clear();
     trace_.heap_allocs = frame_memory_.allocations - allocations;
-    committed_accessibility_ = accessibility_->snapshot();
+    committed_accessibility_ = std::move(accessibility);
     return MountBatch{batch.bytes(), batch.prepared_texts(), committed_accessibility_};
 }
 
