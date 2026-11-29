@@ -1,5 +1,5 @@
 import std.mem.{ArenaMgr}
-import x.ui.{BOUNDARY_RELAYOUT_RIGID, Style}
+import x.ui.{BOUNDARY_RELAYOUT_RIGID, Overflow, Style}
 import x.ui.store.{
     Dimension, GridArea, GridItem, GridPlacement, GridTemplate, GridWorkspace,
     LayoutError, LayoutRect, TrackMinimum, TrackMaximum, TrackSize,
@@ -127,6 +127,29 @@ fn implicit_tracks() {
     assert_eq(p.row_start, 2)
 }
 
+fn clip_at_large_origin() {
+    let grid = GridWorkspace.with_capacity(2, 1, 2)
+    defer { grid.destroy() }
+    let cols: []TrackSize = [Dimension.Px(1.0), Dimension.Px(2.0)]
+    let rows: []TrackSize = [Dimension.Px(1.0)]
+    let template = GridTemplate { cols: cols, rows: rows }
+    let items: []GridItem = [GridItem {}, GridItem {}]
+    let bounds = LayoutRect { x: 1.0e16, y: -1.0e16, width: 1.0, height: 1.0 }
+    let style = Style { overflow: Overflow.Hidden }
+    grid.solve(template, items, bounds, style, 0) catch |_error| {
+        assert_msg(false, "a one-pixel grid should clip at a large origin")
+        return
+    }
+    expect_rect(grid, 0, bounds.x, bounds.y, 1.0, 1.0)
+    expect_rect(grid, 1, bounds.x, bounds.y, 0.0, 1.0)
+
+    grid.solve(template, items, LayoutRect { width: 2.0, ..bounds }, style, 0) catch |_error| {
+        assert_msg(false, "the second column should clip to one pixel")
+        return
+    }
+    expect_rect(grid, 1, bounds.x, bounds.y, 1.0, 1.0)
+}
+
 fn main() {
     let arena = ArenaMgr.create(1048576)
     defer { arena.destroy() }
@@ -134,5 +157,6 @@ fn main() {
         mixed_tracks(arena)
         limits_and_boundaries()
         implicit_tracks()
+        clip_at_large_origin()
     }
 }

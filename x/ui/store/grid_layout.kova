@@ -143,20 +143,20 @@ fn axis_gap(specific: i32, shorthand: i32) -> f64 {
     return max_extent(0.0, (if specific >= 0 { specific } else { shorthand }) as f64)
 }
 
-fn layout_clip(rect: LayoutRect, bounds: LayoutRect, style: Style, boundaries: u8) -> LayoutRect {
+fn position_and_clip(rect: LayoutRect, bounds: LayoutRect, style: Style, boundaries: u8) -> LayoutRect {
     let clips = match style.overflow { .Visible => false, _ => true }
-    if !clips && !style.is_rigid_relayout_boundary() && (boundaries & BOUNDARY_RELAYOUT_RIGID) == 0 {
-        return rect
+    let mut result = rect
+    if clips || style.is_rigid_relayout_boundary() || (boundaries & BOUNDARY_RELAYOUT_RIGID) != 0 {
+        // Intersect in content-local coordinates so adding the origin cannot
+        // round away small offsets or extents before clipping.
+        result.x = min_extent(bounds.width, max_extent(0.0, rect.x))
+        result.y = min_extent(bounds.height, max_extent(0.0, rect.y))
+        result.width = max_extent(0.0, min_extent(bounds.width, rect.x + rect.width) - result.x)
+        result.height = max_extent(0.0, min_extent(bounds.height, rect.y + rect.height) - result.y)
     }
-    let right = bounds.x + bounds.width
-    let bottom = bounds.y + bounds.height
-    let x = min_extent(right, max_extent(bounds.x, rect.x))
-    let y = min_extent(bottom, max_extent(bounds.y, rect.y))
-    return LayoutRect {
-        x: x, y: y,
-        width: max_extent(0.0, min_extent(right, rect.x + rect.width) - x),
-        height: max_extent(0.0, min_extent(bottom, rect.y + rect.height) - y),
-    }
+    result.x = bounds.x + result.x
+    result.y = bounds.y + result.y
+    return result
 }
 
 fn grid_placement(template: GridTemplate, item: GridItem) -> Option[GridPlacement] {
@@ -488,11 +488,11 @@ impl GridWorkspace {
             let x = self.cols.index_get(p.col_start - 1)
             let y = self.rows.index_get(p.row_start - 1)
             let rect = LayoutRect {
-                x: bounds.x + x.start, y: bounds.y + y.start,
+                x: x.start, y: y.start,
                 width: span_size(self.cols, x, last_track(p.col_start, p.col_span)),
                 height: span_size(self.rows, y, last_track(p.row_start, p.row_span)),
             }
-            self.results.push(layout_clip(rect, bounds, style, boundaries))
+            self.results.push(position_and_clip(rect, bounds, style, boundaries))
         }
         return Ok(void)
     }
@@ -583,11 +583,11 @@ impl FlexWorkspace {
                 let m = if reverse { main - track.start - track.size } else { track.start }
                 let c = if wrap_reverse { cross - line_offset - cross_size } else { line_offset }
                 let rect = if horizontal {
-                    LayoutRect { x: bounds.x + m, y: bounds.y + c, width: track.size, height: cross_size }
+                    LayoutRect { x: m, y: c, width: track.size, height: cross_size }
                 } else {
-                    LayoutRect { x: bounds.x + c, y: bounds.y + m, width: cross_size, height: track.size }
+                    LayoutRect { x: c, y: m, width: cross_size, height: track.size }
                 }
-                self.results.push(layout_clip(rect, bounds, style, boundaries))
+                self.results.push(position_and_clip(rect, bounds, style, boundaries))
                 i += 1
             }
             line_offset += line_cross + cross_gap
