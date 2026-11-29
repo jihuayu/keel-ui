@@ -2711,7 +2711,9 @@ void Gtk4NativeHost::apply_mount_batch(const MountBatch& batch) {
 #if defined(KOVAR_HAVE_GTK4)
     if (auto* root = native_root()) {
         if (auto* controller = g_object_get_data(G_OBJECT(root), kRichInputKey)) {
-            auto* input = static_cast<GtkRichInput*>(g_object_get_data(G_OBJECT(controller), kRichInputKey));
+            // A cursor notification can replace the binding during refresh.
+            const auto retained_controller = own_object(G_OBJECT(g_object_ref(controller)));
+            auto* input = static_cast<GtkRichInput*>(g_object_get_data(retained_controller.get(), kRichInputKey));
             input->refresh_cursor();
         }
     }

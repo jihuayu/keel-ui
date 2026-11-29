@@ -993,7 +993,7 @@ void test_input_rebinding() {
 }
 
 #if defined(KOVAR_GTK4_TEST_X11) && defined(GDK_WINDOWING_X11)
-void test_input_rebinding_from_cursor_notification() {
+void check_input_rebinding_from_cursor_notification(bool apply_batch) {
     Gtk4NativeHost host({100, 80});
     if (!host.initialize_native()) return;
     auto* root = host.native_root();
@@ -1059,8 +1059,17 @@ void test_input_rebinding_from_cursor_notification() {
         check(bind_input(binding.host, binding.scene));
     }), &rebind);
 
-    auto replacement = std::make_shared<SimWindow>(Viewport{100, 80});
-    check(bind_input(host, replacement));
+    if (apply_batch) {
+        // Use another explicit cursor so refresh would install it after restoring the old cursor.
+        scene->set_cursor(node, CursorStyle::Grab);
+        scene->set_name(node, "Cursor change");
+        const auto batch = scene->commit();
+        check(batch.size() > 0);
+        host.apply_mount_batch(batch);
+    } else {
+        auto replacement = std::make_shared<SimWindow>(Viewport{100, 80});
+        check(bind_input(host, replacement));
+    }
     g_signal_handler_disconnect(widget, handler);
     check(rebind.notifications == 1 && gtk_widget_get_cursor(widget) == original_cursor);
     g_object_unref(original_cursor);
@@ -1072,6 +1081,11 @@ void test_input_rebinding_from_cursor_notification() {
     g_object_unref(controllers);
     if (restore_pointer) XWarpPointer(xdisplay, 0, pointer_root, 0, 0, 0, 0, old_x, old_y);
     XFlush(xdisplay);
+}
+
+void test_input_rebinding_from_cursor_notification() {
+    check_input_rebinding_from_cursor_notification(false);
+    check_input_rebinding_from_cursor_notification(true);
 }
 #endif
 
