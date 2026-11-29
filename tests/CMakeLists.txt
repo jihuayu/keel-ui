@@ -77,7 +77,7 @@ kovar_ui_test(kovar_rt_kview_vm_tests test_rt_kview_vm.cpp kovar_kview_rt kovar_
 kovar_ui_test(kovar_ed25519_sandbox_tests test_ed25519_sandbox.cpp kovar_kview_rt)
 kovar_ui_test(test_kovar_ui_lowerer test_kovar_ui_lowerer.cpp kovar_ui_lowerer kovar_ui kovar_kview_rt)
 add_executable(kovar_ui_sim_pipeline_tests test_ui_sim_pipeline.cpp)
-target_link_libraries(kovar_ui_sim_pipeline_tests PRIVATE kovar_ui kovar_ui_conformance)
+target_link_libraries(kovar_ui_sim_pipeline_tests PRIVATE kovar_ui_workbench kovar_ui_conformance)
 target_compile_definitions(kovar_ui_sim_pipeline_tests PRIVATE
     KOVAR_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 add_test(NAME kovar_ui_sim_pipeline_tests

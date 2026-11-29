@@ -548,7 +548,7 @@ struct SimWindow::State {
     void subscribe(NodeId id, std::optional<Property> property, size_t group = 0);
     void forget(NodeId id);
     void clear_capture_if_inactive();
-    void invalidate_input_focus(NodeId subtree);
+    void invalidate_input_focus(std::span<const NodeId> subtrees);
     std::optional<GroupSyncPlan> plan_sync_group(const Group& group, const ProposedSignal* proposed = nullptr);
     void apply_sync_group(NodeId parent, size_t index, GroupSyncPlan plan);
     void dispatch(SimWindow& sim, SimEvent event);
@@ -858,19 +858,19 @@ void SimWindow::State::clear_capture_if_inactive() {
     }
 }
 
-void SimWindow::State::invalidate_input_focus(NodeId subtree) {
+void SimWindow::State::invalidate_input_focus(std::span<const NodeId> subtrees) {
     const auto contains = [&](NodeId id) {
         for (; id != kNoNode; id = layout.node(id).parent) {
-            if (id == subtree) return true;
+            if (std::ranges::find(subtrees, id) != subtrees.end()) return true;
         }
         return false;
     };
+    if (contains(notified_input_focus)) {
+        // Retain the old bubbling route through deactivation or removal.
+        pending_blur = input_route(notified_input_focus, BuiltinEventId::Focus);
+        notified_input_focus = kNoNode;
+    }
     if (contains(input_focus)) input_focus = kNoNode;
-    if (!contains(notified_input_focus)) return;
-
-    // Retain the old bubbling route through deactivation or removal.
-    pending_blur = input_route(notified_input_focus, BuiltinEventId::Focus);
-    notified_input_focus = kNoNode;
 }
 
 std::optional<SimWindow::State::GroupSyncPlan> SimWindow::State::plan_sync_group(
@@ -916,7 +916,7 @@ void SimWindow::State::apply_sync_group(NodeId parent, size_t index, GroupSyncPl
 
     // Discard obsolete instances in their previous sibling order.
     for (NodeId id : plan.obsolete) {
-        invalidate_input_focus(id);
+        invalidate_input_focus({&id, 1});
         forget(id);
         layout.remove_node(id);
     }
@@ -1072,15 +1072,30 @@ void SimWindow::refresh_hir_children(NodeId parent, uint32_t slot) {
     throw std::invalid_argument("unknown HIR Each slot");
 }
 
+void SimWindow::detach_nodes(std::span<const NodeId> roots) {
+    if (roots.empty()) return;
+    auto& s = *state_;
+    for (const auto id : roots) {
+        const auto parent = s.layout.node(id).parent;
+        const auto it = s.runtime.find(parent);
+        require(it == s.runtime.end() || !it->second.hir, "HIR owns its child order");
+    }
+
+    // Reserve mount operations and snapshot blur before changing either subtree.
+    s.layout.reserve_node_removals(roots.size());
+    s.invalidate_input_focus(roots);
+    for (const auto id : roots) {
+        s.forget(id);
+        s.layout.remove_node(id);
+    }
+    s.clear_capture_if_inactive();
+}
+
+void SimWindow::flush_input_events() { state_->flush_input_events(*this); }
+
 void SimWindow::remove_node(NodeId id) {
-    const auto parent = layout().node(id).parent;
-    const auto it = state_->runtime.find(parent);
-    require(it == state_->runtime.end() || !it->second.hir, "HIR owns its child order");
-    state_->invalidate_input_focus(id);
-    state_->forget(id);
-    state_->layout.remove_node(id);
-    state_->clear_capture_if_inactive();
-    state_->flush_input_events(*this);
+    detach_nodes({&id, 1});
+    flush_input_events();
 }
 
 void SimWindow::reorder_children(NodeId parent, std::span<const NodeId> order) {
@@ -1199,7 +1214,7 @@ void SimWindow::set_subtree_inactive(NodeId id, bool inactive) {
     state_->layout.set_subtree_inactive(id, inactive);
     if (!inactive) return;
     state_->clear_capture_if_inactive();
-    state_->invalidate_input_focus(id);
+    state_->invalidate_input_focus({&id, 1});
     if (state_->text_focus != kNoNode && !is_interactive(state_->text_focus)) {
         // This may be called during an existing frame.
         const auto node = std::exchange(state_->text_focus, kNoNode);

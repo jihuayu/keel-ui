@@ -1,5 +1,6 @@
 #include "workbench_layout.hpp"
 
+#include <array>
 #include <exception>
 #include <list>
 #include <memory>
@@ -131,24 +132,21 @@ void DockArea::Impl::prune(DockPaneId id) {
     const auto parent_it = panes.find(parent);
     if (!g || parent_it == panes.end()) return;
     const auto branch = std::get<Split>(parent_it->second.data);
-    const auto node = g->node;
-    const auto sash = branch.sash;
+    std::array nodes{g->node, branch.sash};
+    const auto end = std::remove_if(nodes.begin(), nodes.end(), [&](NodeId node) {
+        return !window.layout().contains(node);
+    });
+    window.detach_nodes({nodes.begin(), end});
+
     replace_child(parent_it->second.parent, parent, branch.first == id ? branch.second : branch.first);
-    // Forget the old pane before unmount handlers can observe or throw.
+    for (const auto tab : g->tabs) {
+        if (dragged == tab) dragged.reset();
+        tabs.erase(tab);
+    }
+    // Publish the new tree before blur handlers can reenter or destroy the dock.
     panes.erase(it);
     panes.erase(parent_it);
-    SimWindow* const target_window = &window;
-    std::exception_ptr error;
-    const auto remove = [&](NodeId node_id) {
-        try {
-            unmount(*target_window, node_id);
-        } catch (...) {
-            if (!error) error = std::current_exception();
-        }
-    };
-    remove(node);
-    remove(sash);
-    if (error) std::rethrow_exception(error);
+    if (end != nodes.begin()) window.flush_input_events();
 }
 
 void DockArea::Impl::layout(DockPaneId id, Rect rect) {
@@ -449,19 +447,21 @@ bool DockArea::close_group(DockPaneId group) {
     auto* g = d.group(group);
     if (!g) return false;
     const bool held_focus = d.in_scope(d.current_focus(), g->node);
-    const bool only_group = d.panes.at(group).parent == 0;
-    for (const auto id : g->tabs) {
-        const auto& tab = d.tabs.at(id);
-        if (only_group) {
+    if (d.panes.at(group).parent != 0) {
+        const std::weak_ptr<Impl> alive = impl_;
+        d.prune(group);
+        if (alive.expired()) return true;
+    } else {
+        for (const auto id : g->tabs) {
+            const auto& tab = d.tabs.at(id);
             unmount(d.window, tab.mount.button);
             unmount(d.window, tab.mount.panel);
+            if (d.dragged == id) d.dragged.reset();
+            d.tabs.erase(id);
         }
-        if (d.dragged == id) d.dragged.reset();
-        d.tabs.erase(id);
+        g->tabs.clear();
+        g->active.reset();
     }
-    g->tabs.clear();
-    g->active.reset();
-    d.prune(group);
     d.layout();
     if (held_focus) d.recover_focus({});
     return true;

@@ -177,6 +177,8 @@ public:
                                          float size, float width);
 
 private:
+    friend class SimWindow;
+
     struct Node : RetainedNode {
         uint32_t depth = 1;
         uint8_t declared_boundaries = 0;
@@ -232,6 +234,7 @@ private:
     Node& get(NodeId id) { return nodes_.at(id); }
     const Node& get(NodeId id) const { return nodes_.at(id); }
     void reserve_frame(size_t nodes, size_t strings, size_t tree_changes);
+    void reserve_node_removals(size_t count);
     void link(NodeId id, NodeId parent, NodeId before);
     void unlink(NodeId id);
     void retire_subtree(NodeId id);

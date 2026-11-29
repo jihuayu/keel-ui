@@ -1,4 +1,5 @@
 #include "kovar/ui/sim_window.hpp"
+#include "kovar/ui/workbench.hpp"
 
 #include "evidence.hpp"
 #include "settings_suite.hpp"
@@ -17,6 +18,7 @@
 #include <new>
 #include <source_location>
 #include <sstream>
+#include <utility>
 #if defined(_WIN32)
 #include <malloc.h>
 #endif
@@ -25,8 +27,10 @@ namespace {
 
 thread_local bool count_allocations = false;
 thread_local size_t observed_allocations = 0;
+thread_local bool fail_next_allocation = false;
 
 void observe_allocation() {
+    if (std::exchange(fail_next_allocation, false)) throw std::bad_alloc();
     if (count_allocations) ++observed_allocations;
 }
 
@@ -1701,6 +1705,57 @@ void test_deferred_pointer_cancel() {
     }
 }
 
+void test_dock_prune_retries_after_blur_route_allocation_failure() {
+    SimWindow sim({400, 300});
+    DockArea dock(sim, kNoNode, {400, 300});
+    const auto group = dock.root_group();
+    const auto split = dock.split(group, Direction::Row).value();
+    const auto tab = dock.add_tab(group, "Closing");
+    const auto remaining = dock.add_tab(split.group, "Remaining");
+    const auto panel = dock.tab_panel(tab);
+    const auto pane = sim.layout().node(sim.layout().node(panel).parent).parent;
+    const auto sash = dock.sash_node(split.sash);
+    unsigned blurs = 0;
+    sim.on_input_event(pane, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* focus = std::get_if<FocusEvent>(&event); focus && !focus->focused) {
+            ++blurs;
+            check(!sim.layout().contains(pane) && !sim.layout().contains(sash));
+            check(!dock.group_of(tab) && dock.sash_node(split.sash) == kNoNode);
+        }
+        return false;
+    });
+    (void)sim.commit();
+    check(sim.focus_input(pane));
+
+    // The committed layout has room for both removals. Fail the blur route snapshot.
+    fail_next_allocation = true;
+    bool failed = false;
+    try {
+        (void)dock.close_group(group);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    check(failed, "expected allocation failure while pruning focused pane");
+    check(dock.group_of(tab) == group && dock.active_tab(group) == tab);
+    check(dock.sash_node(split.sash) == sash);
+    check(sim.layout().contains(pane) && sim.layout().contains(panel) && sim.layout().contains(sash));
+    (void)sim.commit();
+    check(blurs == 0);
+
+    check(dock.close_group(group));
+    check(blurs == 1 && dock.pane_count() == 1 && dock.root_group() == split.group);
+    check(dock.tab_count() == 1 && dock.active_tab(split.group) == remaining);
+    const auto batch = sim.commit();
+    bool removed_pane = false, removed_sash = false;
+    for (uint32_t i = 0; i < batch.size(); ++i) {
+        const auto op = batch.op(i);
+        if (op.opcode != KOVAR_MOUNT_REMOVE_NODE) continue;
+        removed_pane |= op.node_id == pane;
+        removed_sash |= op.node_id == sash;
+    }
+    check(removed_pane && removed_sash);
+}
+
 void test_rich_hir_input() {
     using namespace kovar::view_backend;
     ViewHirUnit unit;
@@ -2515,6 +2570,7 @@ int main(int argc, char** argv) {
     test_sim_agent_generation_across_attachments();
     test_rich_input();
     test_deferred_pointer_cancel();
+    test_dock_prune_retries_after_blur_route_allocation_failure();
     test_rich_hir_input();
     test_cursor_composition();
     test_transfer_service();

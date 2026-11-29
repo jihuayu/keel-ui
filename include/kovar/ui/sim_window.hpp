@@ -321,6 +321,12 @@ public:
                                           float size, float width);
 
 private:
+    friend class DockArea;
+
+    // Detach disjoint subtrees and leave input notifications queued.
+    void detach_nodes(std::span<const NodeId> roots);
+    void flush_input_events();
+
     struct State;
     std::unique_ptr<State> state_;
 };
