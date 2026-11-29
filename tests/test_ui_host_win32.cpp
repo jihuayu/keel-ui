@@ -27,6 +27,9 @@
 #include <objbase.h>
 #include <imm.h>
 #include <msctf.h>
+#include <uiautomationcore.h>
+#include <uiautomationclient.h>
+#include <uiautomationcoreapi.h>
 #include "../src/ui_host/win32/win32_transfer.hpp"
 #endif
 
@@ -643,6 +646,48 @@ void test_virtual_accessibility_snapshot() {
     host.apply(sim.last_batch());
     check(calls == 2 && !sim.assistive_tech_active());
     check(host.accessibility_tree_json().find("stable_key") == std::string::npos);
+}
+
+void test_reset_during_accessibility_projection() {
+    const auto exercise = [](auto inspect) {
+        Win32NativeHost host;
+        SimWindow sim({120, 80});
+        const auto root = sim.create_node(kNoNode, {});
+        size_t reset_calls = 0;
+        size_t sibling_calls = 0;
+        auto child = box(40, 20);
+        child.virtual_accessibility = [&] {
+            ++reset_calls;
+            host.reset();
+            return std::vector<VirtualAccessNode>{{.stable_key = "retired", .role = Role::Text,
+                .bounds_in_surface = {0, 0, 10, 10}}};
+        };
+        sim.create_node(root, child);
+        child.virtual_accessibility = [&] {
+            ++sibling_calls;
+            return std::vector<VirtualAccessNode>{};
+        };
+        sim.create_node(root, child);
+        host.apply(sim.commit());
+
+        inspect(host);
+        check(reset_calls == 1 && sibling_calls == 0, "reset must interrupt accessibility projection");
+        check(host.root_ids().empty() && host.accessibility_tree_json() == "null");
+
+        SimWindow replacement({120, 80});
+        replacement.create_node(kNoNode, {.name = "Replacement"});
+        host.apply(replacement.commit());
+        check(host.accessibility_tree_json().find("Replacement") != std::string::npos);
+    };
+    exercise([](Win32NativeHost& host) { check(host.accessibility_tree_json() == "null"); });
+#ifdef _WIN32
+    exercise([](Win32NativeHost& host) {
+        check(host.create_window());
+        const auto window = static_cast<HWND>(host.native_window_handle());
+        check(SendMessageW(window, WM_GETOBJECT, 0, UiaRootObjectId) == 0,
+              "UIA must discard the interrupted tree");
+    });
+#endif
 }
 
 #ifdef _WIN32
@@ -1761,6 +1806,7 @@ int main() {
     test_dispatch_all_ops_and_owned_text();
     test_all_primitives_dpi_and_accessibility();
     test_virtual_accessibility_snapshot();
+    test_reset_during_accessibility_projection();
     test_visual_hierarchy_and_removal();
     test_keyed_reorder_and_removal();
     test_spring_and_host_animation();

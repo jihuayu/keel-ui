@@ -1083,6 +1083,7 @@ struct Win32NativeHost::Impl {
     std::unordered_map<NodeId, ui::AgentHandle> agent_nodes;
     std::vector<NodeId> roots;
     std::shared_ptr<ui::VirtualAccessibilityScene> accessibility_scene;
+    uint64_t accessibility_revision = 1;
     std::unordered_map<NodeId, uint32_t> visual_ids;
     std::vector<Win32CompositionVisual> visuals;
     std::vector<Win32Transition> transitions;
@@ -1165,6 +1166,27 @@ struct Win32NativeHost::Impl {
         return order;
     }
 
+    using VirtualProjections = std::unordered_map<NodeId, std::vector<ui::ProjectedAccessNode>>;
+
+    std::optional<VirtualProjections> project_virtual_accessibility() const {
+        VirtualProjections projections;
+        const auto scene = accessibility_scene;
+        if (!scene) return projections;
+
+        // Activity and provider callbacks can synchronously apply or reset the host.
+        // Run them before borrowing any nodes or child lists for traversal.
+        const auto revision = accessibility_revision;
+        scene->set_active(true);
+        if (revision != accessibility_revision) return std::nullopt;
+        for (const auto surface : scene->surfaces()) {
+            if (!nodes.contains(surface)) continue;
+            auto fragments = scene->project(surface);
+            if (revision != accessibility_revision) return std::nullopt;
+            if (!fragments.empty()) projections.emplace(surface, std::move(fragments));
+        }
+        return projections;
+    }
+
     std::vector<Win32Layer> composition_layers() const {
         auto order = preorder();
         std::vector<Win32SurfaceBinding> bindings;
@@ -1191,7 +1213,8 @@ struct Win32NativeHost::Impl {
 
     HWND hwnd = nullptr;
     std::shared_ptr<detail::UiaWindow> uia_window;
-    bool uia_dirty = true, uia_reading = false;
+    bool uia_reading = false;
+    uint64_t uia_revision = 0;
     NodeId uia_focus = kNoNode;
     HWND accessory_owner = nullptr;
     struct Confirmation {
@@ -1822,15 +1845,17 @@ struct Win32NativeHost::Impl {
         if (uia_reading) return false;
         const auto focus = native_input_focus(GetFocus());
         const auto scene = accessibility_scene;
-        if (!uia_dirty && focus == uia_focus && (!scene || scene->active())) return true;
+        const auto revision = accessibility_revision;
+        if (uia_revision == revision && focus == uia_focus && (!scene || scene->active())) return true;
         struct ReadGuard {
             bool& reading;
             ~ReadGuard() { reading = false; }
         } guard{uia_reading};
         uia_reading = true;
-        if (scene) scene->set_active(true);
         const auto state = uia_window;
         if (!state || state->hwnd() != window) return false;
+        auto projections = project_virtual_accessibility();
+        if (!projections) return false;
 
         auto tree = std::make_shared<detail::UiaTree>();
         tree->focus = focus;
@@ -1845,8 +1870,9 @@ struct Win32NativeHost::Impl {
                 .name = node.name.empty() ? node.text : node.name, .value = node.text,
                 .bounds = node.physical_bounds, .parent = parent});
             for (const auto child : node.children) self(self, child, index);
-            if (!scene) return;
-            for (auto& fragment : scene->project(id)) {
+            const auto virtual_children = projections->find(id);
+            if (virtual_children == projections->end()) return;
+            for (auto& fragment : virtual_children->second) {
                 auto& descriptor = fragment.descriptor;
                 if (descriptor.role == Role::None) continue;
                 tree->nodes[index].children.push_back(tree->nodes.size());
@@ -1859,13 +1885,13 @@ struct Win32NativeHost::Impl {
         for (const auto root : roots) visit(visit, root, 0);
         state->publish(std::move(tree));
         uia_focus = focus;
-        uia_dirty = false;
+        uia_revision = revision;
         return true;
     }
 
     void disconnect_uia() {
         if (auto provider = std::exchange(uia_window, nullptr)) provider->disconnect();
-        uia_dirty = true;
+        ++accessibility_revision;
     }
 
     LRESULT handle_window_message(HWND window, UINT message,
@@ -1954,7 +1980,7 @@ struct Win32NativeHost::Impl {
             }
             return DefWindowProcW(window, message, wparam, lparam);
         case WM_SIZE:
-            uia_dirty = true;
+            ++accessibility_revision;
             release_render_target();
             InvalidateRect(window, nullptr, FALSE);
             refresh_text_geometry();
@@ -1964,7 +1990,7 @@ struct Win32NativeHost::Impl {
             const auto* suggested = reinterpret_cast<const RECT*>(lparam);
             if (next_dpi >= 48 && next_dpi <= 960) {
                 dpi = next_dpi;
-                uia_dirty = true;
+                ++accessibility_revision;
                 release_render_target();
                 recompute_geometry();
                 rebuild_visuals(false);
@@ -2739,9 +2765,9 @@ Win32NativeHost& Win32NativeHost::operator=(Win32NativeHost&&) noexcept = defaul
 
 void Win32NativeHost::apply(const kovar::ui::MountBatch& batch) {
     if (batch.bytes().empty()) return;
+    ++impl_->accessibility_revision;
     if (batch.virtual_accessibility()) impl_->accessibility_scene = batch.virtual_accessibility();
 #ifdef _WIN32
-    impl_->uia_dirty = true;
     if (batch.size() == 0 && win_input(impl_->hwnd)) {
         refresh_input_cursor(impl_->hwnd);
         return;
@@ -2759,10 +2785,8 @@ void Win32NativeHost::apply(std::span<const std::byte> bytes) {
 }
 
 void Win32NativeHost::reset() {
+    ++impl_->accessibility_revision;
     impl_->accessibility_scene.reset();
-#ifdef _WIN32
-    impl_->uia_dirty = true;
-#endif
     while (!impl_->agent_nodes.empty()) impl_->unmount_agent_node(impl_->agent_nodes.begin()->first);
     impl_->edit_states.clear();
     impl_->pending_text.clear();
@@ -2793,9 +2817,7 @@ void Win32NativeHost::set_dpi(uint32_t dpi) {
     require(dpi >= 48 && dpi <= 960, "invalid Win32 DPI");
     if (impl_->dpi == dpi) return;
     impl_->dpi = dpi;
-#ifdef _WIN32
-    impl_->uia_dirty = true;
-#endif
+    ++impl_->accessibility_revision;
     impl_->recompute_geometry();
     impl_->rebuild_visuals(false);
     impl_->sync_native_frame();
@@ -2903,9 +2925,8 @@ std::span<const Win32CompositionVisual> Win32NativeHost::visuals() const noexcep
 }
 
 std::string Win32NativeHost::Impl::accessibility_tree_json() const {
-    const auto scene = accessibility_scene;
-    if (scene) scene->set_active(true);
-    if (roots.empty()) return "null";
+    const auto projections = project_virtual_accessibility();
+    if (!projections || roots.empty()) return "null";
     std::ostringstream out;
     out.imbue(std::locale::classic());
     std::function<void(NodeId)> visit = [&](NodeId id) {
@@ -2920,9 +2941,9 @@ std::string Win32NativeHost::Impl::accessibility_tree_json() const {
             if (index != 0) out << ',';
             visit(node.children[index]);
         }
-        if (scene) {
+        if (const auto virtual_children = projections->find(id); virtual_children != projections->end()) {
             bool comma = !node.children.empty();
-            for (const auto& fragment : scene->project(id)) {
+            for (const auto& fragment : virtual_children->second) {
                 if (comma) out << ',';
                 comma = true;
                 ui::write_virtual_accessibility(out, fragment);
