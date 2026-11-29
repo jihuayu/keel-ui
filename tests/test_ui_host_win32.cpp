@@ -608,6 +608,62 @@ void test_spring_and_host_animation() {
 }
 
 #ifdef _WIN32
+void test_native_pointer_down_up() {
+    Win32NativeHost host({.width = 120, .height = 80});
+    check(host.create_window() && host.show_window());
+    const auto window = static_cast<HWND>(host.native_window_handle());
+    auto scene = std::make_shared<SimWindow>(Viewport{120, 80});
+    auto item = box(40, 40);
+    const auto node = scene->create_node(kNoNode, item);
+    (void)scene->commit();
+
+    std::vector<PointerKind> seen;
+    std::vector<PointerButton> buttons;
+    scene->on_input_event(node, [&](SimWindow&, NodeId id, const InputEvent& event) {
+        const auto* pointer = std::get_if<PointerEvent>(&event);
+        if (!pointer) return false;
+        check(id == node);
+        seen.push_back(pointer->kind);
+        buttons.push_back(pointer->button);
+        return false;
+    });
+    check(bind_input(host, scene));
+
+    const auto send = [&](UINT message, WPARAM wparam) {
+        return SendMessageW(window, message, wparam, MAKELPARAM(20, 20));
+    };
+    send(WM_LBUTTONDOWN, MK_LBUTTON);
+    check(scene->has_pointer_capture() && GetCapture() == window);
+    send(WM_LBUTTONUP, 0);
+    check(!scene->has_pointer_capture() && GetCapture() != window);
+    check(seen == std::vector{PointerKind::Down, PointerKind::Up});
+    check(buttons == std::vector{PointerButton::Primary, PointerButton::Primary});
+
+    seen.clear();
+    buttons.clear();
+    send(WM_RBUTTONDOWN, MK_RBUTTON);
+    send(WM_RBUTTONUP, 0);
+    check(seen == std::vector{PointerKind::Down, PointerKind::Up});
+    check(buttons == std::vector{PointerButton::Secondary, PointerButton::Secondary});
+
+    seen.clear();
+    buttons.clear();
+    send(WM_MBUTTONDOWN, MK_MBUTTON);
+    send(WM_MBUTTONUP, 0);
+    check(seen == std::vector{PointerKind::Down, PointerKind::Up});
+    check(buttons == std::vector{PointerButton::Middle, PointerButton::Middle});
+
+    seen.clear();
+    buttons.clear();
+    send(WM_XBUTTONDOWN, MAKEWPARAM(MK_XBUTTON1, XBUTTON1));
+    send(WM_XBUTTONUP, MAKEWPARAM(0, XBUTTON1));
+    check(seen == std::vector{PointerKind::Down, PointerKind::Up});
+    check(buttons == std::vector{PointerButton::Back, PointerButton::Back});
+
+    check(bind_input(host, {}));
+    host.close_window();
+}
+
 void test_webview_binding_can_replace_and_remove_itself_during_paint() {
     Win32NativeHost host({.width = 100, .height = 80, .window_mode = Win32WindowMode::Accessory});
     check(host.create_window());
@@ -1649,6 +1705,7 @@ int main() {
     test_agent_binding_lifetime();
     test_settings_fixture();
 #ifdef _WIN32
+    test_native_pointer_down_up();
     test_ole_transfer_data_object();
     test_webview_binding_can_replace_and_remove_itself_during_paint();
     test_accessory_recreation_com_lifetime();

@@ -388,13 +388,16 @@ struct WinRichInput {
             kind = Cancel;
             break;
         case WM_LBUTTONDOWN: kind = Down; [[fallthrough]];
-        case WM_LBUTTONUP: button = Button::Primary; break;
+        case WM_LBUTTONUP: kind = Up; button = Button::Primary; break;
         case WM_RBUTTONDOWN: kind = Down; [[fallthrough]];
-        case WM_RBUTTONUP: button = Button::Secondary; break;
+        case WM_RBUTTONUP: kind = Up; button = Button::Secondary; break;
         case WM_MBUTTONDOWN: kind = Down; [[fallthrough]];
-        case WM_MBUTTONUP: button = Button::Middle; break;
+        case WM_MBUTTONUP: kind = Up; button = Button::Middle; break;
         case WM_XBUTTONDOWN: kind = Down; [[fallthrough]];
-        case WM_XBUTTONUP: button = GET_XBUTTON_WPARAM(wparam) == XBUTTON1 ? Button::Back : Button::Forward; break;
+        case WM_XBUTTONUP:
+            kind = Up;
+            button = GET_XBUTTON_WPARAM(wparam) == XBUTTON1 ? Button::Back : Button::Forward;
+            break;
         case WM_CONTEXTMENU: case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: break;
         default: return {};
         }
