@@ -502,7 +502,16 @@ void test_core_text_cache() {
     const auto label = pipeline.create_node(root, spec);
     (void)pipeline.commit();
     check(pipeline.node(label).bounds.h == expected.h);
-    check(pipeline.text_cache().cache_hits() > 0, "native measurements reused during layout");
+    const auto& bridge = pipeline.text_measure_bridge();
+    check(bridge.cache_misses() == 1, "initial width needs one CoreText measurement");
+    const auto hits = bridge.cache_hits();
+    for (const float width : {299.75f, 300.0f, 299.75f}) {
+        pipeline.resize({width, 120});
+        (void)pipeline.commit();
+        check(pipeline.node(label).bounds.h == expected.h);
+    }
+    check(bridge.cache_hits() > hits && bridge.cache_misses() == 2,
+          "CoreText measurements are reused at each distinct width");
 }
 
 void test_dirty_updates_and_teardown() {
