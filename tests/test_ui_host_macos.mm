@@ -6,6 +6,7 @@
 #import <Cocoa/Cocoa.h>
 #import <CoreText/CoreText.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -377,6 +378,98 @@ void check_rgba(CGColorRef color, const std::array<int, 4>& expected) {
     for (size_t i = 0; i < expected.size(); ++i) {
         check(std::abs(components[i] - expected[i] / 255.0) < 0.000001);
     }
+}
+
+void test_custom_text_input() {
+    MacOsNativeHost host;
+    SimWindow sim({240, 160});
+    const auto canvas = sim.create_node(kNoNode, {.primitive = Canvas});
+    const auto container = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 240, 160)];
+    const auto window = make_human_window(NSMakeRect(80, 90, 240, 160), container);
+    host.attach_to_view((__bridge void*)container);
+    host.apply(sim.commit());
+
+    std::optional<kovar::ui::TextRange> mark;
+    std::optional<kovar::ui::TextRange> replacement;
+    kovar::ui::TextRange selected{};
+    std::u16string text;
+    float caret_y = 30;
+    unsigned commands = 0;
+    auto surface = std::make_shared<TextInputClient>(TextInputClient{
+        .replace_text = [&](auto range, auto value) { replacement = range; text = value; mark.reset(); },
+        .set_marked_text = [&](auto range, auto value, kovar::ui::TextRange local) {
+            replacement = range;
+            text = value;
+            selected = {local.start + 2, local.end + 2};
+            if (value.empty()) mark.reset();
+            else mark = kovar::ui::TextRange{2, 2 + static_cast<uint32_t>(value.size())};
+        },
+        .unmark_text = [&] { mark.reset(); },
+        .insert_newline = [&] { commands |= 1; },
+        .delete_backward = [&] { commands |= 2; },
+        .delete_forward = [&] { commands |= 4; },
+        .selection = [&] { return TextSelection{selected.end, selected.start}; },
+        .marked_range = [&] { return mark; },
+        .text_for_range = [&](kovar::ui::TextRange range) { return text.substr(range.start - 2, range.end - range.start); },
+        .bounds_for_range = [&](kovar::ui::TextRange range) -> std::optional<kovar::ui::Rect> {
+            if (range.start < 2) return {};
+            return kovar::ui::Rect{15, caret_y, 4, 12};
+        },
+        .character_index_at = [&](TextPoint point) -> std::optional<uint32_t> {
+            return std::abs(point.x - 15) < 0.01 && std::abs(point.y - caret_y) < 0.01
+                ? std::optional<uint32_t>{2} : std::nullopt;
+        },
+    });
+    check(host.bind_text_input(canvas, surface) && host.focus_text_input(canvas));
+    id<NSTextInputClient> input = (id<NSTextInputClient>)native(host, canvas);
+    check(window.firstResponder == native(host, canvas) && host.focused_editing_node() == canvas);
+
+    [input setMarkedText:@"nihao" selectedRange:NSMakeRange(2, 3) replacementRange:NSMakeRange(2, 0)];
+    check(text == u"nihao" && replacement == kovar::ui::TextRange{2, 2} && host.is_human_editing());
+    [input setMarkedText:[[NSAttributedString alloc] initWithString:@"你𠮷"]
+           selectedRange:NSMakeRange(1, 2) replacementRange:NSMakeRange(NSNotFound, 0)];
+    check(host.has_marked_text() && NSEqualRanges(input.markedRange, NSMakeRange(2, 3)));
+    check(NSEqualRanges(input.selectedRange, NSMakeRange(3, 2)) && !replacement);
+    NSRange actual;
+    check([[input attributedSubstringForProposedRange:NSMakeRange(2, 3) actualRange:&actual].string
+        isEqualToString:@"你𠮷"]);
+    check(NSEqualRanges(actual, NSMakeRange(2, 3)));
+    for (float y : {30.0f, 45.0f}) {
+        caret_y = y;
+        const auto rect = [input firstRectForCharacterRange:NSMakeRange(2, 0) actualRange:&actual];
+        const auto expected = [window convertRectToScreen:
+            [container convertRect:NSMakeRect(15, NSHeight(container.bounds) - y - 12, 4, 12) toView:nil]];
+        check(NSEqualRects(rect, expected) && NSEqualRanges(actual, NSMakeRange(2, 0)));
+        check([input characterIndexForPoint:NSMakePoint(NSMinX(rect), NSMaxY(rect))] == 2);
+    }
+    // Capture the AppKit call without opening a system dictionary window.
+    const auto definition = class_getInstanceMethod(NSView.class,
+        @selector(showDefinitionForAttributedString:atPoint:));
+    __block NSPoint definition_point = NSZeroPoint;
+    __block NSString* definition_text = nil;
+    const auto capture = imp_implementationWithBlock(^(NSView*, NSAttributedString* value, NSPoint point) {
+        definition_text = value.string;
+        definition_point = point;
+    });
+    const auto original = method_setImplementation(definition, capture);
+    const auto shown = host.show_text_definition(canvas, {2, 5});
+    method_setImplementation(definition, original);
+    imp_removeBlock(capture);
+    check(shown && [definition_text isEqualToString:@"你𠮷"]);
+    const auto baseline = NSMakePoint(15, NSHeight(container.bounds) - caret_y - 12);
+    check(NSEqualPoints(definition_point, [native(host, canvas) convertPoint:baseline fromView:container]));
+
+    [input doCommandBySelector:@selector(cancelOperation:)];
+    check(text.empty() && !host.has_marked_text() && !host.is_human_editing());
+    [input setMarkedText:@"你好" selectedRange:NSMakeRange(2, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+    [input insertText:@"您好" replacementRange:NSMakeRange(2, 2)];
+    check(text == u"您好" && replacement == kovar::ui::TextRange{2, 4} && !host.has_marked_text());
+    [input doCommandBySelector:@selector(insertNewline:)];
+    [input doCommandBySelector:@selector(deleteBackward:)];
+    [input doCommandBySelector:@selector(deleteForward:)];
+    check(commands == 7);
+    check(host.bind_text_input(canvas, nullptr) && window.firstResponder != native(host, canvas));
+    [window close];
 }
 
 void test_native_paint_order() {
@@ -1856,6 +1949,8 @@ int main() {
         std::cout << "PASS non-activating confirmation preserves focus\n";
         test_ime_and_selection_survive_agent_updates();
         std::cout << "PASS IME and selection survive agent updates\n";
+        test_custom_text_input();
+        std::cout << "PASS custom text input protocol\n";
         test_agent_settings_fixture_parity();
         std::cout << "PASS Settings fixture snapshot parity\n";
         test_agent_actions_policies_and_generations();
@@ -1870,6 +1965,6 @@ int main() {
         std::cout << "PASS agent exact closed integer domains\n";
         test_agent_dispatch_generation_recheck();
         std::cout << "PASS agent dispatch generation recheck\n";
-        std::cout << "13/13 macOS native host contracts passed\n";
+        std::cout << "14/14 macOS native host contracts passed\n";
     }
 }

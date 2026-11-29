@@ -4,6 +4,7 @@
 
 #include "../apple_common/agent_bridge.hpp"
 #include "kovar/ui/paint_color.hpp"
+#include "kovar/ui/sim_window.hpp"
 #include "../../ui/prepared_text_coretext.hpp"
 
 #import <Cocoa/Cocoa.h>
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <limits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -19,6 +21,174 @@
 @end
 @implementation KovarFlippedView
 - (BOOL)isFlipped { return YES; }
+@end
+
+namespace {
+using kovar::ui::TextRange;
+
+std::optional<TextRange> text_range(NSRange range) {
+    constexpr auto limit = std::numeric_limits<uint32_t>::max();
+    if (range.location == NSNotFound || range.location > limit ||
+        range.length > limit - range.location) return {};
+    return TextRange{static_cast<uint32_t>(range.location), static_cast<uint32_t>(NSMaxRange(range))};
+}
+
+NSRange ns_range(TextRange range) {
+    return NSMakeRange(range.start, range.end - range.start);
+}
+
+std::u16string input_string(id value) {
+    NSString* string = [value isKindOfClass:NSAttributedString.class] ? [value string] : value;
+    std::u16string text(string.length, u'\0');
+    [string getCharacters:reinterpret_cast<unichar*>(text.data()) range:NSMakeRange(0, string.length)];
+    return text;
+}
+
+NSAttributedString* attributed_text(std::u16string_view text) {
+    NSString* string = [[NSString alloc] initWithCharacters:
+        reinterpret_cast<const unichar*>(text.data()) length:text.size()];
+    return [[NSAttributedString alloc] initWithString:string];
+}
+
+NSRect content_rect(NSView* content, kovar::ui::Rect rect) {
+    const auto bounds = content.bounds;
+    const auto y = content.flipped ? NSMinY(bounds) + rect.y : NSMaxY(bounds) - rect.y - rect.h;
+    return NSMakeRect(NSMinX(bounds) + rect.x, y, rect.w, rect.h);
+}
+} // namespace
+
+@interface KovarTextInputView : KovarFlippedView<NSTextInputClient> {
+@public
+    std::shared_ptr<const kovar::ui::TextInputClient> client;
+}
+- (BOOL)showTextDefinition:(kovar::ui::TextRange)range;
+@end
+
+@implementation KovarTextInputView
+- (BOOL)acceptsFirstResponder { return bool(client); }
+- (void)mouseDown:(NSEvent*)event {
+    if (client) [self.window makeFirstResponder:self];
+    [super mouseDown:event];
+}
+- (BOOL)resignFirstResponder {
+    const auto active = client;
+    if (active && active->cancel_composition()) [self.inputContext discardMarkedText];
+    return [super resignFirstResponder];
+}
+- (void)keyDown:(NSEvent*)event {
+    if (client) [self interpretKeyEvents:@[event]];
+    else [super keyDown:event];
+}
+- (void)insertText:(id)value replacementRange:(NSRange)range {
+    const auto active = client;
+    if (active && (range.location == NSNotFound || text_range(range))) {
+        active->replace_text(text_range(range), input_string(value));
+        [self.inputContext invalidateCharacterCoordinates];
+    }
+}
+- (void)setMarkedText:(id)value selectedRange:(NSRange)selected replacementRange:(NSRange)range {
+    const auto active = client;
+    if (!active || (range.location != NSNotFound && !text_range(range))) return;
+    const auto text = input_string(value);
+    if (text.size() > std::numeric_limits<uint32_t>::max()) return;
+    const auto end = static_cast<uint32_t>(text.size());
+    const auto local = text_range(selected).value_or(kovar::ui::TextRange{end, end});
+    active->set_marked_text(text_range(range), text, {std::min(local.start, end), std::min(local.end, end)});
+    [self.inputContext invalidateCharacterCoordinates];
+}
+- (void)unmarkText {
+    const auto active = client;
+    if (active && active->composing()) active->unmark_text();
+    [self.inputContext invalidateCharacterCoordinates];
+}
+- (void)doCommandBySelector:(SEL)selector {
+    const auto active = client;
+    if (!active) return;
+    if (selector == @selector(insertNewline:)) active->insert_newline();
+    else if (selector == @selector(deleteBackward:)) active->delete_backward();
+    else if (selector == @selector(deleteForward:)) active->delete_forward();
+    else if (selector == @selector(cancelOperation:) && active->cancel_composition()) {
+        [self.inputContext discardMarkedText];
+    } else {
+        [self.nextResponder tryToPerform:selector with:self];
+        return;
+    }
+    [self.inputContext invalidateCharacterCoordinates];
+}
+- (NSRange)selectedRange { return client ? ns_range(client->selection().range()) : NSMakeRange(NSNotFound, 0); }
+- (NSRange)markedRange {
+    const auto mark = client ? client->marked_range() : std::nullopt;
+    return mark && mark->start < mark->end ? ns_range(*mark) : NSMakeRange(NSNotFound, 0);
+}
+- (BOOL)hasMarkedText { return self.markedRange.location != NSNotFound; }
+- (NSArray<NSAttributedStringKey>*)validAttributesForMarkedText { return @[]; }
+- (NSAttributedString*)attributedSubstringForProposedRange:(NSRange)range actualRange:(NSRangePointer)actual {
+    const auto requested = text_range(range);
+    if (actual) *actual = NSMakeRange(NSNotFound, 0);
+    if (!client || !requested) return nil;
+    const auto text = client->text_for_range(*requested);
+    if (text.empty() && range.length != 0) return nil;
+    if (actual) *actual = NSMakeRange(range.location, text.size());
+    return attributed_text(text);
+}
+- (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actual {
+    const auto requested = text_range(range);
+    if (actual) *actual = NSMakeRange(NSNotFound, 0);
+    NSWindow* window = self.window;
+    NSView* content = window.contentView;
+    if (!client || !requested || !content) return NSZeroRect;
+    const auto bounds = client->bounds_for_range(*requested);
+    if (!bounds) return NSZeroRect;
+    if (actual) *actual = range;
+    return [window convertRectToScreen:[content convertRect:content_rect(content, *bounds) toView:nil]];
+}
+- (NSUInteger)characterIndexForPoint:(NSPoint)point {
+    NSWindow* window = self.window;
+    NSView* content = window.contentView;
+    if (!client || !content) return NSNotFound;
+    const auto local = [content convertPoint:[window convertPointFromScreen:point] fromView:nil];
+    const auto bounds = content.bounds;
+    const auto index = client->character_index_at({
+        static_cast<float>(local.x - NSMinX(bounds)),
+        static_cast<float>(content.flipped ? local.y - NSMinY(bounds) : NSMaxY(bounds) - local.y)});
+    return index ? static_cast<NSUInteger>(*index) : NSNotFound;
+}
+- (BOOL)showTextDefinition:(kovar::ui::TextRange)range {
+    NSView* content = self.window.contentView;
+    if (!client || !content || range.start >= range.end) return NO;
+    const auto text = client->text_for_range(range);
+    if (text.empty()) return NO;
+    const auto rect = client->bounds_for_range(range);
+    if (!rect) return NO;
+    const auto anchor = content_rect(content, *rect);
+    const auto baseline = NSMakePoint(NSMinX(anchor), content.flipped ? NSMaxY(anchor) : NSMinY(anchor));
+    [self showDefinitionForAttributedString:attributed_text(text)
+                                    atPoint:[self convertPoint:baseline fromView:content]];
+    return YES;
+}
+- (void)quickLookWithEvent:(NSEvent*)event {
+    if (client && self.window) {
+        const auto point = [self.window convertPointToScreen:event.locationInWindow];
+        const auto index = [self characterIndexForPoint:point];
+        if (index != NSNotFound) {
+            const auto selected = client->selection().range();
+            if (index >= selected.start && index < selected.end && [self showTextDefinition:selected]) return;
+            constexpr uint32_t context = 64;
+            const auto offset = static_cast<uint32_t>(index);
+            const auto start = offset > context ? offset - context : 0;
+            const auto end = offset + std::min(context, std::numeric_limits<uint32_t>::max() - offset);
+            const auto text = client->text_for_range({start, end});
+            if (offset - start < text.size()) {
+                auto word = [attributed_text(text) doubleClickAtIndex:offset - start];
+                if (word.location != NSNotFound) {
+                    word.location += start;
+                    if (auto range = text_range(word); range && [self showTextDefinition:*range]) return;
+                }
+            }
+        }
+    }
+    [super quickLookWithEvent:event];
+}
 @end
 
 @interface KovarPreparedLabel : NSTextField {
@@ -161,6 +331,7 @@ NSView* make_view(PrimitiveKind kind) {
     switch (kind) {
     case PrimitiveKind::View:
     case PrimitiveKind::Canvas:
+        return [[KovarTextInputView alloc] initWithFrame:NSZeroRect];
     case PrimitiveKind::Overlay:
         return [[KovarFlippedView alloc] initWithFrame:NSZeroRect];
     case PrimitiveKind::Text: {
@@ -415,6 +586,10 @@ bool node_is_editing(const Node& node) {
     return node.view.window != nil && node.view.window.firstResponder == node.field;
 }
 
+KovarTextInputView* text_input_view(NSResponder* responder) {
+    return [responder isKindOfClass:KovarTextInputView.class] ? (KovarTextInputView*)responder : nil;
+}
+
 } // namespace
 
 struct MacOsNativeHost::State {
@@ -477,6 +652,7 @@ struct MacOsNativeHost::State {
         const auto has_text_responder = [](NSWindow* candidate) {
             NSResponder* responder = candidate.firstResponder;
             if ([responder isKindOfClass:NSTextView.class]) return true;
+            if (auto* view = text_input_view(responder); view && view->client) return true;
             if (![responder isKindOfClass:NSTextField.class]) return false;
             NSTextField* field = (NSTextField*)responder;
             return field.editable || field.currentEditor != nil;
@@ -492,6 +668,11 @@ struct MacOsNativeHost::State {
         if (id == kNoNode) return false;
         const auto found = nodes.find(id);
         return found != nodes.end() && node_is_editing(found->second);
+    }
+
+    void refresh_text_input_geometry() const {
+        auto* view = text_input_view(human_window().firstResponder);
+        if (view && view->client) [view.inputContext invalidateCharacterCoordinates];
     }
 
     void flush_deferred_text() {
@@ -602,6 +783,7 @@ struct MacOsNativeHost::State {
         siblings.erase(std::find(siblings.begin(), siblings.end(), id));
         [node.view removeFromSuperview];
         for (NodeId removed : subtree) {
+            if (auto* view = text_input_view(nodes.at(removed).view)) view->client.reset();
             gpu_mounts.erase(removed);
             if (auto hatch = hatch_keys.find(removed); hatch != hatch_keys.end()) {
                 hatches.revoke(hatch->second);
@@ -659,6 +841,9 @@ MacOsNativeHost::~MacOsNativeHost() {
         }
         state_->panel = nil;
     }
+    for (auto& [id, node] : state_->nodes) {
+        if (auto* view = text_input_view(node.view)) view->client.reset();
+    }
     [state_->root.view removeFromSuperview];
     for (NodeId id : state_->root.children) [state_->nodes.at(id).view removeFromSuperview];
 }
@@ -692,6 +877,32 @@ void MacOsNativeHost::attach_to_view(void* parent_view) {
     for (const auto& entry : state_->nodes) entry.second.apply_transform();
 }
 
+bool MacOsNativeHost::bind_text_input(NodeId id, std::shared_ptr<const ui::TextInputClient> client) {
+    require_main_thread();
+    const auto node = state_->nodes.find(id);
+    if (node == state_->nodes.end() || (client && !client->complete())) return false;
+    auto* view = text_input_view(node->second.view);
+    if (!view) return false;
+    const auto previous = view->client;
+    if (previous == client) return true;
+    if (previous && previous->cancel_composition()) [view.inputContext discardMarkedText];
+    view->client = std::move(client);
+    if (!view->client && view.window.firstResponder == view) [view.window makeFirstResponder:nil];
+    state_->refresh_text_input_geometry();
+    return true;
+}
+
+bool MacOsNativeHost::focus_text_input(NodeId id) {
+    require_main_thread();
+    auto* view = text_input_view((__bridge NSView*)native_view_of(id));
+    return view && view->client && [view.window makeFirstResponder:view];
+}
+
+bool MacOsNativeHost::show_text_definition(NodeId id, ui::TextRange range) {
+    require_main_thread();
+    return [text_input_view((__bridge NSView*)native_view_of(id)) showTextDefinition:range];
+}
+
 void MacOsNativeHost::set_human_editing(bool editing) noexcept {
     state_->human_editing = editing;
 }
@@ -706,6 +917,7 @@ bool MacOsNativeHost::is_human_editing() const {
     NSWindow* window = state_->human_window();
     if (!window) return false;
     NSResponder* responder = window.firstResponder;
+    if (auto* view = text_input_view(responder)) return view.hasMarkedText;
     if ([responder isKindOfClass:NSTextView.class]) return YES;
     if ([responder isKindOfClass:NSTextField.class]) {
         return ((NSTextField*)responder).editable;
@@ -715,7 +927,9 @@ bool MacOsNativeHost::is_human_editing() const {
 
 bool MacOsNativeHost::has_marked_text() const {
     require_main_thread();
-    NSTextView* editor = active_text_editor(state_->human_window());
+    auto* window = state_->human_window();
+    if (auto* view = text_input_view(window.firstResponder)) return view.hasMarkedText;
+    NSTextView* editor = active_text_editor(window);
     return editor != nil && editor.hasMarkedText;
 }
 
@@ -724,6 +938,11 @@ std::optional<ui::NodeId> MacOsNativeHost::focused_editing_node() const {
     NSWindow* window = state_->human_window();
     if (!window) return std::nullopt;
     NSResponder* responder = window.firstResponder;
+    if (auto* view = text_input_view(responder); view && view->client) {
+        for (const auto& [id, node] : state_->nodes) {
+            if (node.view == view) return id;
+        }
+    }
     NSText* editor = nil;
     if ([responder isKindOfClass:NSTextView.class]) editor = (NSTextView*)responder;
     else if ([responder isKindOfClass:NSTextField.class]) {
@@ -1028,6 +1247,7 @@ void MacOsNativeHost::apply(ui::MountBatch batch) {
             if (state_->nodes.contains(id)) state_->sync_scroll_document(id);
         }
     }
+    state_->refresh_text_input_geometry();
 }
 
 void MacOsNativeHost::set_spring(NodeId id, std::optional<Spring> spring) {
@@ -1057,6 +1277,7 @@ bool MacOsNativeHost::step_animations(double dt_sec) {
         }
         node.apply_transform();
     }
+    state_->refresh_text_input_geometry();
     return !state_->animating.empty();
 }
 
