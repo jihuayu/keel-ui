@@ -1108,11 +1108,6 @@ const AgentBridge& SimWindow::agent() const {
 }
 
 AgentHandle SimWindow::mount_agent(AgentMount mount) {
-    const auto text_target = mount.preview_node.value_or(kNoNode);
-    return mount_agent(std::move(mount), text_target);
-}
-
-AgentHandle SimWindow::mount_agent(AgentMount mount, NodeId text_target) {
     const auto bridge = state_->agent;
     require(bool(bridge), "SimWindow has no AgentBridge");
     if (mount.preview_node && !mount.preview_rect) {
@@ -1121,8 +1116,8 @@ AgentHandle SimWindow::mount_agent(AgentMount mount, NodeId text_target) {
             return layout().node(node).hitbox.rect;
         };
     }
-    if (text_target != kNoNode && mount.dispatch) {
-        mount.dispatch = [this, text_target, dispatch = std::move(mount.dispatch)](
+    if (mount.text_target != kNoNode && mount.dispatch) {
+        mount.dispatch = [this, text_target = mount.text_target, dispatch = std::move(mount.dispatch)](
                              const AgentInvocation& call, std::stop_token cancel) {
             if (call.change.source == ChangeSource::Agent && state_->text_focus == text_target) {
                 const auto client = focused_text_input();
@@ -1134,6 +1129,11 @@ AgentHandle SimWindow::mount_agent(AgentMount mount, NodeId text_target) {
         };
     }
     return bridge->mount(std::move(mount));
+}
+
+AgentHandle SimWindow::mount_agent(AgentMount mount, NodeId text_target) {
+    mount.text_target = text_target;
+    return mount_agent(std::move(mount));
 }
 
 bool SimWindow::unmount_agent(AgentHandle handle) {

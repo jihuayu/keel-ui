@@ -428,8 +428,8 @@ struct AgentLifecycleFixture {
         sim.attach_agent(unit, sidecar, std::move(host));
     }
 
-    AgentHandle mount(NodeId text_target = kNoNode, std::optional<NodeId> preview_node = {}) {
-        return sim.mount_agent({
+    AgentMount binding() {
+        return {
             .template_id = 0,
             .structural_slot_id = 1,
             .read = [this] {
@@ -441,9 +441,10 @@ struct AgentLifecycleFixture {
                 if (during_dispatch) during_dispatch();
                 return AgentDispatch{.committed = true};
             },
-            .preview_node = preview_node,
-        }, text_target);
+        };
     }
+
+    AgentHandle mount() { return sim.mount_agent(binding()); }
 
     SimWindow sim{{320, 200}};
     ViewHirUnit unit;
@@ -1473,7 +1474,10 @@ void test_sim_text_input() {
     const auto view = sim.create_node(kNoNode, {.primitive = PrimitiveKind::View});
     const auto canvas = sim.create_node(view, {.primitive = PrimitiveKind::Canvas});
     fixture.attach();
-    const auto without_preview = fixture.mount(canvas);
+    auto rect_binding = fixture.binding();
+    rect_binding.preview_rect = [] { return Rect{10, 20, 30, 40}; };
+    rect_binding.text_target = canvas;
+    const auto with_rect_preview = sim.mount_agent(std::move(rect_binding));
     std::u16string text = u"😀abc";
     const Utf16Range original_selection{2, 5};
     Utf16Range selected = original_selection;
@@ -1515,6 +1519,7 @@ void test_sim_text_input() {
     });
     sim.bind_text_input(canvas, client);
     check(sim.focus_text_input(canvas));
+    fixture.during_dispatch = [&] { client->replace_text(std::nullopt, u"!"); };
     auto hit = [&] {
         return Reply(sim.act(R"({"steps":[{"ref":"Lifecycle action","action":"press","args":[]}]})"));
     };
@@ -1534,8 +1539,10 @@ void test_sim_text_input() {
     check(client->caret_bounds()->x == 48 && client->character_index_at({48, 30}) == 6);
     check(!hit().at("ok").flag() && !hit().at("ok").flag() && fixture.dispatches == 0);
     check(text == u"😀你好𠮷");
-    check(sim.unmount_agent(without_preview));
-    (void)fixture.mount(canvas, view);
+    check(sim.unmount_agent(with_rect_preview));
+    auto view_binding = fixture.binding();
+    view_binding.preview_node = view;
+    (void)sim.mount_agent(std::move(view_binding), canvas);
     check(!hit().at("ok").flag() && fixture.dispatches == 0);
 
     check(sim.step_text_input({.kind = Escape}));
@@ -1543,10 +1550,10 @@ void test_sim_text_input() {
     check(sim.step_text_input({.kind = SetMarked, .text = u"你好", .selected_in_preedit = {2, 2}}));
     check(sim.step_text_input({.kind = Replace, .replacement = mark, .text = u"您好"}));
     check(text == u"😀您好" && !client->composing());
-    check(hit().at("ok").flag() && fixture.dispatches == 1);
-    check(sim.step_text_input({.kind = Newline}) && text == u"😀您好\n");
-    check(sim.step_text_input({.kind = DeleteBackward}) && text == u"😀您好");
-    check(sim.step_text_input({.kind = DeleteForward}) && text == u"😀您好");
+    check(hit().at("ok").flag() && fixture.dispatches == 1 && text == u"😀您好!");
+    check(sim.step_text_input({.kind = Newline}) && text == u"😀您好!\n");
+    check(sim.step_text_input({.kind = DeleteBackward}) && text == u"😀您好!");
+    check(sim.step_text_input({.kind = DeleteForward}) && text == u"😀您好!");
     sim.remove_node(view);
     check(!sim.focused_text_input() && !sim.step_text_input({.kind = Unmark}));
 }

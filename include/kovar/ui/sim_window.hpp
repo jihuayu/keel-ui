@@ -194,7 +194,7 @@ public:
     [[nodiscard]] const AgentBridge& agent() const;
 
     AgentHandle mount_agent(AgentMount mount);
-    // The action's text target can differ from its optional preview anchor.
+    // Convenience overload for setting AgentMount::text_target.
     AgentHandle mount_agent(AgentMount mount, NodeId text_target);
     bool unmount_agent(AgentHandle handle);
     [[nodiscard]] std::optional<GhostPreviewOverlay> ghost_preview() const;
