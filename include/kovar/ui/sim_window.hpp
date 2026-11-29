@@ -48,6 +48,9 @@ struct TextInputClient {
     std::function<std::u16string(Utf16Range)> text_for_range;
     std::function<std::optional<Rect>(Utf16Range)> bounds_for_range;
     std::function<std::optional<uint32_t>(TextPoint)> character_index_at;
+    // Read-only UTF-16 length of the current document, including preedit.
+    // Required for simulator edits that supply an explicit replacement range.
+    std::function<size_t()> document_length;
 
     [[nodiscard]] bool complete() const noexcept;
     [[nodiscard]] bool composing() const;

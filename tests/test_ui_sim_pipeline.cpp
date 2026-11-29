@@ -1516,6 +1516,7 @@ void test_sim_text_input() {
         .character_index_at = [](TextPoint point) -> std::optional<uint32_t> {
             return static_cast<uint32_t>(point.x / 8);
         },
+        .document_length = [&] { return text.size(); },
     });
     sim.bind_text_input(canvas, client);
     check(sim.focus_text_input(canvas));
@@ -1527,7 +1528,10 @@ void test_sim_text_input() {
     check(sim.step_text_input({.kind = SetMarked, .text = u"nihao", .selected_in_preedit = {2, 5}}));
     check(mark == Utf16Range{2, 7} && selected == Utf16Range{4, 7});
     check(!sim.step_text_input({.kind = Replace, .replacement = Utf16Range{5, 2}, .text = u"rejected"}));
+    check(!sim.step_text_input({.kind = Replace, .replacement = Utf16Range{8, 8}, .text = u"rejected"}));
+    check(!sim.step_text_input({.kind = Replace, .replacement = Utf16Range{6, 8}, .text = u"rejected"}));
     check(!sim.step_text_input({.kind = SetMarked, .replacement = Utf16Range{5, 2}, .text = u"rejected"}));
+    check(!sim.step_text_input({.kind = SetMarked, .replacement = Utf16Range{6, 8}, .text = u"rejected"}));
     check(!sim.step_text_input({.kind = SetMarked, .text = u"𠮷", .selected_in_preedit = {2, 1}}));
     check(!sim.step_text_input({.kind = SetMarked, .text = u"𠮷", .selected_in_preedit = {1, 3}}));
     check(!sim.step_text_input({.kind = SetMarked, .selected_in_preedit = {1, 1}}));
@@ -1554,6 +1558,15 @@ void test_sim_text_input() {
     check(sim.step_text_input({.kind = Newline}) && text == u"😀您好!\n");
     check(sim.step_text_input({.kind = DeleteBackward}) && text == u"😀您好!");
     check(sim.step_text_input({.kind = DeleteForward}) && text == u"😀您好!");
+    check(sim.step_text_input({.kind = Replace, .replacement = Utf16Range{5, 5}, .text = u"?"}));
+    check(text == u"😀您好!?" && selected == Utf16Range{6, 6});
+
+    auto implicit_client = std::make_shared<TextInputClient>(*client);
+    implicit_client->document_length = {};
+    sim.bind_text_input(canvas, implicit_client);
+    check(sim.focus_text_input(canvas));
+    check(!sim.step_text_input({.kind = Replace, .replacement = Utf16Range{0, 2}, .text = u"rejected"}));
+    check(sim.step_text_input({.kind = Replace, .text = u"!"}) && text == u"😀您好!?!");
     sim.remove_node(view);
     check(!sim.focused_text_input() && !sim.step_text_input({.kind = Unmark}));
 }

@@ -1058,6 +1058,10 @@ bool SimWindow::step_text_input(TextInputStep step) {
     }
     const auto client = focused_text_input();
     if (!client) return false;
+    if (step.replacement && (step.kind == Replace || step.kind == SetMarked) &&
+        (!client->document_length || step.replacement->end > client->document_length())) {
+        return false;
+    }
     if (step.kind == Escape && !client->composing()) return false;
     (void)frame([&] {
         switch (step.kind) {
