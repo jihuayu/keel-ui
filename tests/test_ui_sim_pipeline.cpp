@@ -428,7 +428,7 @@ struct AgentLifecycleFixture {
         sim.attach_agent(unit, sidecar, std::move(host));
     }
 
-    AgentHandle mount(std::optional<NodeId> node = {}) {
+    AgentHandle mount(NodeId text_target = kNoNode, std::optional<NodeId> preview_node = {}) {
         return sim.mount_agent({
             .template_id = 0,
             .structural_slot_id = 1,
@@ -441,8 +441,8 @@ struct AgentLifecycleFixture {
                 if (during_dispatch) during_dispatch();
                 return AgentDispatch{.committed = true};
             },
-            .preview_node = node,
-        });
+            .preview_node = preview_node,
+        }, text_target);
     }
 
     SimWindow sim{{320, 200}};
@@ -1473,7 +1473,7 @@ void test_sim_text_input() {
     const auto view = sim.create_node(kNoNode, {.primitive = PrimitiveKind::View});
     const auto canvas = sim.create_node(view, {.primitive = PrimitiveKind::Canvas});
     fixture.attach();
-    (void)fixture.mount(canvas);
+    const auto without_preview = fixture.mount(canvas);
     std::u16string text = u"😀abc";
     const Utf16Range original_selection{2, 5};
     Utf16Range selected = original_selection;
@@ -1527,6 +1527,9 @@ void test_sim_text_input() {
     check(client->caret_bounds()->x == 32 && client->character_index_at({32, 30}) == 4);
     check(!hit().at("ok").flag() && !hit().at("ok").flag() && fixture.dispatches == 0);
     check(text == u"😀你好𠮷");
+    check(sim.unmount_agent(without_preview));
+    (void)fixture.mount(canvas, view);
+    check(!hit().at("ok").flag() && fixture.dispatches == 0);
 
     check(sim.step_text_input({.kind = Escape}));
     check(!sim.step_text_input({.kind = Escape}) && text == u"😀abc" && selected == original_selection);

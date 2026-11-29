@@ -1103,6 +1103,11 @@ const AgentBridge& SimWindow::agent() const {
 }
 
 AgentHandle SimWindow::mount_agent(AgentMount mount) {
+    const auto text_target = mount.preview_node.value_or(kNoNode);
+    return mount_agent(std::move(mount), text_target);
+}
+
+AgentHandle SimWindow::mount_agent(AgentMount mount, NodeId text_target) {
     const auto bridge = state_->agent;
     require(bool(bridge), "SimWindow has no AgentBridge");
     if (mount.preview_node && !mount.preview_rect) {
@@ -1111,10 +1116,10 @@ AgentHandle SimWindow::mount_agent(AgentMount mount) {
             return layout().node(node).hitbox.rect;
         };
     }
-    if (mount.preview_node && mount.dispatch) {
-        mount.dispatch = [this, node = *mount.preview_node, dispatch = std::move(mount.dispatch)](
+    if (text_target != kNoNode && mount.dispatch) {
+        mount.dispatch = [this, text_target, dispatch = std::move(mount.dispatch)](
                              const AgentInvocation& call, std::stop_token cancel) {
-            if (call.change.source == ChangeSource::Agent && state_->text_focus == node) {
+            if (call.change.source == ChangeSource::Agent && state_->text_focus == text_target) {
                 const auto client = focused_text_input();
                 if (client && client->composing()) {
                     return AgentDispatch{.error = "text input composition active; retry the action after it ends"};
