@@ -454,6 +454,10 @@ struct SimWindow::State {
         std::shared_ptr<InputHandler> handler;
         std::optional<CallbackImport> import;
     };
+    struct PendingPointerCancel {
+        PointerEvent event;
+        std::vector<InputCallbacks> route;
+    };
     struct EndDispatch {
         bool& active;
         ~EndDispatch() { active = false; }
@@ -516,7 +520,7 @@ struct SimWindow::State {
     std::shared_ptr<TransferData> clipboard;
     NodeId pointer_capture = kNoNode;
     PointerButton capture_button = PointerButton::None;
-    std::optional<std::pair<NodeId, PointerEvent>> pending_pointer_cancel;
+    std::optional<PendingPointerCancel> pending_pointer_cancel;
     HirHostBindings host;
     std::shared_ptr<AgentBridge> agent;
     uint64_t next_agent_generation = 1;
@@ -550,7 +554,9 @@ struct SimWindow::State {
     void dispatch(SimWindow& sim, SimEvent event);
     std::optional<uint32_t> hir_input_event(BuiltinEventId kind) const;
     InputCallbacks input_callbacks(NodeId id, std::optional<uint32_t> event_id) const;
+    std::vector<InputCallbacks> input_route(NodeId id, BuiltinEventId kind) const;
     bool dispatch_input(SimWindow& sim, NodeId id, BuiltinEventId kind, const InputEvent& event);
+    void dispatch_input_route(SimWindow& sim, const std::vector<InputCallbacks>& route, const InputEvent& event);
     void flush_input_events(SimWindow& sim);
     std::optional<bool> step_text_input(SimWindow& sim, TextInputStep step,
                                         std::chrono::steady_clock::time_point start);
@@ -863,11 +869,7 @@ void SimWindow::State::invalidate_input_focus(NodeId subtree) {
     if (!contains(notified_input_focus)) return;
 
     // Retain the old bubbling route through deactivation or removal.
-    const auto event_id = hir_input_event(BuiltinEventId::Focus);
-    std::vector<InputCallbacks> route;
-    for (auto id = notified_input_focus; id != kNoNode; id = layout.node(id).parent)
-        route.push_back(input_callbacks(id, event_id));
-    pending_blur = std::move(route);
+    pending_blur = input_route(notified_input_focus, BuiltinEventId::Focus);
     notified_input_focus = kNoNode;
 }
 
@@ -978,6 +980,24 @@ SimWindow::State::InputCallbacks SimWindow::State::input_callbacks(
             callbacks.import = match->second;
     }
     return callbacks;
+}
+
+std::vector<SimWindow::State::InputCallbacks> SimWindow::State::input_route(NodeId id, BuiltinEventId kind) const {
+    const auto event_id = hir_input_event(kind);
+    std::vector<InputCallbacks> route;
+    for (; id != kNoNode; id = layout.node(id).parent)
+        route.push_back(input_callbacks(id, event_id));
+    return route;
+}
+
+void SimWindow::State::dispatch_input_route(SimWindow& sim, const std::vector<InputCallbacks>& route,
+                                           const InputEvent& event) {
+    dispatching = true;
+    EndDispatch finish{dispatching};
+    for (const auto& [id, handler, import] : route) {
+        if (import && host.dispatch_input(sim, *import, id, event)) return;
+        if (handler && (*handler)(sim, id, event)) return;
+    }
 }
 
 bool SimWindow::State::dispatch_input(SimWindow& sim, NodeId id, BuiltinEventId kind,
@@ -1263,17 +1283,11 @@ void SimWindow::State::flush_input_events(SimWindow& sim) {
     if (dispatching || updating_frame) return;
     while (pending_pointer_cancel || !pending_blur.empty() || input_focus != notified_input_focus) {
         if (pending_pointer_cancel) {
-            const auto [target, event] = *std::exchange(pending_pointer_cancel, std::nullopt);
-            dispatch_input(sim, target, BuiltinEventId::Pointer, event);
+            const auto cancel = std::exchange(pending_pointer_cancel, std::nullopt);
+            dispatch_input_route(sim, cancel->route, cancel->event);
         } else if (!pending_blur.empty()) {
             const auto route = std::exchange(pending_blur, {});
-            const InputEvent event = FocusEvent{route.front().node, false};
-            dispatching = true;
-            EndDispatch finish{dispatching};
-            for (const auto& [id, handler, import] : route) {
-                if (import && host.dispatch_input(sim, *import, id, event)) break;
-                if (handler && (*handler)(sim, id, event)) break;
-            }
+            dispatch_input_route(sim, route, FocusEvent{route.front().node, false});
         } else if (notified_input_focus != kNoNode) {
             const auto previous = std::exchange(notified_input_focus, kNoNode);
             dispatch_input(sim, previous, BuiltinEventId::Focus, FocusEvent{previous, false});
@@ -1391,11 +1405,13 @@ bool SimWindow::pointer_event(PointerEvent event) {
     auto& s = *state_;
     if (event.timestamp_ms == 0) event.timestamp_ms = clock().now_ms();
     // A host can detach from inside an input handler or frame update.
-    // Release capture now and notify its target before committing the enclosing frame.
+    // Retain the route before the active handler can deactivate or remove it.
     if (event.kind == PointerKind::Cancel && (s.dispatching || s.updating_frame)) {
-        const auto target = std::exchange(s.pointer_capture, kNoNode);
+        if (s.pointer_capture != kNoNode) {
+            s.pending_pointer_cancel.emplace(event, s.input_route(s.pointer_capture, BuiltinEventId::Pointer));
+            s.pointer_capture = kNoNode;
+        }
         s.capture_button = PointerButton::None;
-        if (target != kNoNode) s.pending_pointer_cancel.emplace(target, event);
         return false;
     }
     require(!s.dispatching && !s.updating_frame, "nested SimWindow event");

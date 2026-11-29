@@ -1660,6 +1660,47 @@ void test_cursor_composition() {
     check(sim.last_commit_composite_ops() == 0);
 }
 
+void test_deferred_pointer_cancel() {
+    using enum PointerKind;
+    for (bool remove : {false, true}) {
+        SimWindow sim({100, 80});
+        const auto root = sim.create_node(kNoNode, {});
+        const auto parent = sim.create_node(root, {.style = {.width = 100, .height = 80}});
+        const auto target = sim.create_node(parent, {.style = {.width = 100, .height = 80}});
+        (void)sim.commit();
+        check(sim.hit_test(10, 10) == target);
+
+        std::vector<NodeId> canceled;
+        sim.on_input_event(parent, [&](SimWindow&, NodeId id, const InputEvent& event) {
+            if (const auto* pointer = std::get_if<PointerEvent>(&event); pointer && pointer->kind == Cancel)
+                canceled.push_back(id);
+            return false;
+        });
+        sim.on_input_event(target, [&](SimWindow& window, NodeId id, const InputEvent& event) {
+            const auto* pointer = std::get_if<PointerEvent>(&event);
+            if (!pointer) return false;
+            if (pointer->kind == Move) {
+                check(window.has_pointer_capture());
+                window.pointer_event({Cancel, pointer->x, pointer->y});
+                check(!window.has_pointer_capture());
+                if (remove) window.remove_node(parent);
+                else window.set_subtree_inactive(parent, true);
+                check(canceled.empty(), "cancel must wait for the active input handler");
+            } else if (pointer->kind == Cancel) {
+                check(!window.is_interactive(id) && pointer->x == 110 && pointer->y == 90);
+                canceled.push_back(id);
+            }
+            return false;
+        });
+
+        sim.pointer_event({Down, 10, 10, PointerButton::Primary});
+        sim.pointer_event({Move, 110, 90});
+        sim.pointer_event({Cancel, 110, 90});
+        check(canceled == std::vector{target, parent}, "cancel must bubble once through its original route");
+        check(!sim.has_pointer_capture());
+    }
+}
+
 void test_rich_hir_input() {
     using namespace kovar::view_backend;
     ViewHirUnit unit;
@@ -2473,6 +2514,7 @@ int main(int argc, char** argv) {
     test_sim_agent_detach_during_callbacks();
     test_sim_agent_generation_across_attachments();
     test_rich_input();
+    test_deferred_pointer_cancel();
     test_rich_hir_input();
     test_cursor_composition();
     test_transfer_service();
