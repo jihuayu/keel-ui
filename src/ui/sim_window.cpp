@@ -1050,9 +1050,14 @@ std::shared_ptr<const TextInputClient> SimWindow::focused_text_input() const {
 }
 
 bool SimWindow::step_text_input(TextInputStep step) {
+    using enum TextInputStep::Kind;
+    if (step.replacement && step.replacement->start > step.replacement->end) return false;
+    const auto selection = step.selected_in_preedit;
+    if (step.kind == SetMarked && (selection.start > selection.end || selection.end > step.text.size())) {
+        return false;
+    }
     const auto client = focused_text_input();
     if (!client) return false;
-    using enum TextInputStep::Kind;
     if (step.kind == Escape && !client->composing()) return false;
     (void)frame([&] {
         switch (step.kind) {

@@ -1521,10 +1521,17 @@ void test_sim_text_input() {
     using enum TextInputStep::Kind;
     check(sim.step_text_input({.kind = SetMarked, .text = u"nihao", .selected_in_preedit = {2, 5}}));
     check(mark == Utf16Range{2, 7} && selected == Utf16Range{4, 7});
-    check(sim.step_text_input({.kind = SetMarked, .text = u"你好𠮷", .selected_in_preedit = {1, 2}}));
-    check(mark == Utf16Range{2, 6} && selected == Utf16Range{3, 4});
+    check(!sim.step_text_input({.kind = Replace, .replacement = Utf16Range{5, 2}, .text = u"rejected"}));
+    check(!sim.step_text_input({.kind = SetMarked, .replacement = Utf16Range{5, 2}, .text = u"rejected"}));
+    check(!sim.step_text_input({.kind = SetMarked, .text = u"𠮷", .selected_in_preedit = {2, 1}}));
+    check(!sim.step_text_input({.kind = SetMarked, .text = u"𠮷", .selected_in_preedit = {1, 3}}));
+    check(!sim.step_text_input({.kind = SetMarked, .selected_in_preedit = {1, 1}}));
+    check(text == u"😀nihao" && mark == Utf16Range{2, 7} && selected == Utf16Range{4, 7});
+
+    check(sim.step_text_input({.kind = SetMarked, .text = u"你好𠮷", .selected_in_preedit = {1, 4}}));
+    check(mark == Utf16Range{2, 6} && selected == Utf16Range{3, 6});
     check(client->text_for_range(*mark) == u"你好𠮷");
-    check(client->caret_bounds()->x == 32 && client->character_index_at({32, 30}) == 4);
+    check(client->caret_bounds()->x == 48 && client->character_index_at({48, 30}) == 6);
     check(!hit().at("ok").flag() && !hit().at("ok").flag() && fixture.dispatches == 0);
     check(text == u"😀你好𠮷");
     check(sim.unmount_agent(without_preview));
