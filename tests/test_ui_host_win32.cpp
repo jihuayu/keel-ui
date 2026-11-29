@@ -620,10 +620,17 @@ void test_virtual_accessibility_snapshot() {
     NodeSpec view_spec{.primitive = PrimitiveKind::View};
     view_spec.style.height = 200;
     size_t calls = 0;
+    bool include_roleless = false;
     view_spec.virtual_accessibility = [&] {
         ++calls;
-        return std::vector<VirtualAccessNode>{{.stable_key = "price", .role = Role::Cell,
-            .label = "Total", .value = "$42", .bounds_in_surface = {10, 30, 50, 20}}};
+        std::vector<VirtualAccessNode> fragments;
+        if (include_roleless) {
+            fragments.push_back({.stable_key = "decoration", .role = Role::None,
+                .label = "Decoration", .bounds_in_surface = {10, 30, 50, 20}});
+        }
+        fragments.push_back({.stable_key = "price", .role = Role::Cell,
+            .label = "Total", .value = "$42", .bounds_in_surface = {10, 30, 50, 20}});
+        return fragments;
     };
     sim.create_node(scroll, std::move(view_spec));
     host.apply(sim.commit());
@@ -641,10 +648,12 @@ void test_virtual_accessibility_snapshot() {
     check(json.find("\"stable_key\":\"price\",\"role\":\"Cell\",\"name\":\"Total\",\"value\":\"$42\"") !=
           std::string::npos);
     check(json.find("\"bounds\":{\"x\":10,\"y\":15,\"w\":50,\"h\":20}") != std::string::npos);
+    include_roleless = true;
+    check(agent.accessibility_tree_json() == json, "Win32 agent JSON must omit roleless virtual fragments");
     sim.set_assistive_tech_active(false);
     sim.scroll_node(scroll, 0, 40);
     host.apply(sim.last_batch());
-    check(calls == 2 && !sim.assistive_tech_active());
+    check(calls == 3 && !sim.assistive_tech_active());
     check(host.accessibility_tree_json().find("stable_key") == std::string::npos);
 }
 

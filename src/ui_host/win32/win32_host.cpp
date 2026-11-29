@@ -1182,6 +1182,7 @@ struct Win32NativeHost::Impl {
             if (!nodes.contains(surface)) continue;
             auto fragments = scene->project(surface);
             if (revision != accessibility_revision) return std::nullopt;
+            std::erase_if(fragments, [](const auto& fragment) { return fragment.descriptor.role == Role::None; });
             if (!fragments.empty()) projections.emplace(surface, std::move(fragments));
         }
         return projections;
@@ -1874,7 +1875,6 @@ struct Win32NativeHost::Impl {
             if (virtual_children == projections->end()) return;
             for (auto& fragment : virtual_children->second) {
                 auto& descriptor = fragment.descriptor;
-                if (descriptor.role == Role::None) continue;
                 tree->nodes[index].children.push_back(tree->nodes.size());
                 tree->nodes.push_back({.surface = id, .key = std::move(descriptor.stable_key),
                     .role = descriptor.role, .metadata = std::move(descriptor.metadata),
