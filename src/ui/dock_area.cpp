@@ -123,14 +123,32 @@ void DockArea::Impl::replace_child(DockPaneId parent, DockPaneId old, DockPaneId
 }
 
 void DockArea::Impl::prune(DockPaneId id) {
-    const auto parent = panes.at(id).parent;
+    const auto it = panes.find(id);
+    if (it == panes.end()) return;
+    const auto parent = it->second.parent;
     if (!parent) return;
-    const auto branch = *split(parent);
-    replace_child(panes.at(parent).parent, parent, branch.first == id ? branch.second : branch.first);
-    unmount(window, group(id)->node);
-    unmount(window, branch.sash);
-    panes.erase(id);
-    panes.erase(parent);
+    const auto* g = std::get_if<Group>(&it->second.data);
+    const auto parent_it = panes.find(parent);
+    if (!g || parent_it == panes.end()) return;
+    const auto branch = std::get<Split>(parent_it->second.data);
+    const auto node = g->node;
+    const auto sash = branch.sash;
+    replace_child(parent_it->second.parent, parent, branch.first == id ? branch.second : branch.first);
+    // Forget the old pane before unmount handlers can observe or throw.
+    panes.erase(it);
+    panes.erase(parent_it);
+    SimWindow* const target_window = &window;
+    std::exception_ptr error;
+    const auto remove = [&](NodeId node_id) {
+        try {
+            unmount(*target_window, node_id);
+        } catch (...) {
+            if (!error) error = std::current_exception();
+        }
+    };
+    remove(node);
+    remove(sash);
+    if (error) std::rethrow_exception(error);
 }
 
 void DockArea::Impl::layout(DockPaneId id, Rect rect) {
@@ -411,7 +429,13 @@ bool DockArea::close(DockTabId id) {
     if (finish_if_destroyed()) return true;
     remove_tab_node(closing.mapped().mount.panel);
     if (finish_if_destroyed()) return true;
-    if (const auto* remaining = d.group(group_id); remaining && remaining->tabs.empty()) d.prune(group_id);
+    if (const auto* remaining = d.group(group_id); remaining && remaining->tabs.empty()) {
+        try {
+            d.prune(group_id);
+        } catch (...) {
+            if (!unmount_error) unmount_error = std::current_exception();
+        }
+    }
     if (finish_if_destroyed()) return true;
     d.layout();
     if (unmount_error) std::rethrow_exception(unmount_error);

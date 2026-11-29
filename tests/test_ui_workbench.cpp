@@ -336,6 +336,55 @@ void dock_close_when_blur_destroys_dock() {
     }
 }
 
+void dock_close_prunes_split_on_blur_exception() {
+    SimWindow window({400, 300});
+    DockArea dock(window, kNoNode, {400, 300});
+    const auto first = dock.root_group();
+    const auto split = dock.split(first, Direction::Row);
+    check(split.has_value());
+    const auto closing = dock.add_tab(first, "Closing");
+    const auto remaining = dock.add_tab(split->group, "Remaining");
+    const auto panel = dock.tab_panel(closing);
+    const auto body = window.layout().node(panel).parent;
+    const auto pane = window.layout().node(body).parent;
+    const auto bar = window.layout().node(pane).first_child;
+    const auto button = window.layout().node(bar).first_child;
+    const auto sash = dock.sash_node(split->sash);
+    check(sash != kNoNode);
+    unsigned button_blurs = 0, pane_blurs = 0;
+    window.on_input_event(button, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* focus = std::get_if<FocusEvent>(&event); focus && !focus->focused) {
+            ++button_blurs;
+            check(window.focus_input(pane));
+            throw std::invalid_argument("button blur");
+        }
+        return false;
+    });
+    window.on_input_event(pane, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* focus = std::get_if<FocusEvent>(&event); focus && !focus->focused) {
+            ++pane_blurs;
+            throw std::invalid_argument("pane blur");
+        }
+        return false;
+    });
+    (void)window.commit();
+    check(window.focus_input(button));
+
+    try {
+        (void)dock.close(closing);
+        check(false);
+    } catch (const std::invalid_argument& error) {
+        check(std::string_view(error.what()) == "button blur");
+    }
+    check(button_blurs == 1 && pane_blurs == 1);
+    check(!dock.group_of(closing) && dock.tab_count() == 1);
+    check(dock.pane_count() == 1 && dock.root_group() == split->group);
+    check(dock.active_tab(split->group) == remaining);
+    check(dock.sash_node(split->sash) == kNoNode);
+    check(!window.layout().contains(pane) && !window.layout().contains(sash));
+    check(dock.add_tab(dock.root_group(), "After") != 0);
+}
+
 void dock_area() {
     SimWindow window({900, 600});
     NodeId focused = kNoNode;
@@ -702,6 +751,7 @@ int main() {
         dock_close_during_blur();
         dock_close_unmounts_on_blur_exception();
         dock_close_when_blur_destroys_dock();
+        dock_close_prunes_split_on_blur_exception();
         dock_area();
         code_editor();
         code_editor_long_line();
