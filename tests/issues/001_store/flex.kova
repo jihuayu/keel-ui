@@ -78,11 +78,28 @@ fn wrapped_columns() {
     expect_rect(flex, 2, 13.0, 0.0, 12.0, 60.0)
 }
 
+fn exact_percentage_fit() {
+    let flex = FlexWorkspace.with_capacity(2)
+    defer { flex.destroy() }
+    let items: []FlexItem = [
+        FlexItem { basis: Dimension.Percent(50.0), cross_size: 1.0 },
+        FlexItem { basis: Dimension.Percent(50.0), cross_size: 1.0 },
+    ]
+    let style = Style { direction: FlexDir.Row, flex_wrap: FlexWrap.Wrap }
+    flex.solve(items, LayoutRect { width: 28.0, height: 2.0 }, style, 0) catch |_error| {
+        assert_msg(false, "two half-width items should fit on one line")
+        return
+    }
+    expect_rect(flex, 1, 14.0, 0.0, 14.0, 1.0)
+    expect_rect(flex, 0, 0.0, 0.0, 14.0, 1.0)
+}
+
 fn main() {
     let arena = ArenaMgr.create(1048576)
     defer { arena.destroy() }
     with (mem: arena) {
         wrapped_rows(arena)
         wrapped_columns()
+        exact_percentage_fit()
     }
 }

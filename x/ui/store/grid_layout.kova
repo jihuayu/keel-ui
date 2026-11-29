@@ -98,37 +98,41 @@ fn valid_bounds(rect: LayoutRect) -> bool {
         valid_extent(if rect.y < 0.0 { -rect.y } else { rect.y })
 }
 
-fn resolve_length(value: f32, basis: f64) -> f64 {
+fn resolve_length(value: f32) -> f64 {
     let length = value as f64
-    return if valid_extent(length) { length * basis } else { -1.0 }
+    return if valid_extent(length) { length } else { -1.0 }
+}
+
+fn resolve_percent(value: f32, available: f64) -> f64 {
+    let percent = resolve_length(value)
+    return if percent < 0.0 { -1.0 } else { (percent / 100.0) * available }
 }
 
 fn axis_track(dimension: Dimension, available: f64) -> AxisTrack {
-    let percent = available / 100.0
     return match dimension {
         .Auto => AxisTrack { intrinsic: true },
-        .Px(value) => AxisTrack { size: resolve_length(value, 1.0) },
-        .Percent(value) => AxisTrack { size: resolve_length(value, percent) },
-        .Fr(value) => AxisTrack { weight: resolve_length(value, 1.0), intrinsic: true },
+        .Px(value) => AxisTrack { size: resolve_length(value) },
+        .Percent(value) => AxisTrack { size: resolve_percent(value, available) },
+        .Fr(value) => AxisTrack { weight: resolve_length(value), intrinsic: true },
         .MinMax(minimum, maximum) => {
             let mut track = match minimum {
                 .Auto => AxisTrack { intrinsic: true },
-                .Px(value) => AxisTrack { size: resolve_length(value, 1.0) },
-                .Percent(value) => AxisTrack { size: resolve_length(value, percent) },
+                .Px(value) => AxisTrack { size: resolve_length(value) },
+                .Percent(value) => AxisTrack { size: resolve_percent(value, available) },
             }
             match maximum {
                 .Auto => { track.intrinsic = true },
                 .Px(value) => {
-                    let limit = resolve_length(value, 1.0)
+                    let limit = resolve_length(value)
                     track.limit = max_extent(track.size, limit)
                     if limit < 0.0 { track.size = -1.0 }
                 },
                 .Percent(value) => {
-                    let limit = resolve_length(value, percent)
+                    let limit = resolve_percent(value, available)
                     track.limit = max_extent(track.size, limit)
                     if limit < 0.0 { track.size = -1.0 }
                 },
-                .Fr(value) => { track.weight = resolve_length(value, 1.0) },
+                .Fr(value) => { track.weight = resolve_length(value) },
             }
             track
         },
