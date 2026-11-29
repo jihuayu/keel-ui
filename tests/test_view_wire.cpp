@@ -73,6 +73,12 @@ void patch32(Bytes& bytes, size_t offset, uint32_t value) {
     for (size_t i = 0; i < 4; ++i) bytes.at(offset + i) = static_cast<uint8_t>(value >> (8 * i));
 }
 
+void append32(Bytes& bytes, uint32_t value) {
+    const auto offset = bytes.size();
+    bytes.resize(offset + sizeof(value));
+    patch32(bytes, offset, value);
+}
+
 KviewSection section(std::span<const uint8_t> bytes, SectionTag tag) {
     return KviewModuleView::read(bytes).section(tag).value();
 }
@@ -501,6 +507,101 @@ void test_authority() {
     rejects(original, missing_signal_type, "lacks a host value codec");
 }
 
+void test_canvas_tape_wire() {
+    using kovar::ui::CanvasOpcode;
+    ViewHirUnit hir;
+    hir.target_abi_id = target_abi_id(8);
+    hir.state_layout_fingerprint = compute_state_layout_fingerprint(hir.target_abi_id, {});
+    auto canvas = node(3, PrimitiveKind::Canvas);
+    canvas.dirty_tier = DIRTY_PAINT;
+    canvas.boundary_flags = BOUNDARY_REPAINT_LAYER;
+    hir.templates = {{0, {node(1), canvas}}, {4, {canvas}}};
+    ViewHostRegistry registry;
+    registry.target_abi_id = hir.target_abi_id;
+    registry.state_layout_fingerprint = hir.state_layout_fingerprint;
+    const auto legacy = encode_kview_module(hir);
+    check(KviewModuleView::read(legacy).header().wire_minor == 0);
+    check(!KviewModuleView::read(legacy).section(SectionTag::CTAP));
+    accepts(legacy, registry);
+
+    Bytes tape;
+    const auto command = [&](CanvasOpcode opcode, std::initializer_list<float> operands) {
+        append32(tape, static_cast<uint32_t>(opcode) | (uint32_t(operands.size()) << 8));
+        for (const auto value : operands) append32(tape, std::bit_cast<uint32_t>(value));
+    };
+    command(CanvasOpcode::Save, {});
+    command(CanvasOpcode::Translate, {3, -2});
+    command(CanvasOpcode::Rect, {0, 0, 12, 16});
+    command(CanvasOpcode::Clip, {1});
+    command(CanvasOpcode::DrawText, {1, 11, 10, 0});
+    append32(tape, 3);
+    tape.insert(tape.end(), {0xe7, 0x95, 0x8c}); // 界
+    append32(tape, 0);
+    command(CanvasOpcode::Restore, {});
+
+    std::array records{KviewCanvasTape{4, 3, {}},
+                       KviewCanvasTape{0, 3, {std::as_bytes(std::span(tape))}}};
+    const auto bytes = encode_kview_module(hir, {.canvas_tapes = records});
+    std::ranges::reverse(records);
+    check(bytes == encode_kview_module(hir, {.canvas_tapes = records}), "canonical CTAP order");
+    accepts(bytes, registry);
+    const auto module = KviewModuleView::read(bytes);
+    check(module.header().wire_minor == 1 && (module.header().required_features & FEAT_CANVAS_TAPE));
+    const auto ctap = module.section(SectionTag::CTAP).value();
+    check(ctap.count == 2 && ctap.length == 24 + tape.size(), "CTAP contains packed slices");
+    KviewCanvasTapeReader reader(ctap);
+    const auto record = reader.next();
+    check(record.template_id == 0 && record.structural_slot_id == 3 &&
+          std::ranges::equal(record.tape.bytes, std::as_bytes(std::span(tape))) &&
+          record.tape.bytes.data() == std::as_bytes(ctap.bytes).data() + 12);
+    const auto empty = reader.next();
+    check(empty.template_id == 4 && empty.structural_slot_id == 3 && empty.tape.bytes.empty());
+    check(reader.done());
+    throws([&] { (void)reader.next(); });
+
+    auto bad = bytes;
+    patch32(bad, 8, 0);
+    rejects(bad, registry, "CTAP version or feature");
+    bad = bytes;
+    bad[6] = 0;
+    rejects(bad, registry, "CTAP version or feature");
+    const auto directory = directory_entry(bytes, SectionTag::CTAP);
+    bad = bytes;
+    patch32(bad, directory + 12, 0);
+    rejects(bad, registry, "CTAP record count");
+    patch32(bad, directory + 12, 1);
+    rejects(bad, registry, "trailing bytes");
+    bad = bytes;
+    patch32(bad, ctap.offset + 8, UINT32_MAX);
+    rejects(bad, registry, "truncated KVW1 record");
+    bad = bytes;
+    patch32(bad, ctap.offset + 12 + tape.size(), 0);
+    rejects(bad, registry, "duplicate or unordered");
+    bad = bytes;
+    bad[ctap.offset + 12 + 4 + 2] = 1;
+    rejects(bad, registry, "animation slots");
+    bad = bytes;
+    patch32(bad, ctap.offset + 12 + 8, 0x7fc00000);
+    rejects(bad, registry, "non-finite canvas operand");
+    bad = bytes;
+    bad[ctap.offset + 12 + tape.size() - 11] = 0xff;
+    rejects(bad, registry, "canvas text UTF-8");
+
+    records[1] = records[0];
+    throws([&] { (void)encode_kview_module(hir, {.canvas_tapes = records}); });
+    records[1].structural_slot_id = 99;
+    throws([&] { (void)encode_kview_module(hir, {.canvas_tapes = records}); });
+    const auto entry = std::span(records).first(1);
+    hir.templates[0].nodes[1].dirty_tier = DIRTY_LAYOUT;
+    throws([&] { (void)encode_kview_module(hir, {.canvas_tapes = entry}); });
+    hir.templates[0].nodes[1] = canvas;
+    hir.templates[0].nodes[1].boundary_flags = 0;
+    throws([&] { (void)encode_kview_module(hir, {.canvas_tapes = entry}); });
+    hir.templates[0].nodes[1] = canvas;
+    tape[0] = 255;
+    throws([&] { (void)encode_kview_module(hir, {.canvas_tapes = entry}); });
+}
+
 void test_bytecode_validation() {
     const auto sample = fixture();
     const auto& registry = sample.registry;
@@ -674,6 +775,7 @@ int main(int argc, char** argv) {
     test_round_trip();
     test_json_and_digests();
     test_header_and_directory();
+    test_canvas_tape_wire();
     test_authority();
     test_bytecode_validation();
     test_depth();
