@@ -953,6 +953,7 @@ void test_custom_text_input() {
     Utf16Range selected;
     Rect caret{22, 31, 2, 14};
     unsigned cancels = 0;
+    bool detach_on_mark_query = false;
     auto client = std::make_shared<TextInputClient>(TextInputClient{
         .replace_text = [&](auto range, auto value) {
             check(!range && mark == Utf16Range{2, 5});
@@ -975,7 +976,11 @@ void test_custom_text_input() {
         .delete_backward = [] {},
         .delete_forward = [] {},
         .selection = [] { return TextSelection{2, 4}; },
-        .marked_range = [&] { return mark; },
+        .marked_range = [&] {
+            const auto result = mark;
+            if (detach_on_mark_query) check(host.bind_text_input(canvas, nullptr));
+            return result;
+        },
         .text_for_range = [](Utf16Range) { return std::u16string{}; },
         .bounds_for_range = [&](Utf16Range range) -> std::optional<Rect> {
             check(range == Utf16Range{4, 4});
@@ -1036,9 +1041,20 @@ void test_custom_text_input() {
     g_signal_emit_by_name(im, "preedit-changed");
     while (g_main_context_iteration(nullptr, FALSE)) {}
     check(text.empty() && !host.has_marked_text() && cancels == 1);
+
+    ime.text = "你好";
+    ime.cursor = 2;
+    g_signal_emit_by_name(im, "preedit-changed");
+    ime.text = "";
+    ime.cursor = 0;
+    detach_on_mark_query = true;
+    g_object_ref(im);
+    g_signal_emit_by_name(im, "preedit-changed");
+    while (g_main_context_iteration(nullptr, FALSE)) {}
+    check(!host.native_input_context(canvas) && !mark && cancels == 2);
     klass->get_preedit_string = get_preedit;
     klass->set_cursor_location = set_cursor;
-    check(host.bind_text_input(canvas, nullptr) && !host.native_input_context(canvas));
+    g_object_unref(im);
 }
 #endif
 

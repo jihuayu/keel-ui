@@ -846,18 +846,23 @@ private:
         int cursor = 0;
         gtk_im_context_get_preedit_string(context_, &utf8, nullptr, &cursor);
         const std::unique_ptr<char, decltype(&g_free)> value(utf8, g_free);
+        if (!widget_ || !focused_ || resetting_) return;
         if (!utf8 || *utf8 == '\0') {
             // IMs may clear preedit and emit commit in either order. Keep the
             // replacement target live until the current dispatch completes.
-            if (!cancel_idle_ && client_->composing()) {
-                cancel_idle_ = g_idle_add(+[](gpointer data) -> gboolean {
-                    auto self = static_cast<GtkSurfaceInput*>(data)->shared_from_this();
+            if (cancel_idle_ || !client_->composing()) return;
+            if (!widget_ || !focused_ || resetting_ || cancel_idle_) return;
+            using WeakInput = std::weak_ptr<GtkSurfaceInput>;
+            cancel_idle_ = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, +[](gpointer data) -> gboolean {
+                if (auto self = static_cast<WeakInput*>(data)->lock()) {
                     self->cancel_idle_ = 0;
                     self->client_->cancel_composition();
                     self->update_geometry();
-                    return G_SOURCE_REMOVE;
-                }, this);
-            }
+                }
+                return G_SOURCE_REMOVE;
+            }, new WeakInput(weak_from_this()), +[](gpointer data) {
+                delete static_cast<WeakInput*>(data);
+            });
             return;
         }
         const auto text = input_utf16(utf8);
