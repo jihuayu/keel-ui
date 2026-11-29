@@ -382,14 +382,15 @@ void check_rgba(CGColorRef color, const std::array<int, 4>& expected) {
 
 void test_custom_text_input() {
     MacOsNativeHost host;
-    SimWindow sim({240, 160});
-    const auto canvas = sim.create_node(kNoNode, {.primitive = Canvas});
+    auto sim = std::make_shared<SimWindow>(Viewport{240, 160});
+    const auto root = sim->create_node(kNoNode, {.primitive = View});
+    const auto canvas = sim->create_node(root, {.primitive = Canvas, .style = {.height = 160}});
     const auto content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 340, 260)];
     const auto container = [[NSView alloc] initWithFrame:NSMakeRect(29, 41, 240, 160)];
     [content addSubview:container];
     const auto window = make_human_window(NSMakeRect(80, 90, 340, 260), content);
     host.attach_to_view((__bridge void*)container);
-    host.apply(sim.commit());
+    host.apply(sim->commit());
 
     std::optional<kovar::ui::Utf16Range> mark;
     std::optional<kovar::ui::Utf16Range> replacement;
@@ -433,6 +434,28 @@ void test_custom_text_input() {
     check(host.bind_text_input(canvas, surface) && host.focus_text_input(canvas));
     id<NSTextInputClient> input = (id<NSTextInputClient>)native(host, canvas);
     check(window.firstResponder == native(host, canvas) && host.focused_editing_node() == canvas);
+
+    [window orderFront:nil];
+    [window makeKeyWindow];
+    check(bind_input(host, sim));
+    unsigned key_events = 0;
+    bool consume_enter = true;
+    sim->on_input_event(canvas, [&](SimWindow&, NodeId id, const InputEvent& event) {
+        const auto& key = std::get<KeyEvent>(event);
+        check(id == canvas && key.key == Key::Enter && key.code == PhysicalKey::Enter && key.timestamp_ms == 18000);
+        ++key_events;
+        return consume_enter;
+    });
+    const auto enter = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
+        timestamp:18 windowNumber:window.windowNumber context:nil characters:@"\r"
+        charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36];
+    [NSApp sendEvent:enter];
+    check(key_events == 1 && commands == 0, "consumed key should bypass AppKit text commands");
+    consume_enter = false;
+    [NSApp sendEvent:enter];
+    check(key_events == 2 && commands == 1, "unconsumed key should reach AppKit text commands");
+    check(bind_input(host, {}));
+    commands = 0;
 
     [input setMarkedText:@"nihao" selectedRange:NSMakeRange(2, 3) replacementRange:NSMakeRange(2, 0)];
     check(text == u"nihao" && replacement == kovar::ui::Utf16Range{2, 2} && host.is_human_editing());

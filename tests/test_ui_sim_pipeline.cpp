@@ -1483,7 +1483,8 @@ void test_rich_input() {
     check(sim.hit_test(70, 20) == other);
     sim.clock().advance(17);
     std::vector<PointerKind> seen;
-    int key = 0, wheel = 0, menu = 0, other_pointers = 0;
+    std::vector<PointerKind> other_pointers;
+    int key = 0, wheel = 0, menu = 0, other_keys = 0;
     sim.on_input_event(canvas, [&](SimWindow&, NodeId id, const InputEvent& event) {
         check(id == canvas);
         if (const auto* pointer = std::get_if<PointerEvent>(&event)) {
@@ -1513,15 +1514,20 @@ void test_rich_input() {
         return false;
     });
     sim.on_input_event(other, [&](SimWindow&, NodeId, const InputEvent& event) {
-        if (std::holds_alternative<PointerEvent>(event)) ++other_pointers;
+        if (const auto* pointer = std::get_if<PointerEvent>(&event)) other_pointers.push_back(pointer->kind);
+        if (std::holds_alternative<KeyEvent>(event)) {
+            ++other_keys;
+            return true;
+        }
         return false;
     });
     sim.pointer_event({Down, 10, 20, PointerButton::Primary, 2});
     check(sim.has_pointer_capture());
     sim.pointer_event({Move, 90, 20});
     sim.pointer_event({Up, 140, 20, PointerButton::Primary});
-    check(!sim.has_pointer_capture() && other_pointers == 0);
-    check((seen == std::vector{Enter, Down, Move, Up}));
+    check(!sim.has_pointer_capture() && other_pointers.empty());
+    check((seen == std::vector{Enter, Down, Move, Up, Leave}));
+    check(sim.key_event({Key::Tab}, false, other) && other_keys == 1 && key == 0);
     check(sim.key_event({static_cast<Key>('z'), PhysicalKey::Y, kovar::view_backend::Modifier::Control, true}));
     check(sim.wheel_event(10, 20, {0, -2, true, WheelPhase::Momentum}));
     check(sim.context_menu(10, 20) && key == 1 && wheel == 1 && menu == 1);
@@ -1532,7 +1538,7 @@ void test_rich_input() {
     sim.pointer_event({Down, 10, 20, PointerButton::Primary, 2});
     sim.remove_node(canvas);
     sim.pointer_event({Up, 90, 20, PointerButton::Primary});
-    check(!sim.has_pointer_capture() && other_pointers == 0);
+    check(!sim.has_pointer_capture() && other_pointers == std::vector{Enter});
 }
 
 void test_transfer_service() {

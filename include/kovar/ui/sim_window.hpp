@@ -240,13 +240,12 @@ public:
     void set_cursor(NodeId id, CursorStyle style);
     [[nodiscard]] CursorStyle cursor_at(float x, float y) const;
     [[nodiscard]] bool has_pointer_capture() const;
-    bool key_event(KeyEvent event);
     // Native hosts pass false to let the OS own text translation and IME.
-    bool key_event(KeyEvent event, bool text_fallback);
+    bool key_event(KeyEvent event, bool text_fallback = true, NodeId native_focus = kNoNode);
     bool pointer_event(PointerEvent event);
     bool wheel_event(float x, float y, WheelEvent event);
     bool context_menu(float x, float y);
-    bool context_menu();
+    bool context_menu(NodeId native_focus = kNoNode);
     bool drop_event(DropEvent event);
     // Returns an isolated in-memory clipboard. A retained service can outlive
     // the simulator that created it.

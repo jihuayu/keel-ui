@@ -340,13 +340,13 @@ struct WinRichInput {
     bool tracking = false;
     uint32_t consumed_scan = 0;
 
-    bool key(ui::SimWindow& target, WPARAM value, LPARAM flags, uint64_t time) {
+    bool key(ui::SimWindow& target, WPARAM value, LPARAM flags, uint64_t time, NodeId focus) {
         return target.key_event({logical_key(value, flags), physical_key(flags), input_modifiers(),
-                                 (flags & (1L << 30)) != 0, time}, false);
+                                 (flags & (1L << 30)) != 0, time}, false, focus);
     }
 
     std::optional<LRESULT> event(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
-                                 float scale, bool pretranslated) {
+                                 float scale, bool pretranslated, NodeId focus) {
         const auto target = scene.lock();
         if (!target) return {};
         const auto mods = input_modifiers();
@@ -354,7 +354,7 @@ struct WinRichInput {
         const auto scan = static_cast<uint32_t>((lparam >> 16) & 0x1ff);
         if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
             consumed_scan = 0;
-            if (!pretranslated && key(*target, wparam, lparam, time)) {
+            if (!pretranslated && key(*target, wparam, lparam, time, focus)) {
                 consumed_scan = scan;
                 return 0;
             }
@@ -399,7 +399,7 @@ struct WinRichInput {
         default: return {};
         }
         if (message == WM_CONTEXTMENU && lparam == -1)
-            return target->context_menu() ? std::optional<LRESULT>{0} : std::nullopt;
+            return target->context_menu(focus) ? std::optional<LRESULT>{0} : std::nullopt;
         if (kind != Leave && kind != Cancel) {
             point = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
             if (message == WM_CONTEXTMENU || message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL)
@@ -446,7 +446,8 @@ void refresh_input_cursor(HWND window) {
     if (!window || !win_input(window)) return;
     POINT cursor{};
     if (!GetCursorPos(&cursor)) return;
-    if (WindowFromPoint(cursor) == window || GetCapture() == window)
+    const auto hovered = WindowFromPoint(cursor);
+    if (hovered == window || IsChild(window, hovered) || GetCapture() == window)
         SendMessageW(window, WM_SETCURSOR, reinterpret_cast<WPARAM>(window), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
 }
 
@@ -480,14 +481,13 @@ bool handle_transfer_input(HWND window, UINT message, WPARAM buttons, LPARAM pos
 }
 
 thread_local const MSG* translated_key = nullptr;
-void dispatch_native_message(const MSG& message) {
-    const auto input = win_input(message.hwnd);
+void dispatch_with_input(const MSG& message, const WinInputBinding& input, NodeId focus) {
     const auto scene = input ? input->scene.lock() : nullptr;
     const bool rich_key = scene && (message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN);
     if (rich_key) {
         try {
             input->consumed_scan = 0;
-            if (input->key(*scene, message.wParam, message.lParam, message.time)) return;
+            if (input->key(*scene, message.wParam, message.lParam, message.time, focus)) return;
         } catch (...) {}
     }
     TranslateMessage(&message);
@@ -1737,6 +1737,32 @@ struct Win32NativeHost::Impl {
     static_assert(win32_window_policy(Win32WindowMode::Accessory).mouse_activate_result == MA_NOACTIVATE);
     static_assert(win32_window_policy(Win32WindowMode::Accessory).show_command(SW_SHOW) == SW_SHOWNOACTIVATE);
 
+    NodeId native_input_focus(HWND window) const {
+        if (window == hwnd) return text_focus;
+        if (!window) return kNoNode;
+        for (const auto& [id, editor] : editors) {
+            if (window == editor.window || IsChild(editor.window, window)) return id;
+        }
+        return kNoNode;
+    }
+
+    static void dispatch_native_message(const MSG& message) {
+        if (message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN) {
+            for (HWND window = message.hwnd; window; window = GetAncestor(window, GA_PARENT)) {
+                const auto input = win_input(window);
+                if (!input) continue;
+                const auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+                if (self) {
+                    const auto focus = self->native_input_focus(message.hwnd);
+                    if (window == message.hwnd || focus != kNoNode)
+                        return dispatch_with_input(message, input, focus);
+                }
+                break;
+            }
+        }
+        dispatch_with_input(message, {}, kNoNode);
+    }
+
     static LRESULT CALLBACK window_proc(HWND window, UINT message,
                                         WPARAM wparam, LPARAM lparam) {
         auto* self = reinterpret_cast<Impl*>(
@@ -1789,9 +1815,11 @@ struct Win32NativeHost::Impl {
                     const bool translated = translated_key && translated_key->hwnd == window &&
                         translated_key->message == message && translated_key->wParam == wparam &&
                         translated_key->lParam == lparam;
-                    result = input->event(window, message, wparam, lparam, dpi / 96.0f, translated);
+                    result = input->event(window, message, wparam, lparam, dpi / 96.0f, translated,
+                                          native_input_focus(GetFocus()));
                 }
                 if (handle_transfer_input(window, message, wparam, lparam, dpi / 96.0f, input)) return 0;
+                if (input && message == WM_MOUSEMOVE) refresh_input_cursor(window);
                 if (result) return *result;
             }
             if (auto result = text_input_message(window, message, wparam, lparam)) return *result;
@@ -3176,13 +3204,13 @@ int Win32NativeHost::pump_messages(bool block) {
     if (block) {
         const BOOL result = GetMessageW(&message, nullptr, 0, 0);
         if (result <= 0) return result == 0 ? 0 : -1;
-        dispatch_native_message(message);
+        Impl::dispatch_native_message(message);
         return 1;
     }
     int count = 0;
     while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
         if (message.message == WM_QUIT) break;
-        dispatch_native_message(message);
+        Impl::dispatch_native_message(message);
         ++count;
     }
     return count;

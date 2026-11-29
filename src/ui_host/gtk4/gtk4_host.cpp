@@ -788,6 +788,7 @@ ui::Key logical_key(guint keyval) {
 }
 
 constexpr auto kRichInputKey = "kovar-rich-input";
+constexpr auto kRichInputNodeId = "kovar-input-node-id";
 
 const char* cursor_name(ui::CursorStyle style) {
     using enum ui::CursorStyle;
@@ -874,9 +875,17 @@ struct GtkRichInput {
             }
             const auto keyval = gdk_key_event_get_keyval(event);
             const bool repeat = !down.insert(code).second;
-            return target->key_event({logical_key(keyval), physical_key(code), mods, repeat, time}, false) ||
+            NodeId focused = ui::kNoNode;
+            if (auto* window = gtk_widget_get_root(root); window && GTK_IS_WINDOW(window)) {
+                for (auto* widget = gtk_window_get_focus(GTK_WINDOW(window)); widget && widget != root;
+                     widget = gtk_widget_get_parent(widget)) {
+                    focused = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(widget), kRichInputNodeId));
+                    if (focused != ui::kNoNode) break;
+                }
+            }
+            return target->key_event({logical_key(keyval), physical_key(code), mods, repeat, time}, false, focused) ||
                 ((keyval == GDK_KEY_Menu || (keyval == GDK_KEY_F10 &&
-                  (mods & kovar::view_backend::Modifier::Shift))) && target->context_menu());
+                  (mods & kovar::view_backend::Modifier::Shift))) && target->context_menu(focused));
         }
 
         if (type == GDK_GRAB_BROKEN || (type == GDK_FOCUS_CHANGE && !gdk_focus_event_get_in(event))) {
@@ -2275,6 +2284,7 @@ struct Gtk4NativeHost::Impl {
             GTK_ACCESSIBLE_PROPERTY_LABEL, node.name.empty() ? nullptr : node.name.c_str(), -1);
         native.host = this;
         native.id = id;
+        g_object_set_data(G_OBJECT(native.widget), kRichInputNodeId, GUINT_TO_POINTER(id));
         auto& mounted = native_nodes.emplace(id, std::move(native)).first->second;
         if (node.primitive == PrimitiveKind::Input) native_connect_editor(mounted);
         if (GTK_IS_SCROLLED_WINDOW(mounted.widget)) native_connect_scroll(mounted);
@@ -3013,14 +3023,20 @@ bool set_drag_data(Gtk4NativeHost& host, const ui::TransferData& data) {
     if (!source) {
         source = gtk_drag_source_new();
         gtk_drag_source_set_actions(source, GDK_ACTION_COPY);
-        g_signal_connect(source, "prepare", G_CALLBACK(+[](GtkDragSource* drag,
-                                                          double, double, gpointer) -> GdkContentProvider* {
-            auto* content = gtk_drag_source_get_content(drag);
-            if (!content) return nullptr;
-            g_object_ref(content);
+        g_signal_connect(source, "drag-begin", G_CALLBACK((+[](GtkDragSource* drag,
+                                                              GdkDrag*, gpointer data) {
+            // GdkDrag retains the provider for the active session.
             gtk_drag_source_set_content(drag, nullptr);
-            return content;
-        }), nullptr);
+            auto* root = GTK_WIDGET(data);
+            auto* controller = g_object_get_data(G_OBJECT(root), kRichInputKey);
+            if (!controller) return;
+            auto* input = static_cast<GtkRichInput*>(g_object_get_data(G_OBJECT(controller), kRichInputKey));
+            const auto scene = input->scene.lock();
+            try {
+                if (scene && scene->has_pointer_capture())
+                    scene->pointer_event({ui::PointerKind::Cancel, input->point.x, input->point.y});
+            } catch (...) {}
+        })), root);
         gtk_widget_add_controller(root, GTK_EVENT_CONTROLLER(source));
         g_object_set_data(G_OBJECT(root), kDragSourceKey, source);
     }

@@ -9,6 +9,7 @@
 
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 
 #include <algorithm>
 #include <cassert>
@@ -26,6 +27,7 @@
 namespace {
 namespace ui = kovar::ui;
 using kovar::ui::Utf16Range;
+const char mounted_node_id = 0;
 
 ui::ModMask input_modifiers(NSEventModifierFlags flags) {
     using kovar::view_backend::Modifier;
@@ -256,7 +258,7 @@ NSRect host_rect(NSView* root, kovar::ui::Rect rect) {
     [self addTrackingArea:tracking];
 }
 - (void)refreshInputCursor {
-    if (!self.window) return;
+    if (!self.window || !self.window.keyWindow) return;
     const auto point = [self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
     const auto scene = inputScene.lock();
     const bool over = NSPointInRect(point, self.visibleRect);
@@ -343,10 +345,17 @@ NSRect host_rect(NSView* root, kovar::ui::Rect rect) {
         id responder = self.window.firstResponder;
         if ([responder isKindOfClass:NSTextView.class] && ((NSTextView*)responder).isFieldEditor)
             responder = ((NSTextView*)responder).delegate;
-        if (![responder isKindOfClass:NSView.class] || ![(NSView*)responder isDescendantOf:self])
-            return event;
+        ui::NodeId focus = ui::kNoNode;
+        if (responder != self.window) {
+            if (![responder isKindOfClass:NSView.class] || ![(NSView*)responder isDescendantOf:self])
+                return event;
+            for (auto* view = (NSView*)responder; view != self; view = view.superview) {
+                auto* id = (NSNumber*)objc_getAssociatedObject(view, &mounted_node_id);
+                if (id) { focus = id.unsignedIntValue; break; }
+            }
+        }
         return scene->key_event({logical_key(event), physical_key(event.keyCode), mods,
-                                 bool(event.isARepeat), time}, false) ? nil : event;
+                                 bool(event.isARepeat), time}, false, focus) ? nil : event;
     }
     const auto point = [self convertPoint:event.locationInWindow fromView:nil];
     if (!scene->has_pointer_capture() && !NSPointInRect(point, self.visibleRect) &&
@@ -1088,6 +1097,7 @@ struct MacOsNativeHost::State {
         NSString* label = copy_string(batch.string(create.name));
         Node node;
         node.view = make_view(kind);
+        objc_setAssociatedObject(node.view, &mounted_node_id, @(id), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if (auto* view = text_input_view(node.view)) view->hostRoot = root.view;
         node.kind = kind;
         node.role = role;

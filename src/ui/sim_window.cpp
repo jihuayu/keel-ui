@@ -534,6 +534,7 @@ struct SimWindow::State {
     void apply_sync_group(NodeId parent, size_t index, GroupSyncPlan plan);
     void dispatch(SimWindow& sim, SimEvent event);
     bool dispatch_input(SimWindow& sim, NodeId id, BuiltinEventId kind, const InputEvent& event);
+    NodeId key_target(const SimWindow& sim, NodeId native_focus) const;
 };
 
 SimWindow::State::Expression SimWindow::State::expression(Unit unit, const std::vector<ExprInstruction>& code) {
@@ -1239,14 +1240,18 @@ bool SimWindow::has_pointer_capture() const {
     return state_->pointer_capture != kNoNode;
 }
 
-bool SimWindow::key_event(KeyEvent event) { return key_event(event, true); }
+NodeId SimWindow::State::key_target(const SimWindow& sim, NodeId native_focus) const {
+    if (sim.is_interactive(native_focus)) return native_focus;
+    if (sim.is_interactive(text_focus)) return text_focus;
+    if (sim.is_interactive(input_focus)) return input_focus;
+    return layout.root();
+}
 
-bool SimWindow::key_event(KeyEvent event, bool text_fallback) {
+bool SimWindow::key_event(KeyEvent event, bool text_fallback, NodeId native_focus) {
     auto& s = *state_;
     const auto start = std::chrono::steady_clock::now();
     if (event.timestamp_ms == 0) event.timestamp_ms = clock().now_ms();
-    const auto target = is_interactive(s.text_focus) ? s.text_focus :
-        is_interactive(s.input_focus) ? s.input_focus : layout().root();
+    const auto target = s.key_target(*this, native_focus);
     if (s.dispatch_input(*this, target, BuiltinEventId::Key, event)) {
         (void)s.finish_frame(start);
         return true;
@@ -1284,7 +1289,8 @@ bool SimWindow::pointer_event(PointerEvent event) {
     if (event.timestamp_ms == 0) event.timestamp_ms = clock().now_ms();
     using enum PointerKind;
     const auto hit = event.kind == Leave || event.kind == Cancel ? kNoNode : hit_test(event.x, event.y);
-    if (event.kind == Down && hit != kNoNode && !has_pointer_capture()) {
+    const bool was_captured = has_pointer_capture();
+    if (event.kind == Down && hit != kNoNode && !was_captured) {
         s.pointer_capture = s.input_focus = hit;
         s.capture_button = event.button;
     }
@@ -1293,25 +1299,27 @@ bool SimWindow::pointer_event(PointerEvent event) {
         return s.dispatch_input(*this, target, BuiltinEventId::Pointer, value);
     };
     bool handled = false;
-    if (event.kind != Cancel && (!capture || event.kind == Down)) {
+    const auto update_hover = [&] {
         const auto previous = std::exchange(s.pointer_hover, hit);
-        if (previous != hit) {
-            auto crossing = event;
-            crossing.button = PointerButton::None;
-            crossing.clicks = 0;
-            crossing.kind = Leave;
-            handled = dispatch(previous, crossing);
-            crossing.kind = Enter;
-            handled = dispatch(hit, crossing) || handled;
-        }
-    }
-    if (event.kind == Cancel || (event.kind == Up && s.capture_button == event.button)) {
+        if (previous == hit) return;
+        auto crossing = event;
+        crossing.button = PointerButton::None;
+        crossing.clicks = 0;
+        crossing.kind = Leave;
+        handled = dispatch(previous, crossing) || handled;
+        crossing.kind = Enter;
+        handled = dispatch(hit, crossing) || handled;
+    };
+    if (!was_captured && event.kind != Cancel) update_hover();
+    const bool released = event.kind == Up && s.capture_button == event.button;
+    if (event.kind == Cancel || released) {
         s.pointer_capture = kNoNode;
         s.capture_button = PointerButton::None;
     }
     if (event.kind != Enter && event.kind != Leave)
         handled = dispatch(capture ? capture : hit, event) || handled;
-    (void)s.finish_frame(start);
+    if (was_captured && released) update_hover();
+    if (hit || capture || handled || event.kind == Leave) (void)s.finish_frame(start);
     return handled;
 }
 
@@ -1331,10 +1339,9 @@ bool SimWindow::context_menu(float x, float y) {
     return handled;
 }
 
-bool SimWindow::context_menu() {
+bool SimWindow::context_menu(NodeId native_focus) {
     const auto start = std::chrono::steady_clock::now();
-    const auto target = is_interactive(state_->text_focus) ? state_->text_focus :
-        is_interactive(state_->input_focus) ? state_->input_focus : layout().root();
+    const auto target = state_->key_target(*this, native_focus);
     if (target == kNoNode) return false;
     const auto& box = layout().node(target).hitbox.rect;
     const bool handled = state_->dispatch_input(*this, target, BuiltinEventId::ContextMenu,
