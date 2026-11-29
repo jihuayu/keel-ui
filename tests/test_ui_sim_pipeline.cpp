@@ -1548,33 +1548,31 @@ void test_rich_input() {
     const auto target = invalidation.create_node(left, {.style = {.width = 50, .height = 60}});
     const auto right = invalidation.create_node(invalidation_root, {.style = {.width = 50, .height = 60}});
     (void)invalidation.commit();
-    int target_downs = 0;
-    invalidation.on_input_event(target, [&](SimWindow&, NodeId, const InputEvent& event) {
-        if (const auto* pointer = std::get_if<PointerEvent>(&event); pointer && pointer->kind == Down)
-            ++target_downs;
-        return false;
-    });
+    check(invalidation.hit_test(10, 10) == target);
     invalidation.pointer_event({Down, 10, 10, PointerButton::Primary});
+    check(invalidation.has_pointer_capture());
+    invalidation.set_subtree_inactive(left, true);
+    check(!invalidation.has_pointer_capture());
+    invalidation.set_subtree_inactive(left, false);
+    (void)invalidation.commit();
+
+    check(invalidation.hit_test(10, 10) == target);
+    invalidation.pointer_event({Down, 10, 10, PointerButton::Secondary});
     check(invalidation.has_pointer_capture());
     invalidation.remove_node(left);
     check(!invalidation.has_pointer_capture());
-    invalidation.pointer_event({Up, 10, 10, PointerButton::Primary});
-    check(!invalidation.has_pointer_capture());
-    invalidation.pointer_event({Down, 80, 10, PointerButton::Primary});
-    check(invalidation.has_pointer_capture());
-    invalidation.set_subtree_inactive(invalidation_root, true);
-    check(!invalidation.has_pointer_capture());
-    invalidation.pointer_event({Cancel, 80, 10});
-    check(!invalidation.has_pointer_capture());
-    invalidation.set_subtree_inactive(invalidation_root, false);
     (void)invalidation.commit();
-    invalidation.pointer_event({Down, 80, 10, PointerButton::Primary});
+
+    const auto remaining = invalidation.layout().node(right).hitbox.rect;
+    const auto x = remaining.x + remaining.w / 2;
+    const auto y = remaining.y + remaining.h / 2;
+    check(invalidation.hit_test(x, y) == right);
+    invalidation.pointer_event({Down, x, y, PointerButton::Primary});
     check(invalidation.has_pointer_capture());
-    invalidation.set_subtree_inactive(right, true);
-    check(!invalidation.has_pointer_capture() || invalidation.is_interactive(right) == false);
-    invalidation.pointer_event({Up, 80, 10, PointerButton::Primary});
+    invalidation.pointer_event({Up, x, y, PointerButton::Secondary});
+    check(invalidation.has_pointer_capture());
+    invalidation.pointer_event({Up, x, y, PointerButton::Primary});
     check(!invalidation.has_pointer_capture());
-    check(target_downs == 1);
 }
 
 void test_transfer_service() {
