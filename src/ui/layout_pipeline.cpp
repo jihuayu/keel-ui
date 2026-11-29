@@ -1063,13 +1063,15 @@ struct TextMeasureBridge::Impl {
         uint32_t font_token;
         uint32_t font_size;
         uint32_t max_width;
+        FontVariantNumeric numeric;
         bool operator==(const Key&) const = default;
     };
     struct KeyHash {
         size_t operator()(const Key& key) const noexcept {
             uint64_t hash = key.content.hash;
             for (uint64_t value : {uint64_t{key.content.length}, uint64_t{key.font_token},
-                                   uint64_t{key.font_size}, uint64_t{key.max_width}}) {
+                                   uint64_t{key.font_size}, uint64_t{key.max_width},
+                                   static_cast<uint64_t>(key.numeric)}) {
                 hash = (hash ^ value) * 1099511628211ull;
             }
             return static_cast<size_t>(hash);
@@ -1085,11 +1087,11 @@ struct TextMeasureBridge::Impl {
         : capacity(limit), host_measure(host), backend(text_backend) {}
 
     Result invoke(std::string_view text, uint32_t font_token, float font_size,
-                      float width) {
+                  float width, FontVariantNumeric numeric) {
         ++calls;
         if (host_measure) return {host_measure(text, font_token, font_size, width), {}};
         if (backend == TextBackend::Native) {
-            auto prepared = prepare_native_text(text, font_token, font_size, width);
+            auto prepared = prepare_native_text(text, font_token, font_size, width, numeric);
             return {prepared->bounds, std::move(prepared)};
         }
         return {SimFontMetrics::measure(text, font_token, font_size, width), {}};
@@ -1113,17 +1115,19 @@ TextMeasureBridge::~TextMeasureBridge() = default;
 
 ShapedText TextMeasureBridge::measure(std::string_view text, uint32_t font_token,
                                       float font_size, float max_width_px) {
-    return lookup(text, TextFingerprint::of(text), font_token, font_size, max_width_px).bounds;
+    const auto numeric = font_token == static_cast<uint32_t>(FontToken::TabularNums)
+        ? FontVariantNumeric::TabularNums : FontVariantNumeric::Normal;
+    return lookup(text, TextFingerprint::of(text), font_token, font_size, max_width_px, numeric).bounds;
 }
 
 TextMeasureBridge::Result TextMeasureBridge::lookup(std::string_view text, TextFingerprint content,
                                                      uint32_t font_token, float font_size,
-                                                     float max_width_px) {
+                                                     float max_width_px, FontVariantNumeric numeric) {
     if (!std::isfinite(font_size) || font_size <= 0 || std::isnan(max_width_px))
         throw std::invalid_argument("invalid text measurement dimensions");
     const float width = std::max(0.0f, max_width_px);
     const Impl::Key key{content, font_token,
-                        std::bit_cast<uint32_t>(font_size), std::bit_cast<uint32_t>(width)};
+                        std::bit_cast<uint32_t>(font_size), std::bit_cast<uint32_t>(width), numeric};
     for (;;) {
         uint64_t observed_generation;
         {
@@ -1138,7 +1142,7 @@ TextMeasureBridge::Result TextMeasureBridge::lookup(std::string_view text, TextF
             observed_generation = impl_->generation.load(std::memory_order_relaxed);
         }
 
-        auto result = impl_->invoke(text, font_token, font_size, width);
+        auto result = impl_->invoke(text, font_token, font_size, width, numeric);
         const std::lock_guard lock(impl_->mutex);
         if (impl_->generation.load(std::memory_order_relaxed) != observed_generation) continue;
         if (impl_->capacity == 0) return result;
@@ -1251,7 +1255,8 @@ LayoutPipeline::LayoutPipeline(Viewport viewport, size_t cache_capacity, TextMea
       dirty_{std::pmr::vector<NodeId>{&frame_memory_}, std::pmr::vector<NodeId>{&frame_memory_},
              std::pmr::vector<NodeId>{&frame_memory_}, std::pmr::vector<NodeId>{&frame_memory_}},
       text_cache_(cache_capacity, measure, backend),
-      measure_bridge_(cache_capacity, measure, backend), text_backend_(backend) {
+      measure_bridge_(cache_capacity, backend == TextBackend::Native ? nullptr : measure, backend),
+      text_backend_(backend) {
     validate_viewport(viewport);
     if (!std::isfinite(quantum.w) || !std::isfinite(quantum.h) || quantum.w < 0 || quantum.h < 0)
         throw std::invalid_argument("invalid UI layout quantum");
@@ -1531,8 +1536,8 @@ void LayoutPipeline::set_text(NodeId id, std::string_view text) {
     if (same_metrics && n.prepared && text_backend_ == TextBackend::Native) {
         const auto& s = n.style;
         const auto prepare = [&](std::string_view value, TextFingerprint fingerprint, float width) {
-            return text_cache_.prepare(value, fingerprint, s.font_token, s.font_size, width,
-                                       text_numeric(s));
+            return measure_bridge_.lookup(value, fingerprint, s.font_token, s.font_size, width,
+                                          FontVariantNumeric::TabularNums).prepared;
         };
         const auto matches = [](const auto& a, const auto& b) {
             return a->bounds == b->bounds && a->first_baseline == b->first_baseline;
@@ -1794,17 +1799,17 @@ Viewport LayoutPipeline::measure(NodeId id, Viewport available, Viewport forced)
 
 ShapedText LayoutPipeline::measure_text(const Node& n, float width) {
     const auto& s = n.style;
-    if (text_numeric(s) == FontVariantNumeric::TabularNums)
-        return text_cache_.prepare(n.text, n.fingerprint, s.font_token, s.font_size, width,
-                                   FontVariantNumeric::TabularNums)->bounds;
-    return measure_bridge_.lookup(n.text, n.fingerprint, s.font_token, s.font_size, width).bounds;
+    const auto numeric = text_numeric(s);
+    if (text_backend_ == TextBackend::Deterministic && numeric == FontVariantNumeric::TabularNums)
+        return text_cache_.prepare(n.text, n.fingerprint, s.font_token, s.font_size, width, numeric)->bounds;
+    return measure_bridge_.lookup(n.text, n.fingerprint, s.font_token, s.font_size, width, numeric).bounds;
 }
 
 PreparedTextHandle LayoutPipeline::prepare_text(const Node& n, float width) {
     const auto& s = n.style;
-    if (text_backend_ == TextBackend::Native && text_numeric(s) == FontVariantNumeric::Normal &&
-        !measure_bridge_.impl_->host_measure) {
-        return measure_bridge_.lookup(n.text, n.fingerprint, s.font_token, s.font_size, width).prepared;
+    if (text_backend_ == TextBackend::Native) {
+        return measure_bridge_.lookup(n.text, n.fingerprint, s.font_token, s.font_size,
+                                      width, text_numeric(s)).prepared;
     }
     return text_cache_.prepare(n.text, n.fingerprint, s.font_token, s.font_size, width, text_numeric(s));
 }
@@ -1816,8 +1821,7 @@ void LayoutPipeline::update_prepared_text(Node& n, Rect inner) {
         if (n.prepared != prepared || n.text_box.x != inner.x || n.text_box.y != inner.y)
             n.text_dirty = true;
         n.prepared = prepared;
-        const auto bounds = text_numeric(s) == FontVariantNumeric::Normal && measure_bridge_.impl_->host_measure
-            ? measure_text(n, inner.w) : prepared->bounds;
+        const auto bounds = prepared->bounds;
         n.text_overflow = outside({inner.x, inner.y, bounds.w, bounds.h}, inner);
     } else {
         n.prepared.reset();

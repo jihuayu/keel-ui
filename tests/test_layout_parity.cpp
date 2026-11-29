@@ -389,11 +389,11 @@ void test_text_measure_bridge() {
           "direct measurement after repaint hits the same cache entry");
 }
 
-void test_native_wrapped_paragraph() {
+void test_native_wrapped_paragraph(TextMeasure measure) {
     constexpr std::string_view paragraph = "Latin 中文 👩‍💻 mixed text 日本語 🚀 with more words";
     constexpr float width = 96;
     constexpr float font_size = 14;
-    LayoutPipeline layout({width, 200}, 16, nullptr, TextBackend::Native);
+    LayoutPipeline layout({width, 200}, 16, measure, TextBackend::Native);
     const auto root = layout.create_node(kNoNode, {});
     NodeSpec spec;
     spec.primitive = PrimitiveKind::Text;
@@ -415,7 +415,8 @@ void test_native_wrapped_paragraph() {
 #elif defined(_WIN32)
     check(prepared->format == PreparedTextFormat::DirectWrite);
 #endif
-    check(!layout.has_layout_overflow(), "native paragraph fits its allocated extent");
+    check(layout.node(label).bounds.h == prepared->bounds.h && !layout.has_layout_overflow(),
+          "native paragraph height fits its mounted runs");
     const auto& bridge = layout.text_measure_bridge();
     const auto calls = bridge.measurement_calls();
     check(layout.measure_text(paragraph, FontToken::Body, font_size, width) == prepared->bounds &&
@@ -423,6 +424,10 @@ void test_native_wrapped_paragraph() {
     const auto wide = layout.measure_text(paragraph, FontToken::Body, font_size, 1000);
     check(wide.lines == 1 && wide.h < prepared->bounds.h && bridge.measurement_calls() == calls + 1,
           "a different wrap width delegates a new native measurement");
+    spec.style.height = font_size;
+    layout.set_style(label, spec.style);
+    (void)layout.commit();
+    check(layout.has_layout_overflow(), "a short text box clips the mounted runs and reports overflow");
 }
 
 void test_counter(TextBackend backend, bool formatted) {
@@ -483,7 +488,10 @@ int main(int argc, char** argv) {
         test_prepared_cache();
         test_sim_font_metrics();
         test_text_measure_bridge();
-        test_native_wrapped_paragraph();
+        test_native_wrapped_paragraph(nullptr);
+        test_native_wrapped_paragraph([](std::string_view, uint32_t, float, float) {
+            return ShapedText{10, 10, 1};
+        });
         for (bool formatted : {false, true}) {
             test_counter(TextBackend::Deterministic, formatted);
             test_counter(TextBackend::Native, formatted);

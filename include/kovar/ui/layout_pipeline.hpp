@@ -41,7 +41,8 @@ struct SimFontMetrics {
 
 // A bounded paragraph-measurement cache around a host shaper. The cache key is
 // deliberately independent of paint state: text content, font token, font size
-// and the exact maximum line width. Host callbacks run outside the cache lock;
+// and the exact maximum line width, plus numeric formatting for prepared runs.
+// Host callbacks run outside the cache lock.
 // invalidate() advances a generation so late results cannot be retained.
 class TextMeasureBridge {
 public:
@@ -69,7 +70,7 @@ private:
         PreparedTextHandle prepared;
     };
     [[nodiscard]] Result lookup(std::string_view text, TextFingerprint content, uint32_t font_token,
-                                float font_size, float max_width_px);
+                                float font_size, float max_width_px, FontVariantNumeric numeric);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -185,6 +186,7 @@ class LayoutPipeline {
 public:
     // Non-zero quantum axes round padding and border insets up to whole
     // terminal cells before intrinsic layout and painting metrics diverge.
+    // Native layout gets its metrics from the prepared runs it mounts.
     explicit LayoutPipeline(Viewport viewport, size_t text_cache_capacity = 256,
                             TextMeasure measure = nullptr,
                             TextBackend backend = TextBackend::Deterministic,
