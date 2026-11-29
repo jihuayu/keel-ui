@@ -212,6 +212,7 @@ struct AccessibilityNode {
     Rect bounds{};
     std::vector<AccessibilityNode> children;
     ui::AccessibilityMetadata metadata;
+    std::vector<ui::ProjectedAccessNode> fragments;
 };
 
 struct HostStats {

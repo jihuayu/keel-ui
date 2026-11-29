@@ -2136,9 +2136,66 @@ void test_agent_bridge() {
 #endif
 }
 
+void test_virtual_accessibility() {
+    SimWindow sim({220, 100});
+    Gtk4NativeHost host({220, 100});
+    const auto root = sim.create_node(kNoNode, {});
+    NodeSpec scroll_spec{.primitive = PrimitiveKind::Scroll};
+    scroll_spec.style.height = 45;
+    const auto scroll = sim.create_node(root, scroll_spec);
+    NodeSpec canvas_spec{.primitive = PrimitiveKind::Canvas};
+    canvas_spec.style.height = 200;
+    size_t calls = 0;
+    canvas_spec.virtual_accessibility = [&] {
+        ++calls;
+        return std::vector<VirtualAccessNode>{{.stable_key = "title", .role = Role::Heading,
+            .label = "Notes", .value = "Three entries", .metadata = {5, "Section"},
+            .bounds_in_surface = {5, 24, 100, 16}}};
+    };
+    sim.create_node(scroll, std::move(canvas_spec));
+    host.apply_mount_batch(sim.commit());
+    sim.scroll_node(scroll, 0, 30);
+    host.apply_mount_batch(sim.last_batch());
+    check(!sim.assistive_tech_active() && calls == 0, "GTK frames must leave the provider idle");
+#if defined(KOVAR_HAVE_GTK4)
+#if GTK_CHECK_VERSION(4, 10, 0)
+    if (host.initialize_native()) {
+        auto* overlay = gtk_widget_get_parent(host.native_root());
+        auto* layer = gtk_widget_get_last_child(overlay);
+        check(layer != host.native_root() && gtk_widget_get_first_child(layer) == nullptr &&
+              !sim.assistive_tech_active(), "GTK overlay must remain empty before inspection");
+        auto* child = gtk_accessible_get_first_accessible_child(GTK_ACCESSIBLE(layer));
+        check(child && sim.assistive_tech_active(), "GTK inspection must activate the provider");
+        check(gtk_accessible_get_accessible_role(child) == GTK_ACCESSIBLE_ROLE_HEADING &&
+              !gtk_widget_get_can_target(GTK_WIDGET(child)) && !gtk_widget_get_focusable(GTK_WIDGET(child)),
+              "virtual heading must be accessible and input-transparent");
+        g_object_unref(child);
+    }
+#endif
+#endif
+    const auto tree = host.accessibility_tree_json();
+    check(sim.assistive_tech_active() && calls > 0, "GTK snapshot must activate the provider");
+    check(tree == sim.accessibility_tree_json(), "GTK and simulator fragment snapshots must match");
+    check(tree.find("\"heading_level\":5,\"role_description\":\"Section\"") != std::string::npos &&
+          tree.find("\"value\":\"Three entries\"") != std::string::npos &&
+          tree.find("\"bounds\":{\"x\":5,\"y\":0,\"w\":100,\"h\":10}") != std::string::npos,
+          "GTK snapshot must preserve heading metadata and clipped viewport bounds");
+    const size_t inspected = calls;
+    sim.set_assistive_tech_active(false);
+    sim.scroll_node(scroll, 0, 40);
+    host.apply_mount_batch(sim.last_batch());
+    check(!sim.assistive_tech_active() && calls == inspected, "inactive GTK frames must stay lazy");
+    check(host.accessibility_tree_json().find("stable_key") == std::string::npos,
+          "offscreen fragments must be clipped out");
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--virtual-accessibility") {
+        test_virtual_accessibility();
+        return EXIT_SUCCESS;
+    }
 #if defined(KOVAR_HAVE_GTK4) && defined(__linux__)
     // Exercise the GTK dialog behind GtkFileChooserNative without an external portal.
     g_setenv("GTK_USE_PORTAL", "0", TRUE);
