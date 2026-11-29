@@ -6,7 +6,7 @@ import std.collections.{Vec}
 import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte}
 import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, parse_i64, starts_with}
 
-import x.ui.tui.cell_buffer.{ansi_escape, decode_utf8, encode_utf8}
+import x.ui.tui.cell_buffer.{ansi_escape, decode_utf8_prefix, encode_utf8}
 
 pub enum KeyCode {
     None,
@@ -70,10 +70,6 @@ fn paste_end() -> String {
     return ansi_escape() ++ "[201~"
 }
 
-fn byte_is_digit(value: i64) -> bool {
-    return value >= 48 && value <= 57
-}
-
 fn parse_field(text: String, wanted: i32) -> i32 {
     let size = byte_len(text)
     let mut field: i32 = 0
@@ -92,7 +88,7 @@ fn parse_field(text: String, wanted: i32) -> i32 {
                     start as i64,
                     index as i64,
                 )) orelse { return -1 }
-                return value as i32
+                return if value >= 0 && value <= 2147483647 { value as i32 } else { -1 }
             }
             field += 1
             start = index + 1
@@ -164,17 +160,11 @@ fn normalize_paste(text: String) -> String {
     return unsafe { keel_buf_as_str(buffer) } ++ ""
 }
 
-fn utf8_prefix_length(first: i64) -> i32 {
-    if first >= 0xc2 && first <= 0xdf {
-        return 2
+fn decoded_text(text: String, offset: i64, code: u32, bytes: i32) -> String {
+    if code == 0xfffd && bytes == 1 {
+        return "�"
     }
-    if first >= 0xe0 && first <= 0xef {
-        return 3
-    }
-    if first >= 0xf0 && first <= 0xf4 {
-        return 4
-    }
-    return 1
+    return byte_slice(text, offset, offset + bytes as i64)
 }
 
 fn mouse_event(button_bits: i32, x: i32, y: i32, released: bool) -> InputEvent {
@@ -209,6 +199,7 @@ fn mouse_event(button_bits: i32, x: i32, y: i32, released: bool) -> InputEvent {
 pub struct InputParser {
     pending: String = "",
     paste: bool = false,
+    skip_lf: bool = false,
 }
 
 impl InputParser {
@@ -263,6 +254,10 @@ impl InputParser {
                 final = byte
                 break
             }
+            if byte < 0x20 || byte > 0x3f {
+                self.consume(final_index as i32)
+                return true
+            }
             final_index += 1
         }
         if final == 0 {
@@ -285,23 +280,24 @@ impl InputParser {
             let button = parse_field(fields, 0)
             let x = parse_field(fields, 1)
             let y = parse_field(fields, 2)
-            if button >= 0 && x >= 0 && y >= 0 {
+            if (final == 77 || final == 109) && button >= 0 && x > 0 && y > 0 {
                 events.push(mouse_event(button, x, y, final == 109))
             }
             self.consume((final_index + 1) as i32)
             return true
         }
+        let modifiers = modifier_field(params)
         match final {
-            65 => events.push(apply_modifiers(key_event(KeyCode.Up), params)),
-            66 => events.push(apply_modifiers(key_event(KeyCode.Down), params)),
-            67 => events.push(apply_modifiers(key_event(KeyCode.Right), params)),
-            68 => events.push(apply_modifiers(key_event(KeyCode.Left), params)),
-            70 => events.push(apply_modifiers(key_event(KeyCode.End), params)),
-            72 => events.push(apply_modifiers(key_event(KeyCode.Home), params)),
+            65 => events.push(apply_modifiers(key_event(KeyCode.Up), modifiers)),
+            66 => events.push(apply_modifiers(key_event(KeyCode.Down), modifiers)),
+            67 => events.push(apply_modifiers(key_event(KeyCode.Right), modifiers)),
+            68 => events.push(apply_modifiers(key_event(KeyCode.Left), modifiers)),
+            70 => events.push(apply_modifiers(key_event(KeyCode.End), modifiers)),
+            72 => events.push(apply_modifiers(key_event(KeyCode.Home), modifiers)),
             73 => events.push(InputEvent { kind: InputEventKind.FocusIn }),
             79 => events.push(InputEvent { kind: InputEventKind.FocusOut }),
             90 => {
-                let event = key_event(KeyCode.Tab)
+                let event = apply_modifiers(key_event(KeyCode.Tab), modifiers)
                 events.push(InputEvent { shift: true,..event })
             },
             126 => {
@@ -331,8 +327,8 @@ impl InputParser {
                     },
                     _ => key_event(KeyCode.None),
                 }
-                if code != 200 && code != 201 {
-                    events.push(apply_modifiers(event, modifier_field(params)))
+                if event.key != KeyCode.None {
+                    events.push(apply_modifiers(event, modifiers))
                 }
             },
             _ => {},
@@ -429,17 +425,13 @@ impl InputParser {
             self.consume(2)
             return true
         }
-        let needed = utf8_prefix_length(second)
-        if size < 1 + needed as i64 {
-            return false
-        }
-        let scalar = decode_utf8(self.pending, 1)
+        let scalar = decode_utf8_prefix(self.pending, 1)
         if scalar.bytes <= 0 {
             return false
         }
         events.push(InputEvent {
             alt: true,
-            ..text_event(byte_slice(self.pending, 1, 1 + scalar.bytes as i64), scalar.code),
+            ..text_event(decoded_text(self.pending, 1, scalar.code, scalar.bytes), scalar.code),
         })
         self.consume(1 + scalar.bytes)
         return true
@@ -453,11 +445,8 @@ impl InputParser {
             return true
         }
         if byte == 13 {
-            if byte_len(self.pending) >= 2 && byte_at(self.pending, 1) == 10 {
-                self.consume(2)
-            } else {
-                self.consume(1)
-            }
+            self.skip_lf = true
+            self.consume(1)
             events.push(key_event(KeyCode.Enter))
             return true
         }
@@ -490,12 +479,8 @@ impl InputParser {
             self.consume(1)
             return true
         }
-        if byte < 0 || byte > 127 {
-            let needed = utf8_prefix_length(byte)
-            if byte_len(self.pending) < needed as i64 {
-                return false
-            }
-            let scalar = decode_utf8(self.pending, 0)
+        if byte > 127 {
+            let scalar = decode_utf8_prefix(self.pending, 0)
             if scalar.bytes <= 0 {
                 return false
             }
@@ -503,7 +488,7 @@ impl InputParser {
                 self.consume(scalar.bytes)
                 return true
             }
-            events.push(text_event(byte_slice(self.pending, 0, scalar.bytes as i64), scalar.code))
+            events.push(text_event(decoded_text(self.pending, 0, scalar.code, scalar.bytes), scalar.code))
             self.consume(scalar.bytes)
             return true
         }
@@ -521,6 +506,14 @@ impl InputParser {
                 continue
             }
             let first = byte_at(self.pending, 0)
+            if self.skip_lf {
+                self.skip_lf = false
+                if first == 10 {
+                    self.consume(1)
+                    progressed = true
+                    continue
+                }
+            }
             if first == 27 {
                 if byte_len(self.pending) < 2 {
                     return
@@ -563,6 +556,7 @@ impl InputParser {
         }
         self.pending = ""
         self.paste = false
+        self.skip_lf = false
         return events
     }
 }

@@ -139,12 +139,46 @@ fn incomplete_sequences_flush_deterministically() -> void {
     assert_eq(trailing.index_get(0).text, "z")
 }
 
+fn recovers_at_byte_boundaries() -> void {
+    let mut parser = InputParser.create()
+    let enter = parser.feed("\r")
+    defer enter.destroy()
+    assert_eq(enter.len(), 1)
+    assert_eq(enter.index_get(0).key, KeyCode.Enter)
+    let after_cr = parser.feed("\nx\n")
+    defer after_cr.destroy()
+    assert_eq(after_cr.len(), 2)
+    assert_eq(after_cr.index_get(0).text, "x")
+    assert_eq(after_cr.index_get(1).key, KeyCode.Enter)
+
+    let utf8_lead = byte_slice(encode_utf8(0x1f600), 0, 1)
+    let pending = parser.feed(utf8_lead)
+    defer pending.destroy()
+    assert_eq(pending.len(), 0)
+    let recovered = parser.feed("a")
+    defer recovered.destroy()
+    assert_eq(recovered.len(), 2)
+    assert_eq(recovered.index_get(0).text, "�")
+    assert_eq(recovered.index_get(1).text, "a")
+
+    let esc = ansi_escape()
+    let events = parser.feed(esc ++ "[1;" ++ esc ++ "[2A" ++ esc ++ "[1;6Z" ++ esc ++ "[<65;2;3H")
+    defer events.destroy()
+    assert_eq(events.len(), 2)
+    assert_eq(events.index_get(0).key, KeyCode.Up)
+    assert_eq(events.index_get(0).shift, false)
+    assert_eq(events.index_get(1).key, KeyCode.Tab)
+    assert_eq(events.index_get(1).shift, true)
+    assert_eq(events.index_get(1).ctrl, true)
+}
+
 fn run_all() -> void {
     split_csi_and_utf8_chunks()
     special_keys_and_modifiers()
     bracketed_paste_is_streaming()
     sgr_and_x10_mouse_events()
     incomplete_sequences_flush_deterministically()
+    recovers_at_byte_boundaries()
 }
 
 fn main() -> void {

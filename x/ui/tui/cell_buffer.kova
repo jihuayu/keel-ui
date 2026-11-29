@@ -96,6 +96,15 @@ fn replacement_character() -> u32 {
 // Decode one UTF-8 scalar. Invalid prefixes advance by one byte and decode to
 // U+FFFD, which keeps a streaming caller making progress through corrupt input.
 pub fn decode_utf8(text: String, offset: i64) -> Utf8Scalar {
+    let scalar = decode_utf8_prefix(text, offset)
+    if scalar.bytes == 0 && offset >= 0 && offset < byte_len(text) {
+        return Utf8Scalar { code: replacement_character(), bytes: 1 }
+    }
+    return scalar
+}
+
+// A valid but incomplete prefix consumes zero bytes.
+pub fn decode_utf8_prefix(text: String, offset: i64) -> Utf8Scalar {
     let size = byte_len(text)
     if offset < 0 || offset >= size {
         return Utf8Scalar { code: replacement_character(), bytes: 0 }
@@ -108,22 +117,22 @@ pub fn decode_utf8(text: String, offset: i64) -> Utf8Scalar {
         return Utf8Scalar { code: replacement_character(), bytes: 1 }
     }
     let width: i32 = if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 }
-    if offset + width as i64 > size {
-        return Utf8Scalar { code: replacement_character(), bytes: 1 }
-    }
     let mut code = first & (127 >> width as i64)
     let mut index: i32 = 1
     while index < width {
+        if offset + index as i64 >= size {
+            return Utf8Scalar { code: replacement_character(), bytes: 0 }
+        }
         let next = byte_at(text, offset + index as i64)
         if next < 128 || next > 191 {
             return Utf8Scalar { code: replacement_character(), bytes: 1 }
         }
+        if index == 1 && ((first == 0xe0 && next < 0xa0) || (first == 0xed && next >= 0xa0) ||
+            (first == 0xf0 && next < 0x90) || (first == 0xf4 && next >= 0x90)) {
+            return Utf8Scalar { code: replacement_character(), bytes: 1 }
+        }
         code = code * 64 + next - 128
         index += 1
-    }
-    if (width == 3 && code < 2048) || (width == 4 && code < 65536) ||
-    (code >= 55296 && code <= 57343) || code > 1114111 {
-        return Utf8Scalar { code: replacement_character(), bytes: 1 }
     }
     return Utf8Scalar { code: code as u32, bytes: width }
 }
