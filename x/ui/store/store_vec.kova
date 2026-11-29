@@ -80,17 +80,24 @@ impl[K: HashKey, T] StoreVec[K, T] {
     }
 
     // Construct the row's lenses inside its owner. A duplicate key leaves the
-    // existing row and the order revision intact. The callback only mounts
-    // fields and must leave the list unchanged.
+    // existing row and the order revision intact. Projection can flush effects
+    // that change membership, so commit only after it returns.
     pub fn append(self, write: WriteCtx, key: K, project: fn(WriteCtx) -> T) -> Option[T] {
         if self.rows.get(key).is_some() { return None }
-        let revision = self.next_revision(write) orelse { return None }
         let mut graph = write
         let previous = graph.current_owner()
         let owner = graph.push_owner_under(self.owner) orelse { return None }
         let fields = project(graph)
         graph.restore_owner(previous)
 
+        if self.rows.get(key).is_some() {
+            let _ = graph.dispose_owner(owner)
+            return None
+        }
+        let revision = self.next_revision(graph) orelse {
+            let _ = graph.dispose_owner(owner)
+            return None
+        }
         let _ = self.rows.insert(key, StoreRow[T] { fields: fields, owner: owner, token: revision })
         self.order.push(OrderedKey[K] { key: key, token: revision })
         let _ = graph.set_i64(self.revision, revision)

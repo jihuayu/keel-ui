@@ -16,6 +16,47 @@ fn project(write: WriteCtx) -> Row {
     return Row { value: Lens[i64].create(write, 0) }
 }
 
+@no_suspend fn compute_append(_track: TrackCtx, _ctx: i64) -> i64 { return 0 }
+
+fn append_inner(write: WriteCtx, _value: i64, ctx: i64) {
+    let rows = unsafe { ptr_load[StoreVec[String, Row]](ctx, 0) }
+    assert(rows.append(write, "inner", project).is_some())
+}
+
+fn project_and_flush(write: WriteCtx) -> Row {
+    let row = project(write)
+    assert(store_batch(write, |_batch: WriteCtx| {}))
+    return row
+}
+
+fn verify_reentrant_append(mut write: WriteCtx, key: String) {
+    let rows = StoreVec[String, Row].create(write)
+    let baseline = write.active_nodes()
+    let ctx = unsafe { malloc(sizeof[StoreVec[String, Row]]()) }
+    defer { unsafe { free(ctx) } }
+    unsafe { ptr_store[StoreVec[String, Row]](ctx, 0, rows) }
+    let watch = write.push_owner()
+    let _ = write.create_effect(compute_append, append_inner, ctx)
+    write.pop_owner()
+
+    let outer = rows.append(write, key, project_and_flush)
+    assert(write.dispose_owner(watch))
+    if key == "inner" {
+        assert(outer.is_none())
+    } else {
+        assert(outer.is_some())
+        assert_eq(rows.len(), 2)
+        assert_eq(rows.key_at(1) orelse "", key)
+        assert(rows.remove(write, key))
+    }
+    assert_eq(rows.len(), 1)
+    assert_eq(rows.key_at(0) orelse "", "inner")
+    assert(rows.row("inner").is_some())
+    assert_eq(write.active_nodes(), baseline + 1)
+    rows.destroy(write)
+    assert_eq(write.active_nodes(), 0)
+}
+
 @no_suspend fn read_other(track: TrackCtx, ctx: i64) -> i64 {
     let mut p = unsafe { ptr_load[Probe](ctx, 0) }
     p.row_runs += 1
@@ -132,6 +173,8 @@ fn main() {
     with (mem: arena) {
         let mut graph = ReactiveGraph.create()
         graph.with_write(verify)
+        graph.with_write(|write: WriteCtx| { verify_reentrant_append(write, "outer") })
+        graph.with_write(|write: WriteCtx| { verify_reentrant_append(write, "inner") })
         graph.destroy()
     }
 }
