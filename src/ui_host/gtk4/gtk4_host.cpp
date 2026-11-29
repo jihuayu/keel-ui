@@ -1014,6 +1014,7 @@ struct GtkTransferRead {
     GCancellable* cancel = nullptr;
     gulong changed = 0;
     size_t index = 0;
+    bool open_failed = false;
     size_t remaining = ui::kMaxTransferBytes;
     std::array<const char*, 2> native{};
     ui::TransferItem item;
@@ -1038,6 +1039,8 @@ struct GtkTransferRead {
         if (self->cancel && g_cancellable_is_cancelled(self->cancel))
             return finish(std::move(self), std::nullopt);
         if (self->index == self->formats.size()) {
+            if (self->open_failed && self->item.formats.empty())
+                return finish(std::move(self), std::nullopt);
             ui::TransferData result;
             try {
                 if (!self->item.formats.empty()) result.push_back(std::move(self->item));
@@ -1061,6 +1064,7 @@ struct GtkTransferRead {
             ? gdk_clipboard_read_finish(GDK_CLIPBOARD(source), result, &mime, nullptr)
             : gdk_drop_read_finish(GDK_DROP(source), result, &mime, nullptr);
         if (self->stream) return read_chunk(std::move(self));
+        self->open_failed = true;
         ++self->index;
         next(std::move(self));
     }

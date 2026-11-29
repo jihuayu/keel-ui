@@ -984,15 +984,27 @@ void test_native_transfer() {
     auto* display = gtk_widget_get_display(host.native_root());
     auto* clipboard = GDK_CLIPBOARD(g_object_new(GDK_TYPE_CLIPBOARD, "display", display, nullptr));
     const auto transfer = host_transfer(host, clipboard);
-    g_object_unref(clipboard);
+    const auto check_read = [&](const TransferData& items) {
+        bool done = false;
+        transfer.read_clipboard([&](auto data) { check(data == items); done = true; });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!done && std::chrono::steady_clock::now() < deadline) {
+            g_main_context_iteration(nullptr, FALSE);
+        }
+        check(done, "GdkClipboard did not complete the read");
+    };
+    check_read({});
     check(transfer.write_clipboard(expected));
-    bool done = false;
-    transfer.read_clipboard([&](auto data) { check(data == expected); done = true; });
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (!done && std::chrono::steady_clock::now() < deadline) {
-        g_main_context_iteration(nullptr, FALSE);
-    }
-    check(done, "GdkClipboard did not complete the multi-MIME read");
+    check_read(expected);
+
+    // Advertise a zero-byte representation without the Keel envelope.
+    auto* bytes = g_bytes_new_static("", 0);
+    auto* provider = gdk_content_provider_new_for_bytes("text/plain", bytes);
+    g_bytes_unref(bytes);
+    check(gdk_clipboard_set_content(clipboard, provider));
+    g_object_unref(provider);
+    check_read({{{{"text/plain", {}}}}});
+    g_object_unref(clipboard);
 }
 
 void test_custom_text_input() {
@@ -2025,11 +2037,11 @@ int main() {
         test_prepared_text,
 #if defined(KOVAR_HAVE_GTK4)
         test_input_rebinding,
+        test_native_transfer,
         test_native_text_typography,
         test_native_text_wraps_at_content_width,
         test_native_scroll_composite_updates,
         test_custom_text_input,
-        test_native_transfer,
 #endif
         test_ime_deferral,
         test_scroll_offsets,
