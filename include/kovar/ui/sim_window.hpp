@@ -343,6 +343,10 @@ bool set_drag_data(MacOsNativeHost& host, const ui::TransferData& data);
 bool bind_drop_target(Gtk4NativeHost& host, std::weak_ptr<ui::SimWindow> scene);
 bool set_drag_data(Gtk4NativeHost& host, const ui::TransferData& data);
 
+[[nodiscard]] ui::Transfer host_transfer(Win32NativeHost& host);
+bool bind_drop_target(Win32NativeHost& host, std::weak_ptr<ui::SimWindow> scene);
+bool set_drag_data(Win32NativeHost& host, const ui::TransferData& data);
+
 } // namespace kovar::ui_host
 
 // The application passes a borrowed pointer to a UI-thread Transfer endpoint

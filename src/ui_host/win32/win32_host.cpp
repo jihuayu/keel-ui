@@ -37,6 +37,7 @@
 #include <imm.h>
 #include <msctf.h>
 #include <wrl/client.h>
+#include "win32_transfer.hpp"
 
 // The Windows SDK declares this interface. Some MinGW headers omit it.
 #ifndef __ITfContextOwner_INTERFACE_DEFINED__
@@ -447,6 +448,35 @@ void refresh_input_cursor(HWND window) {
     if (!GetCursorPos(&cursor)) return;
     if (WindowFromPoint(cursor) == window || GetCapture() == window)
         SendMessageW(window, WM_SETCURSOR, reinterpret_cast<WPARAM>(window), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+}
+
+bool handle_transfer_input(HWND window, UINT message, WPARAM buttons, LPARAM position,
+                           float scale, const WinInputBinding& input) {
+    auto* state = detail::WinTransferState::find(window);
+    if (!state) return false;
+    if (message == WM_LBUTTONDOWN) {
+        state->down = POINT{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
+    } else if (message == WM_LBUTTONUP || message == WM_CANCELMODE || message == WM_CAPTURECHANGED) {
+        state->down.reset();
+    }
+    if (message != WM_MOUSEMOVE || !(buttons & MK_LBUTTON) || !state->down || !state->pending_drag)
+        return false;
+    const POINT point{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
+    if (std::abs(point.x - state->down->x) < GetSystemMetrics(SM_CXDRAG) &&
+        std::abs(point.y - state->down->y) < GetSystemMetrics(SM_CYDRAG)) return false;
+    detail::OleApartment apartment;
+    if (!apartment) return false;
+    auto data = std::move(state->pending_drag);
+    state->down.reset();
+    if (const auto scene = input ? input->scene.lock() : nullptr; scene && scene->has_pointer_capture())
+        scene->pointer_event({ui::PointerKind::Cancel, point.x / scale, point.y / scale});
+    if (GetCapture() == window) ReleaseCapture();
+    if (!IsWindow(window)) return true;
+    Microsoft::WRL::ComPtr<IDropSource> source;
+    source.Attach(new detail::NativeDropSource);
+    DWORD effect = DROPEFFECT_NONE;
+    (void)DoDragDrop(data.Get(), source.Get(), DROPEFFECT_COPY, &effect);
+    return true;
 }
 
 thread_local const MSG* translated_key = nullptr;
@@ -1722,6 +1752,10 @@ struct Win32NativeHost::Impl {
             }
             return TRUE;
         }
+        if (message == WM_DESTROY || message == WM_NCDESTROY) {
+            detail::WinTransferState::close(window);
+            delete static_cast<WinInputBinding*>(RemovePropW(window, kRichInputProperty));
+        }
         if (self != nullptr) {
             return self->handle_window_message(window, message, wparam, lparam);
         }
@@ -1749,13 +1783,16 @@ struct Win32NativeHost::Impl {
                                   WPARAM wparam, LPARAM lparam) {
         try {
             if (!confirmation) {
-                if (const auto input = win_input(window)) {
+                const auto input = win_input(window);
+                std::optional<LRESULT> result;
+                if (input) {
                     const bool translated = translated_key && translated_key->hwnd == window &&
                         translated_key->message == message && translated_key->wParam == wparam &&
                         translated_key->lParam == lparam;
-                    if (auto result = input->event(window, message, wparam, lparam, dpi / 96.0f, translated))
-                        return *result;
+                    result = input->event(window, message, wparam, lparam, dpi / 96.0f, translated);
                 }
+                if (handle_transfer_input(window, message, wparam, lparam, dpi / 96.0f, input)) return 0;
+                if (result) return *result;
             }
             if (auto result = text_input_message(window, message, wparam, lparam)) return *result;
         } catch (...) {
@@ -1853,7 +1890,6 @@ struct Win32NativeHost::Impl {
             if (options.window_mode == Win32WindowMode::Interactive) PostQuitMessage(0);
             return 0;
         case WM_NCDESTROY: {
-            delete static_cast<WinInputBinding*>(RemovePropW(window, kRichInputProperty));
             const LRESULT result = DefWindowProcW(window, message, wparam, lparam);
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
             if (hwnd == window) hwnd = nullptr;
@@ -2045,6 +2081,7 @@ struct Win32NativeHost::Impl {
         gpu_timer = false;
         editors.clear();
         if (window != nullptr) {
+            detail::WinTransferState::close(window);
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
             DestroyWindow(window);
         }
@@ -2842,6 +2879,82 @@ bool bind_input(Win32NativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
 #else
     (void)host;
     (void)scene;
+    return false;
+#endif
+}
+
+ui::Transfer host_transfer(Win32NativeHost&) {
+#ifdef _WIN32
+    return {
+        .write_clipboard = [](const ui::TransferData& data) {
+            detail::OleApartment apartment;
+            if (!apartment) return false;
+            const auto object = detail::make_clipboard_object(data);
+            return object && SUCCEEDED(OleSetClipboard(object.Get())) && SUCCEEDED(OleFlushClipboard());
+        },
+        .read_clipboard = [](ui::TransferRead complete) {
+            detail::OleApartment apartment;
+            Microsoft::WRL::ComPtr<IDataObject> object;
+            if (!apartment || FAILED(OleGetClipboard(&object)) || !object) {
+                complete(std::nullopt);
+                return;
+            }
+            complete(detail::read_clipboard_object(*object.Get()));
+        },
+    };
+#else
+    return {};
+#endif
+}
+
+bool bind_drop_target(Win32NativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
+#ifdef _WIN32
+    const auto window = static_cast<HWND>(host.native_window_handle());
+    if (!window || GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId()) return false;
+    if (scene.expired()) {
+        if (auto* state = detail::WinTransferState::find(window)) state->unbind_drop(window);
+        return true;
+    }
+    auto* state = detail::WinTransferState::get(window);
+    if (!state) return false;
+    if (state->target) {
+        state->target->set_scene(std::move(scene));
+        return true;
+    }
+    auto apartment = std::make_unique<detail::OleApartment>();
+    if (!*apartment) return false;
+    Microsoft::WRL::ComPtr<detail::NativeDropTarget> target;
+    target.Attach(new detail::NativeDropTarget(window, +[](HWND window) noexcept {
+        return window_dpi(window) / 96.0f;
+    }, std::move(scene)));
+    if (FAILED(RegisterDragDrop(window, target.Get()))) return false;
+    state->target = std::move(target);
+    state->target_apartment = std::move(apartment);
+    return true;
+#else
+    (void)host;
+    (void)scene;
+    return false;
+#endif
+}
+
+bool set_drag_data(Win32NativeHost& host, const ui::TransferData& data) {
+#ifdef _WIN32
+    const auto window = static_cast<HWND>(host.native_window_handle());
+    if (!window || GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId()) return false;
+    if (data.empty()) {
+        if (auto* state = detail::WinTransferState::find(window)) state->pending_drag.Reset();
+        return true;
+    }
+    auto object = detail::make_clipboard_object(data);
+    if (!object) return false;
+    auto* state = detail::WinTransferState::get(window);
+    if (!state) return false;
+    state->pending_drag = std::move(object);
+    return true;
+#else
+    (void)host;
+    (void)data;
     return false;
 #endif
 }

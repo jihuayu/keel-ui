@@ -27,6 +27,7 @@
 #include <objbase.h>
 #include <imm.h>
 #include <msctf.h>
+#include "../src/ui_host/win32/win32_transfer.hpp"
 #endif
 
 namespace {
@@ -1608,6 +1609,24 @@ void test_settings_fixture() {
     check(host.agent_bridge() == nullptr);
 }
 
+#ifdef _WIN32
+void test_ole_transfer_data_object() {
+    const TransferData expected{
+        {{{"text/plain", {'c', 'a', 'f', 0xc3, 0xa9}}, {"text/html", {'<', 'p', '>'}},
+          {"application/x-keel-table", {0, 2, 0xff}}}},
+        {{{"image/png", {0x89, 'P', 'N', 'G', 0}}, {"image/webp", {'R', 'I', 'F', 'F', 0}}}},
+    };
+    const auto object = detail::make_clipboard_object(expected);
+    check(object && detail::read_clipboard_object(*object.Get()) == expected);
+    const auto offer = detail::clipboard_offer(*object.Get());
+    check(offer.contains("application/x-keel-table") && offer.contains("image/png"));
+    const auto html = detail::read_medium(*object.Get(), detail::clipboard_format("HTML Format"), 1024);
+    check(html && detail::html_fragment(*html) == expected[0].formats.at("text/html"));
+    const auto text = detail::read_medium(*object.Get(), CF_UNICODETEXT, 1024);
+    check(text && detail::utf8_clipboard_text(*text) == expected[0].formats.at("text/plain"));
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -1630,6 +1649,7 @@ int main() {
     test_agent_binding_lifetime();
     test_settings_fixture();
 #ifdef _WIN32
+    test_ole_transfer_data_object();
     test_webview_binding_can_replace_and_remove_itself_during_paint();
     test_accessory_recreation_com_lifetime();
     test_subtree_pixels();
