@@ -338,6 +338,11 @@ bool bind_drop_target(MacOsNativeHost& host, std::weak_ptr<ui::SimWindow> scene,
 // Arm the next primary-button drag. Empty data clears the source.
 bool set_drag_data(MacOsNativeHost& host, const ui::TransferData& data);
 
+// The default is the clipboard belonging to the host's display.
+[[nodiscard]] ui::Transfer host_transfer(Gtk4NativeHost& host, void* clipboard = nullptr);
+bool bind_drop_target(Gtk4NativeHost& host, std::weak_ptr<ui::SimWindow> scene);
+bool set_drag_data(Gtk4NativeHost& host, const ui::TransferData& data);
+
 } // namespace kovar::ui_host
 
 // The application passes a borrowed pointer to a UI-thread Transfer endpoint

@@ -957,6 +957,182 @@ struct GtkRichInput {
     }
 };
 
+using GtkMimeList = std::vector<std::pair<std::string, std::string>>;
+
+GtkMimeList transfer_mimes(GdkContentFormats* formats) {
+    gsize count = 0;
+    const auto types = gdk_content_formats_get_mime_types(formats, &count);
+    GtkMimeList result;
+    if (gdk_content_formats_contain_mime_type(formats, ui::kTransferEnvelope.data()))
+        result.emplace_back(ui::kTransferEnvelope, ui::kTransferEnvelope);
+    for (gsize i = 0; i < count && result.size() < 65; ++i) {
+        const std::string_view native = types[i];
+        const auto mime = native == "text/plain;charset=utf-8" || native == "UTF8_STRING"
+            ? std::string_view("text/plain") : native;
+        if (!ui::transfer_mime_supported(mime)) continue;
+        const auto found = std::ranges::find(result, mime, &GtkMimeList::value_type::first);
+        if (found == result.end()) result.emplace_back(mime, native);
+        else if (native == mime) found->second = native;
+    }
+    return result;
+}
+
+GdkContentProvider* transfer_provider(const ui::TransferData& data) {
+    const auto envelope = ui::encode_transfer(data);
+    if (!envelope || data.empty()) return nullptr;
+    std::map<std::string, const ui::TransferBytes*, std::less<>> formats;
+    formats.emplace(ui::kTransferEnvelope, &*envelope);
+    for (const auto& item : data)
+        for (const auto& [mime, bytes] : item.formats) formats.try_emplace(mime, &bytes);
+    if (const auto plain = formats.find("text/plain"); plain != formats.end())
+        formats.emplace("text/plain;charset=utf-8", plain->second);
+    std::vector<GdkContentProvider*> providers;
+    providers.reserve(formats.size());
+    for (const auto& [mime, bytes] : formats) {
+        auto* value = g_bytes_new(bytes->data(), bytes->size());
+        providers.push_back(gdk_content_provider_new_for_bytes(mime.c_str(), value));
+        g_bytes_unref(value);
+    }
+    return gdk_content_provider_new_union(providers.data(), providers.size());
+}
+
+// Read each advertised type without blocking the display's dispatch thread.
+struct GtkTransferRead {
+    GObject* source;
+    GtkMimeList formats;
+    ui::TransferRead complete;
+    GInputStream* stream = nullptr;
+    GCancellable* cancel = nullptr;
+    gulong changed = 0;
+    size_t index = 0;
+    size_t remaining = ui::kMaxTransferBytes;
+    std::array<const char*, 2> native{};
+    ui::TransferItem item;
+    ui::TransferBytes bytes;
+
+    GtkTransferRead(GObject* value, GtkMimeList types, ui::TransferRead callback)
+        : source(G_OBJECT(g_object_ref(value))), formats(std::move(types)), complete(std::move(callback)) {}
+
+    ~GtkTransferRead() {
+        if (changed) g_signal_handler_disconnect(source, changed);
+        g_clear_object(&cancel);
+        g_clear_object(&stream);
+        g_object_unref(source);
+    }
+
+    static void finish(std::unique_ptr<GtkTransferRead> self, std::optional<ui::TransferData> data) noexcept {
+        try { self->complete(std::move(data)); }
+        catch (...) {}
+    }
+
+    static void next(std::unique_ptr<GtkTransferRead> self) noexcept {
+        if (self->cancel && g_cancellable_is_cancelled(self->cancel))
+            return finish(std::move(self), std::nullopt);
+        if (self->index == self->formats.size()) {
+            ui::TransferData result;
+            try {
+                if (!self->item.formats.empty()) result.push_back(std::move(self->item));
+            } catch (...) { return finish(std::move(self), std::nullopt); }
+            return finish(std::move(self), std::move(result));
+        }
+        self->native[0] = self->formats[self->index].second.c_str();
+        auto* read = self.release();
+        if (GDK_IS_CLIPBOARD(read->source))
+            gdk_clipboard_read_async(GDK_CLIPBOARD(read->source), read->native.data(),
+                                     G_PRIORITY_DEFAULT, read->cancel, opened, read);
+        else
+            gdk_drop_read_async(GDK_DROP(read->source), read->native.data(),
+                                G_PRIORITY_DEFAULT, read->cancel, opened, read);
+    }
+
+    static void opened(GObject* source, GAsyncResult* result, gpointer data) noexcept {
+        auto self = std::unique_ptr<GtkTransferRead>(static_cast<GtkTransferRead*>(data));
+        const char* mime = nullptr;
+        self->stream = GDK_IS_CLIPBOARD(source)
+            ? gdk_clipboard_read_finish(GDK_CLIPBOARD(source), result, &mime, nullptr)
+            : gdk_drop_read_finish(GDK_DROP(source), result, &mime, nullptr);
+        if (self->stream) return read_chunk(std::move(self));
+        ++self->index;
+        next(std::move(self));
+    }
+
+    static void read_chunk(std::unique_ptr<GtkTransferRead> self) noexcept {
+        auto* read = self.release();
+        g_input_stream_read_bytes_async(read->stream, 64 * 1024, G_PRIORITY_DEFAULT, read->cancel,
+                                        chunk, read);
+    }
+
+    static void chunk(GObject* source, GAsyncResult* result, gpointer data) noexcept {
+        auto self = std::unique_ptr<GtkTransferRead>(static_cast<GtkTransferRead*>(data));
+        auto value = std::unique_ptr<GBytes, decltype(&g_bytes_unref)>(
+            g_input_stream_read_bytes_finish(G_INPUT_STREAM(source), result, nullptr), g_bytes_unref);
+        try {
+            if (!value || (self->cancel && g_cancellable_is_cancelled(self->cancel)))
+                return finish(std::move(self), std::nullopt);
+            gsize size = 0;
+            const auto* bytes = static_cast<const uint8_t*>(g_bytes_get_data(value.get(), &size));
+            if (size) {
+                if (self->bytes.size() > self->remaining || size > self->remaining - self->bytes.size())
+                    return finish(std::move(self), std::nullopt);
+                self->bytes.insert(self->bytes.end(), bytes, bytes + size);
+                return read_chunk(std::move(self));
+            }
+            const auto& [mime, native] = self->formats[self->index++];
+            if (mime == ui::kTransferEnvelope) {
+                if (auto decoded = ui::decode_transfer(self->bytes))
+                    return finish(std::move(self), std::move(decoded));
+            } else {
+                const size_t used = 12 + mime.size() + self->bytes.size();
+                if (used > self->remaining) return finish(std::move(self), std::nullopt);
+                self->remaining -= used;
+                self->item.formats.emplace(mime, std::move(self->bytes));
+            }
+            self->bytes.clear();
+            g_clear_object(&self->stream);
+            next(std::move(self));
+        } catch (...) {
+            if (self) finish(std::move(self), std::nullopt);
+        }
+    }
+};
+
+void start_transfer_read(GObject* source, GtkMimeList formats, ui::TransferRead complete) {
+    auto read = std::make_unique<GtkTransferRead>(source, std::move(formats), std::move(complete));
+    if (GDK_IS_CLIPBOARD(source)) {
+        read->cancel = g_cancellable_new();
+        read->changed = g_signal_connect_swapped(source, "changed", G_CALLBACK(g_cancellable_cancel), read->cancel);
+    }
+    GtkTransferRead::next(std::move(read));
+}
+
+struct GtkDropBinding {
+    std::weak_ptr<ui::SimWindow> scene;
+    float x = 0, y = 0;
+};
+
+using GtkDropBindingRef = std::shared_ptr<GtkDropBinding>;
+constexpr auto kDropTargetKey = "kovar-drop-target";
+constexpr auto kDragSourceKey = "kovar-drag-source";
+
+GdkDragAction hover_drop(GtkDropTargetAsync*, GdkDrop* drop, double x, double y, gpointer opaque) {
+    const auto binding = *static_cast<GtkDropBindingRef*>(opaque);
+    binding->x = static_cast<float>(x);
+    binding->y = static_cast<float>(y);
+    const auto scene = binding->scene.lock();
+    if (!scene) return static_cast<GdkDragAction>(0);
+    try {
+        ui::TransferItem item;
+        for (const auto& [mime, format] : transfer_mimes(gdk_drop_get_formats(drop)))
+            if (mime != ui::kTransferEnvelope) item.formats.try_emplace(mime);
+        ui::TransferData offer;
+        if (!item.formats.empty()) offer.push_back(std::move(item));
+        if ((gdk_drop_get_actions(drop) & GDK_ACTION_COPY) &&
+            scene->drop_event({binding->x, binding->y, ui::DropPhase::Hover, std::move(offer)}))
+            return GDK_ACTION_COPY;
+    } catch (...) {}
+    return static_cast<GdkDragAction>(0);
+}
+
 class GtkSurfaceInput : public std::enable_shared_from_this<GtkSurfaceInput> {
 public:
     GtkSurfaceInput(GtkWidget* widget, GtkWidget* root, std::shared_ptr<const ui::TextInputClient> client)
@@ -2737,6 +2913,123 @@ bool bind_input(Gtk4NativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
 #else
     (void)host;
     (void)scene;
+    return false;
+#endif
+}
+
+ui::Transfer host_transfer(Gtk4NativeHost& host, void* clipboard) {
+#ifdef KOVAR_HAVE_GTK4
+    auto* root = host.native_root();
+    auto* native = clipboard ? GDK_CLIPBOARD(clipboard) : root ? gtk_widget_get_clipboard(root) : nullptr;
+    if (!native) return {};
+    const auto board = std::shared_ptr<GdkClipboard>(GDK_CLIPBOARD(g_object_ref(native)), g_object_unref);
+    return {
+        .write_clipboard = [board](const ui::TransferData& data) {
+            auto* provider = transfer_provider(data);
+            if (!provider) return false;
+            const bool result = gdk_clipboard_set_content(board.get(), provider);
+            g_object_unref(provider);
+            return result;
+        },
+        .read_clipboard = [board](ui::TransferRead complete) {
+            start_transfer_read(G_OBJECT(board.get()), transfer_mimes(gdk_clipboard_get_formats(board.get())),
+                                std::move(complete));
+        },
+    };
+#else
+    (void)host;
+    (void)clipboard;
+    return {};
+#endif
+}
+
+bool bind_drop_target(Gtk4NativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
+#ifdef KOVAR_HAVE_GTK4
+    auto* root = host.native_root();
+    if (!root) return false;
+    auto* controller = static_cast<GtkEventController*>(g_object_get_data(G_OBJECT(root), kDropTargetKey));
+    if (controller) {
+        g_object_set_data(G_OBJECT(root), kDropTargetKey, nullptr);
+        gtk_widget_remove_controller(root, controller);
+    }
+    if (scene.expired()) return true;
+    auto* target = gtk_drop_target_async_new(nullptr, GDK_ACTION_COPY);
+    auto* binding = new GtkDropBindingRef(std::make_shared<GtkDropBinding>(GtkDropBinding{std::move(scene)}));
+    g_object_set_data_full(G_OBJECT(target), kDropTargetKey, binding,
+                           +[](gpointer data) { delete static_cast<GtkDropBindingRef*>(data); });
+    g_signal_connect(target, "accept", G_CALLBACK(+[](GtkDropTargetAsync*, GdkDrop* drop, gpointer data) -> gboolean {
+        const auto live = *static_cast<GtkDropBindingRef*>(data);
+        try { return !live->scene.expired() && !transfer_mimes(gdk_drop_get_formats(drop)).empty(); }
+        catch (...) { return FALSE; }
+    }), binding);
+    g_signal_connect(target, "drag-enter", G_CALLBACK(hover_drop), binding);
+    g_signal_connect(target, "drag-motion", G_CALLBACK(hover_drop), binding);
+    g_signal_connect(target, "drag-leave", G_CALLBACK(+[](GtkDropTargetAsync*, GdkDrop*, gpointer data) {
+        const auto live = *static_cast<GtkDropBindingRef*>(data);
+        try {
+            if (const auto scene = live->scene.lock())
+                scene->drop_event({live->x, live->y, ui::DropPhase::Leave, {}});
+        } catch (...) {}
+    }), binding);
+    g_signal_connect(target, "drop", G_CALLBACK((+[](GtkDropTargetAsync*, GdkDrop* drop,
+                                                  double x, double y, gpointer data) -> gboolean {
+        const auto live = *static_cast<GtkDropBindingRef*>(data);
+        if (live->scene.expired() || !(gdk_drop_get_actions(drop) & GDK_ACTION_COPY)) return FALSE;
+        try {
+            auto formats = transfer_mimes(gdk_drop_get_formats(drop));
+            if (formats.empty()) return FALSE;
+            auto complete = [weak = std::weak_ptr<GtkDropBinding>(live), drop, x, y](auto items) {
+                bool accepted = false;
+                try {
+                    if (const auto active = weak.lock()) {
+                        if (const auto scene = active->scene.lock(); scene && items && !items->empty())
+                            accepted = scene->drop_event({float(x), float(y), ui::DropPhase::Drop, std::move(*items)});
+                    }
+                } catch (...) {}
+                gdk_drop_finish(drop, accepted ? GDK_ACTION_COPY : static_cast<GdkDragAction>(0));
+            };
+            start_transfer_read(G_OBJECT(drop), std::move(formats), std::move(complete));
+            return TRUE;
+        } catch (...) { return FALSE; }
+    })), binding);
+    gtk_widget_add_controller(root, GTK_EVENT_CONTROLLER(target));
+    g_object_set_data(G_OBJECT(root), kDropTargetKey, target);
+    return true;
+#else
+    (void)host;
+    (void)scene;
+    return false;
+#endif
+}
+
+bool set_drag_data(Gtk4NativeHost& host, const ui::TransferData& data) {
+#ifdef KOVAR_HAVE_GTK4
+    auto* root = host.native_root();
+    if (!root) return false;
+    auto* provider = data.empty() ? nullptr : transfer_provider(data);
+    if (!data.empty() && !provider) return false;
+    auto* source = static_cast<GtkDragSource*>(g_object_get_data(G_OBJECT(root), kDragSourceKey));
+    if (!source && !provider) return true;
+    if (!source) {
+        source = gtk_drag_source_new();
+        gtk_drag_source_set_actions(source, GDK_ACTION_COPY);
+        g_signal_connect(source, "prepare", G_CALLBACK(+[](GtkDragSource* drag,
+                                                          double, double, gpointer) -> GdkContentProvider* {
+            auto* content = gtk_drag_source_get_content(drag);
+            if (!content) return nullptr;
+            g_object_ref(content);
+            gtk_drag_source_set_content(drag, nullptr);
+            return content;
+        }), nullptr);
+        gtk_widget_add_controller(root, GTK_EVENT_CONTROLLER(source));
+        g_object_set_data(G_OBJECT(root), kDragSourceKey, source);
+    }
+    gtk_drag_source_set_content(source, provider);
+    if (provider) g_object_unref(provider);
+    return true;
+#else
+    (void)host;
+    (void)data;
     return false;
 #endif
 }

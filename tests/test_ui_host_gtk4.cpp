@@ -943,6 +943,32 @@ void test_native_text_wraps_at_content_width() {
 #endif
 
 #if defined(KOVAR_HAVE_GTK4)
+void test_native_transfer() {
+    Gtk4NativeHost host({100, 80});
+    if (!host.initialize_native()) return;
+    auto scene = std::make_shared<SimWindow>(Viewport{100, 80});
+    check(bind_drop_target(host, scene) && bind_drop_target(host, {}));
+    const TransferData expected{
+        {{{"text/plain", {'t', 'x', 't'}}, {"text/html", {'<', 'b', '>'}},
+          {"application/x-keel-grid", {0, 1, 0}}}},
+        {{{"image/jpeg", {0xff, 0xd8, 0}}}},
+    };
+    check(set_drag_data(host, expected) && set_drag_data(host, {}));
+    // Use an isolated GdkClipboard to leave the display clipboard untouched.
+    auto* display = gtk_widget_get_display(host.native_root());
+    auto* clipboard = GDK_CLIPBOARD(g_object_new(GDK_TYPE_CLIPBOARD, "display", display, nullptr));
+    const auto transfer = host_transfer(host, clipboard);
+    g_object_unref(clipboard);
+    check(transfer.write_clipboard(expected));
+    bool done = false;
+    transfer.read_clipboard([&](auto data) { check(data == expected); done = true; });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!done && std::chrono::steady_clock::now() < deadline) {
+        g_main_context_iteration(nullptr, FALSE);
+    }
+    check(done, "GdkClipboard did not complete the multi-MIME read");
+}
+
 void test_custom_text_input() {
     SimWindow sim({300, 160});
     const auto root = sim.create_node(kNoNode, primitive_box(View, 300, 160));
@@ -1976,6 +2002,7 @@ int main() {
         test_native_text_wraps_at_content_width,
         test_native_scroll_composite_updates,
         test_custom_text_input,
+        test_native_transfer,
 #endif
         test_ime_deferral,
         test_scroll_offsets,
