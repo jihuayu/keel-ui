@@ -1266,9 +1266,17 @@ static bool install_input_monitor(KovarInputRoot* root) {
 bool bind_input(MacOsNativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
     require_main_thread();
     auto* root = (__bridge KovarInputRoot*)host.native_view();
+    const auto previous = root->inputScene.lock();
+    const auto next = scene.lock();
+    if (next && !install_input_monitor(root)) return false;
     root->inputScene = std::move(scene);
+    if (previous && previous != next && previous->has_pointer_capture()) {
+        try {
+            previous->pointer_event({ui::PointerKind::Cancel, float(root->lastPoint.x), float(root->lastPoint.y)});
+        } catch (...) {}
+    }
     [root refreshInputCursor];
-    return root->inputScene.expired() || install_input_monitor(root);
+    return true;
 }
 
 ui::Transfer host_transfer(MacOsNativeHost&, void* pasteboard) {

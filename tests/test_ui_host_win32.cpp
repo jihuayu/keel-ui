@@ -650,7 +650,27 @@ void test_native_pointer_down_up() {
     check_button(WM_XBUTTONDOWN, WM_XBUTTONUP, MAKEWPARAM(MK_XBUTTON2, XBUTTON2),
                  MAKEWPARAM(0, XBUTTON2), PointerButton::Forward);
 
+    unsigned cancels = 0;
+    scene->on_input_event(node, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* pointer = std::get_if<PointerEvent>(&event); pointer && pointer->kind == PointerKind::Cancel)
+            ++cancels;
+        return false;
+    });
+    send(WM_LBUTTONDOWN, MK_LBUTTON);
+    check(scene->has_pointer_capture() && GetCapture() == window);
+    auto replacement = std::make_shared<SimWindow>(Viewport{120, 80});
+    check(bind_input(host, replacement));
+    check(!scene->has_pointer_capture() && GetCapture() != window && cancels == 1);
+    check(bind_input(host, scene));
+    send(WM_LBUTTONDOWN, MK_LBUTTON);
+    check(scene->has_pointer_capture() && GetCapture() == window);
     check(bind_input(host, {}));
+    check(!scene->has_pointer_capture() && GetCapture() != window && cancels == 2);
+    check(bind_input(host, scene));
+    send(WM_LBUTTONDOWN, MK_LBUTTON);
+    check(scene->has_pointer_capture() && GetCapture() == window);
+    scene.reset();
+    check(bind_input(host, {}) && GetCapture() != window);
     host.close_window();
 }
 

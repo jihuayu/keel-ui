@@ -2901,24 +2901,38 @@ bool bind_input(Gtk4NativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
 #ifdef KOVAR_HAVE_GTK4
     auto* root = host.native_root();
     if (!root) return false;
+    const auto next = scene.lock();
+    std::shared_ptr<ui::SimWindow> previous;
+    graphene_point_t point{};
     auto* controller = static_cast<GtkEventController*>(g_object_get_data(G_OBJECT(root), kRichInputKey));
     if (controller) {
+        auto* input = static_cast<GtkRichInput*>(g_object_get_data(G_OBJECT(controller), kRichInputKey));
+        previous = input->scene.lock();
+        if (previous && previous == next) return true;
+        point = input->point;
+        input->scene.reset();
+        input->reset_cursor();
         g_object_set_data(G_OBJECT(root), kRichInputKey, nullptr);
         gtk_widget_remove_controller(root, controller);
     }
-    if (scene.expired()) return true;
-    controller = gtk_event_controller_legacy_new();
-    gtk_event_controller_set_propagation_phase(controller, GTK_PHASE_CAPTURE);
-    auto* input = new GtkRichInput{root, std::move(scene)};
-    g_signal_connect_data(controller, "event",
-        G_CALLBACK(+[](GtkEventController*, GdkEvent* event, gpointer data) -> gboolean {
-            try { return static_cast<GtkRichInput*>(data)->event(event); }
-            catch (...) { return FALSE; }
-        }), input, +[](gpointer data, GClosure*) { delete static_cast<GtkRichInput*>(data); },
-        G_CONNECT_DEFAULT);
-    g_object_set_data(G_OBJECT(controller), kRichInputKey, input);
-    gtk_widget_add_controller(root, controller);
-    g_object_set_data(G_OBJECT(root), kRichInputKey, controller);
+    if (next) {
+        controller = gtk_event_controller_legacy_new();
+        gtk_event_controller_set_propagation_phase(controller, GTK_PHASE_CAPTURE);
+        auto* input = new GtkRichInput{root, std::move(scene)};
+        g_signal_connect_data(controller, "event",
+            G_CALLBACK(+[](GtkEventController*, GdkEvent* event, gpointer data) -> gboolean {
+                try { return static_cast<GtkRichInput*>(data)->event(event); }
+                catch (...) { return FALSE; }
+            }), input, +[](gpointer data, GClosure*) { delete static_cast<GtkRichInput*>(data); },
+            G_CONNECT_DEFAULT);
+        g_object_set_data(G_OBJECT(controller), kRichInputKey, input);
+        gtk_widget_add_controller(root, controller);
+        g_object_set_data(G_OBJECT(root), kRichInputKey, controller);
+    }
+    if (previous && previous->has_pointer_capture()) {
+        try { previous->pointer_event({ui::PointerKind::Cancel, point.x, point.y}); }
+        catch (...) {}
+    }
     return true;
 #else
     (void)host;

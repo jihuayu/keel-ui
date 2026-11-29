@@ -943,6 +943,32 @@ void test_native_text_wraps_at_content_width() {
 #endif
 
 #if defined(KOVAR_HAVE_GTK4)
+void test_input_rebinding() {
+    Gtk4NativeHost host({100, 80});
+    if (!host.initialize_native()) return;
+    auto scene = std::make_shared<SimWindow>(Viewport{100, 80});
+    const auto node = scene->create_node(kNoNode, {});
+    (void)scene->commit();
+    unsigned cancels = 0;
+    scene->on_input_event(node, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* pointer = std::get_if<PointerEvent>(&event); pointer && pointer->kind == PointerKind::Cancel)
+            ++cancels;
+        return false;
+    });
+    const auto down = PointerEvent{PointerKind::Down, 10, 10, PointerButton::Primary};
+    check(bind_input(host, scene));
+    scene->pointer_event(down);
+    check(scene->has_pointer_capture());
+    auto replacement = std::make_shared<SimWindow>(Viewport{100, 80});
+    check(bind_input(host, replacement));
+    check(!scene->has_pointer_capture() && cancels == 1);
+    check(bind_input(host, scene));
+    scene->pointer_event(down);
+    check(scene->has_pointer_capture());
+    check(bind_input(host, {}));
+    check(!scene->has_pointer_capture() && cancels == 2);
+}
+
 void test_native_transfer() {
     Gtk4NativeHost host({100, 80});
     if (!host.initialize_native()) return;
@@ -1998,6 +2024,7 @@ int main() {
         test_invalid_operations,
         test_prepared_text,
 #if defined(KOVAR_HAVE_GTK4)
+        test_input_rebinding,
         test_native_text_typography,
         test_native_text_wraps_at_content_width,
         test_native_scroll_composite_updates,

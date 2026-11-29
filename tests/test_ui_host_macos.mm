@@ -509,6 +509,41 @@ void test_custom_text_input() {
     [window close];
 }
 
+void test_input_rebinding() {
+    MacOsNativeHost host({.width = 100, .height = 80});
+    auto scene = std::make_shared<SimWindow>(Viewport{100, 80});
+    const auto node = scene->create_node(kNoNode, {});
+    (void)scene->commit();
+    unsigned cancels = 0;
+    scene->on_input_event(node, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* pointer = std::get_if<PointerEvent>(&event); pointer && pointer->kind == PointerKind::Cancel)
+            ++cancels;
+        return false;
+    });
+    const auto down = PointerEvent{PointerKind::Down, 10, 10, PointerButton::Primary};
+    check(bind_input(host, scene));
+    scene->pointer_event(down);
+    check(scene->has_pointer_capture());
+    check(bind_input(host, scene) && scene->has_pointer_capture());
+    auto replacement = std::make_shared<SimWindow>(Viewport{100, 80});
+    check(bind_input(host, replacement));
+    check(!scene->has_pointer_capture() && cancels == 1);
+    check(bind_input(host, scene));
+    scene->pointer_event(down);
+    check(scene->has_pointer_capture());
+    check(bind_input(host, {}));
+    check(!scene->has_pointer_capture() && cancels == 2);
+
+    scene->on_input_event(node, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* pointer = std::get_if<PointerEvent>(&event); pointer && pointer->kind == PointerKind::Down)
+            check(bind_input(host, {}));
+        return false;
+    });
+    check(bind_input(host, scene));
+    scene->pointer_event(down);
+    check(!scene->has_pointer_capture());
+}
+
 void test_native_transfer() {
     MacOsNativeHost host;
     auto* board = [NSPasteboard pasteboardWithUniqueName];
@@ -1999,6 +2034,7 @@ void test_agent_dispatch_generation_recheck() {
 
 int main() {
     @autoreleasepool {
+        test_input_rebinding();
         test_native_transfer();
         std::cout << "PASS native multi-MIME clipboard\n";
         test_native_paint_order();

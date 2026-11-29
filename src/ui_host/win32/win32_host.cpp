@@ -432,8 +432,10 @@ struct WinRichInput {
         }
         const uint8_t count = (kind == Down || kind == Up) && click_button == button ? clicks : 0;
         const bool handled = target->pointer_event({kind, x, y, button, count, mods, time});
-        if (kind == Down && target->has_pointer_capture() && IsWindow(window)) SetCapture(window);
-        if (!target->has_pointer_capture() && GetCapture() == window) ReleaseCapture();
+        if (scene.lock() == target) {
+            if (kind == Down && target->has_pointer_capture() && IsWindow(window)) SetCapture(window);
+            if (!target->has_pointer_capture() && GetCapture() == window) ReleaseCapture();
+        }
         if (handled && message == WM_RBUTTONUP) {
             target->context_menu(x, y);
             return 0;
@@ -2898,12 +2900,29 @@ bool bind_input(Win32NativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
 #ifdef _WIN32
     const auto window = static_cast<HWND>(host.native_window_handle());
     if (!window || GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId()) return false;
+    const auto next = scene.lock();
     if (const auto input = win_input(window)) {
+        const auto previous = input->scene.lock();
+        if (previous && previous == next) return true;
+        const auto scale = host.dpi() / 96.0f;
+        const auto point = input->point;
+        // ReleaseCapture sends WM_CAPTURECHANGED synchronously.
+        input->scene.reset();
+        if (GetCapture() == window) ReleaseCapture();
+        input->consumed_scan = 0;
+        input->click_button = ui::PointerButton::None;
         input->scene = std::move(scene);
+        if (previous && previous->has_pointer_capture()) {
+            try { previous->pointer_event({ui::PointerKind::Cancel, point.x / scale, point.y / scale}); }
+            catch (...) {}
+        }
         refresh_input_cursor(window);
         return true;
     }
-    if (scene.expired()) return true;
+    if (!next) {
+        if (GetCapture() == window) ReleaseCapture();
+        return true;
+    }
     auto binding = std::make_unique<WinInputBinding>(std::make_shared<WinRichInput>());
     (*binding)->scene = std::move(scene);
     if (!SetPropW(window, kRichInputProperty, binding.get())) return false;

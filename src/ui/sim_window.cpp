@@ -1304,6 +1304,13 @@ bool SimWindow::key_event(KeyEvent event, bool text_fallback, NodeId native_focu
 
 bool SimWindow::pointer_event(PointerEvent event) {
     auto& s = *state_;
+    // A host can detach from inside an input handler or frame update.
+    // Release capture immediately without dispatching another callback on that stack.
+    if (event.kind == PointerKind::Cancel && (s.dispatching || s.updating_frame)) {
+        s.pointer_capture = kNoNode;
+        s.capture_button = PointerButton::None;
+        return false;
+    }
     require(!s.dispatching && !s.updating_frame, "nested SimWindow event");
     const auto start = std::chrono::steady_clock::now();
     if (event.timestamp_ms == 0) event.timestamp_ms = clock().now_ms();
@@ -1314,7 +1321,6 @@ bool SimWindow::pointer_event(PointerEvent event) {
         s.pointer_capture = s.input_focus = hit;
         s.capture_button = event.button;
     }
-    const auto capture = s.pointer_capture;
     const auto dispatch = [&](NodeId target, PointerEvent value) {
         return s.dispatch_input(*this, target, BuiltinEventId::Pointer, value);
     };
@@ -1331,6 +1337,7 @@ bool SimWindow::pointer_event(PointerEvent event) {
         handled = dispatch(hit, crossing) || handled;
     };
     if (!was_captured && event.kind != Cancel) update_hover();
+    const auto capture = s.pointer_capture;
     const bool released = event.kind == Up && s.capture_button == event.button;
     if (event.kind == Cancel || released) {
         s.pointer_capture = kNoNode;
