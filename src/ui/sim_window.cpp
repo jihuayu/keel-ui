@@ -1621,7 +1621,9 @@ const SimClock& SimWindow::clock() const noexcept { return state_->clock; }
 
 void SimWindow::attach_agent(std::string_view trusted_view_hir, std::string_view sidecar, AgentHost host) {
     require(!state_->agent, "SimWindow already has an AgentBridge");
-    host.inspect_accessibility = [this] { return accessibility_tree_json(); };
+    if (!host.inspect_accessibility) {
+        host.inspect_accessibility = [this] { return accessibility_tree_json(); };
+    }
     state_->agent = std::make_shared<AgentBridge>(
         trusted_view_hir, sidecar, std::move(host), state_->next_agent_generation);
 }

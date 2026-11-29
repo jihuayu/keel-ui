@@ -418,6 +418,7 @@ public:
     [[nodiscard]] bool is_live(ui::AgentHandle handle) const noexcept;
     void set_host(Gtk4NativeHost* host) noexcept;
     void set_options(Gtk4AgentOptions options);
+    [[nodiscard]] std::string accessibility_tree_json() const;
     [[nodiscard]] std::string snapshot();
     [[nodiscard]] std::string query(std::string_view request, std::stop_token cancel = {});
     [[nodiscard]] std::string act(std::string_view request, std::stop_token cancel = {});

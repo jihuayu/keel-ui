@@ -627,7 +627,12 @@ void test_virtual_accessibility_snapshot() {
     sim.scroll_node(scroll, 0, 15);
     host.apply(sim.last_batch());
     check(calls == 0 && !sim.assistive_tech_active());
-    const auto json = host.accessibility_tree_json();
+    ViewHirUnit unit;
+    unit.view_id = 1;
+    unit.templates = {{0, {{.structural_slot_id = 1}}}};
+    const auto view_hir = serialize_view_hir_json(unit);
+    auto& agent = host.install_agent_bridge(view_hir, generate_view_hir_agent_sidecar(view_hir));
+    const auto json = agent.accessibility_tree_json();
     check(sim.assistive_tech_active() && calls == 1);
     check(json == sim.accessibility_tree_json());
     check(json.find("\"stable_key\":\"price\",\"role\":\"Cell\",\"name\":\"Total\",\"value\":\"$42\"") !=

@@ -1999,6 +1999,10 @@ void MacOsAgentBridge::set_options(MacOsAgentOptions options) {
     impl_->options = std::move(options);
 }
 
+std::string MacOsAgentBridge::accessibility_tree_json() const {
+    return impl_->host ? impl_->host->accessibility_tree_json() : "null";
+}
+
 std::string MacOsAgentBridge::snapshot() {
     return impl_->snapshot();
 }

@@ -2173,7 +2173,12 @@ void test_virtual_accessibility() {
     }
 #endif
 #endif
-    const auto tree = host.accessibility_tree_json();
+    ViewHirUnit unit;
+    unit.view_id = 1;
+    unit.templates = {{0, {{.structural_slot_id = 1}}}};
+    const auto view_hir = serialize_view_hir_json(unit);
+    Gtk4AgentBridge agent(view_hir, generate_view_hir_agent_sidecar(view_hir), &host);
+    const auto tree = agent.accessibility_tree_json();
     check(sim.assistive_tech_active() && calls > 0, "GTK snapshot must activate the provider");
     check(tree == sim.accessibility_tree_json(), "GTK and simulator fragment snapshots must match");
     check(tree.find("\"heading_level\":5,\"role_description\":\"Section\"") != std::string::npos &&

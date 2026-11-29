@@ -2076,7 +2076,8 @@ void test_native_virtual_accessibility() {
     check([element.accessibilityRoleDescription isEqualToString:@"Chapter"]);
     check(sim.assistive_tech_active() && calls == 1);
     check(view.accessibilityChildren.lastObject == element);
-    const auto tree = host.accessibility_tree_json();
+    MacOsAgentBridge agent(&host);
+    const auto tree = agent.accessibility_tree_json();
     check(tree.find("\"heading_level\":3,\"role_description\":\"Chapter\"") != std::string::npos);
     check(tree.find("\"bounds\":{\"x\":8,\"y\":0,\"w\":80,\"h\":7},\"children\":[]") != std::string::npos);
     sim.set_assistive_tech_active(false);

@@ -1312,7 +1312,12 @@ struct Win32NativeHost::Impl {
         return retired;
     }
 
+    [[nodiscard]] std::string accessibility_tree_json() const;
+
     ui::AgentHost agent_callbacks(ui::AgentHost callbacks) {
+        if (!callbacks.inspect_accessibility) {
+            callbacks.inspect_accessibility = [this] { return accessibility_tree_json(); };
+        }
 #ifdef _WIN32
         if (!callbacks.allow) {
             if (!callbacks.monotonic_now) callbacks.monotonic_now = std::chrono::steady_clock::now;
@@ -2897,14 +2902,14 @@ std::span<const Win32CompositionVisual> Win32NativeHost::visuals() const noexcep
     return impl_->visuals;
 }
 
-std::string Win32NativeHost::accessibility_tree_json() const {
-    const auto scene = impl_->accessibility_scene;
+std::string Win32NativeHost::Impl::accessibility_tree_json() const {
+    const auto scene = accessibility_scene;
     if (scene) scene->set_active(true);
-    if (impl_->roots.empty()) return "null";
+    if (roots.empty()) return "null";
     std::ostringstream out;
     out.imbue(std::locale::classic());
     std::function<void(NodeId)> visit = [&](NodeId id) {
-        const auto& node = impl_->require_node(id);
+        const auto& node = require_node(id);
         out << "{\"node_id\":" << id << ",\"role\":";
         json_string(out, win32_role_name(node.role));
         out << ",\"name\":";
@@ -2925,17 +2930,21 @@ std::string Win32NativeHost::accessibility_tree_json() const {
         }
         out << "]}";
     };
-    if (impl_->roots.size() == 1) {
-        visit(impl_->roots.front());
+    if (roots.size() == 1) {
+        visit(roots.front());
     } else {
         out << '[';
-        for (size_t index = 0; index < impl_->roots.size(); ++index) {
+        for (size_t index = 0; index < roots.size(); ++index) {
             if (index != 0) out << ',';
-            visit(impl_->roots[index]);
+            visit(roots[index]);
         }
         out << ']';
     }
     return out.str();
+}
+
+std::string Win32NativeHost::accessibility_tree_json() const {
+    return impl_->accessibility_tree_json();
 }
 
 void Win32NativeHost::set_text_edit_state(NodeId id, Win32TextEditState state) {
