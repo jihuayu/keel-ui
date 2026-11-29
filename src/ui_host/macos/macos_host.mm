@@ -121,7 +121,7 @@ NSRect content_rect(NSView* content, kovar::ui::Rect rect) {
     return mark && mark->start < mark->end ? ns_range(*mark) : NSMakeRange(NSNotFound, 0);
 }
 - (BOOL)hasMarkedText { return self.markedRange.location != NSNotFound; }
-- (NSArray<NSAttributedStringKey>*)validAttributesForMarkedText { return @[]; }
+- (NSArray<NSAttributedStringKey>*)validAttributesForMarkedText { return [NSArray array]; }
 - (NSAttributedString*)attributedSubstringForProposedRange:(NSRange)range actualRange:(NSRangePointer)actual {
     const auto requested = text_range(range);
     if (actual) *actual = NSMakeRange(NSNotFound, 0);
