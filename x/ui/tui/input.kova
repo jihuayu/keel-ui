@@ -207,8 +207,18 @@ impl InputParser {
         return InputParser {}
     }
 
+    // Arm the escape timeout while a key and an incomplete control sequence
+    // share the same prefix. A split Alt+UTF-8 key can only be completed by feed.
     pub fn escape_pending(self) -> bool {
-        return !self.paste && self.pending == ansi_escape()
+        let size = byte_len(self.pending)
+        if self.paste || size == 0 || byte_at(self.pending, 0) != 27 {
+            return false
+        }
+        if size == 1 {
+            return true
+        }
+        let second = byte_at(self.pending, 1)
+        return second == 91 || second == 79 || second == 93 || second == 80
     }
 
     pub fn in_paste(self) -> bool {
@@ -547,12 +557,32 @@ impl InputParser {
         return events
     }
 
-    // At EOF incomplete sequences are discarded. A lone ESC is delivered as
-    // Escape after the caller's short escape timeout.
+    fn resolve_escape(mut self, events: Vec[InputEvent]) -> void {
+        if byte_len(self.pending) == 1 {
+            events.push(key_event(KeyCode.Escape))
+            self.consume(1)
+        } else {
+            let _ = self.process_alt(events)
+            self.drain(events)
+        }
+    }
+
+    // Call after the short escape timeout. Replayed bytes may begin another
+    // split sequence, which stays pending for the next feed or timeout.
+    pub fn flush_escape(mut self) -> Vec[InputEvent] {
+        let events = Vec[InputEvent].with_capacity(1)
+        if self.escape_pending() {
+            self.resolve_escape(events)
+        }
+        return events
+    }
+
+    // At EOF, resolve ambiguous escape prefixes and discard incomplete UTF-8
+    // and paste payloads.
     pub fn flush(mut self) -> Vec[InputEvent] {
         let events = Vec[InputEvent].with_capacity(1)
-        if !self.paste && self.pending == ansi_escape() {
-            events.push(key_event(KeyCode.Escape))
+        while self.escape_pending() {
+            self.resolve_escape(events)
         }
         self.pending = ""
         self.paste = false
