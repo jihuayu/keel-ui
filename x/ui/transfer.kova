@@ -133,14 +133,13 @@ fn decode_transfer(input: Bytes) -> Result[TransferData, TransferError] {
 }
 
 impl Transfer {
-    pub fn write_clipboard(self, data: TransferData) -> Result[void, TransferError] {
+    pub fn write_clipboard(self, data: TransferData) -> Result[ClipboardWrite, TransferError] {
         let buffer = Bytes.create() catch |_| { return Err(TransferError.OutOfMemory) }
         defer buffer.destroy()
         encode_into(data, buffer)?
-        if unsafe { kovar_transfer_write(self.endpoint, buffer.as_mut_ptr(), buffer.len() as usize) } == 0 {
-            return Err(TransferError.Host)
-        }
-        return Ok(void)
+        let ticket = unsafe { kovar_transfer_write(self.endpoint, buffer.as_mut_ptr(), buffer.len() as usize) }
+        if ticket == 0 { return Err(TransferError.Host) }
+        return Ok(ClipboardWrite { ticket: ticket })
     }
 
     pub fn read_clipboard(self) -> Result[ClipboardRead, TransferError] {
@@ -148,6 +147,22 @@ impl Transfer {
         if ticket == 0 { return Err(TransferError.Host) }
         return Ok(ClipboardRead { ticket: ticket })
     }
+}
+
+pub struct ClipboardWrite {
+    ticket: usize,
+}
+
+impl ClipboardWrite {
+    // True when complete, false while the browser is awaiting a clipboard write.
+    pub fn poll(self) -> Result[bool, TransferError] {
+        let status = unsafe { kovar_transfer_poll(self.ticket) }
+        if status == -1 { return Ok(false) }
+        if status != 0 { return Err(TransferError.Host) }
+        return Ok(true)
+    }
+
+    pub fn destroy(self) -> void { unsafe { kovar_transfer_destroy(self.ticket) } }
 }
 
 pub struct ClipboardRead {
@@ -173,7 +188,7 @@ impl ClipboardRead {
     pub fn destroy(self) -> void { unsafe { kovar_transfer_destroy(self.ticket) } }
 }
 
-extern "c" fn kovar_transfer_write(endpoint: usize, data: *mut u8, size: usize) -> i32
+extern "c" fn kovar_transfer_write(endpoint: usize, data: *mut u8, size: usize) -> usize
 extern "c" fn kovar_transfer_read(endpoint: usize) -> usize
 extern "c" fn kovar_transfer_poll(ticket: usize) -> i64
 extern "c" fn kovar_transfer_copy(ticket: usize, out: *mut u8, size: usize) -> i32

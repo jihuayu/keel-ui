@@ -572,7 +572,9 @@ void test_reactive_css() {
 void test_cursor_css() {
     ViewHirUnit hir;
     hir.field_imports = {{8, 1, EnumTag32, 4, 0, 4}};
+    hir.callback_imports = {{1, 2, CallbackRole::EventInput}};
     auto panel = node(11);
+    panel.event_bindings = {{static_cast<uint32_t>(BuiltinEventId::Drop), 0}};
     rx(panel, Cursor, {field(0)});
     hir.templates = {{0, {panel}}};
     const auto compiled = compile_view_hir_to_ssr(hir);

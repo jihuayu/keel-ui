@@ -1680,12 +1680,15 @@ struct TransferTicket {
 using SharedTransferTicket = std::shared_ptr<TransferTicket>;
 } // namespace
 
-extern "C" int32_t kovar_transfer_write(const kovar::ui::Transfer* endpoint,
-                                        const uint8_t* data, size_t size) noexcept {
+extern "C" uintptr_t kovar_transfer_write(const kovar::ui::Transfer* endpoint,
+                                          const uint8_t* data, size_t size) noexcept {
     if (!endpoint || !endpoint->write_clipboard || !data) return 0;
     try {
         auto decoded = kovar::ui::decode_transfer({data, size});
-        return decoded && !decoded->empty() && endpoint->write_clipboard(*decoded);
+        if (!decoded || decoded->empty()) return 0;
+        auto ticket = std::make_unique<SharedTransferTicket>(std::make_shared<TransferTicket>());
+        (*ticket)->status = endpoint->write_clipboard(*decoded) ? 0 : -2;
+        return reinterpret_cast<uintptr_t>(ticket.release());
     } catch (...) { return 0; }
 }
 

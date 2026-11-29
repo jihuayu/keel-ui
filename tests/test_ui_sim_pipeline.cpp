@@ -1549,7 +1549,9 @@ void test_transfer_service() {
     for (size_t length = 0; length < wire->size(); ++length)
         check(!decode_transfer(std::span(*wire).first(length)));
     const auto transfer = sim.transfer();
-    check(kovar_transfer_write(&transfer, wire->data(), wire->size()) == 1);
+    const auto written = kovar_transfer_write(&transfer, wire->data(), wire->size());
+    check(written && kovar_transfer_poll(written) == 0);
+    kovar_transfer_destroy(written);
     const auto ticket = kovar_transfer_read(&transfer);
     check(kovar_transfer_poll(ticket) == static_cast<int64_t>(wire->size()));
     TransferBytes result(wire->size());

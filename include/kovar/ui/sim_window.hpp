@@ -350,10 +350,10 @@ bool set_drag_data(Win32NativeHost& host, const ui::TransferData& data);
 } // namespace kovar::ui_host
 
 // The application passes a borrowed pointer to a UI-thread Transfer endpoint
-// when constructing x.ui.Transfer. Each read returns an independently owned
+// when passing x.ui.Transfer. Each operation returns an independently owned
 // ticket which can outlive the endpoint and be polled or discarded.
 extern "C" {
-int32_t kovar_transfer_write(const kovar::ui::Transfer* endpoint, const uint8_t* data, size_t size) noexcept;
+uintptr_t kovar_transfer_write(const kovar::ui::Transfer* endpoint, const uint8_t* data, size_t size) noexcept;
 uintptr_t kovar_transfer_read(const kovar::ui::Transfer* endpoint) noexcept;
 int64_t kovar_transfer_poll(uintptr_t ticket) noexcept;
 int32_t kovar_transfer_copy(uintptr_t ticket, uint8_t* out, size_t size) noexcept;

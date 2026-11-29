@@ -257,6 +257,8 @@ if(KOVAR_NODE_EXECUTABLE)
         "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_wasm_ui_shader.mjs")
     add_test(NAME kovar_wasm_ui_resume COMMAND "${KOVAR_NODE_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_wasm_ui_resume.mjs")
+    add_test(NAME kovar_web_transfer COMMAND "${KOVAR_NODE_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_web_transfer.mjs")
     set_tests_properties(kovar_wasm_ui_resume PROPERTIES
         ENVIRONMENT "KOVAR_SSR_TEST_BINARY=$<TARGET_FILE:kovar_view_ssr_html_tests>")
 endif()
