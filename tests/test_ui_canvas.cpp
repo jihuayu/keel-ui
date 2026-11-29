@@ -517,25 +517,33 @@ new MutationObserver(records => mutations.push(...records)).observe(parent, {att
                'hit test or caret differs from native');
         assert(paragraph.selection_rects(0, 2).length === expectedSelectionCount,
                'selection geometry differs from native');
-        const wrapped = paragraphs[1], wrappedBox = wrapped.inline_box_rect(0);
+        const wrapped = paragraphs[1], wrappedBox = wrapped.inline_box_rect(0), wrappedLine = wrapped.lines()[1];
         const wrappedHit = wrapped.hit_test(wrappedBox.x + 1, wrappedBox.y + 1);
         assert(wrappedHit.utf16_offset === 1 && wrappedHit.line_index === 1 && wrappedHit.trailing_affinity,
                'hit on the leading edge of a wrapped inline box');
-        const wrappedCaret = wrapped.caret_metrics(wrappedHit.utf16_offset, wrappedHit.trailing_affinity,
-                                                  wrappedHit.line_index);
-        assert(wrappedCaret.baseline === wrapped.lines()[1].baseline && wrappedCaret.rect.x === wrappedBox.x,
+        const wrappedCaret = wrapped.caret_metrics_for_hit(wrappedHit);
+        assert(wrappedCaret.baseline === wrappedLine.baseline && wrappedCaret.rect.x === wrappedBox.x,
                'caret on the wrapped box moved to the previous line');
         assert(wrapped.caret_metrics(1, true).baseline === wrapped.lines()[0].baseline,
                'offset-only caret should use the preceding text edge');
         const trailingHit = wrapped.hit_test(wrappedBox.x + wrappedBox.w - 1, wrappedBox.y + 1);
         assert(trailingHit.utf16_offset === 1 && trailingHit.line_index === 1 && !trailingHit.trailing_affinity,
                'hit on the trailing edge of a wrapped inline box');
-        const trailingCaret = wrapped.caret_metrics(trailingHit.utf16_offset, trailingHit.trailing_affinity,
-                                                    trailingHit.line_index);
-        assert(trailingCaret.baseline === wrapped.lines()[1].baseline &&
+        const trailingCaret = wrapped.caret_metrics_for_hit(trailingHit);
+        assert(trailingCaret.baseline === wrappedLine.baseline &&
                trailingCaret.rect.x === wrappedBox.x + wrappedBox.w,
                'caret on the wrapped box moved to the far edge of the RTL text');
-        assert(wrapped.caret_metrics(1, false).rect.x > wrappedBox.x + wrappedBox.w,
+        assert(wrapped.caret_metrics(1, false, 1).rect.x === wrappedBox.x + wrappedBox.w,
+               'line-aware offset lookup should use the wrapped box edge');
+        const hebrewEdge = wrappedLine.width;
+        assert(hebrewEdge > wrappedBox.x + wrappedBox.w, 'RTL leading edge should be distinct from the box edge');
+        const hebrewHit = wrapped.hit_test(hebrewEdge - 1, wrappedLine.baseline);
+        assert(hebrewHit.utf16_offset === 1 && hebrewHit.line_index === 1 && !hebrewHit.trailing_affinity &&
+               hebrewHit.cell_index !== trailingHit.cell_index, 'hit on the leading edge of the Hebrew glyph');
+        const hebrewCaret = wrapped.caret_metrics_for_hit(hebrewHit);
+        assert(hebrewCaret.baseline === wrappedLine.baseline && hebrewCaret.rect.x === hebrewEdge,
+               'caret should stay on the Hebrew glyph leading edge');
+        assert(wrapped.caret_metrics(1, false).rect.x === hebrewEdge,
                'offset-only caret should use the leading edge of the RTL text');
         const greenFade = pixel(4, 18).split(',').map(Number);
         assert(greenFade[1] === 255 && greenFade[3] >= 125 && greenFade[3] <= 150,

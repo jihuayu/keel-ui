@@ -640,19 +640,29 @@ function paragraphGeometry(data, offset, end, origin_x, origin_y) {
             if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError('paragraph hit point');
             const line_index = Math.min(lines.length - 1, lowerBound(lines, line => y < line.baseline + line.descent));
             let utf16_offset = lines[line_index].utf16_start, trailing_affinity = false;
-            let distance = Infinity, insideHit = false;
+            let cell_index = -1, distance = Infinity, insideHit = false;
             for (let i = lowerBound(cells, cell => cell.line >= line_index); cells[i]?.line === line_index; ++i) {
                 const {leading, trailing, start, end} = cells[i];
-                const rightEdge = Math.abs(x - trailing) < Math.abs(x - leading);
-                const current = Math.abs(x - (rightEdge ? trailing : leading));
+                const trailingEdge = Math.abs(x - trailing) < Math.abs(x - leading);
+                const current = Math.abs(x - (trailingEdge ? trailing : leading));
                 const inside = x > Math.min(leading, trailing) && x < Math.max(leading, trailing);
                 if (current > distance || (current === distance && (!inside || insideHit))) continue;
                 distance = current;
                 insideHit = inside;
-                utf16_offset = rightEdge ? end : start;
-                trailing_affinity = start === end ? !rightEdge : rightEdge;
+                utf16_offset = trailingEdge ? end : start;
+                trailing_affinity = start === end ? !trailingEdge : trailingEdge;
+                cell_index = i;
             }
-            return {utf16_offset, trailing_affinity, line_index};
+            return {utf16_offset, trailing_affinity, line_index, cell_index};
+        },
+        caret_metrics_for_hit({utf16_offset, trailing_affinity, line_index, cell_index}) {
+            const cell = cells[cell_index];
+            if (cell && cell.line === line_index) {
+                const trailingEdge = cell.start === cell.end ? !trailing_affinity : trailing_affinity;
+                if ((trailingEdge ? cell.end : cell.start) === utf16_offset)
+                    return caret(cell.line, trailingEdge ? cell.trailing : cell.leading);
+            }
+            return this.caret_metrics(utf16_offset, trailing_affinity, line_index);
         },
         caret_metrics(utf16_offset, trailing_affinity, line_index) {
             const at = Math.max(0, Math.min(utf16_offset, length));
