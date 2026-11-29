@@ -3,14 +3,13 @@ package conformance.ui_text_input_client
 
 import std.mem.{MutIsland, UnsafeCell}
 import x.ui.controller.{ChangeMeta, ChangeReason, ChangeSource}
-import x.ui.behaviors.focus.{DualFocusChannel, HumanFocus}
+import x.ui.behaviors.focus.{DualFocusChannel}
 import x.ui.behaviors.popup.{OpenSteps, PopupLayer, PopupPreset}
 import x.ui.behaviors.text_input.{TextInputClient, TextInputSurface, TextPoint, TextRange, TextRect, TextSelection}
 import x.ui.{ReactiveGraph, WriteCtx}
 
 fn run(graph: WriteCtx) {
     let focus = DualFocusChannel.create()
-    focus.observe_human(HumanFocus { target: Some(7) })
     let preedit = UnsafeCell[String].create("")
     let committed = UnsafeCell[String].create("")
     let marked = UnsafeCell[Option[TextRange]].create(None)
@@ -44,6 +43,9 @@ fn run(graph: WriteCtx) {
     }
     let client = TextInputClient.attach(7, focus, surface)
     let range = TextRange { start: 2, end: 4 }
+    marked.set(Some(range))
+    focus.request(Some(7), ChangeSource.Keyboard, |target| { assert(target == Some(7)) })
+    assert(focus.human().composing && !focus.allows_escape_dismissal())
     client.set_marked_text(None, "ni", TextRange { start: 2, end: 2 })
     assert(focus.human().composing)
     assert_eq(client.selection().focus, 4)
@@ -75,6 +77,16 @@ fn run(graph: WriteCtx) {
     assert(!focus.human().composing && client.marked_range().is_none())
     assert(client.apply_text_change(agent, || { committed.set("您好！") }))
     assert_eq(committed.get(), "您好！")
+    assert(popup.close(graph, escape, true, false, focus, |_| true, || None, |_| {}))
+
+    marked.set(Some(range))
+    assert(popup.open(graph, 1, OpenSteps { trigger: Some(7) }, |_, _| {}))
+    assert(popup.close(graph, escape, true, false, focus, |_| true, || None, |_| {}))
+    assert(focus.human().target == Some(7) && focus.defers_text_change(7, agent))
+    assert(popup.open(graph, 1, OpenSteps {}, |_, _| {}))
+    assert(!popup.close(graph, escape, true, false, focus, |_| true, || None, |_| {}))
+    client.detach()
+    assert(focus.allows_escape_dismissal())
     assert(popup.close(graph, escape, true, false, focus, |_| true, || None, |_| {}))
     focus.destroy()
 }

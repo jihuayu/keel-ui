@@ -2,6 +2,7 @@
 
 package x.ui.behaviors.text_input
 
+import std.collections.{SlotKey}
 import x.ui.controller.{ChangeSource}
 import x.ui.behaviors.focus.{DualFocusChannel}
 
@@ -9,6 +10,13 @@ import x.ui.behaviors.focus.{DualFocusChannel}
 pub struct TextRange {
     pub start: u32,
     pub end: u32,
+}
+
+fn nonempty_mark(range: Option[TextRange]) -> Option[TextRange] {
+    if let Some(mark) = range {
+        if mark.start < mark.end { return range }
+    }
+    return None
 }
 
 pub struct TextSelection {
@@ -50,28 +58,28 @@ pub struct TextInputSurface {
 pub struct TextInputClient {
     target: i64,
     focus: DualFocusChannel,
+    composition_key: SlotKey,
     surface: TextInputSurface,
 }
 
 impl TextInputClient {
     pub fn attach(target: i64, focus: DualFocusChannel, surface: TextInputSurface) -> TextInputClient {
-        let client = TextInputClient { target: target, focus: focus, surface: surface }
+        let marked_range = surface.marked_range
+        let key = focus.register_composition(target, || nonempty_mark(marked_range()).is_some())
+        let client = TextInputClient { target: target, focus: focus, composition_key: key, surface: surface }
         let _ = client.marked_range()
         return client
     }
 
+    // Unregister before disposing the mounted surface or its callbacks.
+    pub fn detach(self) -> void { self.focus.unregister_composition(self.composition_key) }
+
     pub fn selection(self) -> TextSelection { return self.surface.selection() }
 
     pub fn marked_range(self) -> Option[TextRange] {
-        let range = self.surface.marked_range()
-        if let Some(mark) = range {
-            if mark.start < mark.end {
-                self.focus.observe_composition(self.target, true)
-                return range
-            }
-        }
-        self.focus.observe_composition(self.target, false)
-        return None
+        let range = nonempty_mark(self.surface.marked_range())
+        self.focus.observe_client_composition(self.composition_key, range.is_some())
+        return range
     }
 
     pub fn text_for_range(self, range: TextRange) -> String { return self.surface.text_for_range(range) }
