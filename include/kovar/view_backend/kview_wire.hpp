@@ -109,10 +109,15 @@ struct KviewCanvasTape {
     std::span<const std::byte> bytes;
 };
 
+[[nodiscard]] constexpr bool is_canvas_tape_target(PrimitiveKind primitive, DirtyTier tier,
+                                                  uint8_t boundary_flags) noexcept {
+    return primitive == PrimitiveKind::Canvas &&
+           (tier == KviewCanvasTape::dirty_tier || tier == DirtyTier::DIRTY_LAYOUT) &&
+           (boundary_flags & BOUNDARY_REPAINT_LAYER) != 0;
+}
+
 [[nodiscard]] constexpr bool is_canvas_tape_target(const ViewNode& node) noexcept {
-    return node.primitive == PrimitiveKind::Canvas &&
-           (node.dirty_tier == KviewCanvasTape::dirty_tier || node.dirty_tier == DirtyTier::DIRTY_LAYOUT) &&
-           (node.boundary_flags & BOUNDARY_REPAINT_LAYER) != 0;
+    return is_canvas_tape_target(node.primitive, node.dirty_tier, node.boundary_flags);
 }
 
 struct KviewEncodeOptions {

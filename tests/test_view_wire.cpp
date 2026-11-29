@@ -588,6 +588,26 @@ void test_canvas_tape_wire() {
     bad[ctap.offset + 12 + tape.size() - 11] = 0xff;
     rejects(bad, registry, "canvas text UTF-8");
 
+    bad = bytes;
+    patch32(bad, ctap.offset + 4, 1);
+    rejects(bad, registry, "canvas tape requires a Canvas paint layer");
+    patch32(bad, ctap.offset + 4, 99);
+    rejects(bad, registry, "unknown KVW1 canvas tape slot");
+    bad = bytes;
+    patch32(bad, ctap.offset + 12 + tape.size(), 5);
+    rejects(bad, registry, "unknown KVW1 canvas tape slot");
+
+    const auto prog = module.section(SectionTag::PROG).value();
+    const auto open_canvas = prog.offset + read_kview_program(prog, 1).offset;
+    for (const auto tier : {DIRTY_COMPOSITE, DIRTY_TREE}) {
+        bad = bytes;
+        bad[open_canvas + 2] = static_cast<uint8_t>(tier);
+        rejects(bad, registry, "canvas tape requires a Canvas paint layer");
+    }
+    bad = bytes;
+    bad[open_canvas + 3] = BOUNDARY_RELAYOUT_RIGID;
+    rejects(bad, registry, "canvas tape requires a Canvas paint layer");
+
     records[1] = records[0];
     throws([&] { (void)encode_kview_module(hir, {.canvas_tapes = records}); });
     records[1].structural_slot_id = 99;
