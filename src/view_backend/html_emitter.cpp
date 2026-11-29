@@ -531,11 +531,16 @@ std::string canvas_2d_bootstrap() {
               ", maxDepth = " + number(ui::CanvasTape::max_save_depth) +
               ", maxMasks = " + number(ui::CanvasTape::max_mask_depth) +
               ", maxPixels = " + number(ui::CanvasTape::max_bitmap_pixels) +
-              ", maxDimension = " + number(ui::CanvasTape::max_bitmap_dimension) + ";\n";
+              ", maxDimension = " + number(ui::CanvasTape::max_bitmap_dimension) +
+              ", lineWords = " + number(ui::canvas_detail::line_record_words) +
+              ", cellWords = " + number(ui::canvas_detail::cell_record_words) +
+              ", boxWords = " + number(ui::canvas_detail::box_record_words) + ";\n";
     script += R"JS(
 const installed = Symbol.for('kovar.canvas2d');
 if (document[installed]) return;
-document[installed] = true;
+const geometries = new WeakMap();
+const empty = Object.freeze([]);
+document[installed] = Object.freeze({paragraphs: canvas => geometries.get(canvas) || empty});
 const attribute = 'data-kovar-canvas-tape';
 const selector = 'canvas[data-kovar-canvas-2d]';
 const utf8 = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
@@ -578,6 +583,141 @@ function newCanvas(width, height) {
 const inheritedStyles = ['fillStyle', 'strokeStyle', 'lineWidth', 'shadowColor',
     'shadowBlur', 'shadowOffsetX', 'shadowOffsetY', 'textAlign', 'textBaseline', 'font'];
 
+// The originating shaper supplies these immutable, paragraph-local DIPs.
+function paragraphGeometry(data, offset, end, origin_x, origin_y) {
+    const word = () => { const value = data.getUint32(offset, true); offset += 4; return value; };
+    const point = () => {
+        const value = data.getFloat32(offset, true);
+        offset += 4;
+        if (!Number.isFinite(value)) throw new RangeError('canvas paragraph geometry');
+        return value;
+    };
+    if (end - offset < 16) throw new RangeError('truncated canvas paragraph geometry');
+    const lineCount = word(), cellCount = word(), boxCount = word(), length = word();
+    if (!lineCount || offset + 4 * (lineCount * lineWords + cellCount * cellWords + boxCount * boxWords) !== end)
+        throw new RangeError('canvas paragraph geometry counts');
+
+    const lines = [], cells = [], boxes = [];
+    for (let i = 0, previous = 0, bottom = 0; i < lineCount; ++i) {
+        const utf16_start = word(), utf16_end = word();
+        const baseline = point(), ascent = point(), descent = point(), width = point();
+        if (utf16_start < previous || utf16_start > utf16_end || utf16_end > length ||
+            baseline + descent < bottom || ascent < 0 || descent < 0 || width < 0)
+            throw new RangeError('canvas paragraph line metrics');
+        previous = utf16_end;
+        bottom = baseline + descent;
+        lines.push(Object.freeze({utf16_start, utf16_end, baseline, ascent, descent, width}));
+    }
+    Object.freeze(lines);
+    for (let i = 0, previous = 0, previousLine = 0; i < cellCount; ++i) {
+        const start = word(), end = word(), line = word();
+        const leading = point(), trailing = point(), ascent = point(), descent = point();
+        if (start < previous || start > end || end > length || line >= lineCount || line < previousLine ||
+            ascent < 0 || descent < 0)
+            throw new RangeError('canvas paragraph cell metrics');
+        previous = end;
+        previousLine = line;
+        cells.push({start, end, line, leading, trailing, ascent, descent});
+    }
+    for (let i = 0; i < boxCount; ++i) {
+        const x = point(), y = point(), w = point(), h = point();
+        if (w < 0 || h < 0) throw new RangeError('canvas inline box dimensions');
+        boxes.push(Object.freeze({x, y, w, h}));
+    }
+
+    const caret = (lineIndex, x) => {
+        const {baseline, ascent, descent} = lines[lineIndex];
+        return {rect: {x, y: baseline - ascent, w: 1, h: ascent + descent}, baseline, ascent, descent};
+    };
+    return Object.freeze({
+        origin_x, origin_y,
+        lines: () => lines,
+        inline_box_rect(index) {
+            if (!Number.isInteger(index) || index < 0 || index >= boxCount) throw new RangeError('inline box index');
+            return boxes[index];
+        },
+        hit_test(x, y) {
+            if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError('paragraph hit point');
+            const line_index = Math.min(lines.length - 1, lowerBound(lines, line => y < line.baseline + line.descent));
+            let utf16_offset = lines[line_index].utf16_start, trailing_affinity = false;
+            let distance = Infinity, insideHit = false;
+            for (let i = lowerBound(cells, cell => cell.line >= line_index); cells[i]?.line === line_index; ++i) {
+                const {leading, trailing, start, end} = cells[i];
+                const rightEdge = Math.abs(x - trailing) < Math.abs(x - leading);
+                const current = Math.abs(x - (rightEdge ? trailing : leading));
+                const inside = x > Math.min(leading, trailing) && x < Math.max(leading, trailing);
+                if (current > distance || (current === distance && (!inside || insideHit))) continue;
+                distance = current;
+                insideHit = inside;
+                utf16_offset = rightEdge ? end : start;
+                trailing_affinity = start === end ? !rightEdge : rightEdge;
+            }
+            return {utf16_offset, trailing_affinity, line_index};
+        },
+        caret_metrics(utf16_offset, trailing_affinity) {
+            const at = Math.max(0, Math.min(utf16_offset, length));
+            let preferred, other, box;
+            for (let i = lowerBound(cells, cell => cell.end >= at); i < cells.length && cells[i].start <= at; ++i) {
+                const cell = cells[i];
+                if (cell.start < at && at < cell.end)
+                    return caret(cell.line, trailing_affinity ? cell.trailing : cell.leading);
+                if (cell.start === cell.end) {
+                    if (!box || !trailing_affinity) box = cell;
+                } else if ((trailing_affinity ? cell.end : cell.start) === at) {
+                    preferred = cell;
+                } else {
+                    other = cell;
+                }
+            }
+            if (preferred) return caret(preferred.line, trailing_affinity ? preferred.trailing : preferred.leading);
+            if (box) return caret(box.line, trailing_affinity ? box.leading : box.trailing);
+            const i = Math.min(lines.length - 1, lowerBound(lines, line => line.utf16_end >= at));
+            if (lines[i].utf16_start === at && lines[i].utf16_end === at) return caret(i, 0);
+            if (other) return caret(other.line, trailing_affinity ? other.leading : other.trailing);
+            return caret(i, lines[i].width);
+        },
+        selection_rects(start, end) {
+            const result = [];
+            if (start >= end) return result;
+            let line = 0, lineRects = [];
+            const flush = () => {
+                const first = result.length;
+                lineRects.sort((a, b) => a.x - b.x);
+                for (const rect of lineRects) {
+                    const prev = result.at(-1);
+                    if (result.length > first && prev.y === rect.y && prev.h === rect.h &&
+                        rect.x <= prev.x + prev.w + 0.001) {
+                        prev.w = Math.max(prev.w, rect.x + rect.w - prev.x);
+                    } else {
+                        result.push(rect);
+                    }
+                }
+                lineRects = [];
+            };
+            for (let i = lowerBound(cells, cell => cell.end > start); i < cells.length && cells[i].start < end; ++i) {
+                const cell = cells[i];
+                if (line !== cell.line) flush();
+                line = cell.line;
+                const w = Math.abs(cell.trailing - cell.leading);
+                if (w > 0) lineRects.push({x: Math.min(cell.leading, cell.trailing),
+                    y: lines[line].baseline - cell.ascent, w, h: cell.ascent + cell.descent});
+            }
+            flush();
+            return result;
+        },
+    });
+}
+
+function lowerBound(values, accepts) {
+    let low = 0, high = values.length;
+    while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        if (accepts(values[mid])) high = mid;
+        else low = mid + 1;
+    }
+    return low;
+}
+
 function replay(target, encoded, scaleX, scaleY) {
     if (encoded.length > 4 * Math.ceil(maxBytes / 3)) throw new RangeError('canvas tape size');
     const raw = atob(encoded);
@@ -600,7 +740,7 @@ function replay(target, encoded, scaleX, scaleY) {
 
     target.save();
     let ctx = target;
-    const states = [], masks = [];
+    const states = [], masks = [], paragraphs = [];
     try {
         ctx.textAlign = 'left';
         ctx.textBaseline = 'alphabetic';
@@ -856,9 +996,17 @@ function replay(target, encoded, scaleX, scaleY) {
                 offset += length;
                 break;
             }
+            case 31: {
+                const size = word();
+                if (size > data.byteLength - offset) throw new RangeError('canvas paragraph geometry size');
+                paragraphs.push(paragraphGeometry(data, offset, offset + size, a, b));
+                offset += size;
+                break;
+            }
             }
         }
         if (masks.length) throw new RangeError('unclosed canvas mask');
+        return Object.freeze(paragraphs);
     } finally {
         while (states.length) states.pop().ctx.restore();
         target.restore();
@@ -878,9 +1026,11 @@ function queue(canvas) {
             if (!ctx) continue;
             ctx.clearRect(0, 0, target.width, target.height);
             try {
-                replay(ctx, target.getAttribute(attribute) || '', target.width / size.width,
-                       target.height / size.height);
+                const paragraphs = replay(ctx, target.getAttribute(attribute) || '', target.width / size.width,
+                                          target.height / size.height);
+                geometries.set(target, paragraphs);
             } catch {
+                geometries.delete(target);
                 ctx.clearRect(0, 0, target.width, target.height);
             }
         }
@@ -891,7 +1041,7 @@ function queue(canvas) {
 
 const resize = new ResizeObserver(entries => {
     for (const {target, contentRect: {width, height}} of entries) {
-        if (!width || !height) { sizes.delete(target); continue; }
+        if (!width || !height) { sizes.delete(target); geometries.delete(target); continue; }
         const scale = Math.min(devicePixelRatio || 1, 4096 / width, 4096 / height);
         const w = Math.max(1, Math.round(width * scale)), h = Math.max(1, Math.round(height * scale));
         if (target.width !== w) target.width = w;
@@ -917,6 +1067,7 @@ new MutationObserver(records => {
             resize.unobserve(canvas);
             observed.delete(canvas);
             sizes.delete(canvas);
+            geometries.delete(canvas);
         });
         for (const node of record.addedNodes) visit(node, observe);
     }

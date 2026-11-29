@@ -118,6 +118,7 @@ public:
 
 private:
     friend class ShapedParagraphCache;
+    friend class CanvasRecorder;
     explicit ShapedParagraph(std::shared_ptr<const text_detail::ParagraphData> data);
     std::shared_ptr<const text_detail::ParagraphData> data_;
 };

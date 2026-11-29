@@ -19,7 +19,7 @@ enum class CanvasOpcode : uint8_t {
     Save, Restore, Translate, Rotate, Scale, Transform,
     FillColor, StrokeColor, StrokeWidth, LinearGradient, RadialGradient, ColorStop,
     Shadow, Clip, Fill, Stroke, DrawText,
-    DrawParagraphColors, PushLinearGradientMask, PopMask, DrawBitmap,
+    DrawParagraphColors, PushLinearGradientMask, PopMask, DrawBitmap, ParagraphGeometry,
 };
 
 // Wire order is opcode:u8, operand_count:u8, animated_operands:u16, then
@@ -31,6 +31,8 @@ enum class CanvasOpcode : uint8_t {
 // selects paint-time RGBA (1) or the current fill (0).
 // DrawBitmap appends {width:u32, height:u32, rgba:u8[width * height * 4]}
 // in top-down straight RGBA order. A mask takes consecutive ColorStop ops.
+// ParagraphGeometry takes the draw origin and appends a length-prefixed
+// paragraph-local geometry record for browser queries.
 struct CanvasOp {
     CanvasOpcode opcode;
     uint8_t operand_count;
@@ -89,8 +91,8 @@ struct CanvasTape {
 
 namespace canvas_detail {
 
-inline constexpr std::array<uint8_t, static_cast<size_t>(CanvasOpcode::DrawBitmap) + 1> operand_counts{
-    0, 2, 2, 4, 6, 5, 7, 4, 5, 0, 0, 0, 2, 1, 2, 6, 4, 4, 1, 5, 7, 5, 7, 1, 1, 0, 4, 7, 4, 0, 4,
+inline constexpr std::array<uint8_t, static_cast<size_t>(CanvasOpcode::ParagraphGeometry) + 1> operand_counts{
+    0, 2, 2, 4, 6, 5, 7, 4, 5, 0, 0, 0, 2, 1, 2, 6, 4, 4, 1, 5, 7, 5, 7, 1, 1, 0, 4, 7, 4, 0, 4, 2,
 };
 
 struct CanvasCommand {
@@ -137,6 +139,56 @@ void visit_outline(CanvasFrame bytes, Visitor visitor) {
     }
 }
 
+// Geometry records hold {lines, cells, boxes, text_length} as u32 counts,
+// then line/baseline ranges, logical cluster edges and inline box rectangles.
+inline constexpr uint32_t line_record_words = 6, cell_record_words = 7, box_record_words = 4;
+
+inline void validate_paragraph_geometry(CanvasFrame bytes) {
+    if (bytes.size() < 16 || bytes.size() % 4) throw std::invalid_argument("invalid canvas paragraph geometry");
+    const auto word = [&](size_t index) { return canvas_word(bytes.subspan(4 * index, 4)); };
+    const auto lines = word(0), cells = word(1), boxes = word(2), length = word(3);
+    const uint64_t cell_start = 4 + uint64_t{lines} * line_record_words;
+    const uint64_t box_start = cell_start + uint64_t{cells} * cell_record_words;
+    if (!lines || box_start + uint64_t{boxes} * box_record_words != bytes.size() / 4)
+        throw std::invalid_argument("invalid canvas paragraph geometry counts");
+    const auto point = [&](size_t index) {
+        const auto value = std::bit_cast<float>(word(index));
+        if (!std::isfinite(value)) throw std::invalid_argument("non-finite canvas paragraph geometry");
+        return value;
+    };
+    uint32_t previous_end = 0;
+    float previous_bottom = 0;
+    for (size_t i = 4; i < cell_start; i += line_record_words) {
+        const auto start = word(i), end = word(i + 1);
+        const float baseline = point(i + 2), ascent = point(i + 3), descent = point(i + 4), width = point(i + 5);
+        const float bottom = baseline + descent;
+        if (start < previous_end || start > end || end > length || bottom < previous_bottom ||
+            !std::isfinite(bottom) || ascent < 0 || descent < 0 || width < 0)
+            throw std::invalid_argument("invalid canvas paragraph line metrics");
+        previous_end = end;
+        previous_bottom = bottom;
+    }
+    previous_end = 0;
+    uint32_t previous_line = 0;
+    for (size_t i = cell_start; i < box_start; i += cell_record_words) {
+        const auto start = word(i), end = word(i + 1), line = word(i + 2);
+        if (start < previous_end || start > end || end > length || line >= lines || line < previous_line)
+            throw std::invalid_argument("invalid canvas paragraph cell metrics");
+        (void)point(i + 3);
+        (void)point(i + 4);
+        const float ascent = point(i + 5), descent = point(i + 6);
+        if (ascent < 0 || descent < 0) throw std::invalid_argument("invalid canvas paragraph cell size");
+        previous_end = end;
+        previous_line = line;
+    }
+    for (size_t i = box_start; i < bytes.size() / 4; i += box_record_words) {
+        (void)point(i);
+        (void)point(i + 1);
+        const float width = point(i + 2), height = point(i + 3);
+        if (width < 0 || height < 0) throw std::invalid_argument("invalid canvas inline box size");
+    }
+}
+
 // Shared by the native and wire readers. Strings and commands may be unaligned.
 class CanvasCommandReader {
 public:
@@ -172,6 +224,8 @@ public:
             if (!valid_bitmap_size(cmd.bitmap_width, cmd.bitmap_height))
                 throw std::invalid_argument("invalid canvas bitmap dimensions");
             cmd.payload = take(size_t{cmd.bitmap_width} * cmd.bitmap_height * 4);
+        } else if (cmd.op.opcode == CanvasOpcode::ParagraphGeometry) {
+            cmd.payload = take(word());
         }
         return cmd;
     }
@@ -228,6 +282,9 @@ bool validate_tape(CanvasTape tape, Utf8Validator valid_utf8) {
             break;
         case DrawParagraphColors:
             visit_outline(cmd.payload, [](auto, const auto&) {});
+            break;
+        case ParagraphGeometry:
+            validate_paragraph_geometry(cmd.payload);
             break;
         case ColorStop:
             if (!gradient) throw std::invalid_argument("canvas color stop without a gradient");

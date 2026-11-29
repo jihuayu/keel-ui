@@ -283,6 +283,12 @@ void test_shaped_paragraph_geometry() {
     const auto second = handle->inline_box_rect(1);
     check(first.x == 25 && first.y == 0 && first.w == 8 && first.h == 27);
     check(second.x == 33 && second.y == 22 && second.w == 2);
+    const auto before_box = handle->hit_test(first.x + 1, first.y + 1);
+    const auto after_box = handle->hit_test(second.x + second.w - 0.1f, second.y);
+    check(before_box.utf16_offset == 2 && before_box.trailing_affinity &&
+          handle->caret_metrics(2, true).rect.x == first.x);
+    check(after_box.utf16_offset == 2 && !after_box.trailing_affinity &&
+          handle->caret_metrics(2, false).rect.x == second.x + second.w);
     const auto caret = handle->caret_metrics(4, true);
     check(caret.baseline == lines[0].baseline && caret.rect.x == 45);
     check(handle->caret_metrics(4, false).baseline == lines[1].baseline);

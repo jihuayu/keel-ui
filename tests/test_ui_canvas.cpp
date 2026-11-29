@@ -358,7 +358,10 @@ void test_canvas_html(std::ostream* browser) {
 
     ShapedParagraphCache paragraphs(1, TextBackend::Native);
     const TextSpan prose_spans[]{{{0, 1}, 0, 11, 700}, {{1, 4}, 4, 11, 400, true}};
-    const auto paragraph = paragraphs.shape("A中", prose_spans, {});
+    const InlineBoxSpec strut{1, 4, 8, 2};
+    const auto paragraph = paragraphs.shape("A中", prose_spans, std::span(&strut, 1));
+    const auto box = paragraph->inline_box_rect(0);
+    const auto selected = paragraph->selection_rects(0, 2);
     CanvasRecorder prose;
     const CanvasColor inks[]{{1, 0, 0, 1}, {0, 0, 1, 1}};
     prose.draw_paragraph_colors(*paragraph, 1.125f, 0, inks);
@@ -389,6 +392,7 @@ void test_canvas_html(std::ostream* browser) {
     *browser << "<!doctype html><meta charset=utf-8><style>" << assets->css << "</style>"
              << assets->html << "<script>const nextTape = '" << encode_ssr_canvas_tape({next}) << "';"
              << "const proseTape = '" << encode_ssr_canvas_tape({prose_tape}) << "';"
+             << "const expectedBoxX = " << box.x << ", expectedSelectionCount = " << selected.size() << ";"
              << R"JS(
 const frame = () => new Promise(requestAnimationFrame);
 const assert = (test, message) => { if (!test) throw new Error(message); };
@@ -442,6 +446,20 @@ new MutationObserver(records => mutations.push(...records)).observe(parent, {att
             }
         }
         assert(redInk > 0 && blueInk > 0, 'paragraph span inks missing');
+        const geometryApi = document[Symbol.for('kovar.canvas2d')];
+        const paragraphs = geometryApi.paragraphs(canvas);
+        assert(paragraphs.length === 1 && paragraphs[0].origin_x === 1.125, 'paragraph geometry missing');
+        const paragraph = paragraphs[0];
+        const line = paragraph.lines()[0], box = paragraph.inline_box_rect(0);
+        assert(line.utf16_end === 2 && Math.abs(box.x - expectedBoxX) < 0.001 &&
+               box.w === 4 && box.y + 8 === line.baseline, 'inline box geometry differs from native');
+        const hit = paragraph.hit_test(box.x + 1, line.baseline);
+        const caret = paragraph.caret_metrics(hit.utf16_offset, hit.trailing_affinity);
+        assert(hit.utf16_offset === 1 && hit.line_index === 0 && hit.trailing_affinity &&
+               Math.abs(caret.rect.x - box.x) < 0.001 && caret.baseline === line.baseline,
+               'hit test or caret differs from native');
+        assert(paragraph.selection_rects(0, 2).length === expectedSelectionCount,
+               'selection geometry differs from native');
         const greenFade = pixel(4, 18).split(',').map(Number);
         assert(greenFade[1] === 255 && greenFade[3] >= 125 && greenFade[3] <= 150,
                'gradient mask did not fade the bitmap');
@@ -454,6 +472,7 @@ new MutationObserver(records => mutations.push(...records)).observe(parent, {att
         canvas.setAttribute(attribute, '');
         await frame(); await frame();
         assert(pixel(30, 5) === '0,0,0,0', 'empty tape did not clear the frame');
+        assert(!geometryApi.paragraphs(canvas).length, 'empty tape left paragraph geometry');
         result.textContent = 'PASS';
     } catch (error) {
         result.textContent = error.message;

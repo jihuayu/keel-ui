@@ -558,6 +558,8 @@ bool replay(cairo_t* cr, CanvasFrame frame, AnimSnapshot slots,
             cairo_append_path(cr, path.get());
             break;
         }
+        case CanvasOpcode::ParagraphGeometry:
+            break;
         case CanvasOpcode::DrawParagraphColors:
         case CanvasOpcode::DrawBitmap: {
             const bool is_bitmap = op.opcode == CanvasOpcode::DrawBitmap;

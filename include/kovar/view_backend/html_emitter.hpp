@@ -99,7 +99,9 @@ struct SsrCompileOptions {
 // Encodes a resolved frame for the data-kovar-canvas-tape attribute emitted by
 // SSR. Updating that attribute on the mounted canvas schedules a Canvas2D
 // repaint. Paragraph outlines, masks and bitmap pixels are replayed by the
-// same script. An empty tape clears the Canvas. Throws for invalid tapes.
+// same script. Read the last painted paragraph geometry with
+// document[Symbol.for("kovar.canvas2d")].paragraphs(canvas).
+// An empty tape clears the Canvas. Throws std::runtime_error for invalid tapes.
 [[nodiscard]] std::string encode_ssr_canvas_tape(ui::CanvasTape tape);
 
 struct SsrValue {

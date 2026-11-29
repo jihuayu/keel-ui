@@ -643,6 +643,11 @@ void test_canvas_prose_wire() {
     command(CanvasOpcode::PushLinearGradientMask, {0, 0, 32, 0});
     command(CanvasOpcode::ColorStop, {0, 0, 0, 0, 1});
     command(CanvasOpcode::ColorStop, {1, 0, 0, 0, 0});
+    command(CanvasOpcode::ParagraphGeometry, {1, 1});
+    append32(tape, 40);
+    const auto line_count = tape.size();
+    for (auto word : {1u, 0u, 0u, 0u, 0u, 0u, 0x41200000u, 0x41200000u, 0x40800000u, 0u})
+        append32(tape, word);
     command(CanvasOpcode::DrawParagraphColors, {1, 1, 1, 0, 0, 0, 1});
     append32(tape, 19);
     const auto contour = tape.size();
@@ -676,6 +681,9 @@ void test_canvas_prose_wire() {
     patch32(bad, 8, module.header().required_features & ~FEAT_CANVAS_PROSE);
     rejects(bad, registry, "Canvas prose version or feature");
     const size_t at = section.offset + 12;
+    bad = bytes;
+    patch32(bad, at + line_count, UINT32_MAX);
+    rejects(bad, registry, "paragraph geometry counts");
     bad = bytes;
     bad[at + contour] = 1;
     rejects(bad, registry, "glyph contour");

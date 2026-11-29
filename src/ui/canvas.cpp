@@ -1,5 +1,5 @@
 #include "kovar/ui/canvas.hpp"
-#include "kovar/ui/prepared_text.hpp"
+#include "prepared_text_platform.hpp"
 
 #include "../view_backend/utf8.hpp"
 
@@ -252,6 +252,34 @@ void CanvasRecorder::draw_paragraph_colors(const ShapedParagraph& paragraph, Can
     const auto start = bytes_.size();
     const auto revision = revision_;
     try {
+        using namespace canvas_detail;
+        const auto& geometry = *paragraph.data_;
+        const auto words = 4 + uint64_t{geometry.lines.size()} * line_record_words +
+                           uint64_t{geometry.cells.size()} * cell_record_words +
+                           uint64_t{geometry.boxes.size()} * box_record_words;
+        if (words > CanvasTape::max_bytes / 4) throw std::length_error("canvas paragraph geometry is too large");
+        reserve_append(16 + 4 * size_t(words));
+        emit(CanvasOpcode::ParagraphGeometry, {x, y});
+        append_word(bytes_, static_cast<uint32_t>(4 * words));
+        append_word(bytes_, static_cast<uint32_t>(geometry.lines.size()));
+        append_word(bytes_, static_cast<uint32_t>(geometry.cells.size()));
+        append_word(bytes_, static_cast<uint32_t>(geometry.boxes.size()));
+        append_word(bytes_, geometry.length);
+        const auto append_float = [&](float value) { append_word(bytes_, std::bit_cast<uint32_t>(value)); };
+        for (const auto& line : geometry.lines) {
+            append_word(bytes_, line.utf16_start);
+            append_word(bytes_, line.utf16_end);
+            for (float value : {line.baseline, line.ascent, line.descent, line.width}) append_float(value);
+        }
+        for (const auto& cell : geometry.cells) {
+            append_word(bytes_, cell.start);
+            append_word(bytes_, cell.end);
+            append_word(bytes_, cell.line);
+            for (float value : {cell.leading, cell.trailing, cell.ascent, cell.descent}) append_float(value);
+        }
+        for (const auto& box : geometry.boxes)
+            for (float value : {box.x, box.y, box.w, box.h}) append_float(value);
+
         for (const auto& outline : paragraph.outlines()) {
             const bool explicit_color = outline.span_index != UINT32_MAX;
             const auto ink = explicit_color ? colors[outline.span_index] : CanvasColor{};

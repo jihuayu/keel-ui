@@ -734,14 +734,18 @@ CaretHit ShapedParagraph::hit_test(float x, float y) const {
     const auto index = static_cast<uint32_t>(std::min<size_t>(next - data_->lines.begin(), lines().size() - 1));
     CaretHit hit{lines()[index].utf16_start, false, index};
     float distance = infinity;
+    bool inside_hit = false;
     auto cell = std::lower_bound(data_->cells.begin(), data_->cells.end(), index,
         [](const auto& c, uint32_t line) { return c.line < line; });
     for (; cell != data_->cells.end() && cell->line == index; ++cell) {
         const bool trailing = std::abs(x - cell->trailing) < std::abs(x - cell->leading);
         const float current = std::abs(x - (trailing ? cell->trailing : cell->leading));
-        if (current >= distance) continue;
+        const bool inside = x > std::min(cell->leading, cell->trailing) &&
+                            x < std::max(cell->leading, cell->trailing);
+        if (current > distance || (current == distance && (!inside || inside_hit))) continue;
         distance = current;
-        hit = {trailing ? cell->end : cell->start, trailing, index};
+        inside_hit = inside;
+        hit = {trailing ? cell->end : cell->start, cell->start == cell->end ? !trailing : trailing, index};
     }
     return hit;
 }
@@ -759,19 +763,24 @@ CaretMetrics ShapedParagraph::caret_metrics(uint32_t offset, bool trailing) cons
         [](const auto& cell, uint32_t at) { return cell.end < at; });
     const text_detail::ParagraphCell* other = nullptr;
     const text_detail::ParagraphCell* preferred = nullptr;
+    const text_detail::ParagraphCell* box = nullptr;
     for (auto cell = first; cell != data_->cells.end() && cell->start <= offset; ++cell) {
         if (cell->start < offset && offset < cell->end)
             return make(cell->line, trailing ? cell->trailing : cell->leading);
-        if (cell->start == cell->end) continue;
+        if (cell->start == cell->end) {
+            if (!box || !trailing) box = &*cell;
+            continue;
+        }
         if ((trailing ? cell->end : cell->start) == offset) preferred = &*cell;
         else other = &*cell;
     }
+    if (preferred) return make(preferred->line, trailing ? preferred->trailing : preferred->leading);
+    if (box) return make(box->line, trailing ? box->leading : box->trailing);
     // Empty hard lines can have a caret without a corresponding glyph.
     const auto line = std::lower_bound(data_->lines.begin(), data_->lines.end(), offset,
         [](const LineMetrics& value, uint32_t at) { return value.utf16_end < at; });
     if (line != data_->lines.end() && line->utf16_start == offset && line->utf16_end == offset)
         return make(line - data_->lines.begin(), 0);
-    if (preferred) return make(preferred->line, trailing ? preferred->trailing : preferred->leading);
     if (other) return make(other->line, trailing ? other->leading : other->trailing);
     const auto i = std::min<size_t>(line - data_->lines.begin(), lines().size() - 1);
     return make(i, lines()[i].width);
