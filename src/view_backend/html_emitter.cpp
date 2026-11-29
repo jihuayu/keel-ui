@@ -580,13 +580,21 @@ function replay(ctx, encoded, scaleX, scaleY) {
     };
 
     ctx.save();
-    const widths = [];
+    const states = [];
     try {
-        ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
         ctx.textAlign = 'left';
         ctx.textBaseline = 'alphabetic';
         ctx.lineWidth = 1;
-        let matrix = ctx.getTransform();
+        let matrix, inverse, transformValid;
+        const updateTransform = next => {
+            matrix = next;
+            inverse = matrix.inverse();
+            transformValid = [inverse.a, inverse.b, inverse.c, inverse.d, inverse.e, inverse.f]
+                .every(Number.isFinite);
+            if (transformValid) ctx.setTransform(matrix);
+            else ctx.resetTransform();
+        };
+        updateTransform(new DOMMatrix([scaleX, 0, 0, scaleY, 0, 0]));
         let current, start, gradient;
         let stroke = true;
         const point = (x, y, move = false) => {
@@ -606,6 +614,8 @@ function replay(ctx, encoded, scaleX, scaleY) {
                 if (!Number.isFinite(v[i])) throw new RangeError('canvas operand');
             }
             if (op !== 21) gradient = undefined;
+            // Keep both the Canvas2D path and its cursor intact under a singular transform.
+            if (!transformValid && op >= 1 && op <= 8) continue;
             const [a, b, c, d, e, f, g] = v;
             switch (op) {
             case 0: // BeginPath
@@ -622,7 +632,7 @@ function replay(ctx, encoded, scaleX, scaleY) {
                 if (!current) {
                     ctx.moveTo(a, b); point(a, b, true); break;
                 }
-                const from = matrix.inverse().transformPoint(current);
+                const from = inverse.transformPoint(current);
                 const ux = from.x - a, uy = from.y - b, vx = c - a, vy = d - b;
                 const u = Math.hypot(ux, uy), w = Math.hypot(vx, vy);
                 const cross = (ux * vy - uy * vx) / (u * w);
@@ -635,7 +645,7 @@ function replay(ctx, encoded, scaleX, scaleY) {
                 break;
             }
             case 6: { // EllipseTo. Convert SVG endpoint parameters to Canvas2D angles.
-                const from = current ? matrix.inverse().transformPoint(current) : {x: 0, y: 0};
+                const from = current ? inverse.transformPoint(current) : {x: 0, y: 0};
                 if (from.x === f && from.y === g) break;
                 let rx = Math.abs(a), ry = Math.abs(b);
                 if (!rx || !ry) {
@@ -674,15 +684,20 @@ function replay(ctx, encoded, scaleX, scaleY) {
             }
             case 9: ctx.closePath(); current = start; break;
             case 10:
-                if (widths.length === maxDepth) throw new RangeError('canvas save depth');
-                ctx.save(); widths.push(stroke); break;
-            case 11:
-                if (widths.length) { ctx.restore(); stroke = widths.pop(); matrix = ctx.getTransform(); }
+                if (states.length === maxDepth) throw new RangeError('canvas save depth');
+                ctx.save(); states.push({stroke, matrix}); break;
+            case 11: {
+                if (!states.length) break;
+                const state = states.pop();
+                ctx.restore();
+                stroke = state.stroke;
+                updateTransform(state.matrix);
                 break;
-            case 12: ctx.translate(a, b); matrix = ctx.getTransform(); break;
-            case 13: ctx.rotate(a); matrix = ctx.getTransform(); break;
-            case 14: ctx.scale(a, b); matrix = ctx.getTransform(); break;
-            case 15: ctx.transform(a, b, c, d, e, f); matrix = ctx.getTransform(); break;
+            }
+            case 12: updateTransform(matrix.translate(a, b)); break;
+            case 13: updateTransform(matrix.rotate(a * 180 / Math.PI)); break;
+            case 14: updateTransform(matrix.scale(a, b)); break;
+            case 15: updateTransform(matrix.multiply(new DOMMatrix([a, b, c, d, e, f]))); break;
             case 16: ctx.fillStyle = rgba(a, b, c, d); break;
             case 17: ctx.strokeStyle = rgba(a, b, c, d); break;
             case 18: stroke = a > 0; if (stroke) ctx.lineWidth = a; break;
@@ -700,12 +715,16 @@ function replay(ctx, encoded, scaleX, scaleY) {
                 break;
             case 23: ctx.clip(rule(a)); break;
             case 24: ctx.fill(rule(a)); break;
-            case 25: if (stroke) ctx.stroke(); break;
-            case 26: text(ctx, string(), string(), a, b, c, d); break;
+            case 25: if (stroke && transformValid) ctx.stroke(); break;
+            case 26: {
+                const value = string(), family = string();
+                if (transformValid) text(ctx, value, family, a, b, c, d);
+                break;
+            }
             }
         }
     } finally {
-        for (const _ of widths) ctx.restore();
+        for (const _ of states) ctx.restore();
         ctx.restore();
         ctx.beginPath();
     }

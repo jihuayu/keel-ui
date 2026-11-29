@@ -133,8 +133,33 @@ void test_canvas_html(std::ostream* browser) {
     recorder.fill();
     recorder.set_fill_color({0, 0, 0, 1});
     recorder.draw_text("界1👩‍💻</script>", 0, 23, {"sans-serif", 9, true});
-    const auto first = recorder.snapshot_tape(std::array{2.0f});
-    const auto next = recorder.snapshot_tape(std::array{27.0f});
+    recorder.save();
+    recorder.translate(26, 16);
+    recorder.begin_path();
+    recorder.move_to(20, 0);
+    recorder.save();
+    recorder.scale(0, 0);
+    recorder.move_to(0, 0);
+    recorder.restore();
+    const auto ellipse_offset = recorder.frame().size();
+    recorder.append_path(Path2D::from_svg("M20 0 A10 5 0 0 1 0 0"));
+    recorder.set_stroke_color({1, 0, 1, 1});
+    recorder.set_stroke_width(2);
+    recorder.stroke();
+    recorder.restore();
+    const auto snapshot = [&](float translate) {
+        auto tape = recorder.snapshot_tape(std::array{translate});
+        // Drop the SVG MoveTo so the ellipse uses the cursor that survived Restore.
+        const auto move = tape.begin() + ellipse_offset;
+        tape.erase(move, move + sizeof(CanvasOp) + 2 * sizeof(float));
+        return tape;
+    };
+    const auto first = snapshot(2.0f);
+    const auto next = snapshot(27.0f);
+    CanvasRaster native(48, 24);
+    native.render_tape({first});
+    check(native.pixel_at(36, 21) == RgbaPixel{255, 0, 255, 255},
+          "native replay lost the ellipse after restoring a singular transform");
 
     ViewNode root;
     root.structural_slot_id = 1;
@@ -221,6 +246,9 @@ new MutationObserver(records => mutations.push(...records)).observe(parent, {att
         assert(width === 48 && height === 24, 'incorrect CSS canvas extent');
         assert(pixel(5, 5) === '255,0,0,255', 'initial frame did not paint');
         assert(pixel(40, 5) !== '0,0,0,0', 'ellipse path and gradient did not paint');
+        const [red, green, blue, alpha] = pixel(36, 21).split(',').map(Number);
+        assert(red > 200 && green < 50 && blue > 200 && alpha > 200,
+               'ellipse lost after restoring a singular transform');
         let textPixels = 0;
         for (let y = 13; y < 24; ++y)
             for (let x = 0; x < 24; ++x)
