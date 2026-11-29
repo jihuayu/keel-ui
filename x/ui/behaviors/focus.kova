@@ -176,6 +176,24 @@ impl DualFocusChannel {
         let _ = self.state.set(0, FocusState { human: focus, ..state })
     }
 
+    // Changes from an old or virtual target cannot alter platform composition.
+    pub fn observe_composition(self, target: i64, composing: bool) -> void {
+        let human = self.human()
+        if human.target == Some(target) && human.composing != composing {
+            self.observe_human(HumanFocus { composing: composing, ..human })
+        }
+    }
+
+    pub fn defers_text_change(self, target: i64, source: ChangeSource) -> bool {
+        if let .Agent(_) = source {
+            let human = self.human()
+            return human.target == Some(target) && human.composing
+        }
+        return false
+    }
+
+    pub fn allows_escape_dismissal(self) -> bool { return !self.human().composing }
+
     // The callback is the only route to platform focus in a focus request.
     pub fn request(
         self, target: Option[i64], source: ChangeSource, platform_focus: fn(Option[i64]) -> void,
