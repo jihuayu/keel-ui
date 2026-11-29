@@ -7,6 +7,48 @@ import x.ui.{ReadCtx, TrackCtx, WriteCtx}
 // The runtime uses this process-wide sequence for memory generations.
 @no_suspend extern "c" fn keel_mem_next_id() -> u64
 
+@cfg(target_arch: "aarch64")
+@no_suspend fn next_store_graph_serial() -> u64 { return unsafe { keel_mem_next_id() } }
+
+@cfg(target_arch: "arm64")
+@no_suspend fn next_store_graph_serial() -> u64 { return unsafe { keel_mem_next_id() } }
+
+@cfg(target_arch: "x86_64")
+@no_suspend fn next_store_graph_serial() -> u64 { return unsafe { keel_mem_next_id() } }
+
+@cfg(target_arch: "wasm32")
+@no_suspend fn next_store_graph_serial() -> u64 { return wasm_store_graph_serial() }
+
+@cfg(target_arch: "wasm64")
+@no_suspend fn next_store_graph_serial() -> u64 { return wasm_store_graph_serial() }
+
+// The lean Wasm runtime issues generations through arena creation. This is
+// the prefix of keel_island_t in rt_mem.h.
+@repr(.c)
+struct EmptyStoreIsland {
+    mode: i32,
+    id: u64,
+    arena: *mut void,
+}
+
+@no_suspend extern "c" fn keel_island_create(budget: i64) -> *mut void
+@no_suspend extern "c" fn keel_island_mgr_id(island: *mut void) -> u64
+@no_suspend extern "c" fn keel_chunk_mgr_dispose(arena: *mut void) -> void
+@no_suspend extern "c" fn keel_wasm_free_bytes(bytes: *mut void) -> void
+
+@no_suspend fn wasm_store_graph_serial() -> u64 {
+    let island = unsafe { keel_island_create(0) }
+    let serial = unsafe { keel_island_mgr_id(island) }
+    assert(serial != 0)
+    // The scratch island has no root, imports, pins or frozen references.
+    unsafe {
+        let empty = island as *mut EmptyStoreIsland
+        keel_chunk_mgr_dispose((*empty).arena)
+        keel_wasm_free_bytes(island)
+    }
+    return serial
+}
+
 // GraphStorage owns the vector and uses entry zero for its reactive state.
 // Store reserves entry one for the identity, stored in its batch_depth word.
 // All three context views share the vector, and graph teardown releases it.
@@ -20,7 +62,7 @@ impl StoreGraphIdentity {
     @no_suspend pub fn capture(write: WriteCtx) -> StoreGraphIdentity {
         let state = write.graph.state
         let entry = state.get(STORE_IDENTITY_INDEX) orelse {
-            let serial = unsafe { keel_mem_next_id() }
+            let serial = next_store_graph_serial()
             assert(serial != 0)
             state.push(GraphState { batch_depth: serial as i64 })
             return StoreGraphIdentity { serial: serial }
