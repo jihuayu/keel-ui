@@ -285,7 +285,8 @@ add_subdirectory(benchmarks)
 
 install(FILES std/wasm/loader/kovar-ui-resume.mjs std/wasm/loader/kovar-ui-resume.src.mjs
     std/wasm/loader/kovar-ui-agent.mjs std/wasm/loader/kovar-ui-agent.src.mjs
-    std/wasm/loader/kovar-ui-shader.mjs std/wasm/loader/kovar-ui-hatch.c
+    std/wasm/loader/kovar-ui-shader.mjs std/wasm/loader/kovar-ui-a11y.mjs
+    std/wasm/loader/kovar-ui-hatch.c
     DESTINATION std/wasm/loader)
 install(FILES std/ui/gpu_view.kova DESTINATION std/ui)
 install(DIRECTORY x/ui DESTINATION x)
