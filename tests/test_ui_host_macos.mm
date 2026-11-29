@@ -566,10 +566,26 @@ void test_dirty_updates_and_teardown() {
         canvas.repaint_boundary = false;
         ws.sim.set_style(ws.canvas, canvas);
         batch = ws.sim.commit();
+        check(batch.size() == 0, "Canvas keeps its implicit repaint boundary");
+        check(native(ws.host, ws.canvas).layer == painted && ws.host.layer_backed(ws.canvas));
+        check(native(ws.host, ws.canvas).layerContentsRedrawPolicy == NSViewLayerContentsRedrawOnSetNeedsDisplay);
+
+        auto image = ws.sim.layout().node(ws.image).style;
+        image.repaint_boundary = true;
+        ws.sim.set_style(ws.image, image);
+        batch = ws.sim.commit();
         check(batch.size() == 1 && count_ops(batch, SetRepaintLayer) == 1);
         ws.host.apply(batch);
-        check(native(ws.host, ws.canvas).layer == painted && ws.host.layer_backed(ws.canvas));
-        check(native(ws.host, ws.canvas).layerContentsRedrawPolicy != NSViewLayerContentsRedrawOnSetNeedsDisplay);
+        NSView* image_view = native(ws.host, ws.image);
+        check(image_view.layerContentsRedrawPolicy == NSViewLayerContentsRedrawOnSetNeedsDisplay);
+        CALayer* image_layer = image_view.layer;
+        image.repaint_boundary = false;
+        ws.sim.set_style(ws.image, image);
+        batch = ws.sim.commit();
+        check(batch.size() == 1 && count_ops(batch, SetRepaintLayer) == 1);
+        ws.host.apply(batch);
+        check(image_view.layer == image_layer && ws.host.layer_backed(ws.image));
+        check(image_view.layerContentsRedrawPolicy != NSViewLayerContentsRedrawOnSetNeedsDisplay);
 
         // Apply a copied, unaligned batch and overwrite its bytes immediately.
         const std::string updated = "検索 Montréal 🦀";
