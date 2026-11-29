@@ -25,6 +25,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <objbase.h>
+#include <imm.h>
+#include <msctf.h>
 #endif
 
 namespace {
@@ -919,6 +921,108 @@ void test_human_editing_guard() {
 #endif
 }
 
+void test_custom_text_input() {
+    SimWindow sim({200, 100});
+    const auto canvas = sim.create_node(kNoNode, {.primitive = PrimitiveKind::Canvas});
+    Win32NativeHost host;
+    host.apply(sim.commit());
+    std::optional<TextRange> mark;
+    std::u16string text;
+    Rect caret{16, 24, 2, 10};
+    unsigned commands = 0;
+    unsigned cancels = 0;
+    auto client = std::make_shared<TextInputClient>(TextInputClient{
+        .replace_text = [&](auto range, auto value) {
+            check(!range);
+            text = value;
+            mark.reset();
+        },
+        .set_marked_text = [&](auto, auto value, TextRange) {
+            text = value;
+            if (text.empty()) {
+                ++cancels;
+                mark.reset();
+            } else {
+                mark = TextRange{2, 2 + static_cast<uint32_t>(text.size())};
+            }
+        },
+        .unmark_text = [&] { mark.reset(); },
+        .insert_newline = [&] { commands |= 1; },
+        .delete_backward = [&] { commands |= 2; },
+        .delete_forward = [&] { commands |= 4; },
+        .selection = [] { return TextSelection{2, 4}; },
+        .marked_range = [&] { return mark; },
+        .text_for_range = [](TextRange) { return std::u16string{}; },
+        .bounds_for_range = [&](TextRange range) -> std::optional<Rect> {
+            check(range == TextRange{4, 4});
+            return caret;
+        },
+        .character_index_at = [&](TextPoint point) -> std::optional<uint32_t> {
+            return approximately(point.x, caret.x) && approximately(point.y, caret.y)
+                ? std::optional<uint32_t>{4} : std::nullopt;
+        },
+    });
+    check(host.bind_text_input(canvas, client));
+    check(!host.focus_text_input(canvas));
+#ifdef _WIN32
+    check(host.create_window() && host.show_window() && host.focus_text_input(canvas));
+    host.set_dpi(144);
+    const auto window = static_cast<HWND>(host.native_window_handle());
+    const auto start = [&] {
+        SendMessageW(window, WM_IME_STARTCOMPOSITION, 0, 0);
+        client->set_marked_text(std::nullopt, u"\u4f60\U00020bb7", {1, 3});
+        check(host.text_input_composing(canvas) && mark == TextRange{2, 5});
+    };
+    start();
+    auto* owner = host.text_input_context_owner(canvas);
+    check(owner != nullptr);
+#if defined(__ITfContextOwner_INTERFACE_DEFINED__)
+    for (const float y : {24.0f, 34.0f}) {
+        caret.y = y;
+        const auto physical = scaled_rect(caret, 144);
+        POINT origin{static_cast<LONG>(physical.x), static_cast<LONG>(physical.y)};
+        check(ClientToScreen(window, &origin));
+        RECT bounds{};
+        BOOL clipped = TRUE;
+        check(owner->GetTextExt(4, 4, &bounds, &clipped) == S_OK && !clipped);
+        check(bounds.left == origin.x && bounds.top == origin.y &&
+              bounds.right == origin.x + physical.w && bounds.bottom == origin.y + physical.h);
+        LONG index = 0;
+        check(owner->GetACPFromPoint(&origin, 0, &index) == S_OK && index == 4);
+    }
+#endif
+    SendMessageW(window, WM_KEYDOWN, VK_ESCAPE, 0);
+    check(!host.text_input_composing(canvas) && cancels == 1);
+    start();
+    SendMessageW(window, WM_IME_ENDCOMPOSITION, 0, 0);
+    check(!host.text_input_composing(canvas) && cancels == 2);
+    SendMessageW(window, WM_CHAR, 0xd83d, 0);
+    check(text.empty());
+    SendMessageW(window, WM_CHAR, 0xde00, 0);
+    check(text == u"\U0001f600");
+    SendMessageW(window, WM_IME_CHAR, L'\u597d', 0);
+    check(text == u"\u597d");
+    SendMessageW(window, WM_CHAR, L'\r', 0);
+    SendMessageW(window, WM_CHAR, L'\b', 0);
+    SendMessageW(window, WM_KEYDOWN, VK_DELETE, 0);
+    check(commands == 7);
+    check(host.bind_text_input(canvas, nullptr) && !host.text_input_context_owner(canvas));
+#if defined(__ITfContextOwner_INTERFACE_DEFINED__)
+    HWND detached = window;
+    check(FAILED(owner->GetWnd(&detached)) && !detached);
+    owner->Release();
+#else
+    reinterpret_cast<IUnknown*>(owner)->Release();
+#endif
+#else
+    check(!host.text_input_composing(canvas));
+    check(host.bind_text_input(canvas, nullptr));
+#endif
+    sim.remove_node(canvas);
+    host.apply(sim.commit());
+    check(!host.bind_text_input(canvas, std::move(client)));
+}
+
 void test_unbound_input_text_reconciliation() {
     SimWindow sim({140, 30});
     auto input = box(140, 30);
@@ -1508,6 +1612,7 @@ int main() {
     test_empty_frames();
     test_accessory_window_policy();
     test_human_editing_guard();
+    test_custom_text_input();
     test_unbound_input_text_reconciliation();
     test_agent_binding_lifetime();
     test_settings_fixture();

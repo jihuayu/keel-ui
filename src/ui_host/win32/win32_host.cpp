@@ -1,11 +1,13 @@
 #include "kovar/ui_host/win32_host.hpp"
 
 #include "kovar/ui/paint_color.hpp"
+#include "kovar/ui/sim_window.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <locale>
 #include <mutex>
 #include <ranges>
@@ -35,6 +37,18 @@
 #include <imm.h>
 #include <msctf.h>
 #include <wrl/client.h>
+
+// The Windows SDK declares this interface. Some MinGW headers omit it.
+#ifndef __ITfContextOwner_INTERFACE_DEFINED__
+struct ITfContextOwner : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetACPFromPoint(const POINT*, DWORD, LONG*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetTextExt(LONG, LONG, RECT*, BOOL*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetScreenExt(RECT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetStatus(TF_STATUS*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetWnd(HWND*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetAttribute(REFGUID, VARIANT*) = 0;
+};
+#endif
 
 #ifndef DWMWA_SYSTEMBACKDROP_TYPE
 #define DWMWA_SYSTEMBACKDROP_TYPE 38
@@ -434,6 +448,168 @@ std::vector<Win32Layer> plan_layers(Nodes&& nodes,
 #ifdef _WIN32
 using Microsoft::WRL::ComPtr;
 
+class Win32TextContext final : public ITfContextOwner {
+public:
+    Win32TextContext(HWND window, float scale, std::shared_ptr<const ui::TextInputClient> surface)
+        : client(std::move(surface)), scale(scale), window_(window) {}
+
+    std::shared_ptr<const ui::TextInputClient> client;
+    float scale;
+
+    void detach() noexcept {
+        window_ = nullptr;
+        client.reset();
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** result) noexcept override {
+        if (!result) return E_POINTER;
+        *result = nullptr;
+        constexpr IID context_owner{0xaa80e80c, 0x2021, 0x11d2, {0x93, 0xe0, 0x00, 0x60, 0xb0, 0x67, 0xb8, 0x6e}};
+        if (!IsEqualIID(iid, context_owner) && !IsEqualIID(iid, __uuidof(IUnknown))) return E_NOINTERFACE;
+        *result = static_cast<ITfContextOwner*>(this);
+        AddRef();
+        return S_OK;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override { return ++references_; }
+
+    ULONG STDMETHODCALLTYPE Release() noexcept override {
+        const auto count = --references_;
+        if (count == 0) delete this;
+        return count;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetACPFromPoint(const POINT* screen, DWORD, LONG* position) noexcept override {
+        if (!screen || !position) return E_POINTER;
+        *position = 0;
+        if (!window_) return TF_E_NOLAYOUT;
+        auto point = *screen;
+        if (!ScreenToClient(window_, &point)) return TF_E_NOLAYOUT;
+        try {
+            const auto surface = client;
+            const auto index = surface->character_index_at({point.x / scale, point.y / scale});
+            if (!window_) return TF_E_NOLAYOUT;
+            if (!index || *index > static_cast<uint32_t>(std::numeric_limits<LONG>::max())) return TF_E_INVALIDPOS;
+            *position = static_cast<LONG>(*index);
+            return S_OK;
+        } catch (...) {
+            return E_FAIL;
+        }
+    }
+
+    HRESULT STDMETHODCALLTYPE GetTextExt(LONG start, LONG end, RECT* rect, BOOL* clipped) noexcept override {
+        if (!rect || !clipped) return E_POINTER;
+        *rect = {};
+        *clipped = FALSE;
+        if (start < 0 || end < start) return TF_E_INVALIDPOS;
+        if (!window_) return TF_E_NOLAYOUT;
+        try {
+            const auto surface = client;
+            const auto bounds = surface->bounds_for_range(
+                {static_cast<uint32_t>(start), static_cast<uint32_t>(end)});
+            const auto physical = bounds ? physical_rect(*bounds) : std::nullopt;
+            if (!physical || !window_) return TF_E_NOLAYOUT;
+            RECT viewport{};
+            if (!GetClientRect(window_, &viewport)) return TF_E_NOLAYOUT;
+            *clipped = physical->left < viewport.left || physical->top < viewport.top ||
+                       physical->right > viewport.right || physical->bottom > viewport.bottom;
+            if (physical->right < viewport.left || physical->left > viewport.right ||
+                physical->bottom < viewport.top || physical->top > viewport.bottom) return S_OK;
+            *rect = {std::max(physical->left, viewport.left), std::max(physical->top, viewport.top),
+                     std::min(physical->right, viewport.right), std::min(physical->bottom, viewport.bottom)};
+            return to_screen(*rect);
+        } catch (...) {
+            return E_FAIL;
+        }
+    }
+
+    HRESULT STDMETHODCALLTYPE GetScreenExt(RECT* rect) noexcept override {
+        if (!rect) return E_POINTER;
+        *rect = {};
+        if (!window_ || !GetClientRect(window_, rect)) return TF_E_NOLAYOUT;
+        return to_screen(*rect);
+    }
+
+    HRESULT STDMETHODCALLTYPE GetStatus(TF_STATUS* status) noexcept override {
+        if (!status) return E_POINTER;
+        *status = {};
+        return window_ ? S_OK : TF_E_DISCONNECTED;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetWnd(HWND* window) noexcept override {
+        if (!window) return E_POINTER;
+        *window = window_;
+        return window_ ? S_OK : TF_E_DISCONNECTED;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetAttribute(REFGUID, VARIANT* value) noexcept override {
+        if (!value) return E_POINTER;
+        *value = {};
+        return window_ ? S_OK : TF_E_DISCONNECTED;
+    }
+
+    std::optional<RECT> physical_rect(Rect bounds) const noexcept {
+        if (!std::isfinite(bounds.x) || !std::isfinite(bounds.y) ||
+            !std::isfinite(bounds.w) || !std::isfinite(bounds.h) || bounds.w < 0 || bounds.h < 0) return {};
+        const auto pixel = [this](double logical) {
+            const auto value = std::round(logical * scale);
+            return static_cast<LONG>(std::clamp(value,
+                double(std::numeric_limits<LONG>::min()), double(std::numeric_limits<LONG>::max())));
+        };
+        return RECT{pixel(bounds.x), pixel(bounds.y),
+                    pixel(double(bounds.x) + bounds.w), pixel(double(bounds.y) + bounds.h)};
+    }
+
+private:
+    HRESULT to_screen(RECT& rect) const noexcept {
+        POINT first{rect.left, rect.top};
+        POINT last{rect.right, rect.bottom};
+        if (!ClientToScreen(window_, &first) || !ClientToScreen(window_, &last)) return TF_E_NOLAYOUT;
+        rect = {first.x, first.y, last.x, last.y};
+        return S_OK;
+    }
+
+    ULONG references_ = 1;
+    HWND window_;
+};
+
+class ScopedImeContext {
+    const HWND window_;
+
+public:
+    explicit ScopedImeContext(HWND window) : window_(window), value(ImmGetContext(window)) {}
+    ~ScopedImeContext() { if (value) ImmReleaseContext(window_, value); }
+    ScopedImeContext(const ScopedImeContext&) = delete;
+    ScopedImeContext& operator=(const ScopedImeContext&) = delete;
+    const HIMC value;
+};
+
+std::optional<std::u16string> composition_string(HIMC context, DWORD kind) {
+    const LONG bytes = ImmGetCompositionStringW(context, kind, nullptr, 0);
+    if (bytes < 0 || bytes % sizeof(char16_t) != 0) return {};
+    std::u16string text(bytes / sizeof(char16_t), u'\0');
+    if (bytes && ImmGetCompositionStringW(context, kind, text.data(), bytes) != bytes) return {};
+    return text;
+}
+
+ui::TextRange composition_selection(HIMC context, uint32_t length) {
+    const auto cursor = ImmGetCompositionStringW(context, GCS_CURSORPOS, nullptr, 0);
+    const auto caret = cursor < 0 ? length : std::min(static_cast<uint32_t>(cursor), length);
+    const auto bytes = ImmGetCompositionStringW(context, GCS_COMPATTR, nullptr, 0);
+    if (bytes > 0 && static_cast<uint32_t>(bytes) == length) {
+        std::vector<BYTE> attrs(length);
+        if (ImmGetCompositionStringW(context, GCS_COMPATTR, attrs.data(), bytes) == bytes) {
+            const auto target = [](BYTE attr) { return attr == ATTR_TARGET_CONVERTED || attr == ATTR_TARGET_NOTCONVERTED; };
+            const auto first = std::find_if(attrs.begin(), attrs.end(), target);
+            if (first != attrs.end()) {
+                const auto last = std::find_if_not(first, attrs.end(), target);
+                return {static_cast<uint32_t>(first - attrs.begin()), static_cast<uint32_t>(last - attrs.begin())};
+            }
+        }
+    }
+    return {caret, caret};
+}
+
 struct WinGpuSurface final : ui::GpuSurface {
     explicit WinGpuSurface(IDXGISwapChain1* chain) : chain(chain) {}
     ComPtr<IDXGISwapChain1> chain;
@@ -628,6 +804,7 @@ struct Win32NativeHost::Impl {
     uint64_t frames = 0;
     uint64_t operations = 0;
     uint32_t next_visual_id = 1;
+    std::unordered_map<NodeId, std::shared_ptr<const ui::TextInputClient>> text_inputs;
 
     struct ExternalSurface {
         std::shared_ptr<ui::GpuViewHost> gpu;
@@ -720,6 +897,11 @@ struct Win32NativeHost::Impl {
         std::shared_ptr<ITfContext> context;
     };
     std::unordered_map<NodeId, NativeEditor> editors;
+    NodeId text_focus = kNoNode;
+    ComPtr<Win32TextContext> text_context;
+    char16_t pending_surrogate = 0;
+    DWORD candidate_mask = 1;
+    bool ime_session = false;
 
     HWND hwnd = nullptr;
     HWND accessory_owner = nullptr;
@@ -896,9 +1078,11 @@ struct Win32NativeHost::Impl {
             edit_states.erase(removed_id);
             pending_text.erase(removed_id);
 #ifdef _WIN32
+            if (text_focus == removed_id) clear_text_focus(false);
             revoke_hatch(removed_id);
             editors.erase(removed_id);
 #endif
+            text_inputs.erase(removed_id);
             replace_surface(removed_id, nullptr);
             nodes.erase(removed_id);
         }
@@ -1056,10 +1240,171 @@ struct Win32NativeHost::Impl {
         apply_backdrop();
         sync_composition();
         InvalidateRect(hwnd, nullptr, FALSE);
+        refresh_text_geometry();
 #endif
     }
 
 #ifdef _WIN32
+    [[nodiscard]] bool text_input_composing(NodeId id) const {
+        const auto context = text_context;
+        const auto client = context ? context->client : nullptr;
+        return text_focus == id && GetFocus() == hwnd && client && client->composing();
+    }
+
+    void clear_text_focus(bool cancel) {
+        auto old = std::move(text_context);
+        text_focus = kNoNode;
+        pending_surrogate = 0;
+        candidate_mask = 1;
+        const bool composing = std::exchange(ime_session, false);
+        if (!old) return;
+        const auto client = old->client;
+        old->detach();
+        if (composing && hwnd && GetFocus() == hwnd) {
+            const ScopedImeContext input(hwnd);
+            if (input.value) ImmNotifyIME(input.value, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+        }
+        if (cancel) client->cancel_composition();
+    }
+
+    void refresh_text_geometry() const noexcept {
+        const auto owner = text_context;
+        if (!owner || !hwnd || GetFocus() != hwnd) return;
+        owner->scale = scale();
+        const auto client = owner->client;
+        try {
+            const auto bounds = client->caret_bounds();
+            if (!bounds || owner.Get() != text_context.Get()) return;
+            const auto rect = owner->physical_rect(*bounds);
+            if (!rect) return;
+            const ScopedImeContext input(hwnd);
+            if (!input.value) return;
+            for (DWORD i = 0; i != 4; ++i) {
+                if (!(candidate_mask & (1u << i))) continue;
+                CANDIDATEFORM candidate{};
+                candidate.dwIndex = i;
+                candidate.dwStyle = CFS_CANDIDATEPOS;
+                candidate.ptCurrentPos = {rect->left, rect->bottom};
+                ImmSetCandidateWindow(input.value, &candidate);
+            }
+        } catch (...) {
+            // Geometry providers are application callbacks. Never unwind
+            // through window procedures or synchronous IME notifications.
+        }
+    }
+
+    bool input_character(const ui::TextInputClient& client, uint32_t value, bool wide) {
+        if (value == L'\r' || value == L'\b') {
+            pending_surrogate = 0;
+            if (value == L'\r') client.insert_newline();
+            else client.delete_backward();
+            return true;
+        }
+        if (value < 0x20 || value == 0x7f || value > 0x10ffff) {
+            pending_surrogate = 0;
+            return false;
+        }
+        if (value > 0xffff) {
+            pending_surrogate = 0;
+            value -= 0x10000;
+            const char16_t pair[] = {static_cast<char16_t>(0xd800 + (value >> 10)),
+                                     static_cast<char16_t>(0xdc00 + (value & 0x3ff))};
+            client.replace_text(std::nullopt, {pair, 2});
+        } else if (value >= 0xd800 && value <= 0xdbff) {
+            pending_surrogate = wide ? 0 : static_cast<char16_t>(value);
+        } else if (value >= 0xdc00 && value <= 0xdfff) {
+            const char16_t pair[] = {std::exchange(pending_surrogate, 0), static_cast<char16_t>(value)};
+            if (!wide && pair[0]) client.replace_text(std::nullopt, {pair, 2});
+        } else {
+            pending_surrogate = 0;
+            const auto unit = static_cast<char16_t>(value);
+            client.replace_text(std::nullopt, {&unit, 1});
+        }
+        return true;
+    }
+
+    std::optional<LRESULT> text_input_message(HWND window, UINT message, WPARAM key, LPARAM flags) {
+        const auto owner = text_context;
+        if (!owner) return {};
+        const auto client = owner->client;
+        if (message == WM_KILLFOCUS) {
+            pending_surrogate = 0;
+            ime_session = false;
+            candidate_mask = 1;
+            client->cancel_composition();
+            return {};
+        }
+        if (message == WM_IME_SETCONTEXT) {
+            return DefWindowProcW(window, message, key, flags & ~ISC_SHOWUICOMPOSITIONWINDOW);
+        }
+        if (GetFocus() != window) return {};
+        switch (message) {
+        case WM_SETFOCUS:
+            refresh_text_geometry();
+            return {};
+        case WM_IME_STARTCOMPOSITION:
+            ime_session = true;
+            pending_surrogate = 0;
+            refresh_text_geometry();
+            return 0;
+        case WM_IME_COMPOSITION: {
+            const ScopedImeContext input(window);
+            if (!input.value) return {};
+            if (flags & GCS_RESULTSTR) {
+                if (const auto text = composition_string(input.value, GCS_RESULTSTR)) {
+                    client->replace_text(std::nullopt, *text);
+                }
+            }
+            if (owner.Get() != text_context.Get() || GetFocus() != window) return 0;
+            if (flags & (GCS_COMPSTR | GCS_COMPATTR | GCS_CURSORPOS | GCS_COMPCLAUSE)) {
+                if (const auto text = composition_string(input.value, GCS_COMPSTR)) {
+                    const auto selected = composition_selection(input.value, static_cast<uint32_t>(text->size()));
+                    client->set_marked_text(std::nullopt, *text, selected);
+                }
+            } else if (flags == 0) {
+                client->cancel_composition();
+            }
+            refresh_text_geometry();
+            return 0;
+        }
+        case WM_IME_ENDCOMPOSITION:
+            ime_session = false;
+            candidate_mask = 1;
+            client->cancel_composition();
+            refresh_text_geometry();
+            return 0;
+        case WM_IME_NOTIFY:
+            if (key == IMN_OPENCANDIDATE || key == IMN_CHANGECANDIDATE) {
+                candidate_mask |= static_cast<DWORD>(flags) & 0xfu;
+                refresh_text_geometry();
+            } else if (key == IMN_CLOSECANDIDATE) {
+                candidate_mask &= ~static_cast<DWORD>(flags);
+            }
+            return {};
+        case WM_IME_CHAR:
+        case WM_CHAR:
+        case WM_UNICHAR:
+            if (message == WM_UNICHAR && key == UNICODE_NOCHAR) return TRUE;
+            if (key > 0x10ffff || !input_character(*client, static_cast<uint32_t>(key), message == WM_UNICHAR)) return {};
+            break;
+        case WM_KEYDOWN:
+            if (key == VK_ESCAPE && client->composing()) {
+                ime_session = false;
+                const ScopedImeContext input(window);
+                if (input.value) ImmNotifyIME(input.value, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                if (owner.Get() == text_context.Get()) client->cancel_composition();
+            } else if (key == VK_DELETE && !ime_session) {
+                client->delete_forward();
+            } else {
+                return {};
+            }
+            break;
+        default: return {};
+        }
+        refresh_text_geometry();
+        return 0;
+    }
+
     static bool native_composing(const NativeEditor& editor) noexcept {
         // IMM associates every window on a thread with one default input
         // context. Its composition string belongs to the focused editor, so do
@@ -1136,6 +1481,11 @@ struct Win32NativeHost::Impl {
 
     LRESULT handle_window_message(HWND window, UINT message,
                                   WPARAM wparam, LPARAM lparam) {
+        try {
+            if (auto result = text_input_message(window, message, wparam, lparam)) return *result;
+        } catch (...) {
+            return DefWindowProcW(window, message, wparam, lparam);
+        }
         switch (message) {
         case WM_MOUSEACTIVATE:
             if (const int result = win32_window_policy(options.window_mode).mouse_activate_result) return result;
@@ -1190,6 +1540,7 @@ struct Win32NativeHost::Impl {
         case WM_SIZE:
             release_render_target();
             InvalidateRect(window, nullptr, FALSE);
+            refresh_text_geometry();
             return 0;
         case WM_DPICHANGED: {
             const auto next_dpi = static_cast<uint32_t>(LOWORD(wparam));
@@ -1208,6 +1559,7 @@ struct Win32NativeHost::Impl {
                 apply_backdrop();
                 sync_composition();
                 InvalidateRect(window, nullptr, FALSE);
+                refresh_text_geometry();
             }
             return 0;
         }
@@ -1230,6 +1582,7 @@ struct Win32NativeHost::Impl {
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
             if (hwnd == window) hwnd = nullptr;
             native_window_created = false;
+            clear_text_focus(false);
             clear_hatches();
             clear_surfaces();
             gpu_timer = false;
@@ -1404,6 +1757,7 @@ struct Win32NativeHost::Impl {
             deferred_close = DeferredClose::Host;
             return;
         }
+        clear_text_focus(false);
         const HWND window = hwnd;
         hwnd = nullptr;
         native_window_created = false;
@@ -1973,12 +2327,14 @@ void Win32NativeHost::reset() {
     impl_->pending_text.clear();
     impl_->clear_surfaces();
 #ifdef _WIN32
+    impl_->clear_text_focus(false);
     for (const auto& [id, editor] : impl_->editors) {
         (void)editor;
         impl_->revoke_hatch(id);
     }
     impl_->editors.clear();
 #endif
+    impl_->text_inputs.clear();
     impl_->nodes.clear();
     impl_->roots.clear();
     impl_->visual_ids.clear();
@@ -2179,6 +2535,69 @@ bool Win32NativeHost::bind_native_editor(NodeId id, void* editor, void* tsf_cont
 #endif
 }
 
+bool Win32NativeHost::bind_text_input(NodeId id, std::shared_ptr<const ui::TextInputClient> client) {
+    const auto* surface = node(id);
+    if (!surface || (surface->primitive != PrimitiveKind::Canvas && surface->primitive != PrimitiveKind::View) ||
+        (client && !client->complete())) return false;
+    const auto previous = impl_->text_inputs.find(id);
+    if (previous != impl_->text_inputs.end() && previous->second == client) return true;
+    if (client) impl_->text_inputs.insert_or_assign(id, std::move(client));
+    else impl_->text_inputs.erase(id);
+#ifdef _WIN32
+    if (impl_->text_focus == id) impl_->clear_text_focus(true);
+#endif
+    return true;
+}
+
+bool Win32NativeHost::focus_text_input(NodeId id) {
+#ifdef _WIN32
+    if (id == kNoNode) {
+        impl_->clear_text_focus(true);
+        return true;
+    }
+    const auto found = impl_->text_inputs.find(id);
+    const auto window = impl_->hwnd;
+    if (found == impl_->text_inputs.end() || !window ||
+        impl_->options.window_mode != Win32WindowMode::Interactive) return false;
+    if (impl_->text_focus != id) {
+        const auto client = found->second;
+        impl_->clear_text_focus(true);
+        const auto live = impl_->text_inputs.find(id);
+        if (impl_->hwnd != window || live == impl_->text_inputs.end() ||
+            live->second != client || impl_->text_context) return false;
+        impl_->text_context.Attach(new Win32TextContext(window, impl_->scale(), client));
+        impl_->text_focus = id;
+    }
+    if (GetFocus() != window) SetFocus(window);
+    if (GetFocus() == window && impl_->text_focus == id) {
+        impl_->refresh_text_geometry();
+        return true;
+    }
+    if (impl_->text_focus == id) impl_->clear_text_focus(false);
+#else
+    (void)id;
+#endif
+    return false;
+}
+
+bool Win32NativeHost::text_input_composing(NodeId id) const {
+#ifdef _WIN32
+    return impl_->text_input_composing(id);
+#else
+    (void)id;
+    return false;
+#endif
+}
+
+#ifdef _WIN32
+ITfContextOwner* Win32NativeHost::text_input_context_owner(NodeId id) const noexcept {
+    if (!impl_->text_context || impl_->text_focus != id || GetFocus() != impl_->hwnd) return nullptr;
+    const auto owner = impl_->text_context.Get();
+    owner->AddRef();
+    return owner;
+}
+#endif
+
 Win32AgentBridge& Win32NativeHost::install_agent_bridge(std::string_view trusted_view_hir,
                                                        std::string_view sidecar,
                                                        ui::AgentHost callbacks) {
@@ -2203,6 +2622,17 @@ ui::AgentHandle Win32NativeHost::mount_agent_node(NodeId id, ui::AgentMount moun
     require(impl_->agent != nullptr, "Win32 agent bridge is not installed");
     require(impl_->require_node(id).structural_slot_id == mount.structural_slot_id,
             "agent descriptor does not match Win32 node slot");
+#ifdef _WIN32
+    if (mount.dispatch) {
+        mount.dispatch = [host = impl_.get(), id, dispatch = std::move(mount.dispatch)](
+                             const ui::AgentInvocation& call, std::stop_token cancel) {
+            if (call.change.source == ui::ChangeSource::Agent && host->text_input_composing(id)) {
+                return ui::AgentDispatch{.error = "text input composition active; retry the action after it ends"};
+            }
+            return dispatch(call, cancel);
+        };
+    }
+#endif
     const auto [entry, inserted] = impl_->agent_nodes.try_emplace(id);
     require(inserted, "Win32 node already has an agent binding");
     try {
