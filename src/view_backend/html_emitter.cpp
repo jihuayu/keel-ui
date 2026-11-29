@@ -518,6 +518,258 @@ using SlotKey = std::pair<uint32_t, uint32_t>;
 
 SlotKey slot_key(SsrSlot slot) { return {slot.template_id, slot.structural_slot_id}; }
 
+// The bootstrap is emitted once per entry fragment with Canvas2D content. The
+// document guard also covers multiple fragments on a page. A frame update only
+// touches the bitmap. Backing dimensions are handled by ResizeObserver.
+std::string canvas_2d_bootstrap() {
+    std::string script = "<script>(() => {\nconst operands = [";
+    for (const auto count : ui::canvas_detail::operand_counts) script += number(count) + ',';
+    script += "];\nconst maxBytes = " + number(ui::CanvasTape::max_bytes) +
+              ", maxDepth = " + number(ui::CanvasTape::max_save_depth) + ";\n";
+    script += R"JS(
+const installed = Symbol.for('kovar.canvas2d');
+if (document[installed]) return;
+document[installed] = true;
+const attribute = 'data-kovar-canvas-tape';
+const selector = 'canvas[data-kovar-canvas-2d]';
+const utf8 = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
+const clamp = (value, high = 1) => Math.max(0, Math.min(high, value));
+const rgba = (r, g, b, a) => `rgba(${clamp(r) * 255},${clamp(g) * 255},${clamp(b) * 255},${clamp(a)})`;
+const rule = value => value ? 'evenodd' : 'nonzero';
+
+function text(ctx, value, family, x, y, size, tabular) {
+    if (size <= 0 || !value) return;
+    family = family.trim() || 'sans-serif';
+    if (!/^(serif|sans-serif|monospace|cursive|fantasy|system-ui|ui-serif|ui-sans-serif|ui-monospace|ui-rounded)$/i.test(family)) {
+        family = '"' + family.replace(/["\\\x00-\x1f\x7f]/g, ch => '\\' + ch.charCodeAt(0).toString(16) + ' ') + '"';
+    }
+    ctx.font = size + 'px ' + family;
+    if (!tabular || !/[0-9]/.test(value)) {
+        ctx.fillText(value, x, y);
+        return;
+    }
+    const digitWidths = Array.from('0123456789', digit => ctx.measureText(digit).width);
+    const cell = Math.max(...digitWidths);
+    for (const part of value.match(/[0-9]|[^0-9]+/gu)) {
+        const digit = part.charCodeAt(0) - 48;
+        if (part.length === 1 && digit >= 0 && digit <= 9) {
+            ctx.fillText(part, x + (cell - digitWidths[digit]) / 2, y);
+            x += cell;
+        } else {
+            ctx.fillText(part, x, y);
+            x += ctx.measureText(part).width;
+        }
+    }
+}
+
+function replay(ctx, encoded, scaleX, scaleY) {
+    if (encoded.length > 4 * Math.ceil(maxBytes / 3)) throw new RangeError('canvas tape size');
+    const raw = atob(encoded);
+    if (raw.length > maxBytes) throw new RangeError('canvas tape size');
+    const bytes = Uint8Array.from(raw, ch => ch.charCodeAt(0));
+    const data = new DataView(bytes.buffer);
+    let offset = 0;
+    const string = () => {
+        const length = data.getUint32(offset, true);
+        offset += 4;
+        if (length > data.byteLength - offset) throw new RangeError('canvas string length');
+        const value = utf8.decode(bytes.subarray(offset, offset + length));
+        offset += length;
+        return value;
+    };
+
+    ctx.save();
+    const widths = [];
+    try {
+        ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+        ctx.lineWidth = 1;
+        let matrix = ctx.getTransform();
+        let current, start, gradient;
+        let stroke = true;
+        const point = (x, y, move = false) => {
+            const next = matrix.transformPoint({x, y});
+            if (!current || move) start = next;
+            current = next;
+        };
+        ctx.beginPath();
+        const v = new Array(7);
+        while (offset < data.byteLength) {
+            const header = data.getUint32(offset, true);
+            offset += 4;
+            const op = header & 255, count = operands[op];
+            if (count === undefined || header >>> 8 !== count) throw new RangeError('canvas operation');
+            for (let i = 0; i < count; ++i, offset += 4) {
+                v[i] = data.getFloat32(offset, true);
+                if (!Number.isFinite(v[i])) throw new RangeError('canvas operand');
+            }
+            if (op !== 21) gradient = undefined;
+            const [a, b, c, d, e, f, g] = v;
+            switch (op) {
+            case 0: // BeginPath
+                ctx.beginPath(); current = start = undefined; break;
+            case 1: ctx.moveTo(a, b); point(a, b, true); break;
+            case 2: ctx.lineTo(a, b); point(a, b); break;
+            case 3:
+                if (!current) point(a, b);
+                ctx.quadraticCurveTo(a, b, c, d); point(c, d); break;
+            case 4:
+                if (!current) point(a, b);
+                ctx.bezierCurveTo(a, b, c, d, e, f); point(e, f); break;
+            case 5: { // ArcTo. Track the outgoing tangent for a subsequent ellipse.
+                if (!current) {
+                    ctx.moveTo(a, b); point(a, b, true); break;
+                }
+                const from = matrix.inverse().transformPoint(current);
+                const ux = from.x - a, uy = from.y - b, vx = c - a, vy = d - b;
+                const u = Math.hypot(ux, uy), w = Math.hypot(vx, vy);
+                const cross = (ux * vy - uy * vx) / (u * w);
+                if (!Number.isFinite(cross) || Math.abs(cross) < 1e-12 || e <= 0) {
+                    ctx.lineTo(a, b); point(a, b); break;
+                }
+                ctx.arcTo(a, b, c, d, e);
+                const distance = e * (1 + (ux * vx + uy * vy) / (u * w)) / Math.abs(cross);
+                point(a + vx * distance / w, b + vy * distance / w);
+                break;
+            }
+            case 6: { // EllipseTo. Convert SVG endpoint parameters to Canvas2D angles.
+                const from = current ? matrix.inverse().transformPoint(current) : {x: 0, y: 0};
+                if (from.x === f && from.y === g) break;
+                let rx = Math.abs(a), ry = Math.abs(b);
+                if (!rx || !ry) {
+                    ctx.lineTo(f, g); point(f, g); break;
+                }
+                const cos = Math.cos(c), sin = Math.sin(c);
+                const dx = (from.x - f) / 2, dy = (from.y - g) / 2;
+                let x = (cos * dx + sin * dy) / rx, y = (-sin * dx + cos * dy) / ry;
+                let length = Math.hypot(x, y);
+                if (!Number.isFinite(length) || !length) break;
+                if (length > 1) {
+                    rx *= length; ry *= length; x /= length; y /= length; length = 1;
+                }
+                const factor = (Boolean(d) === Boolean(e) ? -1 : 1) * Math.sqrt(1 - length * length);
+                const u = factor * y / length, w = -factor * x / length;
+                const cx = (from.x + f) / 2 + cos * rx * u - sin * ry * w;
+                const cy = (from.y + g) / 2 + sin * rx * u + cos * ry * w;
+                if (!current) { ctx.moveTo(from.x, from.y); point(from.x, from.y, true); }
+                ctx.ellipse(cx, cy, rx, ry, c, Math.atan2(y - w, x - u), Math.atan2(-y - w, -x - u), !e);
+                point(f, g);
+                break;
+            }
+            case 7: ctx.rect(a, b, c, d); point(a, b, true); break;
+            case 8: { // RoundedRect. Match the initial point used by retained replay.
+                const r = clamp(e, Math.min(Math.abs(c), Math.abs(d)) / 2);
+                if (!r) { ctx.rect(a, b, c, d); point(a, b, true); break; }
+                const firstX = a + c - Math.sign(c) * r;
+                ctx.moveTo(firstX, b);
+                ctx.arcTo(a + c, b, a + c, b + d, r);
+                ctx.arcTo(a + c, b + d, a, b + d, r);
+                ctx.arcTo(a, b + d, a, b, r);
+                ctx.arcTo(a, b, a + c, b, r);
+                ctx.closePath();
+                point(firstX, b, true);
+                break;
+            }
+            case 9: ctx.closePath(); current = start; break;
+            case 10:
+                if (widths.length === maxDepth) throw new RangeError('canvas save depth');
+                ctx.save(); widths.push(stroke); break;
+            case 11:
+                if (widths.length) { ctx.restore(); stroke = widths.pop(); matrix = ctx.getTransform(); }
+                break;
+            case 12: ctx.translate(a, b); matrix = ctx.getTransform(); break;
+            case 13: ctx.rotate(a); matrix = ctx.getTransform(); break;
+            case 14: ctx.scale(a, b); matrix = ctx.getTransform(); break;
+            case 15: ctx.transform(a, b, c, d, e, f); matrix = ctx.getTransform(); break;
+            case 16: ctx.fillStyle = rgba(a, b, c, d); break;
+            case 17: ctx.strokeStyle = rgba(a, b, c, d); break;
+            case 18: stroke = a > 0; if (stroke) ctx.lineWidth = a; break;
+            case 19: // LinearGradient
+            case 20: // RadialGradient
+                gradient = op === 19 ? ctx.createLinearGradient(b, c, d, e) :
+                    ctx.createRadialGradient(b, c, Math.max(0, d), e, f, Math.max(0, g));
+                ctx[a ? 'strokeStyle' : 'fillStyle'] = gradient;
+                break;
+            case 21: gradient.addColorStop(clamp(a), rgba(b, c, d, e)); break;
+            case 22:
+                ctx.shadowColor = rgba(a, b, c, d);
+                ctx.shadowOffsetX = e * scaleX; ctx.shadowOffsetY = f * scaleY;
+                ctx.shadowBlur = Math.max(0, g) * Math.max(scaleX, scaleY);
+                break;
+            case 23: ctx.clip(rule(a)); break;
+            case 24: ctx.fill(rule(a)); break;
+            case 25: if (stroke) ctx.stroke(); break;
+            case 26: text(ctx, string(), string(), a, b, c, d); break;
+            }
+        }
+    } finally {
+        for (const _ of widths) ctx.restore();
+        ctx.restore();
+        ctx.beginPath();
+    }
+}
+
+const sizes = new WeakMap();
+const observed = new WeakSet();
+const pending = new Set();
+function queue(canvas) {
+    if (!pending.size) requestAnimationFrame(() => {
+        for (const target of pending) {
+            const size = sizes.get(target);
+            if (!size || !target.isConnected) continue;
+            const ctx = target.getContext('2d');
+            if (!ctx) continue;
+            ctx.clearRect(0, 0, target.width, target.height);
+            try {
+                replay(ctx, target.getAttribute(attribute) || '', target.width / size.width,
+                       target.height / size.height);
+            } catch {
+                ctx.clearRect(0, 0, target.width, target.height);
+            }
+        }
+        pending.clear();
+    });
+    pending.add(canvas);
+}
+
+const resize = new ResizeObserver(entries => {
+    for (const {target, contentRect: {width, height}} of entries) {
+        if (!width || !height) { sizes.delete(target); continue; }
+        const scale = Math.min(devicePixelRatio || 1, 4096 / width, 4096 / height);
+        const w = Math.max(1, Math.round(width * scale)), h = Math.max(1, Math.round(height * scale));
+        if (target.width !== w) target.width = w;
+        if (target.height !== h) target.height = h;
+        sizes.set(target, {width, height});
+        queue(target);
+    }
+});
+function observe(canvas) {
+    if (observed.has(canvas)) return;
+    observed.add(canvas);
+    resize.observe(canvas);
+}
+function visit(node, callback) {
+    if (node.matches?.(selector)) callback(node);
+    for (const canvas of node.querySelectorAll?.(selector) || []) callback(canvas);
+}
+new MutationObserver(records => {
+    for (const record of records) {
+        if (record.type === 'attributes' && sizes.has(record.target)) queue(record.target);
+        for (const node of record.removedNodes) visit(node, canvas => {
+            if (canvas.isConnected) return;
+            resize.unobserve(canvas);
+            observed.delete(canvas);
+            sizes.delete(canvas);
+        });
+        for (const node of record.addedNodes) visit(node, observe);
+    }
+}).observe(document, {subtree: true, childList: true, attributeFilter: [attribute]});
+visit(document, observe);
+})();</script>)JS";
+    return script;
+}
+
 using Expression = std::vector<ExprInstruction>;
 
 bool reads_data(ExprOp op) {
@@ -569,6 +821,9 @@ public:
             require(keys_.emplace(slot_key(each.list), &each).second, "duplicate SSR each key binding");
         for (const auto& event : options_.events)
             events_[slot_key(event.node)].push_back(&event);
+        for (const auto& canvas : options_.canvas_tapes)
+            require(canvas_tapes_.emplace(SlotKey{canvas.template_id, canvas.structural_slot_id},
+                                          canvas.tape).second, "duplicate SSR canvas tape slot");
 
         program_->fields = unit_.field_imports;
         program_->callbacks = unit_.callback_imports;
@@ -583,6 +838,16 @@ public:
         compile_template(0, 0);
         require(attributes_.empty() && variants_.empty() && keys_.empty() && events_.empty(),
                 "SSR metadata refers to an unknown or unreachable slot");
+        require(std::ranges::none_of(canvas_tapes_, [](const auto& entry) { return entry.second.has_value(); }),
+                "SSR canvas tape refers to an unknown or unreachable slot");
+        if (!canvas_tapes_.empty()) {
+            auto& entry = program_->templates.front();
+            auto script = canvas_2d_bootstrap();
+            if (!entry.empty() && entry.back().kind == HtmlInstruction::STATIC_HTML_CHUNK)
+                entry.back().html += script;
+            else
+                entry.push_back({HtmlInstruction::STATIC_HTML_CHUNK, std::move(script)});
+        }
         for (const auto& [rule, css_class] : css_classes_) emit_css_rule(rule, css_class);
         program_->css_filename = "view-" + common::sha256_hex(program_->css) + ".css";
         program_->ssg = unit_.field_imports.empty() && unit_.callback_imports.empty() &&
@@ -610,6 +875,7 @@ private:
     std::map<SlotKey, std::vector<const SsrStyleVariantBinding*>> variants_;
     std::map<SlotKey, const SsrEachKeyBinding*> keys_;
     std::map<SlotKey, std::vector<const SsrEventBinding*>> events_;
+    std::map<SlotKey, std::optional<ui::CanvasTape>> canvas_tapes_;
     std::map<uint32_t, uint32_t> template_indices_;
     std::vector<uint32_t> depths_;
     std::vector<bool> active_;
@@ -752,7 +1018,8 @@ private:
     }
 
     void emit_classes(std::string& html, const ViewNode& node, SlotKey slot,
-                      const PropertySet& properties, bool has_direction, bool has_border_width) {
+                      const PropertySet& properties, bool has_direction, bool has_border_width,
+                      bool canvas_tape) {
         std::string classes;
         const auto primitive = node.primitive;
         const auto display = properties.find(PropertyId::Display);
@@ -768,7 +1035,13 @@ private:
             add_class(classes, "position:relative");
             add_class(classes, "isolation:isolate");
         }
-        if (node.boundary_flags & BOUNDARY_RELAYOUT_RIGID) {
+        if (canvas_tape) {
+            // Preserve the canvas intrinsic dimensions while its bitmap is resized.
+            add_class(classes, node.boundary_flags & BOUNDARY_RELAYOUT_RIGID
+                               ? "contain:size layout paint" : "contain:size paint");
+            add_class(classes, "contain-intrinsic-size:300px 150px");
+            add_class(classes, "aspect-ratio:2 / 1");
+        } else if (node.boundary_flags & BOUNDARY_RELAYOUT_RIGID) {
             add_class(classes, node.boundary_flags & BOUNDARY_REPAINT_LAYER
                                ? "contain:size layout paint" : "contain:size layout");
         } else if (node.boundary_flags & BOUNDARY_REPAINT_LAYER) {
@@ -864,6 +1137,13 @@ private:
         merge_props(properties, node.props);
         for (const auto& bag : node.platform_bags)
             if (bag.platform_mask & PLATFORM_WEB) merge_props(properties, bag.props);
+        const auto canvas = canvas_tapes_.find(slot);
+        const bool has_canvas_tape = canvas != canvas_tapes_.end();
+        if (has_canvas_tape) {
+            require(canvas->second.has_value(), "ambiguous SSR canvas tape slot");
+            require(is_canvas_tape_target(node), "SSR canvas tape requires a Canvas paint layer");
+            require(!properties.contains(PropertyId::ShaderSource), "SSR canvas tape conflicts with a shader");
+        }
 
         const Expression* text_binding = nullptr;
         std::map<PropertyId, const Expression*> reactive_attributes;
@@ -931,7 +1211,14 @@ private:
         if (properties.contains(PropertyId::ShaderSource)) html += " data-kovar-shader";
         emit_classes(html, node, slot, properties,
                      properties.contains(PropertyId::Direction) || reactive_styles.contains(PropertyId::Direction),
-                     properties.contains(PropertyId::BorderWidth) || reactive_styles.contains(PropertyId::BorderWidth));
+                     properties.contains(PropertyId::BorderWidth) || reactive_styles.contains(PropertyId::BorderWidth),
+                     has_canvas_tape);
+        if (has_canvas_tape) {
+            html += " data-kovar-canvas-2d data-kovar-canvas-tape=\"";
+            html += encode_ssr_canvas_tape(*canvas->second);
+            html += '"';
+            canvas->second.reset();
+        }
         if (anchor_node || dynamic_text || !node.event_bindings.empty())
             html += " data-kovar-node=\"" + number(node.structural_slot_id) + '"';
         emit_events(builder, node, slot);
@@ -1580,6 +1867,29 @@ Literal fold_expression(const detail::HtmlExpression& expression) {
 #undef KOVAR_HTML_NOINLINE
 
 } // namespace
+
+std::string encode_ssr_canvas_tape(ui::CanvasTape tape) {
+    try {
+        ui::canvas_detail::validate_tape(tape, detail::valid_utf8);
+    } catch (const std::invalid_argument& error) {
+        throw std::runtime_error(error.what());
+    }
+    constexpr std::string_view alphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string encoded;
+    encoded.reserve((tape.bytes.size() + 2) / 3 * 4);
+    for (size_t i = 0; i < tape.bytes.size(); i += 3) {
+        const auto remaining = tape.bytes.size() - i;
+        const auto a = std::to_integer<unsigned>(tape.bytes[i]);
+        const auto b = remaining > 1 ? std::to_integer<unsigned>(tape.bytes[i + 1]) : 0;
+        const auto c = remaining > 2 ? std::to_integer<unsigned>(tape.bytes[i + 2]) : 0;
+        encoded += alphabet[a >> 2];
+        encoded += alphabet[((a & 3) << 4) | (b >> 4)];
+        encoded += remaining > 1 ? alphabet[((b & 15) << 2) | (c >> 6)] : '=';
+        encoded += remaining > 2 ? alphabet[c & 63] : '=';
+    }
+    return encoded;
+}
 
 bool SsrBuffer::write(std::string_view bytes) noexcept {
     if (bytes.empty()) return true;

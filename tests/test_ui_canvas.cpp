@@ -1,5 +1,7 @@
 #include "kovar/ui/canvas.hpp"
 #include "kovar/ui/layout_pipeline.hpp"
+#include "kovar/view_backend/html_emitter.hpp"
+#include "kovar/view_backend/kview_verifier.hpp"
 
 #include "../src/ui/canvas_replay.hpp"
 
@@ -110,6 +112,138 @@ void test_retained_tape() {
     check(rejected && layout.commit().size() == 0, "malformed update disturbed the retained layer");
     layout.set_canvas_tape(node, layout.canvas_tape(node));
     check(layout.commit().size() == 0, "an identical canvas tape should not repaint");
+}
+
+void test_canvas_html(std::ostream* browser) {
+    using namespace kovar::view_backend;
+    CanvasRecorder recorder;
+    recorder.save();
+    recorder.rect(0, 0, 36, 24);
+    recorder.clip();
+    recorder.translate(AnimSlot{1}, 0);
+    recorder.begin_path();
+    recorder.rect(0, 0, 12, 12);
+    recorder.set_fill_color({1, 0, 0, 1});
+    recorder.fill();
+    recorder.restore();
+    recorder.begin_path();
+    recorder.append_path(Path2D::from_svg("M38 4 A4 4 0 0 1 46 4 L46 10 L38 10 Z"));
+    const std::array stops{ColorStop{0, {0, 1, 0, 1}}, ColorStop{1, {0, 0, 1, 1}}};
+    recorder.set_linear_gradient(CanvasPaint::Fill, 38, 0, 46, 0, stops);
+    recorder.fill();
+    recorder.set_fill_color({0, 0, 0, 1});
+    recorder.draw_text("界1👩‍💻</script>", 0, 23, {"sans-serif", 9, true});
+    const auto first = recorder.snapshot_tape(std::array{2.0f});
+    const auto next = recorder.snapshot_tape(std::array{27.0f});
+
+    ViewNode root;
+    root.structural_slot_id = 1;
+    root.children.push_back({.kind = ChildKind::Node, .index = 1});
+    ViewNode canvas;
+    canvas.structural_slot_id = 2;
+    canvas.primitive = PrimitiveKind::Canvas;
+    canvas.dirty_tier = DirtyTier::DIRTY_PAINT;
+    canvas.boundary_flags = BOUNDARY_REPAINT_LAYER;
+    canvas.props = {{PropertyId::Width, DirtyTier::DIRTY_LAYOUT, {CodecId::F32, std::bit_cast<uint32_t>(48.0f)}},
+                    {PropertyId::Height, DirtyTier::DIRTY_LAYOUT, {CodecId::F32, std::bit_cast<uint32_t>(24.0f)}}};
+    ViewHirUnit hir;
+    hir.target_abi_id = target_abi_id(8);
+    hir.state_layout_fingerprint = compute_state_layout_fingerprint(hir.target_abi_id, {});
+    hir.templates = {{0, {root, canvas}}};
+
+    const std::array records{KviewCanvasTape{0, 2, {first}}};
+    const auto wire = encode_kview_module(hir, {.canvas_tapes = records});
+    ViewHostRegistry registry;
+    registry.target_abi_id = hir.target_abi_id;
+    registry.state_layout_fingerprint = hir.state_layout_fingerprint;
+    const auto verified = verify_kview_module(wire, registry, false);
+    check(bool(verified), "Canvas fixture failed wire verification");
+    KviewCanvasTapeReader reader(*verified.module->section(SectionTag::CTAP));
+    const std::array decoded{reader.next()};
+    const auto view = compile_view_hir_to_ssr(hir, {.canvas_tapes = decoded});
+    const auto assets = render_ssg(view);
+    check(assets && assets->css.find("contain:size paint") != std::string::npos,
+          "HTML Canvas2D needs a contained paint layer");
+    const auto payload = encode_ssr_canvas_tape({first});
+    const auto marker = "data-kovar-canvas-tape=\"" + payload + '"';
+    check(assets->html.find(marker) != std::string::npos &&
+          assets->html.find("getContext('2d')") != std::string::npos &&
+          assets->html.find("data-kovar-wgsl") == std::string::npos, "SSR Canvas2D payload or replay is missing");
+    check(assets->html.find("</script>") == assets->html.rfind("</script>"),
+          "canvas text escaped its binary attribute");
+    const auto plain = render_ssg(compile_view_hir_to_ssr(hir));
+    check(plain && plain->html.find("data-kovar-canvas-tape") == std::string::npos &&
+          plain->html.find("<script") == std::string::npos, "plain Canvas picked up a replay script");
+    std::vector<char> storage(assets->html.size());
+    SsrBuffer output(storage);
+    check(render_ssr_stream(view, {}, output) == SsrRenderResult::Ok && output.written() == assets->html,
+          "streamed Canvas2D output differs from SSG");
+
+    auto rejects = [&](KviewCanvasTape entry, const char* message) {
+        try {
+            (void)compile_view_hir_to_ssr(hir, {.canvas_tapes = std::span(&entry, 1)});
+        } catch (const std::runtime_error&) {
+            return;
+        }
+        check(false, message);
+    };
+    rejects({0, 1, {first}}, "SSR CanvasTape attached to a non-Canvas node");
+    rejects({0, 3, {first}}, "SSR CanvasTape attached to an unknown slot");
+    rejects({0, 2, {std::span(first).first(first.size() - 1)}}, "SSR accepted a truncated tape");
+    hir.templates[0].nodes[1].boundary_flags = 0;
+    rejects(decoded.front(), "SSR CanvasTape attached without a paint boundary");
+    check(encode_ssr_canvas_tape({}).empty(), "an empty tape should clear the frame");
+    if (!browser) return;
+
+    *browser << "<!doctype html><meta charset=utf-8><style>" << assets->css << "</style>"
+             << assets->html << "<script>const nextTape = '" << encode_ssr_canvas_tape({next}) << "';"
+             << R"JS(
+const frame = () => new Promise(requestAnimationFrame);
+const assert = (test, message) => { if (!test) throw new Error(message); };
+const canvas = document.querySelector('canvas');
+const ctx = canvas.getContext('2d', {willReadFrequently: true});
+const parent = canvas.parentElement;
+const attribute = 'data-kovar-canvas-tape';
+const width = canvas.getBoundingClientRect().width;
+const height = canvas.getBoundingClientRect().height;
+const geometry = () => JSON.stringify([parent.getBoundingClientRect(), canvas.getBoundingClientRect()]);
+const pixel = (x, y) => [...ctx.getImageData(Math.floor(x * canvas.width / width),
+                                          Math.floor(y * canvas.height / height), 1, 1).data].join(',');
+const mutations = [];
+new MutationObserver(records => mutations.push(...records)).observe(parent, {attributes: true, subtree: true});
+(async () => {
+    const result = document.body.appendChild(document.createElement('pre'));
+    result.id = 'canvas-test';
+    try {
+        const before = geometry();
+        await frame(); await frame(); await frame();
+        assert(geometry() === before, 'initial backing resize changed extent');
+        assert(width === 48 && height === 24, 'incorrect CSS canvas extent');
+        assert(pixel(5, 5) === '255,0,0,255', 'initial frame did not paint');
+        assert(pixel(40, 5) !== '0,0,0,0', 'ellipse path and gradient did not paint');
+        let textPixels = 0;
+        for (let y = 13; y < 24; ++y)
+            for (let x = 0; x < 24; ++x)
+                if (pixel(x, y) !== '0,0,0,0') ++textPixels;
+        assert(textPixels > 0, 'text run did not paint');
+        mutations.length = 0;
+        canvas.setAttribute(attribute, nextTape);
+        await frame(); await frame();
+        assert(pixel(5, 5) === '0,0,0,0', 'old frame pixels survived');
+        assert(pixel(30, 5) === '255,0,0,255', 'translated frame pixels missing');
+        assert(pixel(37, 5) === '0,0,0,0', 'clip was ignored');
+        assert(geometry() === before, 'paint update changed extent');
+        assert(mutations.length === 1 && mutations[0].attributeName === attribute,
+               'paint update touched geometry attributes');
+        canvas.setAttribute(attribute, '');
+        await frame(); await frame();
+        assert(pixel(30, 5) === '0,0,0,0', 'empty tape did not clear the frame');
+        result.textContent = 'PASS';
+    } catch (error) {
+        result.textContent = error.message;
+    }
+})();
+</script>)JS";
 }
 
 void test_svg() {
@@ -421,10 +555,16 @@ void test_export() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--browser-canvas") {
+            test_canvas_html(&std::cout);
+            return 0;
+        }
+        check(argc == 1, "expected --browser-canvas or no arguments");
         test_recorder();
         test_retained_tape();
+        test_canvas_html(nullptr);
         test_svg();
         test_svg_arc_preserves_unrounded_start();
         test_svg_arc_coincident_endpoints_under_transform();
