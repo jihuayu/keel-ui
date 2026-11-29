@@ -308,6 +308,25 @@ void test_shaped_paragraph_geometry() {
     } catch (const std::invalid_argument&) {}
 }
 
+void test_wrapped_inline_box_caret() {
+    ShapedParagraphCache cache;
+    const InlineBoxSpec box{1, 8, 9, 2};
+    const auto paragraph = cache.shape("A", {}, std::span(&box, 1), 8);
+    const auto lines = paragraph->lines();
+    check(lines.size() == 2, "inline box should wrap onto a second line");
+    const auto rect = paragraph->inline_box_rect(0);
+    const auto hit = paragraph->hit_test(rect.x + 1, rect.y + 1);
+    check(hit.utf16_offset == 1 && hit.trailing_affinity && hit.line_index == 1,
+          "hit the leading edge of the wrapped box");
+    const auto caret = paragraph->caret_metrics_on_line(hit.utf16_offset, hit.trailing_affinity, hit.line_index);
+    check(caret.baseline == lines[1].baseline && caret.rect.x == rect.x,
+          "the caret should stay on the hit's line");
+    check(paragraph->caret_metrics(hit.utf16_offset, hit.trailing_affinity).baseline == lines[0].baseline,
+          "offset-only lookup should still use the preceding text edge");
+    check(paragraph->caret_metrics_on_line(0, false, hit.line_index).baseline == lines[0].baseline,
+          "missing offset on the requested line should fall back to offset-only lookup");
+}
+
 void test_deterministic_rtl_paragraph() {
     ShapedParagraphCache cache(4);
     const TextSpan spans[]{
@@ -674,6 +693,7 @@ int main(int argc, char** argv) {
         test_prepared_cache();
         test_sim_font_metrics();
         test_shaped_paragraph_geometry();
+        test_wrapped_inline_box_caret();
         test_deterministic_rtl_paragraph();
         test_native_paragraph_geometry();
         test_text_measure_bridge();

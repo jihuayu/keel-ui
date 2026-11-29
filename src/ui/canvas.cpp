@@ -512,6 +512,11 @@ TEXT_ABI void kovar_paragraph_caret(const ShapedParagraphHandle* handle, uint32_
     *out = (*handle)->caret_metrics(offset, trailing != 0);
 }
 
+TEXT_ABI void kovar_paragraph_caret_on_line(const ShapedParagraphHandle* handle, uint32_t offset,
+                                           uint32_t trailing, uint32_t line, CaretMetrics* out) noexcept {
+    *out = (*handle)->caret_metrics_on_line(offset, trailing != 0, line);
+}
+
 TEXT_ABI int32_t kovar_paragraph_box(const ShapedParagraphHandle* handle, size_t i, TextRect* out) noexcept {
     return text_call([&] {
         *out = (*handle)->inline_box_rect(i);

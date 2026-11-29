@@ -654,27 +654,37 @@ function paragraphGeometry(data, offset, end, origin_x, origin_y) {
             }
             return {utf16_offset, trailing_affinity, line_index};
         },
-        caret_metrics(utf16_offset, trailing_affinity) {
+        caret_metrics(utf16_offset, trailing_affinity, line_index) {
             const at = Math.max(0, Math.min(utf16_offset, length));
-            let preferred, other, box;
-            for (let i = lowerBound(cells, cell => cell.end >= at); i < cells.length && cells[i].start <= at; ++i) {
-                const cell = cells[i];
-                if (cell.start < at && at < cell.end)
-                    return caret(cell.line, trailing_affinity ? cell.trailing : cell.leading);
-                if (cell.start === cell.end) {
-                    if (!box || !trailing_affinity) box = cell;
-                } else if ((trailing_affinity ? cell.end : cell.start) === at) {
-                    preferred = cell;
-                } else {
-                    other = cell;
+            const first = lowerBound(cells, cell => cell.end >= at);
+            const resolve = (begin, end, emptyLine) => {
+                let preferred, other, box;
+                for (let i = begin; i < end && cells[i].start <= at; ++i) {
+                    const cell = cells[i];
+                    if (cell.start < at && at < cell.end)
+                        return caret(cell.line, trailing_affinity ? cell.trailing : cell.leading);
+                    if (cell.start === cell.end) {
+                        if (!box || !trailing_affinity) box = cell;
+                    } else if ((trailing_affinity ? cell.end : cell.start) === at) {
+                        preferred = cell;
+                    } else {
+                        other = cell;
+                    }
                 }
+                if (preferred) return caret(preferred.line, trailing_affinity ? preferred.trailing : preferred.leading);
+                if (box) return caret(box.line, trailing_affinity ? box.leading : box.trailing);
+                if (lines[emptyLine].utf16_start === at && lines[emptyLine].utf16_end === at)
+                    return caret(emptyLine, 0);
+                if (other) return caret(other.line, trailing_affinity ? other.leading : other.trailing);
+            };
+            if (Number.isInteger(line_index) && line_index >= 0 && line_index < lines.length) {
+                const begin = Math.max(first, lowerBound(cells, cell => cell.line >= line_index));
+                const end = lowerBound(cells, cell => cell.line > line_index);
+                const onLine = resolve(begin, end, line_index);
+                if (onLine) return onLine;
             }
-            if (preferred) return caret(preferred.line, trailing_affinity ? preferred.trailing : preferred.leading);
-            if (box) return caret(box.line, trailing_affinity ? box.leading : box.trailing);
             const i = Math.min(lines.length - 1, lowerBound(lines, line => line.utf16_end >= at));
-            if (lines[i].utf16_start === at && lines[i].utf16_end === at) return caret(i, 0);
-            if (other) return caret(other.line, trailing_affinity ? other.leading : other.trailing);
-            return caret(i, lines[i].width);
+            return resolve(first, cells.length, i) ?? caret(i, lines[i].width);
         },
         selection_rects(start, end) {
             const result = [];

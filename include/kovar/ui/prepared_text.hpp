@@ -109,6 +109,9 @@ class ShapedParagraph {
 public:
     [[nodiscard]] CaretHit hit_test(float x, float y) const;
     [[nodiscard]] CaretMetrics caret_metrics(uint32_t utf16_offset, bool trailing_affinity) const;
+    // Resolve a hit's line first when an offset is shared across a wrap.
+    [[nodiscard]] CaretMetrics caret_metrics_on_line(uint32_t utf16_offset, bool trailing_affinity,
+                                                     uint32_t line_index) const;
     [[nodiscard]] std::vector<TextRect> selection_rects(uint32_t utf16_start, uint32_t utf16_end) const;
     [[nodiscard]] TextRect inline_box_rect(size_t box_index) const;
     [[nodiscard]] std::span<const LineMetrics> lines() const noexcept;

@@ -417,6 +417,10 @@ void test_canvas_html(std::ostream* browser) {
     CanvasRecorder prose;
     const CanvasColor inks[]{{1, 0, 0, 1}, {0, 0, 1, 1}};
     prose.draw_paragraph_colors(*paragraph, 1.125f, 0, inks);
+    ShapedParagraphCache sim;
+    const InlineBoxSpec wrapped_strut{1, 8, 9, 2};
+    const auto wrapped = sim.shape("A", {}, std::span(&wrapped_strut, 1), 8);
+    prose.draw_paragraph_colors(*wrapped, 48, 0, {});
     const ColorStop fade[]{{0, {0, 0, 0, 0}}, {1, {0, 0, 0, 1}}};
     const ColorStop half[]{{0, {0, 0, 0, 0.5f}}, {1, {0, 0, 0, 0.5f}}};
     std::promise<CanvasBitmap> decoded_image;
@@ -500,7 +504,7 @@ new MutationObserver(records => mutations.push(...records)).observe(parent, {att
         assert(redInk > 0 && blueInk > 0, 'paragraph span inks missing');
         const geometryApi = document[Symbol.for('kovar.canvas2d')];
         const paragraphs = geometryApi.paragraphs(canvas);
-        assert(paragraphs.length === 1 && paragraphs[0].origin_x === 1.125, 'paragraph geometry missing');
+        assert(paragraphs.length === 2 && paragraphs[0].origin_x === 1.125, 'paragraph geometry missing');
         const paragraph = paragraphs[0];
         const line = paragraph.lines()[0], box = paragraph.inline_box_rect(0);
         assert(line.utf16_end === 2 && Math.abs(box.x - expectedBoxX) < 0.001 &&
@@ -512,6 +516,16 @@ new MutationObserver(records => mutations.push(...records)).observe(parent, {att
                'hit test or caret differs from native');
         assert(paragraph.selection_rects(0, 2).length === expectedSelectionCount,
                'selection geometry differs from native');
+        const wrapped = paragraphs[1], wrappedBox = wrapped.inline_box_rect(0);
+        const wrappedHit = wrapped.hit_test(wrappedBox.x + 1, wrappedBox.y + 1);
+        assert(wrappedHit.utf16_offset === 1 && wrappedHit.line_index === 1 && wrappedHit.trailing_affinity,
+               'hit on the leading edge of a wrapped inline box');
+        const wrappedCaret = wrapped.caret_metrics(wrappedHit.utf16_offset, wrappedHit.trailing_affinity,
+                                                  wrappedHit.line_index);
+        assert(wrappedCaret.baseline === wrapped.lines()[1].baseline && wrappedCaret.rect.x === wrappedBox.x,
+               'caret on the wrapped box moved to the previous line');
+        assert(wrapped.caret_metrics(1, true).baseline === wrapped.lines()[0].baseline,
+               'offset-only caret should use the preceding text edge');
         const greenFade = pixel(4, 18).split(',').map(Number);
         assert(greenFade[1] === 255 && greenFade[3] >= 125 && greenFade[3] <= 150,
                'gradient mask did not fade the bitmap');

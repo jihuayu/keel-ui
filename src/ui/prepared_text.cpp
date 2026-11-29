@@ -18,6 +18,7 @@
 #include <future>
 #include <list>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <thread>
 #include <type_traits>
@@ -861,6 +862,10 @@ CaretHit ShapedParagraph::hit_test(float x, float y) const {
 }
 
 CaretMetrics ShapedParagraph::caret_metrics(uint32_t offset, bool trailing) const {
+    return caret_metrics_on_line(offset, trailing, UINT32_MAX);
+}
+
+CaretMetrics ShapedParagraph::caret_metrics_on_line(uint32_t offset, bool trailing, uint32_t line_index) const {
     offset = std::min(offset, data_->length);
     const auto make = [&](size_t i, float x) {
         const auto& line = lines()[i];
@@ -871,28 +876,39 @@ CaretMetrics ShapedParagraph::caret_metrics(uint32_t offset, bool trailing) cons
     // edge first, then use the other edge at the ends of the paragraph.
     const auto first = std::lower_bound(data_->cells.begin(), data_->cells.end(), offset,
         [](const auto& cell, uint32_t at) { return cell.end < at; });
-    const text_detail::ParagraphCell* other = nullptr;
-    const text_detail::ParagraphCell* preferred = nullptr;
-    const text_detail::ParagraphCell* box = nullptr;
-    for (auto cell = first; cell != data_->cells.end() && cell->start <= offset; ++cell) {
-        if (cell->start < offset && offset < cell->end)
-            return make(cell->line, trailing ? cell->trailing : cell->leading);
-        if (cell->start == cell->end) {
-            if (!box || !trailing) box = &*cell;
-            continue;
+    const auto resolve = [&](auto begin, auto end, size_t empty_line) -> std::optional<CaretMetrics> {
+        const text_detail::ParagraphCell* other = nullptr;
+        const text_detail::ParagraphCell* preferred = nullptr;
+        const text_detail::ParagraphCell* box = nullptr;
+        for (auto cell = begin; cell != end && cell->start <= offset; ++cell) {
+            if (cell->start < offset && offset < cell->end)
+                return make(cell->line, trailing ? cell->trailing : cell->leading);
+            if (cell->start == cell->end) {
+                if (!box || !trailing) box = &*cell;
+                continue;
+            }
+            if ((trailing ? cell->end : cell->start) == offset) preferred = &*cell;
+            else other = &*cell;
         }
-        if ((trailing ? cell->end : cell->start) == offset) preferred = &*cell;
-        else other = &*cell;
+        if (preferred) return make(preferred->line, trailing ? preferred->trailing : preferred->leading);
+        if (box) return make(box->line, trailing ? box->leading : box->trailing);
+        // Empty hard lines can have a caret without a corresponding glyph.
+        const auto& line = lines()[empty_line];
+        if (line.utf16_start == offset && line.utf16_end == offset) return make(empty_line, 0);
+        if (other) return make(other->line, trailing ? other->leading : other->trailing);
+        return std::nullopt;
+    };
+    if (line_index < lines().size()) {
+        const auto begin = std::lower_bound(first, data_->cells.end(), line_index,
+            [](const auto& cell, uint32_t line) { return cell.line < line; });
+        const auto end = std::upper_bound(begin, data_->cells.end(), line_index,
+            [](uint32_t line, const auto& cell) { return line < cell.line; });
+        if (const auto caret = resolve(begin, end, line_index)) return *caret;
     }
-    if (preferred) return make(preferred->line, trailing ? preferred->trailing : preferred->leading);
-    if (box) return make(box->line, trailing ? box->leading : box->trailing);
-    // Empty hard lines can have a caret without a corresponding glyph.
     const auto line = std::lower_bound(data_->lines.begin(), data_->lines.end(), offset,
         [](const LineMetrics& value, uint32_t at) { return value.utf16_end < at; });
-    if (line != data_->lines.end() && line->utf16_start == offset && line->utf16_end == offset)
-        return make(line - data_->lines.begin(), 0);
-    if (other) return make(other->line, trailing ? other->leading : other->trailing);
     const auto i = std::min<size_t>(line - data_->lines.begin(), lines().size() - 1);
+    if (const auto caret = resolve(first, data_->cells.end(), i)) return *caret;
     return make(i, lines()[i].width);
 }
 

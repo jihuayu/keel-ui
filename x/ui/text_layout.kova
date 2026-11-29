@@ -151,6 +151,15 @@ impl ShapedParagraph {
         return unsafe { *(p as *CaretMetrics) }
     }
 
+    // Pass the line index from hit_test to resolve offsets shared across a wrap.
+    pub fn caret_metrics_on_line(self, utf16_offset: u32, trailing_affinity: bool, line_index: u32) -> CaretMetrics {
+        let buffer = result_buffer[CaretMetrics]()
+        defer buffer.destroy()
+        let p = buffer.as_mut_ptr()
+        unsafe { kovar_paragraph_caret_on_line(self.handle, utf16_offset, flag(trailing_affinity), line_index, p) }
+        return unsafe { *(p as *CaretMetrics) }
+    }
+
     pub fn inline_box_rect(self, box_index: usize) -> Rect {
         let buffer = result_buffer[Rect]()
         defer buffer.destroy()
@@ -212,6 +221,7 @@ extern "c" fn kovar_paragraph_shape(text: *u8, length: usize, styles: *u8, count
 extern "c" fn kovar_paragraph_destroy(handle: usize) -> void
 extern "c" fn kovar_paragraph_hit(handle: usize, x: f32, y: f32, out: *mut u8) -> i32
 extern "c" fn kovar_paragraph_caret(handle: usize, offset: u32, trailing: u32, out: *mut u8) -> void
+extern "c" fn kovar_paragraph_caret_on_line(handle: usize, offset: u32, trailing: u32, line: u32, out: *mut u8) -> void
 extern "c" fn kovar_paragraph_box(handle: usize, index: usize, out: *mut u8) -> i32
 extern "c" fn kovar_paragraph_line_count(handle: usize) -> usize
 extern "c" fn kovar_paragraph_line(handle: usize, index: usize, out: *mut u8) -> void

@@ -32,4 +32,16 @@ fn main() -> void {
     let selection = paragraph.selection_rects(1, 5)
     defer selection.destroy()
     assert_eq(selection.len(), 4)
+
+    let wrapped_boxes = [InlineBoxSpec { byte_offset: 1, width: 8.0, ascent: 9.0, descent: 2.0 }]
+    let wrapped = ShapedParagraph.shape_with_backend("A", [], wrapped_boxes, 8.0, TextBackend.Deterministic)
+        catch |_| { assert_msg(false, "could not shape wrapped inline box"); return }
+    defer wrapped.destroy()
+    let wrapped_box = wrapped.inline_box_rect(0)
+    let wrapped_hit = wrapped.hit_test(wrapped_box.x + 1.0, wrapped_box.y + 1.0)
+    assert_eq(wrapped_hit.line_index, 1)
+    let wrapped_caret = wrapped.caret_metrics_on_line(wrapped_hit.utf16_offset, wrapped_hit.trailing_affinity,
+                                                    wrapped_hit.line_index)
+    assert_msg(wrapped_caret.rect.x == wrapped_box.x && wrapped_caret.baseline == wrapped_box.y + 9.0,
+               "caret should stay on the wrapped box's line")
 }
