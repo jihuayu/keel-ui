@@ -941,6 +941,107 @@ void test_native_text_wraps_at_content_width() {
 }
 #endif
 
+#if defined(KOVAR_HAVE_GTK4)
+void test_custom_text_input() {
+    SimWindow sim({300, 160});
+    const auto root = sim.create_node(kNoNode, primitive_box(View, 300, 160));
+    const auto canvas = sim.create_node(root, primitive_box(Canvas, 220, 80, Role::TextBox));
+    Gtk4NativeHost host({300, 160});
+    host.apply(sim.commit());
+    std::optional<TextRange> mark;
+    std::u16string text;
+    TextRange selected;
+    Rect caret{22, 31, 2, 14};
+    unsigned cancels = 0;
+    auto client = std::make_shared<TextInputClient>(TextInputClient{
+        .replace_text = [&](auto range, auto value) {
+            check(!range && mark == TextRange{2, 5});
+            text = value;
+            mark.reset();
+        },
+        .set_marked_text = [&](auto range, auto value, TextRange local) {
+            check(!range);
+            selected = local;
+            text = value;
+            if (text.empty()) {
+                ++cancels;
+                mark.reset();
+            } else {
+                mark = TextRange{2, 2 + static_cast<uint32_t>(text.size())};
+            }
+        },
+        .unmark_text = [] {},
+        .insert_newline = [] {},
+        .delete_backward = [] {},
+        .delete_forward = [] {},
+        .selection = [] { return TextSelection{2, 4}; },
+        .marked_range = [&] { return mark; },
+        .text_for_range = [](TextRange) { return std::u16string{}; },
+        .bounds_for_range = [&](TextRange range) -> std::optional<Rect> {
+            check(range == TextRange{4, 4});
+            return caret;
+        },
+        .character_index_at = [](TextPoint) -> std::optional<uint32_t> { return {}; },
+    });
+    check(host.bind_text_input(canvas, client));
+    if (!host.initialize_native()) return;
+    host.present_native();
+    gtk_test_widget_wait_for_draw(host.native_window());
+    check(host.focus_text_input(canvas) && host.focused_editing_node() == canvas);
+    auto* im = host.native_input_context(canvas);
+    check(GTK_IS_IM_MULTICONTEXT(im));
+
+    // Replace the two IM vfuncs temporarily so the test can control the
+    // signal sequence and observe the rectangle delivered to the IM module.
+    struct ImeState { const char* text; int cursor; GdkRectangle anchor; };
+    ImeState ime{"nihao", 3, {}};
+    g_object_set_data(G_OBJECT(im), "kovar-test-ime", &ime);
+    auto* klass = GTK_IM_CONTEXT_GET_CLASS(im);
+    const auto get_preedit = klass->get_preedit_string;
+    const auto set_cursor = klass->set_cursor_location;
+    klass->get_preedit_string = +[](GtkIMContext* context, char** value, PangoAttrList** attrs, int* cursor) {
+        const auto& state = *static_cast<ImeState*>(g_object_get_data(G_OBJECT(context), "kovar-test-ime"));
+        if (value) *value = g_strdup(state.text);
+        if (attrs) *attrs = pango_attr_list_new();
+        if (cursor) *cursor = state.cursor;
+    };
+    klass->set_cursor_location = +[](GtkIMContext* context, GdkRectangle* range) {
+        static_cast<ImeState*>(g_object_get_data(G_OBJECT(context), "kovar-test-ime"))->anchor = *range;
+    };
+    g_signal_emit_by_name(im, "preedit-changed");
+    check(text == u"nihao" && selected == TextRange{3, 3});
+    check(host.has_marked_text() && host.text_input_composing(canvas) && !host.text_input_composing(root));
+    ime.text = "𠮷好";
+    ime.cursor = 1;
+    g_signal_emit_by_name(im, "preedit-changed");
+    check(text == u"𠮷好" && selected == TextRange{2, 2} && mark == TextRange{2, 5});
+    const auto first_anchor = ime.anchor;
+    caret.y += 12;
+    host.apply(sim.commit());
+    check(ime.anchor.x == first_anchor.x && ime.anchor.y == first_anchor.y + 12);
+
+    ime.text = "";
+    ime.cursor = 0;
+    g_signal_emit_by_name(im, "preedit-changed");
+    check(host.has_marked_text());
+    g_signal_emit_by_name(im, "commit", "您好");
+    while (g_main_context_iteration(nullptr, FALSE)) {}
+    check(text == u"您好" && !mark && cancels == 0);
+
+    ime.text = "你好";
+    ime.cursor = 2;
+    g_signal_emit_by_name(im, "preedit-changed");
+    ime.text = "";
+    ime.cursor = 0;
+    g_signal_emit_by_name(im, "preedit-changed");
+    while (g_main_context_iteration(nullptr, FALSE)) {}
+    check(text.empty() && !host.has_marked_text() && cancels == 1);
+    klass->get_preedit_string = get_preedit;
+    klass->set_cursor_location = set_cursor;
+    check(host.bind_text_input(canvas, nullptr) && !host.native_input_context(canvas));
+}
+#endif
+
 void test_ime_deferral() {
     SimWindow sim({300, 160});
     auto spec = primitive_box(Input, 220, 40, Role::TextBox);
@@ -1818,6 +1919,7 @@ int main() {
         test_native_text_typography,
         test_native_text_wraps_at_content_width,
         test_native_scroll_composite_updates,
+        test_custom_text_input,
 #endif
         test_ime_deferral,
         test_scroll_offsets,
