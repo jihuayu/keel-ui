@@ -1,5 +1,8 @@
 #include "kovar/ui/prepared_text.hpp"
 #include "prepared_text_platform.hpp"
+#include "kovar/ui/layout_pipeline.hpp"
+
+#include <unicode/ubrk.h>
 #if defined(KOVAR_HAVE_GTK4)
 #include "prepared_text_pango.hpp"
 #endif
@@ -10,6 +13,8 @@
 #include <condition_variable>
 #include <deque>
 #include <future>
+#include <list>
+#include <unordered_map>
 #include <thread>
 
 namespace kovar::ui {
@@ -302,6 +307,376 @@ PreparedTextHandle prepare_native_text(std::string_view text, uint32_t font, flo
         return prepared;
 #endif
     return PreparedTextCache::prepare_fallback(text, font, size, width);
+}
+
+namespace text_detail {
+namespace {
+
+bool is_boundary(std::string_view text, size_t offset) {
+    return offset == text.size() || (offset < text.size() && (text[offset] & 0xc0) != 0x80);
+}
+
+using BreakIterator = std::unique_ptr<UBreakIterator, decltype(&ubrk_close)>;
+
+BreakIterator breaks(UBreakIteratorType type, std::u16string_view text) {
+    UErrorCode error = U_ZERO_ERROR;
+    BreakIterator result(ubrk_open(type, "root", text.data(), static_cast<int32_t>(text.size()), &error),
+                         ubrk_close);
+    if (U_FAILURE(error)) throw std::runtime_error("could not segment paragraph");
+    return result;
+}
+
+} // namespace
+
+ParagraphInput::ParagraphInput(std::string_view text, std::span<const TextSpan> styles,
+                               std::span<const InlineBoxSpec> struts, float max_width)
+    : spans(styles), boxes(struts), width(max_width) {
+    if (std::isnan(width) || width < 0 || text.size() > INT32_MAX || spans.size() > INT32_MAX ||
+        boxes.size() > (INT32_MAX - text.size()) / 3)
+        throw std::invalid_argument("invalid paragraph dimensions");
+    uint32_t last = 0;
+    for (const auto& span : spans) {
+        const auto [start, end] = span.byte_range;
+        if (start < last || end <= start || !is_boundary(text, start) || !is_boundary(text, end) ||
+            !std::isfinite(span.font_size) || span.font_size <= 0 || span.weight == 0 || span.weight > 999)
+            throw std::invalid_argument("invalid paragraph span");
+        last = end;
+    }
+    last = 0;
+    for (const auto& box : boxes) {
+        if (box.byte_offset < last || !is_boundary(text, box.byte_offset) ||
+            !std::isfinite(box.width) || !std::isfinite(box.ascent + box.descent) ||
+            box.width < 0 || box.ascent < 0 || box.descent < 0)
+            throw std::invalid_argument("invalid paragraph inline box");
+        last = box.byte_offset;
+    }
+
+    struct Position { uint32_t byte, span, box; };
+    std::vector<Position> positions;
+    uint32_t original = 0, span = 0, box = 0;
+    const auto append = [&](uint32_t scalar, std::string_view bytes, uint32_t style, uint32_t object) {
+        const Position pos{static_cast<uint32_t>(utf8.size()), style, object};
+        utf8 += bytes;
+        positions.push_back(pos);
+        original_offsets.push_back(original);
+        if (scalar <= 0xffff) {
+            utf16.push_back(static_cast<char16_t>(scalar));
+        } else {
+            scalar -= 0x10000;
+            utf16.push_back(static_cast<char16_t>(0xd800 + (scalar >> 10)));
+            utf16.push_back(static_cast<char16_t>(0xdc00 + (scalar & 0x3ff)));
+            positions.push_back(pos);
+            original_offsets.push_back(original + 1);
+        }
+    };
+    uint32_t offset = 0;
+    while (true) {
+        while (span < spans.size() && spans[span].byte_range.end <= offset) ++span;
+        const uint32_t style = span < spans.size() && spans[span].byte_range.start <= offset ? span : no_index;
+        while (box < boxes.size() && boxes[box].byte_offset == offset) {
+            append(0xfffc, "\xef\xbf\xbc", style, box);
+            ++box;
+        }
+        if (offset == text.size()) break;
+        const auto scalar = decode_scalar(text.substr(offset));
+        if (scalar.value == 0xfffd && scalar.bytes == 1)
+            throw std::invalid_argument("invalid paragraph UTF-8");
+        append(scalar.value, text.substr(offset, scalar.bytes), style, no_index);
+        original += scalar.value > 0xffff ? 2 : 1;
+        offset += scalar.bytes;
+    }
+    positions.push_back({static_cast<uint32_t>(utf8.size()), no_index, no_index});
+    original_offsets.push_back(original);
+
+    const auto graphemes = breaks(UBRK_CHARACTER, utf16);
+    const auto wrap = breaks(UBRK_LINE, utf16);
+    std::vector<bool> line_breaks(utf16.size() + 1);
+    for (int32_t end = ubrk_next(wrap.get()); end != UBRK_DONE; end = ubrk_next(wrap.get()))
+        line_breaks[end] = true;
+    uint32_t start = 0;
+    for (int32_t end = ubrk_next(graphemes.get()); end != UBRK_DONE; end = ubrk_next(graphemes.get())) {
+        // An inline object always owns its own cell, including before an extending mark.
+        do {
+            uint32_t next = start + 1;
+            if (positions[start].box == no_index)
+                while (next < static_cast<uint32_t>(end) && positions[next].box == no_index) ++next;
+            const auto pos = positions[start];
+            clusters.push_back({pos.byte, positions[next].byte, start, next, pos.span, pos.box,
+                                std::u16string_view(u"\r\n\v\f\u0085\u2028\u2029").find(utf16[start]) !=
+                                    std::u16string_view::npos,
+                                utf16[start] == u' ' || utf16[start] == u'\u200b',
+                                line_breaks[start]});
+            start = next;
+        } while (start < static_cast<uint32_t>(end));
+    }
+}
+
+const TextSpan& ParagraphInput::style(uint32_t span) const noexcept {
+    static constexpr TextSpan fallback{};
+    return span == no_index ? fallback : spans[span];
+}
+
+ParagraphData::ParagraphData(const ParagraphInput& input)
+    : boxes(input.boxes.size()), length(input.original_offsets.back()) {}
+
+void ParagraphData::add_cell(const ParagraphInput& input, const Cluster& cluster, float leading,
+                             float trailing, float ascent, float descent) {
+    const auto line = static_cast<uint32_t>(lines.size() - 1);
+    const auto start = input.original_offsets[cluster.utf16_start];
+    const auto end = input.original_offsets[cluster.utf16_end];
+    cells.push_back({start, end, line, leading, trailing, ascent, descent});
+    if (cluster.box_index != no_index) {
+        const auto& box = input.boxes[cluster.box_index];
+        boxes[cluster.box_index] = {std::min(leading, trailing), lines.back().baseline - box.ascent,
+                                    box.width, box.ascent + box.descent};
+    }
+}
+
+} // namespace text_detail
+
+namespace {
+
+using text_detail::ParagraphData;
+using text_detail::ParagraphInput;
+
+std::shared_ptr<ParagraphData> shape_sim_paragraph(const ParagraphInput& input) {
+    auto output = std::make_shared<ParagraphData>(input);
+    struct Metrics { float advance, ascent, descent; };
+    std::vector<Metrics> metrics;
+    metrics.reserve(input.clusters.size());
+    for (const auto& cluster : input.clusters) {
+        if (cluster.box_index != text_detail::no_index) {
+            const auto& box = input.boxes[cluster.box_index];
+            metrics.push_back({box.width, box.ascent, box.descent});
+        } else {
+            const auto& style = input.style(cluster.span_index);
+            const auto bytes = std::string_view(input.utf8).substr(cluster.byte_start,
+                                                                 cluster.byte_end - cluster.byte_start);
+            // Preserve the pinned simulator advances for each grapheme.
+            const auto advance = cluster.space && bytes == " "
+                ? glyph_advance(style.font_token, style.font_size)
+                : SimFontMetrics::measure(bytes, style.font_token, style.font_size, infinity).w;
+            metrics.push_back({advance, style.font_size * 0.9f, style.font_size * 0.3f});
+        }
+    }
+
+    const auto emit = [&](size_t first, size_t end, uint32_t end_offset, float width) {
+        float ascent = 0, descent = 0;
+        for (size_t i = first; i < end; ++i) {
+            ascent = std::max(ascent, metrics[i].ascent);
+            descent = std::max(descent, metrics[i].descent);
+        }
+        if (first == end) {
+            const auto& style = input.style(first < input.clusters.size()
+                ? input.clusters[first].span_index : text_detail::no_index);
+            ascent = style.font_size * 0.9f;
+            descent = style.font_size * 0.3f;
+        }
+        const uint32_t start_offset = first < input.clusters.size()
+            ? input.original_offsets[input.clusters[first].utf16_start] : output->length;
+        output->lines.push_back({start_offset, end_offset, output->bounds.h + ascent, ascent, descent, width});
+        output->bounds.w = std::max(output->bounds.w, width);
+        output->bounds.h += ascent + descent;
+        float x = 0;
+        for (size_t i = first; i < end; ++i) {
+            const auto& m = metrics[i];
+            output->add_cell(input, input.clusters[i], x, x + m.advance, m.ascent, m.descent);
+            x += m.advance;
+        }
+    };
+    const auto cluster_start = [&](size_t index) {
+        return index == input.clusters.size() ? output->length
+            : input.original_offsets[input.clusters[index].utf16_start];
+    };
+    const auto wrap = [&](size_t first, size_t end) {
+        if (first == end) emit(first, end, cluster_start(end), 0);
+        while (first < end) {
+            float x = 0, visible = 0, break_width = 0;
+            size_t cursor = first, last_break = first;
+            for (; cursor < end; ++cursor) {
+                const auto& cluster = input.clusters[cursor];
+                if (cursor > first && cluster.break_before && visible <= input.width) {
+                    last_break = cursor;
+                    break_width = visible;
+                }
+                const float next = x + metrics[cursor].advance;
+                if (cursor > first && !cluster.space && next > input.width) break;
+                x = next;
+                if (!cluster.space) visible = x;
+            }
+            const bool soft_break = cursor < end && last_break > first;
+            const size_t limit = soft_break ? last_break : cursor;
+            emit(first, limit, cluster_start(limit), soft_break ? break_width : visible);
+            first = limit;
+        }
+    };
+    size_t first = 0;
+    for (size_t i = 0; i < input.clusters.size(); ++i) {
+        if (!input.clusters[i].newline) continue;
+        wrap(first, i);
+        first = i + 1;
+    }
+    wrap(first, input.clusters.size());
+    output->bounds.lines = output->lines.size();
+    return output;
+}
+
+} // namespace
+
+ShapedParagraph::ShapedParagraph(std::shared_ptr<const ParagraphData> data) : data_(std::move(data)) {}
+
+std::span<const LineMetrics> ShapedParagraph::lines() const noexcept { return data_->lines; }
+
+ShapedText ShapedParagraph::bounds() const noexcept { return data_->bounds; }
+
+TextRect ShapedParagraph::inline_box_rect(size_t index) const { return data_->boxes.at(index); }
+
+CaretHit ShapedParagraph::hit_test(float x, float y) const {
+    if (!std::isfinite(x) || !std::isfinite(y)) throw std::invalid_argument("invalid paragraph hit point");
+    const auto next = std::upper_bound(data_->lines.begin(), data_->lines.end(), y,
+        [](float point, const LineMetrics& line) { return point < line.baseline + line.descent; });
+    const auto index = static_cast<uint32_t>(std::min<size_t>(next - data_->lines.begin(), lines().size() - 1));
+    CaretHit hit{lines()[index].utf16_start, false, index};
+    float distance = infinity;
+    auto cell = std::lower_bound(data_->cells.begin(), data_->cells.end(), index,
+        [](const auto& c, uint32_t line) { return c.line < line; });
+    for (; cell != data_->cells.end() && cell->line == index; ++cell) {
+        const bool trailing = std::abs(x - cell->trailing) < std::abs(x - cell->leading);
+        const float current = std::abs(x - (trailing ? cell->trailing : cell->leading));
+        if (current >= distance) continue;
+        distance = current;
+        hit = {trailing ? cell->end : cell->start, trailing, index};
+    }
+    return hit;
+}
+
+CaretMetrics ShapedParagraph::caret_metrics(uint32_t offset, bool trailing) const {
+    offset = std::min(offset, data_->length);
+    const auto make = [&](size_t i, float x) {
+        const auto& line = lines()[i];
+        return CaretMetrics{{x, line.baseline - line.ascent, 1, line.ascent + line.descent},
+                            line.baseline, line.ascent, line.descent};
+    };
+    // At a wrap, a boundary belongs to both lines. Search for the requested
+    // edge first, then use the other edge at the ends of the paragraph.
+    const auto first = std::lower_bound(data_->cells.begin(), data_->cells.end(), offset,
+        [](const auto& cell, uint32_t at) { return cell.end < at; });
+    const text_detail::ParagraphCell* other = nullptr;
+    const text_detail::ParagraphCell* preferred = nullptr;
+    for (auto cell = first; cell != data_->cells.end() && cell->start <= offset; ++cell) {
+        if (cell->start < offset && offset < cell->end)
+            return make(cell->line, trailing ? cell->trailing : cell->leading);
+        if (cell->start == cell->end) continue;
+        if ((trailing ? cell->end : cell->start) == offset) preferred = &*cell;
+        else other = &*cell;
+    }
+    // Empty hard lines can have a caret without a corresponding glyph.
+    const auto line = std::lower_bound(data_->lines.begin(), data_->lines.end(), offset,
+        [](const LineMetrics& value, uint32_t at) { return value.utf16_end < at; });
+    if (line != data_->lines.end() && line->utf16_start == offset && line->utf16_end == offset)
+        return make(line - data_->lines.begin(), 0);
+    if (preferred) return make(preferred->line, trailing ? preferred->trailing : preferred->leading);
+    if (other) return make(other->line, trailing ? other->leading : other->trailing);
+    const auto i = std::min<size_t>(line - data_->lines.begin(), lines().size() - 1);
+    return make(i, lines()[i].width);
+}
+
+std::vector<TextRect> ShapedParagraph::selection_rects(uint32_t start, uint32_t end) const {
+    std::vector<TextRect> result;
+    if (start >= end) return result;
+    auto cell = std::lower_bound(data_->cells.begin(), data_->cells.end(), start,
+        [](const auto& value, uint32_t at) { return value.end <= at; });
+    std::vector<TextRect> line_rects;
+    const auto flush = [&] {
+        std::ranges::sort(line_rects, {}, &TextRect::x);
+        const size_t first = result.size();
+        for (const auto rect : line_rects) {
+            if (result.size() > first && result.back().y == rect.y && result.back().h == rect.h &&
+                rect.x <= result.back().x + result.back().w + 0.001f) {
+                auto& prev = result.back();
+                prev.w = std::max(prev.w, rect.x + rect.w - prev.x);
+            } else {
+                result.push_back(rect);
+            }
+        }
+        line_rects.clear();
+    };
+    uint32_t line = 0;
+    for (; cell != data_->cells.end() && cell->start < end; ++cell) {
+        if (line != cell->line) flush();
+        line = cell->line;
+        const float width = std::abs(cell->trailing - cell->leading);
+        if (width > 0)
+            line_rects.push_back({std::min(cell->leading, cell->trailing), lines()[line].baseline - cell->ascent,
+                                  width, cell->ascent + cell->descent});
+    }
+    flush();
+    return result;
+}
+
+struct ShapedParagraphCache::Impl {
+    struct Entry {
+        uint64_t hash;
+        std::string text;
+        std::vector<TextSpan> spans;
+        std::vector<InlineBoxSpec> boxes;
+        float width;
+        ShapedParagraphHandle handle;
+    };
+
+    Impl(size_t limit, TextBackend selected) : capacity(limit), backend(selected) {}
+
+    size_t capacity;
+    TextBackend backend;
+    uint64_t hits = 0, misses = 0;
+    std::list<Entry> lru;
+    std::unordered_multimap<uint64_t, std::list<Entry>::iterator> index;
+};
+
+ShapedParagraphCache::ShapedParagraphCache(size_t capacity, TextBackend backend)
+    : impl_(std::make_unique<Impl>(capacity, backend)) {}
+ShapedParagraphCache::~ShapedParagraphCache() = default;
+
+uint64_t ShapedParagraphCache::cache_hits() const noexcept { return impl_->hits; }
+uint64_t ShapedParagraphCache::cache_misses() const noexcept { return impl_->misses; }
+
+ShapedParagraphHandle ShapedParagraphCache::shape(std::string_view text, std::span<const TextSpan> spans,
+                                                 std::span<const InlineBoxSpec> boxes, float width) {
+    auto& cache = *impl_;
+    const auto hash = TextFingerprint::of(text).hash;
+    const auto [first, last] = cache.index.equal_range(hash);
+    for (auto match = first; match != last; ++match) {
+        const auto entry = match->second;
+        if (entry->text != text || entry->width != width || !std::ranges::equal(entry->spans, spans) ||
+            !std::ranges::equal(entry->boxes, boxes)) continue;
+        ++cache.hits;
+        cache.lru.splice(cache.lru.begin(), cache.lru, entry);
+        return entry->handle;
+    }
+    const ParagraphInput input(text, spans, boxes, width);
+    ++cache.misses;
+    auto handle = ShapedParagraphHandle(new ShapedParagraph(shape_sim_paragraph(input)));
+    if (cache.capacity == 0) return handle;
+
+    cache.lru.push_front({hash, std::string(text), {spans.begin(), spans.end()},
+                          {boxes.begin(), boxes.end()}, width, handle});
+    try {
+        cache.index.emplace(hash, cache.lru.begin());
+    } catch (...) {
+        cache.lru.pop_front();
+        throw;
+    }
+    if (cache.lru.size() > cache.capacity) {
+        const auto evicted = std::prev(cache.lru.end());
+        const auto [begin, end] = cache.index.equal_range(evicted->hash);
+        for (auto it = begin; it != end; ++it) {
+            if (it->second != evicted) continue;
+            cache.index.erase(it);
+            break;
+        }
+        cache.lru.pop_back();
+    }
+    return handle;
 }
 
 } // namespace kovar::ui

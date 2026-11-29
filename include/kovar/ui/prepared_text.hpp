@@ -48,6 +48,85 @@ using PreparedTextHandle = std::shared_ptr<const PreparedText>;
     std::string_view text, uint32_t font_token, float font_size, float width,
     FontVariantNumeric numeric = FontVariantNumeric::Normal);
 
+struct TextByteRange {
+    uint32_t start, end;
+    bool operator==(const TextByteRange&) const = default;
+};
+
+struct TextSpan {
+    TextByteRange byte_range; // Half-open, sorted, non-overlapping UTF-8 ranges.
+    uint32_t font_token = 0;
+    float font_size = 14;
+    uint32_t weight = 400;
+    bool italic = false, strikethrough = false, tabular_nums = false;
+    bool operator==(const TextSpan&) const = default;
+};
+
+struct InlineBoxSpec {
+    uint32_t byte_offset; // Insert before the scalar at this offset, in input order.
+    float width, ascent, descent;
+    bool operator==(const InlineBoxSpec&) const = default;
+};
+
+struct CaretHit {
+    uint32_t utf16_offset;
+    bool trailing_affinity; // Prefer the end of the preceding cluster at a shared offset.
+    uint32_t line_index;
+};
+
+struct TextRect {
+    float x, y, w, h;
+};
+
+struct CaretMetrics {
+    TextRect rect;
+    float baseline, ascent, descent;
+};
+
+struct LineMetrics {
+    uint32_t utf16_start, utf16_end;
+    float baseline, ascent, descent, width;
+};
+
+namespace text_detail { struct ParagraphData; }
+
+// Coordinates are paragraph-local DIPs. Offsets refer to the original text,
+// so inserted inline boxes do not consume a UTF-16 unit.
+class ShapedParagraph {
+public:
+    [[nodiscard]] CaretHit hit_test(float x, float y) const;
+    [[nodiscard]] CaretMetrics caret_metrics(uint32_t utf16_offset, bool trailing_affinity) const;
+    [[nodiscard]] std::vector<TextRect> selection_rects(uint32_t utf16_start, uint32_t utf16_end) const;
+    [[nodiscard]] TextRect inline_box_rect(size_t box_index) const;
+    [[nodiscard]] std::span<const LineMetrics> lines() const noexcept;
+    [[nodiscard]] ShapedText bounds() const noexcept;
+
+private:
+    friend class ShapedParagraphCache;
+    explicit ShapedParagraph(std::shared_ptr<const text_detail::ParagraphData> data);
+    std::shared_ptr<const text_detail::ParagraphData> data_;
+};
+
+using ShapedParagraphHandle = std::shared_ptr<const ShapedParagraph>;
+
+// Use a cache on the engine thread. Handles are immutable and survive eviction.
+// Gaps in the span list use the default style.
+class ShapedParagraphCache {
+public:
+    explicit ShapedParagraphCache(size_t capacity = 512,
+                                  TextBackend backend = TextBackend::Deterministic);
+    ~ShapedParagraphCache();
+    [[nodiscard]] ShapedParagraphHandle shape(
+        std::string_view text, std::span<const TextSpan> spans, std::span<const InlineBoxSpec> boxes,
+        float max_width = std::numeric_limits<float>::infinity());
+    [[nodiscard]] uint64_t cache_hits() const noexcept;
+    [[nodiscard]] uint64_t cache_misses() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 // A cursor over a shaped run. It borrows the supplied UTF-8 bytes and stays
 // valid across cache evictions. Reads use scratch storage supplied by the caller.
 class ShapedTextRun {

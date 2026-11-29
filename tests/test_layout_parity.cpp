@@ -261,6 +261,46 @@ void test_prepared_cache() {
     check(first->glyphs.back().y == 12);
 }
 
+void test_shaped_paragraph_geometry() {
+    ShapedParagraphCache cache(1);
+    const std::string_view text = "A中🙂B\nZ";
+    const TextSpan spans[]{
+        {{0, 1}, 0, 10, 700},
+        {{1, 4}, 0, 20, 400, true},
+        {{4, 9}, 4, 10, 400, false, true, true},
+    };
+    const InlineBoxSpec boxes[]{{4, 8, 24, 3}, {4, 2, 2, 1}};
+    const auto handle = cache.shape(text, spans, boxes, 50);
+    check(handle == cache.shape(text, spans, boxes, 50));
+    check(cache.cache_hits() == 1 && cache.cache_misses() == 1);
+    const auto lines = handle->lines();
+    check(lines.size() == 3);
+    check(lines[0].utf16_start == 0 && lines[0].utf16_end == 4);
+    check(lines[1].utf16_start == 4 && lines[1].utf16_end == 5);
+    check(lines[2].utf16_start == 6 && lines[2].utf16_end == 7);
+    const auto first = handle->inline_box_rect(0);
+    const auto second = handle->inline_box_rect(1);
+    check(first.x == 25 && first.y == 0 && first.w == 8 && first.h == 27);
+    check(second.x == 33 && second.y == 22 && second.w == 2);
+    const auto caret = handle->caret_metrics(4, true);
+    check(caret.baseline == lines[0].baseline && caret.rect.x == 45);
+    check(handle->caret_metrics(4, false).baseline == lines[1].baseline);
+    check(handle->caret_metrics(3, false).rect.x == 35);
+    const auto hit = handle->hit_test(44, 20);
+    check(hit.utf16_offset == 4 && hit.trailing_affinity && hit.line_index == 0);
+    const auto selected = handle->selection_rects(1, 5);
+    check(selected.size() == 5 && selected.front().x == 5 && selected.front().w == 20);
+    check(handle->selection_rects(3, 3).empty());
+    check(cache.shape("", {}, {})->lines().size() == 1);
+    check(handle->inline_box_rect(0).w == 8);
+    check(cache.shape(text, spans, boxes, 50) != handle);
+
+    try {
+        (void)cache.shape(text, {}, std::array{InlineBoxSpec{2, 4, 4, 4}});
+        check(false, "accepted an inline offset inside a UTF-8 scalar");
+    } catch (const std::invalid_argument&) {}
+}
+
 void test_sim_font_metrics() {
     using kovar::ui::SimFontMetrics;
     check(SimFontMetrics::unicode_version == "15.1.0", "Unicode version is pinned");
@@ -565,6 +605,7 @@ int main(int argc, char** argv) {
         test_environment_insets(oracle);
         test_prepared_cache();
         test_sim_font_metrics();
+        test_shaped_paragraph_geometry();
         test_text_measure_bridge();
         test_native_wrapped_paragraph(nullptr);
         test_native_wrapped_paragraph([](std::string_view, uint32_t, float, float) {
