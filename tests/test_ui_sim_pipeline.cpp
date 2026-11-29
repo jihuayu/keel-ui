@@ -1666,18 +1666,30 @@ void test_rich_hir_input() {
     unit.callback_imports.push_back({5, 7, CallbackRole::EventInput});
     ViewNode node;
     node.event_bindings.push_back({static_cast<uint32_t>(BuiltinEventId::Key), 0});
+    node.event_bindings.push_back({static_cast<uint32_t>(BuiltinEventId::Focus), 0});
     unit.templates.push_back({0, {node}});
     SimWindow sim({100, 100});
+    NodeId target = kNoNode;
     int keys = 0;
+    std::vector<bool> focus;
     HirHostBindings host;
     host.dispatch_input = [&](SimWindow&, const CallbackImport& import, NodeId id, const InputEvent& event) {
-        check(import.callback_id == 5 && id == sim.layout().root());
-        check(std::get<KeyEvent>(event).key == Key::Enter);
-        ++keys;
+        check(import.callback_id == 5 && id == target);
+        if (const auto* change = std::get_if<FocusEvent>(&event)) {
+            check(change->target == target && sim.layout().contains(target) == change->focused);
+            focus.push_back(change->focused);
+        } else {
+            check(std::get<KeyEvent>(event).key == Key::Enter);
+            ++keys;
+        }
         return true;
     };
     sim.mount_view_hir(unit, std::move(host));
+    target = sim.layout().root();
     check(sim.key_event({Key::Enter}) && keys == 1);
+    check(sim.focus_input(target));
+    sim.remove_node(target);
+    check(focus == std::vector<bool>({true, false}));
 }
 
 void test_rich_focus_and_text_input() {
@@ -1723,6 +1735,21 @@ void test_rich_focus_and_text_input() {
     check(focus == (std::vector<std::pair<NodeId, bool>>{
         {first, true}, {first, false}, {second, true}, {second, false}}));
     check(!sim.step_text_input({.kind = TextInputStep::Kind::Replace, .text = u"unfocused"}));
+
+    focus.clear();
+    check(sim.focus_input(first));
+    sim.on_input_event(first, [&](SimWindow& window, NodeId, const InputEvent& event) {
+        if (!std::holds_alternative<KeyEvent>(event)) return false;
+        window.set_subtree_inactive(root, true);
+        check(focus.size() == 1 && !window.is_interactive(first));
+        return true;
+    });
+    check(sim.key_event({Key::Escape}));
+    check(focus == (std::vector<std::pair<NodeId, bool>>{{first, true}, {first, false}}));
+    sim.set_subtree_inactive(root, false);
+    check(!sim.step_text_input({.kind = TextInputStep::Kind::Replace, .text = u"still unfocused"}));
+    check(focus.size() == 2);
+    check(sim.focus_input(first) && focus.size() == 3 && focus.back() == std::pair{first, true});
 }
 
 void test_sim_text_input() {
@@ -1832,6 +1859,26 @@ void test_sim_text_input() {
     check(sim.step_text_input({.kind = DeleteForward}) && text == u"😀您好!");
     check(sim.step_text_input({.kind = Replace, .replacement = Utf16Range{5, 5}, .text = u"?"}));
     check(text == u"😀您好!?" && selected == Utf16Range{6, 6});
+
+    const auto original_text = text;
+    unsigned shrinks = 0;
+    sim.on_input_event(canvas, [&](SimWindow&, NodeId, const InputEvent& event) {
+        const auto& step = std::get<TextInputStep>(event);
+        check(step.replacement == Utf16Range{5, 6});
+        text.resize(2);
+        selected = {2, 2};
+        ++shrinks;
+        return false;
+    });
+    for (const auto kind : {Replace, SetMarked}) {
+        text = original_text;
+        check(!sim.step_text_input({.kind = kind, .replacement = Utf16Range{5, 6}, .text = u"rejected"}));
+        check(text == u"😀" && !mark);
+    }
+    check(shrinks == 2);
+    sim.on_input_event(canvas, {});
+    text = original_text;
+    selected = {6, 6};
 
     auto implicit_client = std::make_shared<TextInputClient>(*client);
     implicit_client->document_length = {};
