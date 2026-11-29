@@ -253,7 +253,9 @@ target_link_libraries(kovar_ui_host_win32 PUBLIC kovar_ui)
 if(WIN32)
     target_sources(kovar_ui PRIVATE src/ui/prepared_text_dwrite.cpp)
     target_link_libraries(kovar_ui PRIVATE dwrite)
-    target_link_libraries(kovar_ui_host_win32 PRIVATE d2d1 dwrite d3d11 dxgi dcomp dwmapi ole32 imm32)
+    target_sources(kovar_ui_host_win32 PRIVATE src/ui_host/win32/win32_accessibility.cpp)
+    target_link_libraries(kovar_ui_host_win32 PRIVATE
+        d2d1 dwrite d3d11 dxgi dcomp dwmapi ole32 oleaut32 imm32 uiautomationcore)
 endif()
 
 if(APPLE)

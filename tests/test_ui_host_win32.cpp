@@ -607,6 +607,39 @@ void test_spring_and_host_animation() {
     check(host.transitions().empty());
 }
 
+void test_virtual_accessibility_snapshot() {
+    Win32NativeHost host;
+    SimWindow sim({240, 100});
+    const auto root = sim.create_node(kNoNode, {});
+    NodeSpec scroll_spec{.primitive = PrimitiveKind::Scroll};
+    scroll_spec.style.height = 40;
+    const auto scroll = sim.create_node(root, scroll_spec);
+    NodeSpec view_spec{.primitive = PrimitiveKind::View};
+    view_spec.style.height = 200;
+    size_t calls = 0;
+    view_spec.virtual_accessibility = [&] {
+        ++calls;
+        return std::vector<VirtualAccessNode>{{.stable_key = "price", .role = Role::Cell,
+            .label = "Total", .value = "$42", .bounds_in_surface = {10, 30, 50, 20}}};
+    };
+    sim.create_node(scroll, std::move(view_spec));
+    host.apply(sim.commit());
+    sim.scroll_node(scroll, 0, 15);
+    host.apply(sim.last_batch());
+    check(calls == 0 && !sim.assistive_tech_active());
+    const auto json = host.accessibility_tree_json();
+    check(sim.assistive_tech_active() && calls == 1);
+    check(json == sim.accessibility_tree_json());
+    check(json.find("\"stable_key\":\"price\",\"role\":\"Cell\",\"name\":\"Total\",\"value\":\"$42\"") !=
+          std::string::npos);
+    check(json.find("\"bounds\":{\"x\":10,\"y\":15,\"w\":50,\"h\":20}") != std::string::npos);
+    sim.set_assistive_tech_active(false);
+    sim.scroll_node(scroll, 0, 40);
+    host.apply(sim.last_batch());
+    check(calls == 2 && !sim.assistive_tech_active());
+    check(host.accessibility_tree_json().find("stable_key") == std::string::npos);
+}
+
 #ifdef _WIN32
 void test_native_pointer_down_up() {
     Win32NativeHost host({.width = 120, .height = 80});
@@ -1722,6 +1755,7 @@ int main() {
     test_utf8_to_utf16();
     test_dispatch_all_ops_and_owned_text();
     test_all_primitives_dpi_and_accessibility();
+    test_virtual_accessibility_snapshot();
     test_visual_hierarchy_and_removal();
     test_keyed_reorder_and_removal();
     test_spring_and_host_animation();
