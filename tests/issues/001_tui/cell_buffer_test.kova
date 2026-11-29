@@ -1,0 +1,129 @@
+package tests.issues._001_tui.cell_buffer_test
+
+import x.ui.tui.cell_buffer.{AnsiColor, CellAttrs, CellBuffer, CellStyle, TerminalEmitter,
+    ansi_escape, decode_utf8, encode_utf8, next_grapheme, scalar_cells,
+}
+
+fn samples_unicode_widths() -> void {
+    let buffer = CellBuffer.create(8, 2)
+    defer buffer.destroy()
+    let style = CellStyle { fg: AnsiColor.Indexed(2), bg: AnsiColor.Default }
+    let combining = "e" ++ encode_utf8(0x0301)
+    let end = buffer.put_text(0, 0, 8, combining ++ "界👩‍💻", style)
+    assert_msg(end == 5, "wide text ends at the expected column")
+    assert_msg(buffer.at(0, 0).grapheme == combining, "combining grapheme")
+    assert_msg(buffer.at(0, 0).display_width() == 1, "combining width")
+    assert_msg(buffer.at(1, 0).grapheme == "界", "cjk grapheme")
+    assert_msg(buffer.at(1, 0).display_width() == 2, "cjk width")
+    assert_msg(buffer.at(2, 0).wide_continuation, "cjk continuation")
+    assert_msg(buffer.at(3, 0).grapheme == "👩‍💻", "zwj grapheme")
+    assert_msg(buffer.at(3, 0).display_width() == 2, "zwj width")
+    assert_msg(buffer.at(4, 0).wide_continuation, "zwj continuation")
+    assert_msg(scalar_cells(0x0301) == 0, "combining cells")
+    assert_msg(scalar_cells(0x754c) == 2, "wide cells")
+    let scalar = decode_utf8("界", 0)
+    assert_msg(scalar.code == 0x754c, "decode code")
+    assert_msg(scalar.bytes == 3, "decode bytes")
+    let cluster = next_grapheme("👩‍💻x", 0)
+    assert_msg(cluster.text == "👩‍💻", "next zwj")
+    assert_msg(cluster.cells == 2, "next zwj width")
+}
+
+fn clips_wide_edges_and_clears_pairs() -> void {
+    let buffer = CellBuffer.create(3, 1)
+    defer buffer.destroy()
+    buffer.put_text(0, 0, 2, "A界", CellStyle {})
+    assert_msg(buffer.at(0, 0).grapheme == "A", "clip keeps narrow lead")
+    assert_msg(buffer.at(1, 0).grapheme == " ", "clip replaces wide edge")
+    assert_msg(buffer.at(2, 0).grapheme == " ", "clip leaves outside cell")
+    assert_msg(!buffer.at(2, 0).wide_continuation, "clip leaves no continuation")
+
+    buffer.clear()
+    buffer.put_text(0, 0, 3, "界", CellStyle {})
+    buffer.put_text(1, 0, 2, "x", CellStyle {})
+    assert_msg(buffer.at(0, 0).grapheme == " ", "overwrite continuation clears lead")
+    assert_msg(buffer.at(1, 0).grapheme == "x", "overwrite continuation writes narrow")
+    assert_msg(buffer.at(2, 0).grapheme == " ", "overwrite continuation leaves tail")
+
+    buffer.clear()
+    buffer.put_text(0, 0, 2, "界", CellStyle {})
+    buffer.put_text(0, 0, 2, "z", CellStyle {})
+    assert_msg(buffer.at(0, 0).grapheme == "z", "overwrite lead writes narrow")
+    assert_msg(buffer.at(1, 0).grapheme == " ", "overwrite lead clears continuation")
+    assert_msg(!buffer.at(1, 0).wide_continuation, "overwrite lead removes continuation flag")
+}
+
+fn first_and_diff_frames_are_minimal() -> void {
+    let first = CellBuffer.create(4, 2)
+    defer first.destroy()
+    first.put_text(0, 0, 4, "abcd", CellStyle {})
+    first.put_text(0, 1, 4, "efgh", CellStyle {})
+    let mut emitter = TerminalEmitter.create()
+    defer emitter.destroy()
+    let esc = ansi_escape()
+    let output = emitter.emit(first)
+    assert_msg(output == esc ++ "[0m" ++ esc ++ "[2J" ++ esc ++ "[1;1Habcd" ++ esc ++
+        "[2;1Hefgh", "first frame",
+    )
+    assert_msg(emitter.emit(first) == "", "unchanged frame")
+
+    first.put_text(3, 0, 1, "X", CellStyle {})
+    assert_msg(emitter.emit(first) == esc ++ "[1;4HX", "single-cell diff")
+
+    let styled = CellStyle { fg: AnsiColor.Rgb(0x112233), bg: AnsiColor.Indexed(4),
+        attrs: CellAttrs { bold: true, underline: true },
+    }
+    first.put_text(0, 1, 4, "efgh", styled)
+    let styled_output = emitter.emit(first)
+    assert_msg(styled_output == esc ++ "[2;1H" ++ esc ++ "[1;4;38;2;17;34;51;48;5;4mefgh",
+        "style delta",
+    )
+    assert_msg(emitter.emit(first) == "", "unchanged styled frame")
+}
+
+fn resize_clears_stale_cells() -> void {
+    let frame = CellBuffer.create(2, 1)
+    defer frame.destroy()
+    frame.put_text(0, 0, 2, "ab", CellStyle {})
+    let mut emitter = TerminalEmitter.create()
+    defer emitter.destroy()
+    let _ = emitter.emit(frame)
+    let resized = CellBuffer.create(3, 1)
+    defer resized.destroy()
+    resized.put_text(0, 0, 3, "abc", CellStyle {})
+    let esc = ansi_escape()
+    let expected = esc ++ "[0m" ++ esc ++ "[2J" ++ esc ++ "[1;1Habc"
+    assert_eq(emitter.emit(resized), expected)
+}
+
+fn lifecycle_sequences_are_paired() -> void {
+    let mut emitter = TerminalEmitter.create()
+    defer emitter.destroy()
+    let esc = ansi_escape()
+    let enter_expected = esc ++ "[?1049h" ++ esc ++ "[?25l" ++ esc ++ "[?7l" ++
+        esc ++ "[?2004h" ++ esc ++ "[?1004h" ++ esc ++ "[?1006h" ++ esc ++ "[0m"
+    assert_eq(emitter.enter(), enter_expected)
+    assert_eq(emitter.enter(), "")
+    assert_eq(TerminalEmitter.raw_mode_enter_sequence(), esc ++ "[?1h")
+    assert_eq(TerminalEmitter.raw_mode_leave_sequence(), esc ++ "[?1l")
+    let leave_expected = esc ++ "[0m" ++ esc ++ "[?1006l" ++ esc ++ "[?1004l" ++
+        esc ++ "[?2004l" ++ esc ++ "[?25h" ++ esc ++ "[?7h" ++ esc ++ "[?1049l"
+    assert_eq(emitter.leave(), leave_expected)
+    assert_eq(emitter.leave(), "")
+}
+
+fn run_all() -> void {
+    samples_unicode_widths()
+    clips_wide_edges_and_clears_pairs()
+    first_and_diff_frames_are_minimal()
+    resize_clears_stale_cells()
+    lifecycle_sequences_are_paired()
+}
+
+fn main() -> void {
+    run_all()
+}
+
+test "cell buffer unicode and diff goldens" {
+    run_all()
+}
