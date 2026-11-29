@@ -575,16 +575,23 @@ impl CellBuffer {
     }
 
     pub fn fill(self, x: i32, y: i32, width: i32, height: i32, style: CellStyle) -> void {
-        let mut row: i32 = 0
-        while row < height {
-            let mut column: i32 = 0
-            while column < width {
-                let target_x = x + column
-                let target_y = y + row
-                if self.in_bounds(target_x, target_y) {
-                    self.blank_occupied(target_x, target_y)
-                    self.store(target_x, target_y, Cell.styled(style))
-                }
+        let left = if x > 0 { x as i64 } else { 0 }
+        let top = if y > 0 { y as i64 } else { 0 }
+        let end_x = x as i64 + width as i64
+        let end_y = y as i64 + height as i64
+        let right = if end_x < self.columns as i64 { end_x } else { self.columns as i64 }
+        let bottom = if end_y < self.rows as i64 { end_y } else { self.rows as i64 }
+        if left >= right || top >= bottom {
+            return
+        }
+
+        let blank = Cell.styled(style)
+        let mut row = top as i32
+        while row < bottom as i32 {
+            let mut column = left as i32
+            while column < right as i32 {
+                self.blank_occupied(column, row)
+                self.store(column, row, blank)
                 column += 1
             }
             row += 1

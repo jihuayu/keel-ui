@@ -80,6 +80,34 @@ fn clips_wide_edges_and_clears_pairs() -> void {
     assert_msg(!buffer.at(1, 0).wide_continuation, "overwrite lead removes continuation flag")
 }
 
+fn fill_clips_huge_rectangles() -> void {
+    let buffer = CellBuffer.create(4, 2)
+    defer buffer.destroy()
+    let plain = CellStyle {}
+    let styled = CellStyle { bg: AnsiColor.Indexed(4) }
+    let huge: i32 = 2147483647
+    buffer.put_text(0, 0, 4, "界ab", plain)
+    buffer.put_text(0, 1, 4, "界cd", plain)
+
+    buffer.fill(huge, 0, huge, huge, styled)
+    buffer.fill(0, -2147483648, huge, huge, styled)
+    assert_eq(buffer.plain_text(), "界ab\n界cd")
+
+    buffer.fill(-2147483644, -2147483646, huge, huge, styled)
+    assert_eq(buffer.plain_text(), "   b\n界cd")
+    assert_eq(buffer.at(0, 0).bg, styled.bg)
+    assert_eq(buffer.at(1, 0).wide_continuation, false)
+    assert_eq(buffer.at(2, 0).bg, styled.bg)
+    assert_eq(buffer.at(3, 0).bg, plain.bg)
+
+    buffer.fill(1, 1, huge, huge, styled)
+    assert_eq(buffer.plain_text(), "   b\n    ")
+    assert_eq(buffer.at(0, 1).bg, plain.bg)
+    assert_eq(buffer.at(1, 1).wide_continuation, false)
+    assert_eq(buffer.at(1, 1).bg, styled.bg)
+    assert_eq(buffer.at(3, 1).bg, styled.bg)
+}
+
 fn first_and_diff_frames_are_minimal() -> void {
     let first = CellBuffer.create(4, 2)
     defer first.destroy()
@@ -198,6 +226,7 @@ fn run_all() -> void {
     samples_unicode_widths()
     text_does_not_emit_terminal_controls()
     clips_wide_edges_and_clears_pairs()
+    fill_clips_huge_rectangles()
     first_and_diff_frames_are_minimal()
     terminal_keeps_adjacent_graphemes_separate()
     resize_clears_stale_cells()
