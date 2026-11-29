@@ -779,10 +779,26 @@ Edges quantized_padding(Edges padding, Viewport quantum) {
             quantize_inset(padding.bottom, quantum.h), quantize_inset(padding.left, quantum.w)};
 }
 
-Rect inset(Rect box, Edges padding, float border_x, float border_y) {
-    return {box.x + padding.left + border_x, box.y + padding.top + border_y,
-            std::max(0.0f, box.w - padding.left - padding.right - 2 * border_x),
-            std::max(0.0f, box.h - padding.top - padding.bottom - 2 * border_y)};
+struct BoxInsets {
+    float left, top;
+    Viewport total;
+
+    Viewport content_size(Viewport box) const {
+        return {std::max(0.0f, box.w - total.w), std::max(0.0f, box.h - total.h)};
+    }
+
+    Rect content_rect(Viewport box) const {
+        const auto size = content_size(box);
+        return {left, top, size.w, size.h};
+    }
+};
+
+BoxInsets box_insets(Edges padding, float border, Viewport quantum) {
+    padding = quantized_padding(padding, quantum);
+    const float border_x = border_inset(border, quantum.w);
+    const float border_y = border_inset(border, quantum.h);
+    return {padding.left + border_x, padding.top + border_y,
+            {padding.left + padding.right + 2 * border_x, padding.top + padding.bottom + 2 * border_y}};
 }
 
 bool is_row(Direction direction) {
@@ -1790,10 +1806,8 @@ Viewport LayoutPipeline::measure(NodeId id, Viewport available, Viewport forced)
     const bool auto_w = result.w < 0, auto_h = result.h < 0;
     if (auto_w || auto_h) {
         const Viewport limit_box = clamp_size(s, {auto_w ? available.w : result.w, auto_h ? available.h : result.h});
-        const auto padding = quantized_padding(effective_padding(s), quantum_);
-        const float pad_x = padding.left + padding.right + 2 * border_inset(s.border_width, quantum_.w);
-        const float pad_y = padding.top + padding.bottom + 2 * border_inset(s.border_width, quantum_.h);
-        const Viewport inner{std::max(0.0f, limit_box.w - pad_x), std::max(0.0f, limit_box.h - pad_y)};
+        const auto insets = box_insets(effective_padding(s), s.border_width, quantum_);
+        const auto inner = insets.content_size(limit_box);
         Viewport content{};
         if (has_text(n.primitive)) {
             const auto shape = measure_text(n, inner.w).bounds;
@@ -1821,8 +1835,8 @@ Viewport LayoutPipeline::measure(NodeId id, Viewport available, Viewport forced)
             if (count > 1) main += static_cast<float>(count - 1) * (axis.row ? column_gap(s) : row_gap(s));
             content = axis.size(main, cross);
         }
-        if (auto_w) result.w = content.w + pad_x;
-        if (auto_h) result.h = content.h + pad_y;
+        if (auto_w) result.w = content.w + insets.total.w;
+        if (auto_h) result.h = content.h + insets.total.h;
     }
     n.measure_frame = frame_;
     n.measure_offer = available;
@@ -1853,10 +1867,8 @@ void LayoutPipeline::layout(NodeId id, Rect rect) {
     ++trace_.relayout_nodes;
     if (n.bounds != rect || n.sent_border_width != s.border_width) n.bounds_dirty = true;
     n.bounds = rect;
-    const auto padding = quantized_padding(effective_padding(s), quantum_);
-    const Rect inner = inset({0, 0, rect.w, rect.h}, padding,
-                             border_inset(s.border_width, quantum_.w),
-                             border_inset(s.border_width, quantum_.h));
+    const auto insets = box_insets(effective_padding(s), s.border_width, quantum_);
+    const auto inner = insets.content_rect({rect.w, rect.h});
     if (has_text(n.primitive)) update_prepared_text(n, inner);
     if (n.bounds_dirty) {
         emit(id, SetBounds);
@@ -1881,10 +1893,8 @@ float LayoutPipeline::flex_baseline(NodeId id, float width, float height) {
     const auto& node = get(id);
     if (!has_text(node.primitive) || node.text.empty()) return height;
     const auto& s = node.style;
-    const auto padding = quantized_padding(effective_padding(s), quantum_);
-    const auto inner = inset({0, 0, width, height}, padding,
-                             border_inset(s.border_width, quantum_.w),
-                             border_inset(s.border_width, quantum_.h));
+    const auto insets = box_insets(effective_padding(s), s.border_width, quantum_);
+    const auto inner = insets.content_rect({width, height});
     if (text_backend_ == TextBackend::Native) {
         return inner.y + measure_text(node, inner.w).prepared->first_baseline;
     }

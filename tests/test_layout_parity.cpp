@@ -484,6 +484,30 @@ void test_sim_tabular_paragraph() {
     }
 }
 
+void test_sim_tabular_fractional_padding() {
+    LayoutPipeline layout({100, 100});
+    const auto root = layout.create_node(kNoNode, {});
+    NodeSpec spec;
+    spec.primitive = PrimitiveKind::Text;
+    spec.text = "12";
+    spec.style.width = 10.3f;
+    spec.style.font_size = 10.1f;
+    spec.style.font_variant_numeric = FontVariantNumeric::TabularNums;
+    spec.style.padding = Edges::all(0.1f);
+    const auto label = layout.create_node(root, spec);
+    const auto mount = layout.commit();
+    PreparedTextHandle prepared;
+    for (uint32_t i = 0; i < mount.size(); ++i) {
+        const auto op = mount.op(i);
+        if (op.node_id == label && op.opcode == KOVAR_MOUNT_SET_TEXT)
+            prepared = mount.prepared_text(op.payload.text);
+    }
+    check(prepared && prepared->bounds.lines == 1 && !layout.has_layout_overflow(),
+          "both digits fit on one mounted line with fractional padding");
+    check(layout.text_measure_bridge().measurement_calls() == 1,
+          "sizing and mount use the same exact paragraph width");
+}
+
 void test_counter(TextBackend backend, bool formatted) {
     LayoutPipeline layout({250, 100}, 32, nullptr, backend);
     NodeSpec row;
@@ -548,6 +572,7 @@ int main(int argc, char** argv) {
         });
         test_stack_shrinks_native_text();
         test_sim_tabular_paragraph();
+        test_sim_tabular_fractional_padding();
         for (bool formatted : {false, true}) {
             test_counter(TextBackend::Deterministic, formatted);
             test_counter(TextBackend::Native, formatted);
