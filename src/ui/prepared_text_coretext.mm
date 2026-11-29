@@ -144,7 +144,8 @@ void append_coretext_glyphs(TextOutline& outline, CTRunRef run, CTFontRef font, 
             style.strikethrough = false;
             append_grapheme_outline(outline, std::string_view(input.utf8).substr(
                 cluster.byte_start, cluster.byte_end - cluster.byte_start),
-                style, positions[i].x, baseline - positions[i].y, advance.width);
+                style, CTRunGetStatus(run) & kCTRunStatusRightToLeft,
+                positions[i].x, baseline - positions[i].y, advance.width);
             continue;
         }
         // Reserve before the path visitor so C++ exceptions cannot cross CoreGraphics.

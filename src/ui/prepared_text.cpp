@@ -456,12 +456,22 @@ int pango_units(float value) {
     return static_cast<int>(std::clamp(double{value} * pango_scale, -double{G_MAXINT}, double{G_MAXINT}));
 }
 
-auto new_pango_layout() {
+auto new_pango_layout(PangoDirection direction = PANGO_DIRECTION_NEUTRAL) {
     // Both deterministic ink and Pango-native layout use this map on the text worker.
     thread_local const std::shared_ptr<PangoFontMap> fonts(pango_cairo_font_map_new(), g_object_unref);
     const std::shared_ptr<PangoContext> context(pango_font_map_create_context(fonts.get()), g_object_unref);
     pango_context_set_round_glyph_positions(context.get(), FALSE);
-    return std::shared_ptr<PangoLayout>(pango_layout_new(context.get()), g_object_unref);
+    if (direction != PANGO_DIRECTION_NEUTRAL) pango_context_set_base_dir(context.get(), direction);
+    const std::shared_ptr<PangoLayout> layout(pango_layout_new(context.get()), g_object_unref);
+    if (direction != PANGO_DIRECTION_NEUTRAL) pango_layout_set_auto_dir(layout.get(), FALSE);
+    return layout;
+}
+
+PangoLayout* grapheme_outline_layout(bool rtl) {
+    // An isolated neutral grapheme needs the direction resolved on its original line.
+    thread_local const auto ltr_layout = new_pango_layout(PANGO_DIRECTION_LTR);
+    thread_local const auto rtl_layout = new_pango_layout(PANGO_DIRECTION_RTL);
+    return rtl ? rtl_layout.get() : ltr_layout.get();
 }
 
 void pango_style(PangoAttrList* attributes, const TextSpan& style, uint32_t start, uint32_t end) {
@@ -532,9 +542,9 @@ void pango_run_path(cairo_t* cr, PangoLayoutRun* run, float x, float baseline, f
 }
 
 void append_split_grapheme_outlines(ParagraphData& output, const ParagraphInput& input,
-                                    const Cluster& cluster, std::span<const Segment> segments,
+                                    const Cluster& cluster, std::span<const Segment> segments, bool rtl,
                                     float x, float baseline, float advance) {
-    thread_local const auto layout = new_pango_layout();
+    auto* layout = grapheme_outline_layout(rtl);
     thread_local const auto cr = outline_context();
     const std::unique_ptr<PangoAttrList, decltype(&pango_attr_list_unref)> attrs(
         pango_attr_list_new(), pango_attr_list_unref);
@@ -553,14 +563,14 @@ void append_split_grapheme_outlines(ParagraphData& output, const ParagraphInput&
         pango_style(attrs.get(), input.style(segment.span_index), start, end);
         pango_span_marker(attrs.get(), segment.span_index, start, end);
     }
-    pango_layout_set_text(layout.get(), text.data(), static_cast<int>(text.size()));
-    pango_layout_set_attributes(layout.get(), attrs.get());
+    pango_layout_set_text(layout, text.data(), static_cast<int>(text.size()));
+    pango_layout_set_attributes(layout, attrs.get());
     int width = 0;
-    pango_layout_get_size(layout.get(), &width, nullptr);
+    pango_layout_get_size(layout, &width, nullptr);
     if (width <= 0) return;
 
     const std::unique_ptr<PangoLayoutIter, decltype(&pango_layout_iter_free)> iter(
-        pango_layout_get_iter(layout.get()), pango_layout_iter_free);
+        pango_layout_get_iter(layout), pango_layout_iter_free);
     do {
         auto* run = pango_layout_iter_get_run_readonly(iter.get());
         if (!run || !run->item->analysis.font) continue;
@@ -581,21 +591,21 @@ void append_split_grapheme_outlines(ParagraphData& output, const ParagraphInput&
 
 } // namespace
 
-void append_grapheme_outline(TextOutline& outline, std::string_view text, const TextSpan& style,
+void append_grapheme_outline(TextOutline& outline, std::string_view text, const TextSpan& style, bool rtl,
                              float x, float baseline, float advance) {
     if (advance <= 0 || text.empty()) return;
-    thread_local const auto layout = new_pango_layout();
+    auto* layout = grapheme_outline_layout(rtl);
     thread_local const auto cr = outline_context();
     const std::unique_ptr<PangoAttrList, decltype(&pango_attr_list_unref)> attrs(
         pango_attr_list_new(), pango_attr_list_unref);
     pango_style(attrs.get(), style, 0, static_cast<uint32_t>(text.size()));
-    pango_layout_set_text(layout.get(), text.data(), static_cast<int>(text.size()));
-    pango_layout_set_attributes(layout.get(), attrs.get());
+    pango_layout_set_text(layout, text.data(), static_cast<int>(text.size()));
+    pango_layout_set_attributes(layout, attrs.get());
     int width = 0;
-    pango_layout_get_size(layout.get(), &width, nullptr);
+    pango_layout_get_size(layout, &width, nullptr);
     if (width <= 0) return;
-    cairo_move_to(cr.get(), 0, -pango_layout_get_baseline(layout.get()) / pango_scale);
-    pango_cairo_layout_path(cr.get(), layout.get());
+    cairo_move_to(cr.get(), 0, -pango_layout_get_baseline(layout) / pango_scale);
+    pango_cairo_layout_path(cr.get(), layout);
     append_cairo_outline(cr.get(), outline, x, baseline, advance / (width / pango_scale));
 }
 
@@ -777,14 +787,16 @@ std::shared_ptr<ParagraphData> shape_sim_paragraph(const ParagraphInput& input) 
             const auto& cluster = input.clusters[i];
             left_edges[logical] = x;
             const auto baseline = output->lines.back().baseline;
+            const bool rtl = levels[logical] & 1;
             if (m.advance > 0 && m.segments.size() > 1) {
-                text_detail::append_split_grapheme_outlines(*output, input, cluster, m.segments, x, baseline, m.advance);
+                text_detail::append_split_grapheme_outlines(*output, input, cluster, m.segments, rtl,
+                                                           x, baseline, m.advance);
             } else if (m.advance > 0 && !m.segments.empty()) {
                 const auto& style = input.style(cluster.span_index);
                 const auto text = std::string_view(input.utf8).substr(cluster.byte_start,
                                                                      cluster.byte_end - cluster.byte_start);
                 TextOutline outline{cluster.span_index, {}};
-                text_detail::append_grapheme_outline(outline, text, style, x, baseline, m.advance);
+                text_detail::append_grapheme_outline(outline, text, style, rtl, x, baseline, m.advance);
                 if (!outline.elements.empty()) output->outlines.push_back(std::move(outline));
             }
             x += m.advance;

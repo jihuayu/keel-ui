@@ -359,6 +359,37 @@ void test_deterministic_rtl_paragraph() {
     check(wrapped->hit_test(0, second.baseline).utf16_offset == 5, "wrapped RTL line");
 }
 
+void test_deterministic_rtl_bracket_outlines() {
+    ShapedParagraphCache cache;
+    const TextSpan spans[]{{{5, 6}}, {{10, 11}}};
+    const auto paragraph = cache.shape("אב (גד)", spans, {});
+    const auto check_mirrored = [&](uint32_t span, uint32_t offset, std::string_view mirror) {
+        const auto reference = cache.shape(mirror, {}, {});
+        const auto reference_outlines = reference->outlines();
+        check(reference_outlines.size() == 1, "reference parenthesis should have an outline");
+        const auto& expected = reference_outlines.front().elements;
+        const auto outlines = paragraph->outlines();
+        const auto actual = std::ranges::find(outlines, span, &TextOutline::span_index);
+        check(actual != outlines.end() && actual->elements.size() == expected.size(),
+              "RTL parenthesis should use the mirrored glyph outline");
+        const auto cell = paragraph->selection_rects(offset, offset + 1);
+        check(cell.size() == 1, "parenthesis should occupy one cell");
+        for (size_t i = 0; i < expected.size(); ++i) {
+            const auto& element = actual->elements[i];
+            check(element.verb == expected[i].verb, "mirrored glyph outline verb");
+            if (element.verb == TextOutlineVerb::Close) continue;
+            const int points = element.verb == TextOutlineVerb::Cubic ? 6 : 2;
+            for (int n = 0; n < points; n += 2) {
+                check(std::abs(element.points[n] - cell.front().x - expected[i].points[n]) < 0.001f &&
+                      std::abs(element.points[n + 1] - expected[i].points[n + 1]) < 0.001f,
+                      "RTL parenthesis outline should face inward");
+            }
+        }
+    };
+    check_mirrored(0, 3, ")");
+    check_mirrored(1, 6, "(");
+}
+
 void test_native_paragraph_geometry() {
     ShapedParagraphCache cache(4, TextBackend::Native);
     const std::string_view text = "A中ffi\r\n🙂";
@@ -698,6 +729,7 @@ int main(int argc, char** argv) {
         test_shaped_paragraph_geometry();
         test_wrapped_inline_box_caret();
         test_deterministic_rtl_paragraph();
+        test_deterministic_rtl_bracket_outlines();
         test_native_paragraph_geometry();
         test_text_measure_bridge();
         test_native_wrapped_paragraph(nullptr);

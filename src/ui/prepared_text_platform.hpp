@@ -63,7 +63,7 @@ struct ParagraphData {
 // mutable layout objects before handing the paragraph to paint consumers.
 std::shared_ptr<ParagraphData> shape_platform_paragraph(const ParagraphInput& input);
 std::shared_ptr<ParagraphData> shape_pango_paragraph(const ParagraphInput& input);
-void append_grapheme_outline(TextOutline& outline, std::string_view text, const TextSpan& style,
+void append_grapheme_outline(TextOutline& outline, std::string_view text, const TextSpan& style, bool rtl,
                              float x, float baseline, float advance);
 
 } // namespace text_detail
