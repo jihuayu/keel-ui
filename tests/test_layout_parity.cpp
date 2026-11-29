@@ -276,6 +276,9 @@ void test_sim_font_metrics() {
     check(SimFontMetrics::measure("a\r\nb", 0, 10, 100).lines == 2, "CRLF is one mandatory break");
     check(SimFontMetrics::measure("中文👩‍💻", 0, 10, 20) == ShapedText{20, 24, 2},
           "mixed CJK and emoji wrap at wide break opportunities");
+    check(SimFontMetrics::measure("中文👩‍💻", 0, 10, std::nextafter(20.0f, 0.0f)) ==
+              ShapedText{10, 36, 3},
+          "the exact width determines whether two wide clusters fit");
     check(SimFontMetrics::measure("ab👩‍💻cd", 0, 10, 20) == ShapedText{20, 24, 2},
           "mixed Latin and emoji wrap without clipping an emoji cluster");
     check(SimFontMetrics::measure("👩‍💻", 0, 10, 1).w == 10,
@@ -290,6 +293,10 @@ void test_sim_font_metrics() {
           "all mandatory line breaks count, including empty lines");
     check(SimFontMetrics::measure("a\u200bb", 0, 10, 10) == ShapedText{10, 12, 1},
           "zero-width space contributes no advance");
+    check(SimFontMetrics::measure("A界", static_cast<uint32_t>(FontToken::Mono), 10, 100) ==
+              ShapedText{16, 12, 1}, "monospace Latin and wide CJK keep distinct advances");
+    check(SimFontMetrics::measure("a\n\n", 0, 10, 100) == ShapedText{5, 36, 3},
+          "consecutive and trailing breaks retain empty lines");
 }
 
 void test_text_measure_bridge() {
@@ -323,6 +330,11 @@ void test_text_measure_bridge() {
           "invalidation advances the metrics generation and clears entries");
     (void)keys.measure("text", 0, 10, 80);
     check(host_measure_calls == 5, "invalidation forces remeasurement");
+
+    TextMeasureBridge uncached(0, host_measure);
+    check(uncached.measure("text", 0, 10, 80) == uncached.measure("text", 0, 10, 80) &&
+          uncached.measurement_calls() == 2 && uncached.cache_hits() == 0 && uncached.size() == 0,
+          "zero capacity delegates every request");
 
     host_measure_calls = 0;
     LayoutPipeline layout({120, 60}, 8);
@@ -375,6 +387,42 @@ void test_text_measure_bridge() {
     check(layout.measure_text(first_spec.text, FontToken::Body, 10, 20) == ShapedText{20, 24, 2} &&
           bridge_after_layout.cache_hits() == hits + 1 && bridge_after_layout.measurement_calls() == calls,
           "direct measurement after repaint hits the same cache entry");
+}
+
+void test_native_wrapped_paragraph() {
+    constexpr std::string_view paragraph = "Latin 中文 👩‍💻 mixed text 日本語 🚀 with more words";
+    constexpr float width = 96;
+    constexpr float font_size = 14;
+    LayoutPipeline layout({width, 200}, 16, nullptr, TextBackend::Native);
+    const auto root = layout.create_node(kNoNode, {});
+    NodeSpec spec;
+    spec.primitive = PrimitiveKind::Text;
+    spec.text = paragraph;
+    spec.style.width = width;
+    spec.style.font_size = font_size;
+    const auto label = layout.create_node(root, spec);
+    const auto mount = layout.commit();
+    PreparedTextHandle prepared;
+    for (uint32_t i = 0; i < mount.size(); ++i) {
+        const auto op = mount.op(i);
+        if (op.node_id == label && op.opcode == KOVAR_MOUNT_SET_TEXT)
+            prepared = mount.prepared_text(op.payload.text);
+    }
+    check(prepared && prepared->bounds.lines > 1 && prepared->bounds.w <= width &&
+          prepared->first_baseline > 0, "native mixed-script paragraph wraps within the width");
+#if defined(__APPLE__)
+    check(prepared->format == PreparedTextFormat::CoreText);
+#elif defined(_WIN32)
+    check(prepared->format == PreparedTextFormat::DirectWrite);
+#endif
+    check(!layout.has_layout_overflow(), "native paragraph fits its allocated extent");
+    const auto& bridge = layout.text_measure_bridge();
+    const auto calls = bridge.measurement_calls();
+    check(layout.measure_text(paragraph, FontToken::Body, font_size, width) == prepared->bounds &&
+          bridge.measurement_calls() == calls, "native mount and measurement reuse the same cached run");
+    const auto wide = layout.measure_text(paragraph, FontToken::Body, font_size, 1000);
+    check(wide.lines == 1 && wide.h < prepared->bounds.h && bridge.measurement_calls() == calls + 1,
+          "a different wrap width delegates a new native measurement");
 }
 
 void test_counter(TextBackend backend, bool formatted) {
@@ -435,6 +483,7 @@ int main(int argc, char** argv) {
         test_prepared_cache();
         test_sim_font_metrics();
         test_text_measure_bridge();
+        test_native_wrapped_paragraph();
         for (bool formatted : {false, true}) {
             test_counter(TextBackend::Deterministic, formatted);
             test_counter(TextBackend::Native, formatted);
