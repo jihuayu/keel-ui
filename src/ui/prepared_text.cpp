@@ -761,7 +761,16 @@ std::shared_ptr<ParagraphData> shape_sim_paragraph(const ParagraphInput& input) 
 
         // Walk whole graphemes in visual order, then emit cells in logical order for offset queries.
         std::vector<float> left_edges(levels.size());
+        auto visible_end = end;
+        while (visible_end > first && input.clusters[visible_end - 1].space) --visible_end;
         float x = 0;
+        // The reported width excludes trailing spaces, which can sit to the left of RTL ink.
+        if (visible_end != first) {
+            for (const auto logical : visual_order) {
+                if (first + logical < visible_end) break;
+                x -= metrics[first + logical].advance;
+            }
+        }
         for (const auto logical : visual_order) {
             const auto i = first + logical;
             const auto& m = metrics[i];

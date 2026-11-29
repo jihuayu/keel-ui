@@ -352,6 +352,9 @@ void test_deterministic_rtl_paragraph() {
     // A wrapped line starts with a neutral but inherits its paragraph's RTL direction.
     const auto wrapped = cache.shape("אב (ג", spans, {}, 20);
     check(wrapped->lines().size() == 2, "RTL paragraph wraps");
+    const auto first = wrapped->selection_rects(0, 2);
+    check(first.size() == 1 && first.front().x == 0 && first.front().w == wrapped->lines()[0].width,
+          "RTL trailing space must leave visible text inside the line width");
     const auto second = wrapped->lines()[1];
     check(wrapped->hit_test(0, second.baseline).utf16_offset == 5, "wrapped RTL line");
 }
