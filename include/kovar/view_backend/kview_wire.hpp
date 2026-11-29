@@ -102,13 +102,16 @@ struct KviewHtml {
 // {template_id:u32, structural_slot_id:u32, byte_length:u32, CanvasTape bytes}.
 // Tapes contain resolved f32 operands and are copied verbatim with no padding.
 struct KviewCanvasTape {
+    static constexpr DirtyTier dirty_tier = DirtyTier::DIRTY_PAINT;
+
     uint32_t template_id;
     uint32_t structural_slot_id;
     std::span<const std::byte> bytes;
 };
 
 [[nodiscard]] constexpr bool is_canvas_tape_target(const ViewNode& node) noexcept {
-    return node.primitive == PrimitiveKind::Canvas && node.dirty_tier == DirtyTier::DIRTY_PAINT &&
+    return node.primitive == PrimitiveKind::Canvas &&
+           (node.dirty_tier == KviewCanvasTape::dirty_tier || node.dirty_tier == DirtyTier::DIRTY_LAYOUT) &&
            (node.boundary_flags & BOUNDARY_REPAINT_LAYER) != 0;
 }
 

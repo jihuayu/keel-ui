@@ -594,7 +594,7 @@ void test_canvas_tape_wire() {
     throws([&] { (void)encode_kview_module(hir, {.canvas_tapes = records}); });
     const auto entry = std::span(records).first(1);
     hir.templates[0].nodes[1].dirty_tier = DIRTY_LAYOUT;
-    throws([&] { (void)encode_kview_module(hir, {.canvas_tapes = entry}); });
+    accepts(encode_kview_module(hir, {.canvas_tapes = entry}), registry);
     hir.templates[0].nodes[1] = canvas;
     hir.templates[0].nodes[1].boundary_flags = 0;
     throws([&] { (void)encode_kview_module(hir, {.canvas_tapes = entry}); });
