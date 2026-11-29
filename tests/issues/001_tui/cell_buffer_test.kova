@@ -59,6 +59,13 @@ fn clips_wide_edges_and_clears_pairs() -> void {
     assert_msg(!buffer.at(2, 0).wide_continuation, "clip leaves no continuation")
 
     buffer.clear()
+    let styled = CellStyle { bg: AnsiColor.Indexed(4) }
+    assert_eq(buffer.put_text(-1, 0, 4, "界x", styled), 2)
+    assert_eq(buffer.plain_text(), " x ")
+    assert_eq(buffer.at(0, 0).bg, styled.bg)
+    assert_eq(buffer.at(0, 0).wide_continuation, false)
+
+    buffer.clear()
     buffer.put_text(0, 0, 3, "界", CellStyle {})
     buffer.put_text(1, 0, 2, "x", CellStyle {})
     assert_msg(buffer.at(0, 0).grapheme == " ", "overwrite continuation clears lead")
