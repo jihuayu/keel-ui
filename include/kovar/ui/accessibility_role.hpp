@@ -29,6 +29,16 @@ enum class Role : uint8_t {
     return names[valid_role(role) ? static_cast<uint8_t>(role) : 0];
 }
 
+[[nodiscard]] inline constexpr std::string_view aria_role(Role role) noexcept {
+    constexpr std::string_view names[] = {
+        "", "group", "heading", "", "button", "link", "img", "list",
+        "listitem", "option", "textbox", "dialog", "status", "menu", "menuitem",
+        "tablist", "tab", "tabpanel", "tree", "treeitem", "table", "row", "cell",
+        "columnheader", "separator", "paragraph",
+    };
+    return names[valid_role(role) ? static_cast<uint8_t>(role) : 0];
+}
+
 struct AccessibilityMetadata {
     std::optional<uint8_t> heading_level;
     std::string role_description;

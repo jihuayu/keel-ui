@@ -160,6 +160,7 @@ struct HirHostBindings {
     std::function<void(SimWindow&, const view_backend::CallbackImport&, const SimEvent&)> dispatch_event;
     std::function<const ViewHirUnit*(const view_backend::ChildViewImport&)> resolve_child;
     std::function<std::vector<uint64_t>(HirLocation, uint32_t count)> item_keys;
+    // Supply the provider closure for HIR slots declaring VirtualAccessibility.
     std::function<Accessibility(HirLocation)> accessibility;
     std::array<std::optional<uint32_t>, 3> event_ids{}; // Click, Input, Scroll
     std::function<bool(SimWindow&, const view_backend::CallbackImport&, NodeId,

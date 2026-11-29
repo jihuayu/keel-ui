@@ -164,8 +164,24 @@ void apply_style(Style& s, PropertyId property, const Literal& v) {
 
 void apply_property(NodeSpec& n, const PropertyWrite& p) {
     check_property(p.property_id, p.dirty_tier, p.value);
-    if (p.property_id == PropertyId::Text) n.text = p.value.text;
-    else apply_style(n.style, p.property_id, p.value);
+    switch (p.property_id) {
+    case PropertyId::Text: n.text = p.value.text; break;
+    case PropertyId::AccessibilityRole:
+        require(p.value.bits <= static_cast<uint8_t>(Role::Paragraph), "invalid HIR accessibility role");
+        n.role = static_cast<Role>(p.value.bits);
+        break;
+    case PropertyId::HeadingLevel:
+        require(p.value.bits >= 1 && p.value.bits <= 6, "invalid HIR heading level");
+        n.accessibility.heading_level = static_cast<uint8_t>(p.value.bits);
+        break;
+    case PropertyId::RoleDescription: n.accessibility.role_description = p.value.text; break;
+    case PropertyId::VirtualAccessibility:
+        require(p.value.bits == 1 && n.virtual_accessibility &&
+                (n.primitive == PrimitiveKind::Canvas || n.primitive == PrimitiveKind::View),
+                "unbound HIR virtual accessibility provider");
+        break;
+    default: apply_style(n.style, p.property_id, p.value); break;
+    }
 }
 
 void json_string(std::ostream& out, std::string_view value) {
@@ -759,11 +775,13 @@ SimWindow::State::PlannedNode SimWindow::State::plan_node(
         }
     }
     for (const auto& rx : n.rx_bindings) {
+        require(rx.property_id < PropertyId::AccessibilityRole, "accessibility properties are static");
         auto e = expression(unit, rx.expression);
         apply({rx.property_id, rx.dirty_tier, evaluate(e, proposed)});
         if (!e.dependencies.empty()) plan.properties.push_back({rx.property_id, rx.dirty_tier, std::move(e)});
     }
     LayoutPipeline::validate_style(plan.spec.style);
+    validate_accessibility(plan.spec.role, plan.spec.accessibility.heading_level);
     for (const auto& event : n.event_bindings) {
         const auto& import = unit->callback_imports.at(event.callback_idx);
         const bool legacy = std::ranges::find(host.event_ids, event.event_id) != host.event_ids.end();

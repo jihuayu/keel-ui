@@ -1095,6 +1095,32 @@ void test_agent_virtual_accessibility() {
     check(calls == 1 && sim.assistive_tech_active());
 }
 
+void test_hir_virtual_accessibility() {
+    ViewNode surface{.structural_slot_id = 1, .primitive = PrimitiveKind::Canvas};
+    surface.props = {
+        {PropertyId::Width, DIRTY_LAYOUT, f32(80)},
+        {PropertyId::Height, DIRTY_LAYOUT, f32(30)},
+        {PropertyId::AccessibilityRole, DIRTY_TREE, {EnumTag32, uint8_t(Role::Heading), {}}},
+        {PropertyId::HeadingLevel, DIRTY_TREE, {U32, 3, {}}},
+        {PropertyId::RoleDescription, DIRTY_TREE, word("Panel")},
+        {PropertyId::VirtualAccessibility, DIRTY_TREE, {Bool, 1, {}}},
+    };
+    ViewHirUnit hir;
+    hir.templates = {{0, {surface}}};
+    SimWindow sim({160, 80});
+    sim.mount_view_hir(hir, {.accessibility = [](HirLocation at) -> Accessibility {
+        check(at.structural_slot_id == 1);
+        return {.name = "Result", .virtual_accessibility = [] {
+            return std::vector<VirtualAccessNode>{{.stable_key = "result", .role = Role::Paragraph,
+                .label = "Pending", .bounds_in_surface = {1, 1, 40, 20}}};
+        }};
+    }});
+    const auto tree = sim.accessibility_tree_json();
+    check(tree.find("\"role\":\"Heading\",\"name\":\"Result\",\"heading_level\":3,\"role_description\":\"Panel\"") !=
+          std::string::npos);
+    check(tree.find("\"stable_key\":\"result\",\"role\":\"Paragraph\"") != std::string::npos);
+}
+
 void test_dirty_tiers() {
     LayoutPipeline pipeline({1024, 768});
     const auto root = pipeline.create_node(kNoNode, {});
@@ -2720,6 +2746,7 @@ int main(int argc, char** argv) {
     test_accessibility_metadata();
     test_virtual_accessibility();
     test_agent_virtual_accessibility();
+    test_hir_virtual_accessibility();
     test_dirty_tiers();
     test_flex_layout();
     test_stack_flex_minimums();
