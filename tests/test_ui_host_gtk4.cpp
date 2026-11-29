@@ -2195,6 +2195,53 @@ void test_virtual_accessibility() {
 }
 
 #if defined(KOVAR_HAVE_GTK4)
+#if GTK_CHECK_VERSION(4, 10, 0)
+void test_virtual_accessibility_retries_initial_provider_failure() {
+    Gtk4NativeHost host({220, 100});
+    if (!host.initialize_native()) {
+        std::cout << "GTK4 initial virtual accessibility retry test skipped because no display is available\n";
+        return;
+    }
+
+    SimWindow sim({220, 100});
+    const auto root = sim.create_node(kNoNode, {});
+    auto surface = primitive_box(Canvas, 220, 40);
+    surface.virtual_accessibility = [] {
+        return std::vector<VirtualAccessNode>{{.stable_key = "first", .role = Role::Heading,
+            .label = "First", .bounds_in_surface = {0, 0, 20, 10}}};
+    };
+    sim.create_node(root, surface);
+    bool fail = true;
+    size_t calls = 0;
+    surface.virtual_accessibility = [&] {
+        ++calls;
+        if (fail) throw std::runtime_error("initial provider failure");
+        return std::vector<VirtualAccessNode>{{.stable_key = "second", .role = Role::Text,
+            .label = "Second", .bounds_in_surface = {0, 0, 20, 10}}};
+    };
+    sim.create_node(root, std::move(surface));
+    sim.set_assistive_tech_active(true);
+    host.apply_mount_batch(sim.commit());
+    check(calls == 1, "the active provider must run during the first refresh");
+
+    auto* overlay = gtk_widget_get_parent(host.native_root());
+    auto* layer = gtk_widget_get_last_child(overlay);
+    check(layer && layer != host.native_root() && gtk_widget_get_visible(layer),
+          "the inspection layer must remain visible after the first refresh fails");
+    check(!gtk_widget_get_first_child(layer), "the failed refresh must leave the layer empty");
+
+    fail = false;
+    auto* first = gtk_accessible_get_first_accessible_child(GTK_ACCESSIBLE(layer));
+    check(first && calls == 2, "native inspection must retry the provider without another mount batch");
+    auto* second = gtk_accessible_get_next_accessible_sibling(first);
+    check(second, "the retry must publish both providers' fragments");
+    gtk_test_accessible_assert_property(first, GTK_ACCESSIBLE_PROPERTY_LABEL, "First");
+    gtk_test_accessible_assert_property(second, GTK_ACCESSIBLE_PROPERTY_LABEL, "Second");
+    g_object_unref(second);
+    g_object_unref(first);
+}
+#endif
+
 void test_virtual_accessibility_provider_failure() {
     Gtk4NativeHost host({220, 100});
     if (!host.initialize_native()) {
@@ -2270,6 +2317,9 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--virtual-accessibility") {
         test_virtual_accessibility();
 #if defined(KOVAR_HAVE_GTK4)
+#if GTK_CHECK_VERSION(4, 10, 0)
+        test_virtual_accessibility_retries_initial_provider_failure();
+#endif
         test_virtual_accessibility_provider_failure();
 #endif
         return EXIT_SUCCESS;

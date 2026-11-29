@@ -2237,17 +2237,7 @@ struct Gtk4NativeHost::Impl {
             const bool active = visible && scene->active();
             if (active && was_active && virtual_published_revision == revision) return;
 
-            // Keep the last published widgets intact until every provider succeeds.
-            std::vector<std::pair<NodeId, std::vector<ui::ProjectedAccessNode>>> projections;
-            if (active) {
-                for (const auto surface : scene->surfaces()) {
-                    if (!nodes.contains(surface)) continue;
-                    auto fragments = scene->project(surface);
-                    if (revision != virtual_revision || !scene->active()) return;
-                    if (!fragments.empty()) projections.emplace_back(surface, std::move(fragments));
-                }
-            }
-
+            // Attach the inspection callback before running providers so GTK can retry a failed refresh.
             if (!virtual_layer) {
                 virtual_layer = static_cast<KovarGtkVirtualLayer*>(
                     g_object_new(kovar_gtk_virtual_layer_get_type(), nullptr));
@@ -2266,6 +2256,16 @@ struct Gtk4NativeHost::Impl {
                 virtual_published_revision = 0;
                 return;
             }
+
+            // Keep the last published widgets intact until every provider succeeds.
+            std::vector<std::pair<NodeId, std::vector<ui::ProjectedAccessNode>>> projections;
+            for (const auto surface : scene->surfaces()) {
+                if (!nodes.contains(surface)) continue;
+                auto fragments = scene->project(surface);
+                if (revision != virtual_revision || !scene->active()) return;
+                if (!fragments.empty()) projections.emplace_back(surface, std::move(fragments));
+            }
+
             std::set<std::pair<NodeId, std::string>> seen;
             GtkWidget* previous = nullptr;
             for (const auto& [surface, fragments] : projections) {
