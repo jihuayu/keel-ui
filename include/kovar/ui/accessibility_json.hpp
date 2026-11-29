@@ -1,6 +1,6 @@
 #pragma once
 
-#include "kovar/ui/accessibility_role.hpp"
+#include "kovar/ui/virtual_accessibility.hpp"
 
 #include <ostream>
 
@@ -25,6 +25,22 @@ inline void write_accessibility_metadata(std::ostream& out, const AccessibilityM
         out << ",\"role_description\":";
         write_accessibility_string(out, metadata.role_description);
     }
+}
+
+inline void write_virtual_accessibility(std::ostream& out, const ProjectedAccessNode& node) {
+    const auto& descriptor = node.descriptor;
+    out << "{\"stable_key\":";
+    write_accessibility_string(out, descriptor.stable_key);
+    out << ",\"role\":";
+    write_accessibility_string(out, role_name(descriptor.role));
+    out << ",\"name\":";
+    write_accessibility_string(out, descriptor.label);
+    out << ",\"value\":";
+    write_accessibility_string(out, descriptor.value);
+    write_accessibility_metadata(out, descriptor.metadata);
+    const auto [x, y, w, h] = node.bounds;
+    out << ",\"bounds\":{\"x\":" << x << ",\"y\":" << y << ",\"w\":" << w
+        << ",\"h\":" << h << "},\"children\":[]}";
 }
 
 } // namespace kovar::ui

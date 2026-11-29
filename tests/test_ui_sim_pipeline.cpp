@@ -999,6 +999,102 @@ void test_accessibility_metadata() {
     check(tree.find("\"heading_level\":6,\"role_description\":\"Chapter title\"") != std::string::npos);
 }
 
+void test_virtual_accessibility() {
+    SimWindow sim({180, 100});
+    const auto root = sim.create_node(kNoNode, {});
+    auto scroll_spec = box(120, 60);
+    scroll_spec.primitive = PrimitiveKind::Scroll;
+    scroll_spec.style.margin = {.top = 10, .left = 5};
+    const auto scroll = sim.create_node(root, scroll_spec);
+    auto canvas_spec = box(100, 50000);
+    canvas_spec.primitive = PrimitiveKind::Canvas;
+    canvas_spec.style.composite.a = 2;
+    canvas_spec.style.composite.tx = 3;
+    size_t calls = 0, descriptors_built = 0;
+    std::string value = "draft";
+    canvas_spec.virtual_accessibility = [&] {
+        ++calls;
+        std::vector<VirtualAccessNode> nodes;
+        nodes.reserve(5000);
+        for (int i = 0; i < 5000; ++i) {
+            constexpr Role roles[] = {Role::Heading, Role::Paragraph, Role::Text, Role::ListItem,
+                                      Role::Table, Role::Cell, Role::Image};
+            const auto role = roles[i % std::size(roles)];
+            nodes.push_back({.stable_key = std::to_string(i), .role = role, .label = "Block",
+                .value = value,
+                .metadata = {role == Role::Heading ? std::optional<uint8_t>{4} : std::nullopt,
+                             role == Role::Heading ? "Chapter" : ""},
+                .bounds_in_surface = {2, float(i * 8), 10, 8}});
+            ++descriptors_built;
+        }
+        return nodes;
+    };
+    const auto canvas = sim.create_node(scroll, std::move(canvas_spec));
+    const auto editor = sim.create_node(root, {.primitive = PrimitiveKind::Input});
+    sim.on(editor, EventKind::Input, [&](SimWindow&, const SimEvent& event) { value = event.text; });
+    const auto batch = sim.commit();
+    auto scene = OwnedMountBatch(batch).view().virtual_accessibility();
+    std::vector<bool> demand;
+    scene->on_activity([&](bool active) { demand.push_back(active); });
+    check(!sim.assistive_tech_active() && scene->project(canvas).empty());
+    for (int i = 0; i < 8; ++i) {
+        sim.scroll_node(scroll, 0, 0.5f);
+        sim.input_text(editor, "edited");
+        sim.clock().advance(16);
+        check(sim.trace_json().find("stable_key") == std::string::npos);
+    }
+    check(calls == 0 && descriptors_built == 0 && demand == std::vector<bool>{false});
+    check(sim.hit_test(12, 11) == canvas);
+    check(!sim.click_by_role(Role::Heading, "Block"));
+
+    const auto tree = sim.accessibility_tree_json();
+    check(sim.assistive_tech_active() && calls == 1 && descriptors_built == 5000);
+    check(demand == std::vector<bool>{false, true});
+    check(tree.find("\"stable_key\":\"0\",\"role\":\"Heading\",\"name\":\"Block\",\"value\":\"edited\","
+                    "\"heading_level\":4,\"role_description\":\"Chapter\","
+                    "\"bounds\":{\"x\":12,\"y\":10,\"w\":20,\"h\":4}") != std::string::npos);
+    for (auto role : {"Paragraph", "Text", "ListItem", "Table", "Cell", "Image"}) {
+        check(tree.find(std::string("\"role\":\"") + role + '"') != std::string::npos);
+    }
+    check(tree.find("\"stable_key\":\"4999\"") == std::string::npos);
+    check(sim.hit_test(12, 11) == canvas);
+
+    sim.set_assistive_tech_active(false);
+    sim.scroll_node(scroll, 0, 4);
+    sim.input_text(editor, "final");
+    check(calls == 1 && descriptors_built == 5000 && scene->project(canvas).empty());
+    const auto next = sim.accessibility_tree_json();
+    check(next.find("\"stable_key\":\"0\"") == std::string::npos);
+    check(next.find("\"stable_key\":\"1\",\"role\":\"Paragraph\",\"name\":\"Block\",\"value\":\"final\"") !=
+          std::string::npos);
+    check(demand == std::vector<bool>{false, true, false, true});
+
+    sim.set_subtree_inactive(scroll, true);
+    (void)sim.commit();
+    check(sim.accessibility_tree_json().find("stable_key") == std::string::npos && calls == 2);
+    sim.remove_node(scroll);
+    (void)sim.commit();
+    check(!scene->contains(canvas));
+}
+
+void test_agent_virtual_accessibility() {
+    AgentLifecycleFixture fixture;
+    fixture.attach();
+    auto& sim = fixture.sim;
+    const auto view = sim.create_node(kNoNode, {.role = Role::Group});
+    size_t calls = 0;
+    sim.set_virtual_accessibility(view, [&] {
+        ++calls;
+        return std::vector<VirtualAccessNode>{{.stable_key = "picture", .role = Role::Image,
+            .label = "Cover", .bounds_in_surface = {0, 0, 32, 16}}};
+    });
+    (void)sim.commit();
+    (void)sim.agent().snapshot();
+    check(calls == 0 && !sim.assistive_tech_active());
+    check(sim.agent().accessibility_tree_json().find("\"stable_key\":\"picture\"") != std::string::npos);
+    check(calls == 1 && sim.assistive_tech_active());
+}
+
 void test_dirty_tiers() {
     LayoutPipeline pipeline({1024, 768});
     const auto root = pipeline.create_node(kNoNode, {});
@@ -2622,6 +2718,8 @@ int main(int argc, char** argv) {
 
     test_mount_abi();
     test_accessibility_metadata();
+    test_virtual_accessibility();
+    test_agent_virtual_accessibility();
     test_dirty_tiers();
     test_flex_layout();
     test_stack_flex_minimums();

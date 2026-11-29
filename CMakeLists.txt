@@ -215,7 +215,8 @@ add_library(kovar_ui STATIC
     src/ui/offscreen_canvas.cpp
     src/ui/prepared_text.cpp
     src/ui/shader_view.cpp
-    src/ui/sim_window.cpp)
+    src/ui/sim_window.cpp
+    src/ui/virtual_accessibility.cpp)
 target_link_libraries(kovar_ui PUBLIC kovar_view_backend
     PRIVATE kovar_obs ICU::uc ICU::i18n Threads::Threads PkgConfig::KOVAR_CANVAS PkgConfig::KOVAR_WEBP)
 set_target_properties(kovar_ui PROPERTIES POSITION_INDEPENDENT_CODE ON)

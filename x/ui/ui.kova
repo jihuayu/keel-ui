@@ -11,6 +11,7 @@ import props
 import events
 import transfer
 import shader
+import a11y
 
 @annotation(targets: [.fn])
 pub struct view {}
@@ -36,6 +37,7 @@ pub struct UiNode {
     pub role: Role = Role.None,
     pub heading_level: Option[u8] = None,
     pub role_description: String = "",
+    pub virtual_accessibility: Option[VirtualAccessibilityProvider] = None,
     pub desktop: Option[DesktopProps] = None,
     pub macos: Option[MacOsProps] = None,
     pub windows: Option[WinProps] = None,
@@ -248,6 +250,7 @@ pub fn View(props: ViewProps) -> UiNode {
         role: props.role,
         heading_level: checked_heading_level(props.role, props.heading_level),
         role_description: props.role_description,
+        virtual_accessibility: props.virtual_accessibility,
         desktop: props.desktop,
         macos: props.macos,
         windows: props.windows,
@@ -324,6 +327,7 @@ pub fn Container(props: ContainerProps) -> UiNode {
         role: props.role,
         heading_level: checked_heading_level(props.role, props.heading_level),
         role_description: props.role_description,
+        virtual_accessibility: props.virtual_accessibility,
         desktop: props.desktop,
         macos: props.macos,
         windows: props.windows,
@@ -478,6 +482,7 @@ pub fn Canvas(props: CanvasProps) -> UiNode {
         role: props.role,
         heading_level: checked_heading_level(props.role, props.heading_level),
         role_description: props.role_description,
+        virtual_accessibility: props.virtual_accessibility,
         desktop: props.desktop,
         macos: props.macos,
         windows: props.windows,

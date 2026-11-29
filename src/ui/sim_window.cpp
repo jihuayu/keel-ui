@@ -182,7 +182,8 @@ void json_string(std::ostream& out, std::string_view value) {
     out << '"';
 }
 
-void accessibility_json(std::ostream& out, const SimWindow& window, NodeId id) {
+void accessibility_json(std::ostream& out, const SimWindow& window, NodeId id,
+                        const VirtualAccessibilityScene* scene = nullptr) {
     const auto& layout = window.layout();
     const auto& n = layout.node(id);
     out << "{\"node_id\":" << id << ",\"role\":";
@@ -196,7 +197,14 @@ void accessibility_json(std::ostream& out, const SimWindow& window, NodeId id) {
         if (!window.is_interactive(child)) continue;
         if (!first) out << ',';
         first = false;
-        accessibility_json(out, window, child);
+        accessibility_json(out, window, child, scene);
+    }
+    if (scene && scene->active()) {
+        for (const auto& fragment : scene->project(id)) {
+            if (!first) out << ',';
+            first = false;
+            write_virtual_accessibility(out, fragment);
+        }
     }
     out << "]}";
 }
@@ -709,6 +717,7 @@ SimWindow::State::PlannedNode SimWindow::State::plan_node(
         auto a = host.accessibility({unit->view_id, view.template_id, n.structural_slot_id, path});
         plan.spec.role = a.role;
         plan.spec.accessibility = std::move(a.metadata);
+        plan.spec.virtual_accessibility = std::move(a.virtual_accessibility);
         plan.spec.name = std::move(a.name);
     }
     const auto apply = [&](const PropertyWrite& p) {
@@ -1594,6 +1603,7 @@ const SimClock& SimWindow::clock() const noexcept { return state_->clock; }
 
 void SimWindow::attach_agent(std::string_view trusted_view_hir, std::string_view sidecar, AgentHost host) {
     require(!state_->agent, "SimWindow already has an AgentBridge");
+    host.inspect_accessibility = [this] { return accessibility_tree_json(); };
     state_->agent = std::make_shared<AgentBridge>(
         trusted_view_hir, sidecar, std::move(host), state_->next_agent_generation);
 }
@@ -1776,11 +1786,25 @@ ShapedText SimWindow::measure_text(std::string_view text, FontToken font, float 
     return state_->layout.measure_text(text, font, size, width);
 }
 
+void SimWindow::set_virtual_accessibility(NodeId surface, VirtualAccessibilityProvider provider) {
+    state_->layout.set_virtual_accessibility(surface, std::move(provider));
+}
+
+bool SimWindow::assistive_tech_active() const noexcept {
+    return layout().virtual_accessibility()->active();
+}
+
+void SimWindow::set_assistive_tech_active(bool active) {
+    layout().virtual_accessibility()->set_active(active);
+}
+
 std::string SimWindow::accessibility_tree_json() const {
+    const auto scene = layout().virtual_accessibility();
+    scene->set_active(true);
     if (layout().root() == kNoNode) return "null";
     std::ostringstream out;
     out.imbue(std::locale::classic());
-    if (is_interactive(layout().root())) accessibility_json(out, *this, layout().root());
+    if (is_interactive(layout().root())) accessibility_json(out, *this, layout().root(), scene.get());
     else out << "null";
     return out.str();
 }
@@ -1825,7 +1849,11 @@ void write_trace(std::ostream& out, const SimWindow& sim) {
         }
         out << '}';
     }
-    out << "],\"accessibility\":" << sim.accessibility_tree_json() << "}\n";
+    out << "],\"accessibility\":";
+    const auto root = sim.layout().root();
+    if (root && sim.is_interactive(root)) accessibility_json(out, sim, root);
+    else out << "null";
+    out << "}\n";
 }
 
 } // namespace kovar::ui

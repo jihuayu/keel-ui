@@ -141,6 +141,7 @@ struct Accessibility {
     Role role = Role::None;
     std::string name;
     AccessibilityMetadata metadata;
+    VirtualAccessibilityProvider virtual_accessibility;
 };
 
 struct HirLocation {
@@ -316,6 +317,9 @@ public:
     [[nodiscard]] size_t frame_heap_allocs() const noexcept;
     [[nodiscard]] bool has_layout_overflow() const noexcept;
     [[nodiscard]] bool has_overlapping_hitboxes() const noexcept;
+    void set_virtual_accessibility(NodeId surface, VirtualAccessibilityProvider provider);
+    [[nodiscard]] bool assistive_tech_active() const noexcept;
+    void set_assistive_tech_active(bool active);
     [[nodiscard]] std::string accessibility_tree_json() const;
     [[nodiscard]] const LayoutPipeline& layout() const noexcept;
     [[nodiscard]] ShapedText measure_text(std::string_view text, FontToken font,

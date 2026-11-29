@@ -409,9 +409,19 @@ NodeId LayoutPipeline::create_node(NodeId parent, NodeSpec spec, NodeId before) 
     const size_t strings = string_bytes_ + spec.name.size() + spec.text.size() +
         spec.accessibility.role_description.size();
     reserve_frame(nodes_.size() + 1, strings, tree_changes_.size() + 1);
-    const NodeId id = next_id_++;
+    const NodeId id = next_id_;
     auto& n = nodes_.try_emplace(id).first->second;
+    auto provider = std::move(spec.virtual_accessibility);
     static_cast<NodeSpec&>(n) = std::move(spec);
+    if (provider) {
+        try {
+            set_virtual_accessibility(id, std::move(provider));
+        } catch (...) {
+            nodes_.erase(id);
+            throw;
+        }
+    }
+    ++next_id_;
     n.depth = depth;
     n.declared_boundaries = n.boundary_flags;
     // Older HIR used the rigid flag for every flex child. Derive it from layout instead.
@@ -427,6 +437,27 @@ NodeId LayoutPipeline::create_node(NodeId parent, NodeSpec spec, NodeId before) 
     queue(id, DIRTY_COMPOSITE);
     mark_dirty(parent == kNoNode ? id : parent, DIRTY_TREE);
     return id;
+}
+
+LayoutPipeline::~LayoutPipeline() {
+    // Native hosts can retain the sidecar after the originating scene closes.
+    accessibility_->surfaces_.clear();
+    accessibility_->activity_handler_.reset();
+    accessibility_->active_ = false;
+}
+
+void LayoutPipeline::set_virtual_accessibility(NodeId id, VirtualAccessibilityProvider provider) {
+    auto& node = require_node(id);
+    if (provider && node.primitive != PrimitiveKind::Canvas && node.primitive != PrimitiveKind::View) {
+        throw std::invalid_argument("virtual accessibility requires a Canvas or View");
+    }
+    const bool attached = bool(provider);
+    accessibility_->set_provider(id, std::move(provider));
+    node.has_virtual_accessibility = attached;
+    if (attached) {
+        const bool visible = node.composite_visible && !node.inactive_in_tree;
+        accessibility_->update_geometry(id, node.world, visible ? node.hitbox.rect : Rect{});
+    }
 }
 
 void LayoutPipeline::link(NodeId id, NodeId parent, NodeId before) {
@@ -464,6 +495,7 @@ void LayoutPipeline::retire_subtree(NodeId id) {
         retire_subtree(child);
     }
     n.removed = true;
+    if (n.has_virtual_accessibility) accessibility_->surfaces_.erase(id);
     overflow_count_ -= n.overflow;
     overlap_count_ -= n.overlap;
     retired_.push_back(id);
@@ -1365,6 +1397,9 @@ void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip,
     const auto hitbox = n.inactive_in_tree ? Rect{} : visible;
     if (p != kNoNode && hitbox != n.hitbox.rect) schedule_overlap(p);
     n.hitbox.rect = hitbox;
+    if (n.has_virtual_accessibility) {
+        accessibility_->update_geometry(id, n.world, n.composite_visible ? hitbox : Rect{});
+    }
     n.update_shader_geometry();
     const Rect container = p == kNoNode ? Rect{0, 0, viewport_.w, viewport_.h}
                                         : Rect{0, 0, get(p).bounds.w, get(p).bounds.h};
@@ -1495,7 +1530,7 @@ MountBatch LayoutPipeline::commit() {
     prepaint_.clear();
     overlap_.clear();
     trace_.heap_allocs = frame_memory_.allocations - allocations;
-    return batch;
+    return MountBatch{batch.bytes(), batch.prepared_texts(), accessibility_};
 }
 
 void LayoutPipeline::clear_trace() noexcept {
