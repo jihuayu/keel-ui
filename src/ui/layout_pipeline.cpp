@@ -405,7 +405,9 @@ NodeId LayoutPipeline::create_node(NodeId parent, NodeSpec spec, NodeId before) 
     const uint32_t depth = parent == kNoNode ? 1 : get(parent).depth + 1;
     if (depth > view_backend::kMaxViewDepth) throw std::length_error("UI tree exceeds maximum depth");
     validate_style(spec.style);
-    const size_t strings = string_bytes_ + spec.name.size() + spec.text.size();
+    validate_accessibility(spec.role, spec.accessibility.heading_level);
+    const size_t strings = string_bytes_ + spec.name.size() + spec.text.size() +
+        spec.accessibility.role_description.size();
     reserve_frame(nodes_.size() + 1, strings, tree_changes_.size() + 1);
     const NodeId id = next_id_++;
     auto& n = nodes_.try_emplace(id).first->second;
@@ -801,7 +803,10 @@ void LayoutPipeline::emit_tree(const TreeChange& change) {
     if (change.opcode == CreateNode) {
         n.boundary_flags = boundaries(n);
         op.payload.create = {change.placement, n.structural_slot_id, static_cast<uint8_t>(n.primitive),
-                             static_cast<uint8_t>(n.role), n.boundary_flags, 0, arena_.copy_string(n.name)};
+                             static_cast<uint8_t>(n.role), n.boundary_flags,
+                             n.accessibility.heading_level.value_or(0), arena_.copy_string(n.name),
+                             n.accessibility.role_description.empty() ? KovarMountString{} :
+                                 arena_.copy_string(n.accessibility.role_description)};
     } else if (change.opcode == MoveNode) {
         op.payload.move = change.placement;
     }
@@ -1482,7 +1487,7 @@ MountBatch LayoutPipeline::commit() {
     }
     for (NodeId id : retired_) {
         const auto& n = get(id);
-        string_bytes_ -= n.text.size() + n.name.size();
+        string_bytes_ -= n.text.size() + n.name.size() + n.accessibility.role_description.size();
         nodes_.erase(id);
     }
     retired_.clear();

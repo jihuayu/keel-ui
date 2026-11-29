@@ -64,8 +64,9 @@ typedef struct KovarMountCreate {
     uint8_t primitive;
     uint8_t role;
     uint8_t boundary_flags;
-    uint8_t reserved;
+    uint8_t heading_level; /* Zero is absent. */
     KovarMountString name;
+    KovarMountString role_description;
 } KovarMountCreate;
 
 typedef struct KovarMountComposite {
@@ -119,6 +120,7 @@ typedef struct KovarMountOp {
 
 #ifdef __cplusplus
 #include "kovar/ui/prepared_text.hpp"
+#include "kovar/ui/accessibility_role.hpp"
 
 #include <bit>
 #include <cstddef>
@@ -147,6 +149,7 @@ enum class MountOpcode : uint8_t {
 static_assert(std::endian::native == std::endian::little);
 static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
 static_assert(sizeof(KovarMountBatchHeader) == 16);
+static_assert(offsetof(KovarMountCreate, name) == 16 && sizeof(KovarMountCreate) == 32);
 static_assert(sizeof(KovarMountOp) == 44 && offsetof(KovarMountOp, payload) == 8);
 
 // A borrowed view of a sealed message. The bytes can be copied as a single
@@ -203,6 +206,14 @@ private:
     std::span<const PreparedTextHandle> prepared_;
     uint32_t op_count_ = 0;
 };
+
+[[nodiscard]] inline AccessibilityMetadata mount_accessibility(const MountBatch& batch,
+                                                               const KovarMountCreate& create) {
+    const auto level = create.heading_level
+        ? std::optional<uint8_t>{create.heading_level} : std::nullopt;
+    validate_accessibility(static_cast<Role>(create.role), level);
+    return {level, std::string(batch.string(create.role_description))};
+}
 
 // Copy a sealed frame across threads while retaining its immutable render data.
 class OwnedMountBatch {

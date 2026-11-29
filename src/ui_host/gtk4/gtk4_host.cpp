@@ -1,3 +1,4 @@
+#include "kovar/ui/accessibility_json.hpp"
 #include "kovar/ui_host/gtk4_host.hpp"
 
 #include "kovar/ui/paint_color.hpp"
@@ -604,65 +605,11 @@ void write_css_rgba(std::ostream& css, uint32_t bits) {
 } // namespace
 
 AccessibleRole accessible_role_for(Role role) noexcept {
-    switch (role) {
-    case Role::None: return AccessibleRole::None;
-    case Role::Group: return AccessibleRole::Group;
-    case Role::Heading: return AccessibleRole::Heading;
-    case Role::Text: return AccessibleRole::Text;
-    case Role::Button: return AccessibleRole::Button;
-    case Role::Link: return AccessibleRole::Link;
-    case Role::Image: return AccessibleRole::Image;
-    case Role::List: return AccessibleRole::List;
-    case Role::ListItem: return AccessibleRole::ListItem;
-    case Role::Option: return AccessibleRole::Option;
-    case Role::TextBox: return AccessibleRole::TextBox;
-    case Role::Dialog: return AccessibleRole::Dialog;
-    case Role::Status: return AccessibleRole::Status;
-    case Role::Menu: return AccessibleRole::Menu;
-    case Role::MenuItem: return AccessibleRole::MenuItem;
-    case Role::TabList: return AccessibleRole::TabList;
-    case Role::Tab: return AccessibleRole::Tab;
-    case Role::TabPanel: return AccessibleRole::TabPanel;
-    case Role::Tree: return AccessibleRole::Tree;
-    case Role::TreeItem: return AccessibleRole::TreeItem;
-    case Role::Table: return AccessibleRole::Table;
-    case Role::Row: return AccessibleRole::Row;
-    case Role::Cell: return AccessibleRole::Cell;
-    case Role::ColumnHeader: return AccessibleRole::ColumnHeader;
-    case Role::Separator: return AccessibleRole::Separator;
-    }
-    return AccessibleRole::None;
+    return ui::valid_role(role) ? role : Role::None;
 }
 
 std::string_view accessible_role_name(AccessibleRole role) noexcept {
-    switch (role) {
-    case AccessibleRole::None: return "None";
-    case AccessibleRole::Group: return "Group";
-    case AccessibleRole::Heading: return "Heading";
-    case AccessibleRole::Text: return "Text";
-    case AccessibleRole::Button: return "Button";
-    case AccessibleRole::Link: return "Link";
-    case AccessibleRole::Image: return "Image";
-    case AccessibleRole::List: return "List";
-    case AccessibleRole::ListItem: return "ListItem";
-    case AccessibleRole::Option: return "Option";
-    case AccessibleRole::TextBox: return "TextBox";
-    case AccessibleRole::Dialog: return "Dialog";
-    case AccessibleRole::Status: return "Status";
-    case AccessibleRole::Menu: return "Menu";
-    case AccessibleRole::MenuItem: return "MenuItem";
-    case AccessibleRole::TabList: return "TabList";
-    case AccessibleRole::Tab: return "Tab";
-    case AccessibleRole::TabPanel: return "TabPanel";
-    case AccessibleRole::Tree: return "Tree";
-    case AccessibleRole::TreeItem: return "TreeItem";
-    case AccessibleRole::Table: return "Table";
-    case AccessibleRole::Row: return "Row";
-    case AccessibleRole::Cell: return "Cell";
-    case AccessibleRole::ColumnHeader: return "ColumnHeader";
-    case AccessibleRole::Separator: return "Separator";
-    }
-    return "None";
+    return ui::role_name(role);
 }
 
 std::string_view atspi_role_name(AccessibleRole role) noexcept {
@@ -692,6 +639,7 @@ std::string_view atspi_role_name(AccessibleRole role) noexcept {
     case AccessibleRole::Cell: return "table cell";
     case AccessibleRole::ColumnHeader: return "column header";
     case AccessibleRole::Separator: return "separator";
+    case AccessibleRole::Paragraph: return "paragraph";
     }
     return "unknown";
 }
@@ -1692,7 +1640,7 @@ struct Gtk4NativeHost::Impl {
             throw std::invalid_argument("GTK4 host node ID is invalid or duplicated");
         }
         if (create.primitive > static_cast<uint8_t>(PrimitiveKind::Overlay) ||
-            create.role > static_cast<uint8_t>(Role::Separator) ||
+            !ui::valid_role(static_cast<Role>(create.role)) ||
             (create.boundary_flags & static_cast<uint8_t>(~(
                 ui::BOUNDARY_RELAYOUT_RIGID | ui::BOUNDARY_REPAINT_LAYER))) != 0) {
             throw std::invalid_argument("invalid GTK4 host node metadata");
@@ -1704,6 +1652,7 @@ struct Gtk4NativeHost::Impl {
         state.node.primitive = static_cast<PrimitiveKind>(create.primitive);
         state.node.role = static_cast<Role>(create.role);
         state.node.name = batch.string(create.name);
+        state.node.accessibility = ui::mount_accessibility(batch, create);
         state.node.boundary_flags = create.boundary_flags;
         state.node.repaint_boundary = (create.boundary_flags & ui::BOUNDARY_REPAINT_LAYER) != 0;
         const auto initial_composite = composite_fields(state.node.composite);
@@ -1969,6 +1918,7 @@ struct Gtk4NativeHost::Impl {
         result.role = accessible_role_for(state.node.role);
         result.name = state.node.name;
         result.bounds = state.node.bounds;
+        result.metadata = state.node.accessibility;
         result.children.reserve(state.node.children.size());
         for (const NodeId child : state.node.children) result.children.push_back(accessibility(child));
         return result;
@@ -2196,6 +2146,12 @@ struct Gtk4NativeHost::Impl {
         case Role::Cell: return GTK_ACCESSIBLE_ROLE_CELL;
         case Role::ColumnHeader: return GTK_ACCESSIBLE_ROLE_COLUMN_HEADER;
         case Role::Separator: return GTK_ACCESSIBLE_ROLE_SEPARATOR;
+        case Role::Paragraph:
+#if GTK_CHECK_VERSION(4, 14, 0)
+            return GTK_ACCESSIBLE_ROLE_PARAGRAPH;
+#else
+            return GTK_ACCESSIBLE_ROLE_LABEL;
+#endif
         }
         return GTK_ACCESSIBLE_ROLE_NONE;
     }
@@ -2284,6 +2240,14 @@ struct Gtk4NativeHost::Impl {
                      static_cast<int>(native_role(node.role)), nullptr);
         gtk_accessible_update_property(GTK_ACCESSIBLE(native.widget),
             GTK_ACCESSIBLE_PROPERTY_LABEL, node.name.empty() ? nullptr : node.name.c_str(), -1);
+        if (node.accessibility.heading_level) {
+            gtk_accessible_update_property(GTK_ACCESSIBLE(native.widget),
+                GTK_ACCESSIBLE_PROPERTY_LEVEL, int(*node.accessibility.heading_level), -1);
+        }
+        if (!node.accessibility.role_description.empty()) {
+            gtk_accessible_update_property(GTK_ACCESSIBLE(native.widget),
+                GTK_ACCESSIBLE_PROPERTY_ROLE_DESCRIPTION, node.accessibility.role_description.c_str(), -1);
+        }
         native.host = this;
         native.id = id;
         g_object_set_data(G_OBJECT(native.widget), kRichInputNodeId, GUINT_TO_POINTER(id));
@@ -2806,6 +2770,7 @@ std::string Gtk4NativeHost::accessibility_tree_json() const {
         json_string(out, accessible_role_name(node.role));
         out << ",\"name\":";
         json_string(out, node.name);
+        ui::write_accessibility_metadata(out, node.metadata);
         out << ",\"children\":[";
         for (size_t i = 0; i < node.children.size(); ++i) {
             if (i != 0) out << ',';

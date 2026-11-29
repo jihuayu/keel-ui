@@ -785,6 +785,7 @@ struct Node {
     float legacy_width = -1;
     bool legacy_text = false;
     Role role = Role::None;
+    ui::AccessibilityMetadata accessibility;
     apple_common::CompositeSpring spring;
 
     NSView* child_container() const { return scroll ? scroll.documentView : view; }
@@ -1101,6 +1102,7 @@ struct MacOsNativeHost::State {
         if (auto* view = text_input_view(node.view)) view->hostRoot = root.view;
         node.kind = kind;
         node.role = role;
+        node.accessibility = ui::mount_accessibility(batch, create);
         node.parent = create.placement.parent;
         node.view.autoresizingMask = NSViewNotSizable;
         node.view.wantsLayer = YES;
@@ -1108,6 +1110,9 @@ struct MacOsNativeHost::State {
         node.view.accessibilityElement = native_role != nil;
         node.view.accessibilityRole = native_role;
         node.view.accessibilityLabel = label;
+        if (!node.accessibility.role_description.empty()) {
+            node.view.accessibilityRoleDescription = copy_string(node.accessibility.role_description);
+        }
         if (role == Role::Dialog) node.view.accessibilitySubrole = NSAccessibilityDialogSubrole;
         if (kind == PrimitiveKind::Scroll || kind == PrimitiveKind::VirtualList) {
             node.scroll = (NSScrollView*)node.view;
@@ -1846,6 +1851,7 @@ std::string MacOsNativeHost::accessibility_tree_json() const {
             utf8(node.view.accessibilityLabel),
             {frame.origin.x, frame.origin.y, frame.size.width, frame.size.height},
             node.children,
+            node.accessibility,
         };
     });
 }

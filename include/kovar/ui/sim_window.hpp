@@ -140,6 +140,7 @@ using EventHandler = std::function<void(SimWindow&, const SimEvent&)>;
 struct Accessibility {
     Role role = Role::None;
     std::string name;
+    AccessibilityMetadata metadata;
 };
 
 struct HirLocation {

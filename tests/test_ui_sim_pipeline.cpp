@@ -968,6 +968,37 @@ void test_mount_abi() {
     }
 }
 
+void test_accessibility_metadata() {
+    SimWindow sim({200, 100});
+    const auto root = sim.create_node(kNoNode, {});
+    for (uint8_t tag = 0; tag <= static_cast<uint8_t>(Role::Paragraph); ++tag) {
+        const auto role = static_cast<Role>(tag);
+        check(valid_role(role) && !role_name(role).empty());
+        sim.create_node(root, {.role = role});
+    }
+    for (uint8_t level : {0, 7}) {
+        try {
+            sim.create_node(root, {.role = Role::Heading, .accessibility = {level, {}}});
+            check(false, "invalid heading level was accepted");
+        } catch (const std::invalid_argument&) {
+        }
+    }
+    const auto heading = sim.create_node(root, {.role = Role::Heading,
+        .accessibility = {6, "Chapter title"}});
+    const auto batch = sim.commit();
+    bool found = false;
+    for (uint32_t i = 0; i < batch.size(); ++i) {
+        const auto op = batch.op(i);
+        if (op.opcode != KOVAR_MOUNT_CREATE_NODE || op.node_id != heading) continue;
+        const auto metadata = mount_accessibility(batch, op.payload.create);
+        check(metadata.heading_level == 6 && metadata.role_description == "Chapter title");
+        found = true;
+    }
+    check(found);
+    const auto tree = sim.accessibility_tree_json();
+    check(tree.find("\"heading_level\":6,\"role_description\":\"Chapter title\"") != std::string::npos);
+}
+
 void test_dirty_tiers() {
     LayoutPipeline pipeline({1024, 768});
     const auto root = pipeline.create_node(kNoNode, {});
@@ -2590,6 +2621,7 @@ int main(int argc, char** argv) {
         check(argc == 1, "usage: kovar_ui_sim_pipeline_tests [--case-results <file>]");
 
     test_mount_abi();
+    test_accessibility_metadata();
     test_dirty_tiers();
     test_flex_layout();
     test_stack_flex_minimums();

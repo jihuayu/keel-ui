@@ -20,11 +20,6 @@ using view_backend::PrimitiveKind;
 using Composite = KovarMountComposite;
 using Paint = KovarMountPaint;
 
-enum class Role : uint8_t {
-    None, Group, Heading, Text, Button, Link, Image, List, ListItem, Option,
-    TextBox, Dialog, Status, Menu, MenuItem, TabList, Tab, TabPanel, Tree, TreeItem,
-    Table, Row, Cell, ColumnHeader, Separator,
-};
 enum class Display : uint8_t { Stack, Flex, Grid };
 enum class Direction : uint8_t { Row, Column, RowReverse, ColumnReverse };
 enum class FlexWrap : uint8_t { NoWrap, Wrap, WrapReverse };
@@ -104,6 +99,7 @@ struct NodeSpec {
     std::string text;
     uint32_t structural_slot_id = 0;
     uint8_t boundary_flags = 0;
+    AccessibilityMetadata accessibility;
 };
 
 struct Hitbox {

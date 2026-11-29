@@ -1,3 +1,4 @@
+#include "kovar/ui/accessibility_json.hpp"
 #include "kovar/ui_host/win32_host.hpp"
 
 #include "kovar/ui/paint_color.hpp"
@@ -83,12 +84,6 @@ namespace {
 using kovar::ui::kNoNode;
 using kovar::view_backend::BOUNDARY_REPAINT_LAYER;
 
-constexpr std::string_view kRoleNames[] = {
-    "None", "Group", "Heading", "Text", "Button", "Link", "Image", "List",
-    "ListItem", "Option", "TextBox", "Dialog", "Status", "Menu", "MenuItem",
-    "TabList", "Tab", "TabPanel", "Tree", "TreeItem", "Table", "Row", "Cell",
-    "ColumnHeader", "Separator",
-};
 
 void require(bool condition, const char* message) {
     if (!condition) throw std::invalid_argument(message);
@@ -541,8 +536,7 @@ std::string_view win32_surface_name(Win32Surface surface) noexcept {
 }
 
 std::string_view win32_role_name(Role role) noexcept {
-    const auto index = static_cast<size_t>(role);
-    return index < std::size(kRoleNames) ? kRoleNames[index] : kRoleNames[0];
+    return ui::role_name(role);
 }
 
 Win32UiaRole win32_uia_role(Role role) noexcept {
@@ -550,6 +544,7 @@ Win32UiaRole win32_uia_role(Role role) noexcept {
     case Role::None: return {50033, "Pane", 0};
     case Role::Group: return {50026, "Group", 0};
     case Role::Heading: return {50020, "Text", 1};
+    case Role::Paragraph:
     case Role::Text: return {50020, "Text", 0};
     case Role::Button: return {50000, "Button", 0};
     case Role::Link: return {50005, "Hyperlink", 0};
@@ -2517,7 +2512,7 @@ struct Win32NativeHost::Impl {
                     "invalid or duplicate Win32 node ID");
             require(create.primitive <= static_cast<uint8_t>(PrimitiveKind::Overlay),
                     "unknown Win32 primitive");
-            require(create.role <= static_cast<uint8_t>(Role::Separator), "unknown Win32 role");
+            require(ui::valid_role(static_cast<Role>(create.role)), "unknown Win32 role");
             require((create.boundary_flags & ~uint8_t{0x03}) == 0,
                     "unknown Win32 boundary flags");
             require(create.placement.parent == kNoNode || nodes.contains(create.placement.parent),
@@ -2535,6 +2530,8 @@ struct Win32NativeHost::Impl {
             node.role = static_cast<Role>(create.role);
             node.surface = win32_surface(node.primitive);
             node.uia = win32_uia_role(node.role);
+            node.accessibility = ui::mount_accessibility(batch, create);
+            if (node.accessibility.heading_level) node.uia.heading_level = *node.accessibility.heading_level;
             node.name = std::move(name);
             node.name_utf16 = utf8_to_utf16(node.name);
             auto [inserted, added] = nodes.emplace(op.node_id, std::move(node));
@@ -2829,6 +2826,7 @@ std::string Win32NativeHost::accessibility_tree_json() const {
         json_string(out, win32_role_name(node.role));
         out << ",\"name\":";
         json_string(out, node.name);
+        ui::write_accessibility_metadata(out, node.accessibility);
         out << ",\"children\":[";
         for (size_t index = 0; index < node.children.size(); ++index) {
             if (index != 0) out << ',';

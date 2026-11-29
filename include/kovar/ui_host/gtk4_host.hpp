@@ -46,11 +46,7 @@ struct LinuxProps {
     bool tabular_nums = false;
 };
 
-enum class AccessibleRole : uint8_t {
-    None, Group, Heading, Text, Button, Link, Image, List, ListItem, Option,
-    TextBox, Dialog, Status, Menu, MenuItem, TabList, Tab, TabPanel, Tree, TreeItem,
-    Table, Row, Cell, ColumnHeader, Separator,
-};
+using AccessibleRole = Role;
 
 [[nodiscard]] AccessibleRole accessible_role_for(Role role) noexcept;
 [[nodiscard]] std::string_view accessible_role_name(AccessibleRole role) noexcept;
@@ -197,6 +193,7 @@ struct HostNode {
     std::string gtk_css_class;
     bool tabular_nums = false;
     TextMeasurement text_measurement;
+    ui::AccessibilityMetadata accessibility;
 };
 
 struct GskLayer {
@@ -214,6 +211,7 @@ struct AccessibilityNode {
     std::string name;
     Rect bounds{};
     std::vector<AccessibilityNode> children;
+    ui::AccessibilityMetadata metadata;
 };
 
 struct HostStats {

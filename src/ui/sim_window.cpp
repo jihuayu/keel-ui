@@ -1,3 +1,4 @@
+#include "kovar/ui/accessibility_json.hpp"
 #include "kovar/ui/sim_window.hpp"
 
 #include <algorithm>
@@ -181,16 +182,6 @@ void json_string(std::ostream& out, std::string_view value) {
     out << '"';
 }
 
-std::string_view role_name(Role role) {
-    constexpr std::string_view names[] = {
-        "None", "Group", "Heading", "Text", "Button", "Link", "Image", "List",
-        "ListItem", "Option", "TextBox", "Dialog", "Status", "Menu", "MenuItem",
-        "TabList", "Tab", "TabPanel", "Tree", "TreeItem", "Table", "Row", "Cell",
-        "ColumnHeader", "Separator",
-    };
-    return static_cast<size_t>(role) < std::size(names) ? names[static_cast<size_t>(role)] : names[0];
-}
-
 void accessibility_json(std::ostream& out, const SimWindow& window, NodeId id) {
     const auto& layout = window.layout();
     const auto& n = layout.node(id);
@@ -198,6 +189,7 @@ void accessibility_json(std::ostream& out, const SimWindow& window, NodeId id) {
     json_string(out, role_name(n.role));
     out << ",\"name\":";
     json_string(out, n.name);
+    write_accessibility_metadata(out, n.accessibility);
     out << ",\"children\":[";
     bool first = true;
     for (NodeId child = n.first_child; child != kNoNode; child = layout.node(child).next_sibling) {
@@ -716,6 +708,7 @@ SimWindow::State::PlannedNode SimWindow::State::plan_node(
     if (host.accessibility) {
         auto a = host.accessibility({unit->view_id, view.template_id, n.structural_slot_id, path});
         plan.spec.role = a.role;
+        plan.spec.accessibility = std::move(a.metadata);
         plan.spec.name = std::move(a.name);
     }
     const auto apply = [&](const PropertyWrite& p) {

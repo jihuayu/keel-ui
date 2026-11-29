@@ -36,6 +36,7 @@ struct AccessibilityNode {
     std::string label;
     std::array<double, 4> bounds;
     std::span<const ui::NodeId> children;
+    ui::AccessibilityMetadata metadata;
 };
 
 [[nodiscard]] std::string json_quote(std::string_view value);
