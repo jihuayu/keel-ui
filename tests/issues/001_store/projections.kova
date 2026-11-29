@@ -1,6 +1,18 @@
 import std.mem.{ArenaMgr, malloc, free}
-import x.ui.{BindingSlot, BindingSource, DIRTY_PAINT, MemoHandle, ReactiveGraph, ReadCtx, TrackCtx, WriteCtx}
+import x.ui.{BindingSlot, BindingSource, DIRTY_PAINT, MemoHandle, ReactiveGraph, ReadCtx, TrackCtx, WriteCtx, state}
 import x.ui.store.{Lens, Store, store_batch}
+
+@state struct SettingsState {
+    enabled: bool = false,
+    ratio: f64 = 1.5,
+    title: String = "initial",
+}
+
+@state struct AppState {
+    a: i64 = 1,
+    b: i64 = 9,
+    settings: SettingsState = SettingsState {},
+}
 
 struct Settings {
     enabled: Lens[bool],
@@ -27,14 +39,14 @@ struct Probe {
     shown: i64 = 0,
 }
 
-fn project(write: WriteCtx) -> Fields {
+fn project(write: WriteCtx, initial: AppState) -> Fields {
     return Fields {
-        a: Lens[i64].create(write, 1),
-        b: Lens[i64].create(write, 9),
+        a: Lens[i64].create(write, initial.a),
+        b: Lens[i64].create(write, initial.b),
         settings: Settings {
-            enabled: Lens[bool].create(write, false),
-            ratio: Lens[f64].create(write, 1.5),
-            title: Lens[String].create(write, "initial"),
+            enabled: Lens[bool].create(write, initial.settings.enabled),
+            ratio: Lens[f64].create(write, initial.settings.ratio),
+            title: Lens[String].create(write, initial.settings.title),
         },
     }
 }
@@ -86,7 +98,8 @@ fn observe_sibling(_slot: BindingSlot, value: i64, _ctx: i64) {
 }
 
 fn verify(mut write: WriteCtx) {
-    let store = Store[Fields].create(write, project)
+    let initial = AppState {}
+    let store = Store[Fields].create(write, |ctx: WriteCtx| project(ctx, initial))
     let fields = store.fields
     assert(fields.a.field_id().index != fields.b.field_id().index)
 
@@ -140,7 +153,7 @@ fn verify(mut write: WriteCtx) {
 
     assert(write.dispose_owner(owner))
     assert(store.dispose(write))
-    let replacement = Store[Fields].create(write, project)
+    let replacement = Store[Fields].create(write, |ctx: WriteCtx| project(ctx, initial))
     assert(!fields.a.set(write, 100))
     write.with_read(|read: ReadCtx| { assert(fields.a.peek(read).is_none()) })
     assert(replacement.dispose(write))
