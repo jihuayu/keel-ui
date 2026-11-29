@@ -311,7 +311,8 @@ void test_shaped_paragraph_geometry() {
 void test_wrapped_inline_box_caret() {
     ShapedParagraphCache cache;
     const InlineBoxSpec box{1, 8, 9, 2};
-    const auto paragraph = cache.shape("A", {}, std::span(&box, 1), 8);
+    const TextSpan spans[]{{{0, 1}, 0, 20}};
+    const auto paragraph = cache.shape("Aא", spans, std::span(&box, 1), 15);
     const auto lines = paragraph->lines();
     check(lines.size() == 2, "inline box should wrap onto a second line");
     const auto rect = paragraph->inline_box_rect(0);
@@ -325,6 +326,16 @@ void test_wrapped_inline_box_caret() {
           "offset-only lookup should still use the preceding text edge");
     check(paragraph->caret_metrics_on_line(0, false, hit.line_index).baseline == lines[0].baseline,
           "missing offset on the requested line should fall back to offset-only lookup");
+
+    const auto trailing_hit = paragraph->hit_test(rect.x + rect.w - 1, rect.y + 1);
+    check(trailing_hit.utf16_offset == 1 && !trailing_hit.trailing_affinity && trailing_hit.line_index == 1,
+          "hit the trailing edge of the wrapped box");
+    const auto trailing_caret = paragraph->caret_metrics_on_line(
+        trailing_hit.utf16_offset, trailing_hit.trailing_affinity, trailing_hit.line_index);
+    check(trailing_caret.baseline == lines[1].baseline && trailing_caret.rect.x == rect.x + rect.w,
+          "the caret should stay on the wrapped box's trailing edge before RTL text");
+    check(paragraph->caret_metrics(1, false).rect.x > rect.x + rect.w,
+          "offset-only lookup should still use the RTL text's leading edge");
 }
 
 void test_deterministic_rtl_paragraph() {

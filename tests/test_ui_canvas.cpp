@@ -419,8 +419,9 @@ void test_canvas_html(std::ostream* browser) {
     prose.draw_paragraph_colors(*paragraph, 1.125f, 0, inks);
     ShapedParagraphCache sim;
     const InlineBoxSpec wrapped_strut{1, 8, 9, 2};
-    const auto wrapped = sim.shape("A", {}, std::span(&wrapped_strut, 1), 8);
-    prose.draw_paragraph_colors(*wrapped, 48, 0, {});
+    const TextSpan wrapped_spans[]{{{0, 1}, 0, 20}};
+    const auto wrapped = sim.shape("Aא", wrapped_spans, std::span(&wrapped_strut, 1), 15);
+    prose.draw_paragraph_colors(*wrapped, 48, 0, std::span(inks).first(1));
     const ColorStop fade[]{{0, {0, 0, 0, 0}}, {1, {0, 0, 0, 1}}};
     const ColorStop half[]{{0, {0, 0, 0, 0.5f}}, {1, {0, 0, 0, 0.5f}}};
     std::promise<CanvasBitmap> decoded_image;
@@ -526,6 +527,16 @@ new MutationObserver(records => mutations.push(...records)).observe(parent, {att
                'caret on the wrapped box moved to the previous line');
         assert(wrapped.caret_metrics(1, true).baseline === wrapped.lines()[0].baseline,
                'offset-only caret should use the preceding text edge');
+        const trailingHit = wrapped.hit_test(wrappedBox.x + wrappedBox.w - 1, wrappedBox.y + 1);
+        assert(trailingHit.utf16_offset === 1 && trailingHit.line_index === 1 && !trailingHit.trailing_affinity,
+               'hit on the trailing edge of a wrapped inline box');
+        const trailingCaret = wrapped.caret_metrics(trailingHit.utf16_offset, trailingHit.trailing_affinity,
+                                                    trailingHit.line_index);
+        assert(trailingCaret.baseline === wrapped.lines()[1].baseline &&
+               trailingCaret.rect.x === wrappedBox.x + wrappedBox.w,
+               'caret on the wrapped box moved to the far edge of the RTL text');
+        assert(wrapped.caret_metrics(1, false).rect.x > wrappedBox.x + wrappedBox.w,
+               'offset-only caret should use the leading edge of the RTL text');
         const greenFade = pixel(4, 18).split(',').map(Number);
         assert(greenFade[1] === 255 && greenFade[3] >= 125 && greenFade[3] <= 150,
                'gradient mask did not fade the bitmap');

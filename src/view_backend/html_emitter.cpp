@@ -657,7 +657,7 @@ function paragraphGeometry(data, offset, end, origin_x, origin_y) {
         caret_metrics(utf16_offset, trailing_affinity, line_index) {
             const at = Math.max(0, Math.min(utf16_offset, length));
             const first = lowerBound(cells, cell => cell.end >= at);
-            const resolve = (begin, end, emptyLine) => {
+            const resolve = (begin, end, emptyLine, atWrapStart) => {
                 let preferred, other, box;
                 for (let i = begin; i < end && cells[i].start <= at; ++i) {
                     const cell = cells[i];
@@ -671,8 +671,9 @@ function paragraphGeometry(data, offset, end, origin_x, origin_y) {
                         other = cell;
                     }
                 }
+                if (box && (atWrapStart || !preferred))
+                    return caret(box.line, trailing_affinity ? box.leading : box.trailing);
                 if (preferred) return caret(preferred.line, trailing_affinity ? preferred.trailing : preferred.leading);
-                if (box) return caret(box.line, trailing_affinity ? box.leading : box.trailing);
                 if (lines[emptyLine].utf16_start === at && lines[emptyLine].utf16_end === at)
                     return caret(emptyLine, 0);
                 if (other) return caret(other.line, trailing_affinity ? other.leading : other.trailing);
@@ -680,11 +681,13 @@ function paragraphGeometry(data, offset, end, origin_x, origin_y) {
             if (Number.isInteger(line_index) && line_index >= 0 && line_index < lines.length) {
                 const begin = Math.max(first, lowerBound(cells, cell => cell.line >= line_index));
                 const end = lowerBound(cells, cell => cell.line > line_index);
-                const onLine = resolve(begin, end, line_index);
+                const atWrapStart = line_index > 0 && lines[line_index - 1].utf16_end === at &&
+                                    lines[line_index].utf16_start === at;
+                const onLine = resolve(begin, end, line_index, atWrapStart);
                 if (onLine) return onLine;
             }
             const i = Math.min(lines.length - 1, lowerBound(lines, line => line.utf16_end >= at));
-            return resolve(first, cells.length, i) ?? caret(i, lines[i].width);
+            return resolve(first, cells.length, i, false) ?? caret(i, lines[i].width);
         },
         selection_rects(start, end) {
             const result = [];

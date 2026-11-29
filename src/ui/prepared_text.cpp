@@ -897,7 +897,8 @@ CaretMetrics ShapedParagraph::caret_metrics_on_line(uint32_t offset, bool traili
     // edge first, then use the other edge at the ends of the paragraph.
     const auto first = std::lower_bound(data_->cells.begin(), data_->cells.end(), offset,
         [](const auto& cell, uint32_t at) { return cell.end < at; });
-    const auto resolve = [&](auto begin, auto end, size_t empty_line) -> std::optional<CaretMetrics> {
+    const auto resolve = [&](auto begin, auto end, size_t empty_line,
+                             bool at_wrap_start) -> std::optional<CaretMetrics> {
         const text_detail::ParagraphCell* other = nullptr;
         const text_detail::ParagraphCell* preferred = nullptr;
         const text_detail::ParagraphCell* box = nullptr;
@@ -911,8 +912,11 @@ CaretMetrics ShapedParagraph::caret_metrics_on_line(uint32_t offset, bool traili
             if ((trailing ? cell->end : cell->start) == offset) preferred = &*cell;
             else other = &*cell;
         }
+        // A box starting a wrapped line shares its offset with the next glyph,
+        // whose leading edge can be on the far side of an RTL run.
+        if (box && (at_wrap_start || !preferred))
+            return make(box->line, trailing ? box->leading : box->trailing);
         if (preferred) return make(preferred->line, trailing ? preferred->trailing : preferred->leading);
-        if (box) return make(box->line, trailing ? box->leading : box->trailing);
         // Empty hard lines can have a caret without a corresponding glyph.
         const auto& line = lines()[empty_line];
         if (line.utf16_start == offset && line.utf16_end == offset) return make(empty_line, 0);
@@ -924,12 +928,14 @@ CaretMetrics ShapedParagraph::caret_metrics_on_line(uint32_t offset, bool traili
             [](const auto& cell, uint32_t line) { return cell.line < line; });
         const auto end = std::upper_bound(begin, data_->cells.end(), line_index,
             [](uint32_t line, const auto& cell) { return line < cell.line; });
-        if (const auto caret = resolve(begin, end, line_index)) return *caret;
+        const bool at_wrap_start = line_index > 0 && lines()[line_index - 1].utf16_end == offset &&
+                                   lines()[line_index].utf16_start == offset;
+        if (const auto caret = resolve(begin, end, line_index, at_wrap_start)) return *caret;
     }
     const auto line = std::lower_bound(data_->lines.begin(), data_->lines.end(), offset,
         [](const LineMetrics& value, uint32_t at) { return value.utf16_end < at; });
     const auto i = std::min<size_t>(line - data_->lines.begin(), lines().size() - 1);
-    if (const auto caret = resolve(first, data_->cells.end(), i)) return *caret;
+    if (const auto caret = resolve(first, data_->cells.end(), i, false)) return *caret;
     return make(i, lines()[i].width);
 }
 
