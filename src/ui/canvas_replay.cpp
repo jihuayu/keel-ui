@@ -358,7 +358,7 @@ bool replay(cairo_t* cr, CanvasFrame frame, AnimSnapshot slots,
         State saved;
         PaintStyle paint;
         size_t save_depth;
-        bool active;
+        bool grouped;
     };
     std::vector<Mask> masks;
     bool path_changed = false;
@@ -608,9 +608,10 @@ bool replay(cairo_t* cr, CanvasFrame frame, AnimSnapshot slots,
         case CanvasOpcode::PushLinearGradientMask: {
             if (masks.size() == CanvasTape::max_mask_depth)
                 throw std::invalid_argument("canvas mask stack too deep");
-            masks.push_back({state, {}, stack.size(), state.transform_valid && bool(draw) && !compare});
+            // A singular transform still permits fills of the existing path.
+            masks.push_back({state, {}, stack.size(), bool(draw) && !compare});
             auto& mask = masks.back();
-            if (mask.active) {
+            if (mask.grouped) {
                 cairo_push_group(cr);
                 cairo_reset_clip(cr);
             } else {
@@ -630,14 +631,16 @@ bool replay(cairo_t* cr, CanvasFrame frame, AnimSnapshot slots,
             auto mask = std::move(masks.back());
             masks.pop_back();
             state = std::move(mask.saved);
-            if (mask.active) {
+            if (mask.grouped) {
                 const std::unique_ptr<cairo_pattern_t, decltype(&cairo_pattern_destroy)> group(
                     cairo_pop_group(cr), cairo_pattern_destroy);
                 check_status(cairo_pattern_status(group.get()));
-                cairo_save(cr);
-                cairo_set_source(cr, group.get());
-                cairo_mask(cr, mask.paint.gradient.get());
-                cairo_restore(cr);
+                if (state.transform_valid) {
+                    cairo_save(cr);
+                    cairo_set_source(cr, group.get());
+                    cairo_mask(cr, mask.paint.gradient.get());
+                    cairo_restore(cr);
+                }
             } else {
                 cairo_restore(cr);
             }

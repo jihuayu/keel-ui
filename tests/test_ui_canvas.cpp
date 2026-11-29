@@ -250,6 +250,27 @@ void test_gradient_masks_and_bitmaps() {
     }
 }
 
+void test_singular_gradient_mask() {
+    CanvasRecorder recorder;
+    const ColorStop transparent[]{{0, {0, 0, 0, 0}}, {1, {0, 0, 0, 0}}};
+    recorder.rect(1, 1, 6, 6);
+    recorder.scale(0, 1);
+    recorder.push_linear_gradient_mask(0, 0, 0, 8, transparent);
+    recorder.set_fill_color({1, 0, 0, 1});
+    recorder.fill();
+    recorder.pop_mask();
+
+    CanvasRaster raster(8, 8);
+    raster.render(recorder.frame());
+    check(raster.pixel_at(4, 4).a == 0, "singular mask leaked a retained path fill");
+
+    recorder.set_fill_color({0, 0, 1, 1});
+    recorder.fill();
+    raster.render(recorder.frame());
+    const auto pixel = raster.pixel_at(4, 4);
+    check(pixel.b == 255 && pixel.a == 255, "singular mask pop lost the current path");
+}
+
 void test_canvas_html(std::ostream* browser) {
     using namespace kovar::view_backend;
     CanvasRecorder recorder;
@@ -802,6 +823,7 @@ int main(int argc, char** argv) {
         test_paragraph_paint_only();
         test_paragraph_subpixel_translation();
         test_gradient_masks_and_bitmaps();
+        test_singular_gradient_mask();
         test_canvas_html(nullptr);
         test_svg();
         test_svg_arc_preserves_unrounded_start();
