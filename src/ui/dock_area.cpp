@@ -381,20 +381,19 @@ bool DockArea::close(DockTabId id) {
     const auto group_id = tab.group;
     auto& group = *d.group(group_id);
     const bool held_focus = d.holds_focus(tab, d.current_focus());
-    std::optional<DockTabId> replacement = group.active;
     if (group.active == id) {
-        replacement = d.next(group, tab);
-        group.active = replacement;
-        if (replacement) d.set_active(d.tabs.at(*replacement), true);
+        group.active = d.next(group, tab);
+        if (group.active) d.set_active(d.tabs.at(*group.active), true);
     }
     group.tabs.erase(tab.position);
-    unmount(d.window, tab.mount.button);
-    unmount(d.window, tab.mount.panel);
     if (d.dragged == id) d.dragged.reset();
-    d.tabs.erase(it);
-    if (group.tabs.empty()) d.prune(group_id);
+    // Unregister before unmount can dispatch blur, while keeping the content alive.
+    const auto closing = d.tabs.extract(it);
+    unmount(d.window, closing.mapped().mount.button);
+    unmount(d.window, closing.mapped().mount.panel);
+    if (const auto* remaining = d.group(group_id); remaining && remaining->tabs.empty()) d.prune(group_id);
     d.layout();
-    if (held_focus) d.recover_focus(replacement);
+    if (held_focus) d.recover_focus(active_tab(group_id));
     return true;
 }
 

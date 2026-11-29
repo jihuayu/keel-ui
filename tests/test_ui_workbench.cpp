@@ -227,6 +227,36 @@ void dock_move_focus() {
     check(dock.activate(destination) && focused == input);
 }
 
+void dock_close_during_blur() {
+    SimWindow window({400, 300});
+    NodeId focused = kNoNode;
+    DockArea dock(window, kNoNode, {400, 300}, {
+        [&] { return focused; },
+        [&](NodeId node) {
+            focused = node;
+            check(window.focus_input(node));
+        },
+    });
+    const auto group = dock.root_group();
+    const auto tab = dock.add_tab(group, "Closing");
+    const auto replacement = dock.add_tab(group, "Remaining");
+    const auto panel = dock.tab_panel(tab);
+    unsigned blurs = 0;
+    window.on_input_event(panel, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* focus = std::get_if<FocusEvent>(&event); focus && !focus->focused) {
+            ++blurs;
+            check(!dock.close(tab));
+            check(!dock.group_of(tab) && dock.active_tab(group) == replacement);
+        }
+        return false;
+    });
+    check(dock.activate(tab) && focused == panel);
+
+    check(dock.close(tab));
+    check(blurs == 1 && dock.tab_count() == 1 && !window.layout().contains(panel));
+    check(dock.active_tab(group) == replacement && focused == dock.tab_panel(replacement));
+}
+
 void dock_area() {
     SimWindow window({900, 600});
     NodeId focused = kNoNode;
@@ -590,6 +620,7 @@ int main() {
         data_table_accessible_names();
         dock_mount_reentrancy();
         dock_move_focus();
+        dock_close_during_blur();
         dock_area();
         code_editor();
         code_editor_long_line();
