@@ -2230,8 +2230,19 @@ struct Gtk4NativeHost::Impl {
         return true;
     }
 
-    void native_shutdown() {
+    void native_shutdown(bool retain_bindings = false) {
         finish_confirmation(ui::AgentDecision::Cancel);
+        NodeId focused = ui::kNoNode;
+        std::shared_ptr<const ui::TextInputClient> client;
+        if (retain_bindings) {
+            for (const auto& [id, native] : native_nodes) {
+                if (native.text_input && native.text_input->focused()) {
+                    focused = id;
+                    client = require(id).text_input;
+                    break;
+                }
+            }
+        }
         if (native_root_widget && native_tick_id != 0) {
             gtk_widget_remove_tick_callback(native_root_widget, native_tick_id);
         }
@@ -2250,6 +2261,13 @@ struct Gtk4NativeHost::Impl {
             detail::cancel_native_file_choosers(window);
             gtk_window_destroy(GTK_WINDOW(window));
             g_object_unref(window);
+        }
+        const auto still_bound = [&] {
+            const auto found = nodes.find(focused);
+            return found != nodes.end() && found->second.text_input == client;
+        };
+        if (client && still_bound() && client->composing() && still_bound()) {
+            client->set_marked_text(std::nullopt, u"", {});
         }
     }
 #endif
@@ -2641,7 +2659,7 @@ bool Gtk4NativeHost::initialize_native(std::string* error) {
 }
 
 void Gtk4NativeHost::shutdown_native() noexcept {
-    impl_->native_shutdown();
+    impl_->native_shutdown(true);
     if (!impl_->deferred_text.empty()) impl_->flush_deferred_text();
 }
 

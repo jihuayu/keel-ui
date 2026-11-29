@@ -1055,6 +1055,19 @@ void test_custom_text_input() {
     klass->get_preedit_string = get_preedit;
     klass->set_cursor_location = set_cursor;
     g_object_unref(im);
+
+    detach_on_mark_query = false;
+    check(host.bind_text_input(canvas, client) && host.focus_text_input(canvas));
+    client->set_marked_text(std::nullopt, u"你好", {2, 2});
+    check(host.has_marked_text());
+    host.shutdown_native();
+    check(!mark && cancels == 3);
+    check(host.initialize_native() && host.native_input_context(canvas));
+    host.present_native();
+    gtk_test_widget_wait_for_draw(host.native_window());
+    check(host.focus_text_input(canvas) && !host.has_marked_text());
+    host.shutdown_native();
+    check(cancels == 3);
 }
 #endif
 
