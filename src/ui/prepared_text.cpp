@@ -477,6 +477,14 @@ void pango_style(PangoAttrList* attributes, const TextSpan& style, uint32_t star
     if (style.strikethrough) add(pango_attr_strikethrough_new(TRUE));
 }
 
+void pango_span_marker(PangoAttrList* attributes, uint32_t span, uint32_t start, uint32_t end) {
+    // The marker carries ownership through Pango's paint runs without recording any ink.
+    auto* marker = pango_attr_foreground_new(span & 0xffff, span >> 16, 0);
+    marker->start_index = start;
+    marker->end_index = end;
+    pango_attr_list_insert(attributes, marker);
+}
+
 auto outline_context() {
     const std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)> surface(
         cairo_recording_surface_create(CAIRO_CONTENT_ALPHA, nullptr), cairo_surface_destroy);
@@ -509,6 +517,65 @@ void append_cairo_outline(cairo_t* cr, TextOutline& outline, float x = 0, float 
         }
         outline.elements.push_back(element);
     }
+}
+
+void pango_run_path(cairo_t* cr, PangoLayoutRun* run, float x, float baseline, float width, bool strike) {
+    cairo_move_to(cr, x, baseline);
+    pango_cairo_glyph_string_path(cr, run->item->analysis.font, run->glyphs);
+    if (strike) {
+        auto* metrics = pango_font_get_metrics(run->item->analysis.font, nullptr);
+        cairo_rectangle(cr, x, baseline - pango_font_metrics_get_strikethrough_position(metrics) / pango_scale,
+                        width, pango_font_metrics_get_strikethrough_thickness(metrics) / pango_scale);
+        pango_font_metrics_unref(metrics);
+    }
+}
+
+void append_split_grapheme_outlines(ParagraphData& output, const ParagraphInput& input,
+                                    const Cluster& cluster, std::span<const Segment> segments,
+                                    float x, float baseline, float advance) {
+    thread_local const auto layout = new_pango_layout();
+    thread_local const auto cr = outline_context();
+    const std::unique_ptr<PangoAttrList, decltype(&pango_attr_list_unref)> attrs(
+        pango_attr_list_new(), pango_attr_list_unref);
+    std::string text;
+    std::vector<uint32_t> ends;
+    for (const auto& segment : segments) {
+        const auto start = static_cast<uint32_t>(text.size());
+        const auto from = std::max(cluster.byte_start, segment.byte_start);
+        const auto to = std::min(cluster.byte_end, segment.byte_end);
+        text.append(input.utf8, from, to - from);
+        // CGJ prevents composition across ink boundaries and allows marks to attach to the base.
+        if (to != cluster.byte_end) text += "\xcd\x8f";
+        if (text.size() > INT32_MAX) throw std::length_error("grapheme is too large to shape");
+        const auto end = static_cast<uint32_t>(text.size());
+        ends.push_back(end);
+        pango_style(attrs.get(), input.style(segment.span_index), start, end);
+        pango_span_marker(attrs.get(), segment.span_index, start, end);
+    }
+    pango_layout_set_text(layout.get(), text.data(), static_cast<int>(text.size()));
+    pango_layout_set_attributes(layout.get(), attrs.get());
+    int width = 0;
+    pango_layout_get_size(layout.get(), &width, nullptr);
+    if (width <= 0) return;
+
+    const std::unique_ptr<PangoLayoutIter, decltype(&pango_layout_iter_free)> iter(
+        pango_layout_get_iter(layout.get()), pango_layout_iter_free);
+    do {
+        auto* run = pango_layout_iter_get_run_readonly(iter.get());
+        if (!run || !run->item->analysis.font) continue;
+        const auto end = std::ranges::upper_bound(ends, static_cast<uint32_t>(run->item->offset));
+        const auto span = segments[end - ends.begin()].span_index;
+        PangoRectangle ink{}, logical{};
+        pango_layout_iter_get_run_extents(iter.get(), &ink, &logical);
+        float run_x = logical.x / pango_scale;
+        // Pango can leave a zero-advance mark at a run edge when its font differs from the base.
+        if (logical.width == 0 && ink.width > 0 && (ink.x >= width || ink.x + float(ink.width) <= 0))
+            run_x += (width / 2.0f - (ink.x + ink.width / 2.0f)) / pango_scale;
+        pango_run_path(cr.get(), run, run_x, 0, logical.width / pango_scale, input.style(span).strikethrough);
+        TextOutline outline{span, {}};
+        append_cairo_outline(cr.get(), outline, x, baseline, advance / (width / pango_scale));
+        if (!outline.elements.empty()) output.outlines.push_back(std::move(outline));
+    } while (pango_layout_iter_next_run(iter.get()));
 }
 
 } // namespace
@@ -544,13 +611,7 @@ std::shared_ptr<ParagraphData> shape_pango_paragraph(const ParagraphInput& input
     for (const auto& segment : input.segments) {
         pango_style(attributes.get(), input.style(segment.span_index), segment.byte_start, segment.byte_end);
         if (segment.box_index == no_index) {
-            // Pango preserves paint boundaries when it itemizes. The marker
-            // carries a span index only and never reaches the recorded ink.
-            auto* boundary = pango_attr_foreground_new(segment.span_index & 0xffff,
-                                                       segment.span_index >> 16, 0);
-            boundary->start_index = segment.byte_start;
-            boundary->end_index = segment.byte_end;
-            pango_attr_list_insert(attributes.get(), boundary);
+            pango_span_marker(attributes.get(), segment.span_index, segment.byte_start, segment.byte_end);
             continue;
         }
         const auto& box = input.boxes[segment.box_index];
@@ -609,15 +670,8 @@ std::shared_ptr<ParagraphData> shape_pango_paragraph(const ParagraphInput& input
         if (segment == input.segments.end() || segment->box_index != no_index) continue;
         PangoRectangle logical{};
         pango_layout_iter_get_run_extents(iter.get(), nullptr, &logical);
-        cairo_move_to(cr.get(), logical.x / pango_scale, baseline);
-        pango_cairo_glyph_string_path(cr.get(), run->item->analysis.font, run->glyphs);
-        if (input.style(segment->span_index).strikethrough) {
-            auto* metrics = pango_font_get_metrics(run->item->analysis.font, nullptr);
-            cairo_rectangle(cr.get(), logical.x / pango_scale,
-                baseline - pango_font_metrics_get_strikethrough_position(metrics) / pango_scale,
-                logical.width / pango_scale, pango_font_metrics_get_strikethrough_thickness(metrics) / pango_scale);
-            pango_font_metrics_unref(metrics);
-        }
+        pango_run_path(cr.get(), run, logical.x / pango_scale, baseline, logical.width / pango_scale,
+                       input.style(segment->span_index).strikethrough);
         TextOutline outline{segment->span_index, {}};
         append_cairo_outline(cr.get(), outline);
         if (!outline.elements.empty()) output->outlines.push_back(std::move(outline));
@@ -646,13 +700,17 @@ std::shared_ptr<ParagraphData> shape_sim_paragraph(const ParagraphInput& input) 
         if (U_FAILURE(error)) throw std::runtime_error("could not resolve paragraph bidi levels");
     }
 
-    struct Metrics { float advance, ascent, descent; };
+    struct Metrics {
+        float advance, ascent, descent;
+        std::span<const text_detail::Segment> segments;
+    };
     std::vector<Metrics> metrics;
     metrics.reserve(input.clusters.size());
+    auto segment = input.segments.begin();
     for (const auto& cluster : input.clusters) {
         if (cluster.box_index != text_detail::no_index) {
             const auto& box = input.boxes[cluster.box_index];
-            metrics.push_back({box.width, box.ascent, box.descent});
+            metrics.push_back({box.width, box.ascent, box.descent, {}});
         } else {
             const auto& style = input.style(cluster.span_index);
             const auto bytes = std::string_view(input.utf8).substr(cluster.byte_start,
@@ -661,7 +719,12 @@ std::shared_ptr<ParagraphData> shape_sim_paragraph(const ParagraphInput& input) 
             const auto advance = cluster.space && bytes == " "
                 ? glyph_advance(style.font_token, style.font_size)
                 : SimFontMetrics::measure(bytes, style.font_token, style.font_size, infinity).w;
-            metrics.push_back({advance, style.font_size * 0.9f, style.font_size * 0.3f});
+            while (segment->byte_end <= cluster.byte_start) ++segment;
+            auto end = segment;
+            float size = style.font_size;
+            for (; end != input.segments.end() && end->byte_start < cluster.byte_end; ++end)
+                size = std::max(size, input.style(end->span_index).font_size);
+            metrics.push_back({advance, size * 0.9f, size * 0.3f, {segment, end}});
         }
     }
 
@@ -703,12 +766,15 @@ std::shared_ptr<ParagraphData> shape_sim_paragraph(const ParagraphInput& input) 
             const auto& m = metrics[i];
             const auto& cluster = input.clusters[i];
             left_edges[logical] = x;
-            if (cluster.box_index == text_detail::no_index && m.advance > 0) {
+            const auto baseline = output->lines.back().baseline;
+            if (m.advance > 0 && m.segments.size() > 1) {
+                text_detail::append_split_grapheme_outlines(*output, input, cluster, m.segments, x, baseline, m.advance);
+            } else if (m.advance > 0 && !m.segments.empty()) {
                 const auto& style = input.style(cluster.span_index);
                 const auto text = std::string_view(input.utf8).substr(cluster.byte_start,
                                                                      cluster.byte_end - cluster.byte_start);
                 TextOutline outline{cluster.span_index, {}};
-                text_detail::append_grapheme_outline(outline, text, style, x, output->lines.back().baseline, m.advance);
+                text_detail::append_grapheme_outline(outline, text, style, x, baseline, m.advance);
                 if (!outline.elements.empty()) output->outlines.push_back(std::move(outline));
             }
             x += m.advance;

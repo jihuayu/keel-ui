@@ -194,6 +194,37 @@ void test_paragraph_subpixel_translation() {
     check(cache.cache_misses() == 1, "draw commands reshaped the paragraph");
 }
 
+void test_paragraph_colors_inside_grapheme() {
+    ShapedParagraphCache cache;
+    const TextSpan spans[]{
+        {{0, 1}, 0, 32},
+        {{1, 3}, 0, 32},
+    };
+    const auto paragraph = cache.shape("e\u0301", spans, {});
+    const auto line = paragraph->lines().front();
+    check(paragraph->hit_test(1, line.baseline).utf16_offset == 0 &&
+          paragraph->hit_test(line.width - 1, line.baseline).utf16_offset == 2,
+          "span boundary must not split the grapheme's caret cell");
+    check(paragraph->caret_metrics(1, false).rect.x == 0 &&
+          paragraph->caret_metrics(1, true).rect.x == line.width,
+          "interior UTF-16 offset should snap to a grapheme edge");
+
+    CanvasRecorder recorder;
+    const CanvasColor inks[]{{1, 0, 0, 1}, {0, 0, 1, 1}};
+    recorder.draw_paragraph_colors(*paragraph, 4, 0, inks);
+    CanvasRaster raster(28, 40);
+    raster.render(recorder.frame());
+    int top_red = 40, top_blue = 40;
+    for (int y = 0; y < 40; ++y) {
+        for (int x = 0; x < 28; ++x) {
+            const auto pixel = raster.pixel_at(x, y);
+            if (pixel.a > 128 && pixel.r == 255) top_red = std::min(top_red, y);
+            if (pixel.a > 128 && pixel.b == 255) top_blue = std::min(top_blue, y);
+        }
+    }
+    check(top_blue < top_red && top_red < 40, "combining accent and base must use their own span ink");
+}
+
 void test_gradient_masks_and_bitmaps() {
     CanvasRecorder image_commands;
     image_commands.rect(0, 0, 2, 4);
@@ -822,6 +853,7 @@ int main(int argc, char** argv) {
         test_retained_tape();
         test_paragraph_paint_only();
         test_paragraph_subpixel_translation();
+        test_paragraph_colors_inside_grapheme();
         test_gradient_masks_and_bitmaps();
         test_singular_gradient_mask();
         test_canvas_html(nullptr);
