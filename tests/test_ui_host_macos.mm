@@ -384,8 +384,10 @@ void test_custom_text_input() {
     MacOsNativeHost host;
     SimWindow sim({240, 160});
     const auto canvas = sim.create_node(kNoNode, {.primitive = Canvas});
-    const auto container = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 240, 160)];
-    const auto window = make_human_window(NSMakeRect(80, 90, 240, 160), container);
+    const auto content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 340, 260)];
+    const auto container = [[NSView alloc] initWithFrame:NSMakeRect(29, 41, 240, 160)];
+    [content addSubview:container];
+    const auto window = make_human_window(NSMakeRect(80, 90, 340, 260), content);
     host.attach_to_view((__bridge void*)container);
     host.apply(sim.commit());
 

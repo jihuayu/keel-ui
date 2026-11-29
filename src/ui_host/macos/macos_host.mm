@@ -50,9 +50,9 @@ NSAttributedString* attributed_text(std::u16string_view text) {
     return [[NSAttributedString alloc] initWithString:string];
 }
 
-NSRect content_rect(NSView* content, kovar::ui::Rect rect) {
-    const auto bounds = content.bounds;
-    const auto y = content.flipped ? NSMinY(bounds) + rect.y : NSMaxY(bounds) - rect.y - rect.h;
+NSRect host_rect(NSView* root, kovar::ui::Rect rect) {
+    const auto bounds = root.bounds;
+    const auto y = root.flipped ? NSMinY(bounds) + rect.y : NSMaxY(bounds) - rect.y - rect.h;
     return NSMakeRect(NSMinX(bounds) + rect.x, y, rect.w, rect.h);
 }
 } // namespace
@@ -60,6 +60,7 @@ NSRect content_rect(NSView* content, kovar::ui::Rect rect) {
 @interface KovarTextInputView : KovarFlippedView<NSTextInputClient> {
 @public
     std::shared_ptr<const kovar::ui::TextInputClient> client;
+    __weak NSView* hostRoot;
 }
 - (BOOL)showTextDefinition:(kovar::ui::Utf16Range)range;
 @end
@@ -134,38 +135,40 @@ NSRect content_rect(NSView* content, kovar::ui::Rect rect) {
 - (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actual {
     const auto requested = text_range(range);
     if (actual) *actual = NSMakeRange(NSNotFound, 0);
+    const auto active = client;
     NSWindow* window = self.window;
-    NSView* content = window.contentView;
-    if (!client || !requested || !content) return NSZeroRect;
-    const auto bounds = client->bounds_for_range(*requested);
-    if (!bounds) return NSZeroRect;
+    NSView* root = hostRoot;
+    if (!active || !requested || !window || root.window != window) return NSZeroRect;
+    const auto bounds = active->bounds_for_range(*requested);
+    if (!bounds || client != active || self.window != window) return NSZeroRect;
     if (actual) *actual = range;
-    return [window convertRectToScreen:[content convertRect:content_rect(content, *bounds) toView:nil]];
+    return [window convertRectToScreen:[root convertRect:host_rect(root, *bounds) toView:nil]];
 }
 - (NSUInteger)characterIndexForPoint:(NSPoint)point {
+    const auto active = client;
     NSWindow* window = self.window;
-    NSView* content = window.contentView;
-    if (!client || !content) return NSNotFound;
-    const auto local = [content convertPoint:[window convertPointFromScreen:point] fromView:nil];
-    const auto bounds = content.bounds;
-    const auto index = client->character_index_at({
+    NSView* root = hostRoot;
+    if (!active || !window || root.window != window) return NSNotFound;
+    const auto local = [root convertPoint:[window convertPointFromScreen:point] fromView:nil];
+    const auto bounds = root.bounds;
+    const auto index = active->character_index_at({
         static_cast<float>(local.x - NSMinX(bounds)),
-        static_cast<float>(content.flipped ? local.y - NSMinY(bounds) : NSMaxY(bounds) - local.y)});
-    return index ? static_cast<NSUInteger>(*index) : NSNotFound;
+        static_cast<float>(root.flipped ? local.y - NSMinY(bounds) : NSMaxY(bounds) - local.y)});
+    return index && client == active && self.window == window ? static_cast<NSUInteger>(*index) : NSNotFound;
 }
 - (BOOL)showTextDefinition:(kovar::ui::Utf16Range)range {
     const auto active = client;
     NSWindow* window = self.window;
-    NSView* content = window.contentView;
-    if (!active || !content || range.start >= range.end) return NO;
+    NSView* root = hostRoot;
+    if (!active || !window || root.window != window || range.start >= range.end) return NO;
     const auto text = active->text_for_range(range);
     if (text.empty() || client != active || self.window != window) return NO;
     const auto rect = active->bounds_for_range(range);
     if (!rect || client != active || self.window != window) return NO;
-    const auto anchor = content_rect(content, *rect);
-    const auto baseline = NSMakePoint(NSMinX(anchor), content.flipped ? NSMaxY(anchor) : NSMinY(anchor));
+    const auto anchor = host_rect(root, *rect);
+    const auto baseline = NSMakePoint(NSMinX(anchor), root.flipped ? NSMaxY(anchor) : NSMinY(anchor));
     [self showDefinitionForAttributedString:attributed_text(text)
-                                    atPoint:[self convertPoint:baseline fromView:content]];
+                                    atPoint:[self convertPoint:baseline fromView:root]];
     return YES;
 }
 - (void)quickLookWithEvent:(NSEvent*)event {
@@ -755,6 +758,7 @@ struct MacOsNativeHost::State {
         NSString* label = copy_string(batch.string(create.name));
         Node node;
         node.view = make_view(kind);
+        if (auto* view = text_input_view(node.view)) view->hostRoot = root.view;
         node.kind = kind;
         node.role = role;
         node.parent = create.placement.parent;
@@ -883,6 +887,7 @@ void MacOsNativeHost::attach_to_view(void* parent_view) {
     }
     const LayerTransaction transaction;
     for (const auto& entry : state_->nodes) entry.second.apply_transform();
+    state_->refresh_text_input_geometry();
 }
 
 bool MacOsNativeHost::bind_text_input(NodeId id, std::shared_ptr<const ui::TextInputClient> client) {
