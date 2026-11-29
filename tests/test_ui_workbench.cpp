@@ -257,6 +257,48 @@ void dock_close_during_blur() {
     check(dock.active_tab(group) == replacement && focused == dock.tab_panel(replacement));
 }
 
+void dock_close_unmounts_on_blur_exception() {
+    for (const bool focus_button : {true, false}) {
+        SimWindow window({400, 300});
+        DockArea dock(window, kNoNode, {400, 300});
+        const auto group = dock.root_group();
+        const auto tab = dock.add_tab(group, "Closing");
+        const auto replacement = dock.add_tab(group, "Remaining");
+        const auto panel = dock.tab_panel(tab);
+        const auto body = window.layout().node(panel).parent;
+        const auto group_node = window.layout().node(body).parent;
+        const auto bar = window.layout().node(group_node).first_child;
+        const auto button = window.layout().node(bar).first_child;
+        const auto target = focus_button ? button : panel;
+        window.on_input_event(target, [](SimWindow&, NodeId, const InputEvent& event) {
+            if (const auto* focus = std::get_if<FocusEvent>(&event); focus && !focus->focused)
+                throw std::invalid_argument("blur failed");
+            return false;
+        });
+        (void)window.commit();
+        check(window.focus_input(target));
+
+        try {
+            dock.close(tab);
+            check(false);
+        } catch (const std::invalid_argument& error) {
+            check(std::string_view(error.what()) == "blur failed");
+        }
+        check(!dock.group_of(tab) && dock.active_tab(group) == replacement);
+        check(!window.layout().contains(button) && !window.layout().contains(panel));
+
+        const auto batch = window.commit();
+        bool removed_button = false, removed_panel = false;
+        for (uint32_t i = 0; i < batch.size(); ++i) {
+            const auto op = batch.op(i);
+            if (op.opcode != KOVAR_MOUNT_REMOVE_NODE) continue;
+            removed_button |= op.node_id == button;
+            removed_panel |= op.node_id == panel;
+        }
+        check(removed_button && removed_panel);
+    }
+}
+
 void dock_area() {
     SimWindow window({900, 600});
     NodeId focused = kNoNode;
@@ -621,6 +663,7 @@ int main() {
         dock_mount_reentrancy();
         dock_move_focus();
         dock_close_during_blur();
+        dock_close_unmounts_on_blur_exception();
         dock_area();
         code_editor();
         code_editor_long_line();

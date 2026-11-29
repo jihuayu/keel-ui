@@ -1,5 +1,6 @@
 #include "workbench_layout.hpp"
 
+#include <exception>
 #include <list>
 #include <unordered_map>
 #include <variant>
@@ -389,10 +390,20 @@ bool DockArea::close(DockTabId id) {
     if (d.dragged == id) d.dragged.reset();
     // Unregister before unmount can dispatch blur, while keeping the content alive.
     const auto closing = d.tabs.extract(it);
-    unmount(d.window, closing.mapped().mount.button);
-    unmount(d.window, closing.mapped().mount.panel);
+    // Input handlers can throw after a node has been removed.
+    std::exception_ptr unmount_error;
+    const auto remove_tab_node = [&](NodeId node) {
+        try {
+            unmount(d.window, node);
+        } catch (...) {
+            if (!unmount_error) unmount_error = std::current_exception();
+        }
+    };
+    remove_tab_node(closing.mapped().mount.button);
+    remove_tab_node(closing.mapped().mount.panel);
     if (const auto* remaining = d.group(group_id); remaining && remaining->tabs.empty()) d.prune(group_id);
     d.layout();
+    if (unmount_error) std::rethrow_exception(unmount_error);
     if (held_focus) d.recover_focus(active_tab(group_id));
     return true;
 }
