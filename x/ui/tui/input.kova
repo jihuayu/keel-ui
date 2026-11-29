@@ -152,7 +152,7 @@ fn normalize_paste(text: String) -> String {
                 index += 1
             }
             unsafe { keel_buf_push_byte(buffer, 10) }
-        } else if byte == 9 || (byte >= 32 && byte != 127) {
+        } else if byte == 9 || byte == 10 || (byte >= 32 && byte != 127) {
             unsafe { keel_buf_push_byte(buffer, byte) }
         }
         index += 1

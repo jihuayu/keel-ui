@@ -79,6 +79,12 @@ fn bracketed_paste_is_streaming() -> void {
     assert_eq(end.index_get(1).key, KeyCode.Enter)
     assert_eq(parser.in_paste(), false)
 
+    let lf = parser.feed(esc ++ "[200~first\n\nlast\n" ++ esc ++ "[201~")
+    defer lf.destroy()
+    assert_eq(lf.len(), 1)
+    assert_eq(lf.index_get(0).kind, InputEventKind.Paste)
+    assert_eq(lf.index_get(0).text, "first\n\nlast\n")
+
     let _ = parser.feed(esc ++ "[200~incomplete")
     assert_eq(parser.in_paste(), true)
     assert_eq(parser.flush().len(), 0)
