@@ -668,7 +668,7 @@ private:
             const auto& callback = unit_.callback_imports[event.callback_idx];
             if (callback.role == CallbackRole::EventInput &&
                 event.event_id >= static_cast<uint32_t>(BuiltinEventId::Key) &&
-                event.event_id <= static_cast<uint32_t>(BuiltinEventId::Drop)) continue;
+                event.event_id <= static_cast<uint32_t>(BuiltinEventId::TextInput)) continue;
             require(callback.role == CallbackRole::EventVoid, "invalid SSR event callback role");
             require(events.emplace(event.event_id, &callback).second, "duplicate SSR event ID");
         }

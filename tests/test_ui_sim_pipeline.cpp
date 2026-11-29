@@ -1672,6 +1672,51 @@ void test_rich_hir_input() {
     check(sim.key_event({Key::Enter}) && keys == 1);
 }
 
+void test_rich_focus_and_text_input() {
+    SimWindow sim({100, 80});
+    const auto root = sim.create_node(kNoNode, {});
+    const auto first = sim.create_node(root, {});
+    const auto second = sim.create_node(root, {.primitive = PrimitiveKind::Text});
+    (void)sim.commit();
+    std::vector<std::pair<NodeId, bool>> focus;
+    sim.on_input_event(root, [&](SimWindow&, NodeId id, const InputEvent& event) {
+        check(id == root);
+        if (const auto* change = std::get_if<FocusEvent>(&event))
+            focus.emplace_back(change->target, change->focused);
+        return false;
+    });
+    std::vector<std::u16string> text;
+    sim.on_input_event(first, [&](SimWindow& window, NodeId id, const InputEvent& event) {
+        if (const auto* key = std::get_if<KeyEvent>(&event); key && key->key == Key::Tab)
+            return window.focus_input(second);
+        if (const auto* step = std::get_if<TextInputStep>(&event)) {
+            check(id == first && step->kind == TextInputStep::Kind::Replace && !step->replacement);
+            text.emplace_back(step->text);
+            return true;
+        }
+        return false;
+    });
+
+    check(sim.focus_input(first) && sim.focus_input(first));
+    check(focus == (std::vector<std::pair<NodeId, bool>>{{first, true}}));
+    check(sim.step_text_input({.kind = TextInputStep::Kind::Replace, .text = u"你好"}));
+    constexpr auto supplementary = static_cast<Key>(0x1f600);
+    check(!sim.key_event({supplementary}, false));
+    check(sim.key_event({supplementary}));
+    check(text == (std::vector<std::u16string>{u"你好", u"😀"}));
+    check(sim.key_event({Key::Tab}));
+    sim.on_input_event(second, [](SimWindow& window, NodeId id, const InputEvent& event) {
+        if (std::holds_alternative<TextInputStep>(event)) window.set_text(id, "observed");
+        return false;
+    });
+    check(!sim.key_event({static_cast<Key>('a')}));
+    check(sim.layout().node(second).text == "observed" && sim.last_batch().size() > 0);
+    check(sim.focus_input(kNoNode));
+    check(focus == (std::vector<std::pair<NodeId, bool>>{
+        {first, true}, {first, false}, {second, true}, {second, false}}));
+    check(!sim.step_text_input({.kind = TextInputStep::Kind::Replace, .text = u"unfocused"}));
+}
+
 void test_sim_text_input() {
     AgentLifecycleFixture fixture;
     auto& sim = fixture.sim;
@@ -1759,11 +1804,21 @@ void test_sim_text_input() {
     check(sim.step_text_input({.kind = Replace, .replacement = mark, .text = u"您好"}));
     check(text == u"😀您好" && !client->composing());
     check(hit().at("ok").flag() && fixture.dispatches == 1 && text == u"😀您好!");
-    sim.on_input_event(canvas, [](SimWindow&, NodeId, const InputEvent& event) {
-        return std::get<KeyEvent>(event).key == Key::Backspace;
+    unsigned translated = 0;
+    bool consume_text = true;
+    sim.on_input_event(canvas, [&](SimWindow&, NodeId id, const InputEvent& event) {
+        check(id == canvas);
+        if (const auto* key = std::get_if<KeyEvent>(&event)) return key->key == Key::Backspace;
+        const auto& step = std::get<TextInputStep>(event);
+        check(step.kind == Newline);
+        ++translated;
+        return consume_text;
     });
-    check(sim.key_event({Key::Backspace}) && text == u"😀您好!");
-    check(sim.key_event({Key::Enter}) && text == u"😀您好!\n");
+    check(sim.key_event({Key::Backspace}) && text == u"😀您好!" && translated == 0);
+    check(!sim.key_event({Key::Enter}, false) && text == u"😀您好!" && translated == 0);
+    check(sim.key_event({Key::Enter}) && text == u"😀您好!" && translated == 1);
+    consume_text = false;
+    check(sim.key_event({Key::Enter}) && text == u"😀您好!\n" && translated == 2);
     sim.on_input_event(canvas, {});
     check(sim.step_text_input({.kind = DeleteBackward}) && text == u"😀您好!");
     check(sim.step_text_input({.kind = DeleteForward}) && text == u"😀您好!");
@@ -2366,6 +2421,7 @@ int main(int argc, char** argv) {
     test_rich_hir_input();
     test_cursor_composition();
     test_transfer_service();
+    test_rich_focus_and_text_input();
     test_sim_text_input();
     test_settings_agent_full_loop();
     test_settings_agent_denied_and_expired();

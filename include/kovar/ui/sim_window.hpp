@@ -68,9 +68,6 @@ inline constexpr size_t kMaxTransferBytes = 64 * 1024 * 1024;
 [[nodiscard]] std::optional<TransferBytes> encode_transfer(const TransferData& data);
 [[nodiscard]] std::optional<TransferData> decode_transfer(std::span<const uint8_t> bytes);
 
-using InputEvent = std::variant<KeyEvent, PointerEvent, WheelEvent, ContextMenuEvent, DropEvent>;
-using InputHandler = std::function<bool(SimWindow&, NodeId, const InputEvent&)>;
-
 // The mounted surface owns the document, selection and rendering of preedit.
 // All offsets are half-open UTF-16 code units. Geometry is in logical units
 // from the top left of the host content area, after layout, scrolling and scale.
@@ -118,6 +115,16 @@ struct TextInputStep {
     std::u16string_view text;
     Utf16Range selected_in_preedit;
 };
+
+struct FocusEvent {
+    NodeId target;
+    bool focused;
+};
+
+// TextInputStep borrows its text for the duration of the dispatch.
+using InputEvent = std::variant<KeyEvent, PointerEvent, WheelEvent, ContextMenuEvent, DropEvent,
+                                FocusEvent, TextInputStep>;
+using InputHandler = std::function<bool(SimWindow&, NodeId, const InputEvent&)>;
 
 enum class EventKind : uint8_t { Click, Input, Scroll };
 
@@ -233,6 +240,7 @@ public:
     // Rich events bubble from the hit/focused node until consumed.
     // Pointer positions are logical host coordinates relative to the content origin.
     void on_input_event(NodeId id, InputHandler handler);
+    // Pass kNoNode to clear rich input focus. Focus changes bubble from their target.
     bool focus_input(NodeId id);
     [[nodiscard]] NodeId hit_test(float x, float y) const;
     // Cursor metadata is delivered alongside the render batch by the scene
@@ -256,6 +264,7 @@ public:
     void bind_text_input(NodeId id, std::shared_ptr<const TextInputClient> client);
     bool focus_text_input(NodeId id);
     [[nodiscard]] std::shared_ptr<const TextInputClient> focused_text_input() const;
+    // Routes translated text before applying an unconsumed step to the focused client.
     bool step_text_input(TextInputStep step);
 
     [[nodiscard]] SimClock& clock() noexcept;
