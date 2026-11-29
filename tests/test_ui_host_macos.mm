@@ -395,6 +395,8 @@ void test_custom_text_input() {
     std::u16string text;
     float caret_y = 30;
     unsigned commands = 0;
+    bool detach_on_text_query = false;
+    std::weak_ptr<const TextInputClient> bound_surface;
     auto surface = std::make_shared<TextInputClient>(TextInputClient{
         .replace_text = [&](auto range, auto value) { replacement = range; text = value; mark.reset(); },
         .set_marked_text = [&](auto range, auto value, kovar::ui::Utf16Range local) {
@@ -410,7 +412,13 @@ void test_custom_text_input() {
         .delete_forward = [&] { commands |= 4; },
         .selection = [&] { return TextSelection{selected.end, selected.start}; },
         .marked_range = [&] { return mark; },
-        .text_for_range = [&](kovar::ui::Utf16Range range) { return text.substr(range.start - 2, range.end - range.start); },
+        .text_for_range = [&](kovar::ui::Utf16Range range) {
+            if (detach_on_text_query) {
+                check(host.bind_text_input(canvas, nullptr));
+                check(!bound_surface.expired(), "the lookup retains its client during the callback");
+            }
+            return text.substr(range.start - 2, range.end - range.start);
+        },
         .bounds_for_range = [&](kovar::ui::Utf16Range range) -> std::optional<kovar::ui::Rect> {
             if (range.start < 2) return {};
             return kovar::ui::Rect{15, caret_y, 4, 12};
@@ -468,7 +476,11 @@ void test_custom_text_input() {
     [input doCommandBySelector:@selector(deleteBackward:)];
     [input doCommandBySelector:@selector(deleteForward:)];
     check(commands == 7);
-    check(host.bind_text_input(canvas, nullptr) && window.firstResponder != native(host, canvas));
+    bound_surface = surface;
+    surface.reset();
+    detach_on_text_query = true;
+    check(!host.show_text_definition(canvas, {2, 4}));
+    check(bound_surface.expired() && window.firstResponder != native(host, canvas));
     [window close];
 }
 

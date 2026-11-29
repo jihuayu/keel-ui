@@ -154,12 +154,14 @@ NSRect content_rect(NSView* content, kovar::ui::Rect rect) {
     return index ? static_cast<NSUInteger>(*index) : NSNotFound;
 }
 - (BOOL)showTextDefinition:(kovar::ui::Utf16Range)range {
-    NSView* content = self.window.contentView;
-    if (!client || !content || range.start >= range.end) return NO;
-    const auto text = client->text_for_range(range);
-    if (text.empty()) return NO;
-    const auto rect = client->bounds_for_range(range);
-    if (!rect) return NO;
+    const auto active = client;
+    NSWindow* window = self.window;
+    NSView* content = window.contentView;
+    if (!active || !content || range.start >= range.end) return NO;
+    const auto text = active->text_for_range(range);
+    if (text.empty() || client != active || self.window != window) return NO;
+    const auto rect = active->bounds_for_range(range);
+    if (!rect || client != active || self.window != window) return NO;
     const auto anchor = content_rect(content, *rect);
     const auto baseline = NSMakePoint(NSMinX(anchor), content.flipped ? NSMaxY(anchor) : NSMinY(anchor));
     [self showDefinitionForAttributedString:attributed_text(text)
@@ -167,17 +169,23 @@ NSRect content_rect(NSView* content, kovar::ui::Rect rect) {
     return YES;
 }
 - (void)quickLookWithEvent:(NSEvent*)event {
-    if (client && self.window) {
-        const auto point = [self.window convertPointToScreen:event.locationInWindow];
+    const auto active = client;
+    NSWindow* window = self.window;
+    if (active && window) {
+        const auto point = [window convertPointToScreen:event.locationInWindow];
         const auto index = [self characterIndexForPoint:point];
+        if (client != active || self.window != window) return;
         if (index != NSNotFound) {
-            const auto selected = client->selection().range();
+            const auto selected = active->selection().range();
+            if (client != active || self.window != window) return;
             if (index >= selected.start && index < selected.end && [self showTextDefinition:selected]) return;
+            if (client != active || self.window != window) return;
             constexpr uint32_t context = 64;
             const auto offset = static_cast<uint32_t>(index);
             const auto start = offset > context ? offset - context : 0;
             const auto end = offset + std::min(context, std::numeric_limits<uint32_t>::max() - offset);
-            const auto text = client->text_for_range({start, end});
+            const auto text = active->text_for_range({start, end});
+            if (client != active || self.window != window) return;
             if (offset - start < text.size()) {
                 auto word = [attributed_text(text) doubleClickAtIndex:offset - start];
                 if (word.location != NSNotFound) {
@@ -900,7 +908,9 @@ bool MacOsNativeHost::focus_text_input(NodeId id) {
 
 bool MacOsNativeHost::show_text_definition(NodeId id, ui::Utf16Range range) {
     require_main_thread();
-    return [text_input_view((__bridge NSView*)native_view_of(id)) showTextDefinition:range];
+    KovarTextInputView* view __attribute__((objc_precise_lifetime)) =
+        text_input_view((__bridge NSView*)native_view_of(id));
+    return [view showTextDefinition:range];
 }
 
 void MacOsNativeHost::set_human_editing(bool editing) noexcept {
