@@ -16,8 +16,10 @@
 #include <iostream>
 #include <memory>
 #include <new>
+#include <semaphore>
 #include <source_location>
 #include <sstream>
+#include <thread>
 #include <utility>
 #if defined(_WIN32)
 #include <malloc.h>
@@ -1075,6 +1077,37 @@ void test_virtual_accessibility() {
     sim.remove_node(scroll);
     (void)sim.commit();
     check(!scene->contains(canvas));
+}
+
+void test_owned_virtual_accessibility_lifetime() {
+    std::shared_ptr<VirtualAccessibilityScene> scene;
+    {
+        LayoutPipeline layout({120, 80});
+        std::binary_semaphore entered{0}, proceed{0};
+        const auto surface = layout.create_node(kNoNode, {.primitive = PrimitiveKind::Canvas,
+            .virtual_accessibility = [&] {
+                check(scene->active() && !scene->empty());
+                entered.release();
+                check(proceed.try_acquire_for(std::chrono::seconds(5)), "provider did not resume");
+                return std::vector<VirtualAccessNode>{{.stable_key = "retired", .role = Role::Text,
+                    .label = "Old content", .bounds_in_surface = {0, 0, 10, 10}}};
+            }});
+        const OwnedMountBatch batch(layout.commit());
+        scene = batch.view().virtual_accessibility();
+        std::vector<ProjectedAccessNode> fragments;
+        std::jthread host([&] {
+            scene->set_active(true);
+            fragments = scene->project(surface);
+        });
+        check(entered.try_acquire_for(std::chrono::seconds(5)), "host did not inspect the surface");
+        layout.remove_node(surface);
+        (void)layout.commit();
+        proceed.release();
+        host.join();
+        check(fragments.empty() && !scene->contains(surface));
+    }
+    scene->set_active(true);
+    check(!scene->active() && scene->empty());
 }
 
 void test_agent_virtual_accessibility() {
@@ -2745,6 +2778,7 @@ int main(int argc, char** argv) {
     test_mount_abi();
     test_accessibility_metadata();
     test_virtual_accessibility();
+    test_owned_virtual_accessibility_lifetime();
     test_agent_virtual_accessibility();
     test_hir_virtual_accessibility();
     test_dirty_tiers();

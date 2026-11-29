@@ -2,8 +2,10 @@
 
 #include "kovar/ui/mount_batch.hpp"
 
+#include <atomic>
 #include <functional>
 #include <map>
+#include <mutex>
 
 namespace kovar::ui {
 
@@ -25,13 +27,14 @@ struct ProjectedAccessNode {
     Rect bounds; // Clipped viewport coordinates in logical units.
 };
 
-// Shared in-process by a layout and its host. Like the view callbacks, the
-// scene is UI-thread confined. Owning a MountBatch only extends its lifetime.
+// Shared in-process by a layout and its host, including across OwnedMountBatch
+// handoffs. Access to registrations and geometry is synchronized. The host
+// executes provider and activity callbacks on the window's UI thread.
 class VirtualAccessibilityScene {
 public:
-    [[nodiscard]] bool active() const noexcept { return active_; }
-    [[nodiscard]] bool empty() const noexcept { return surfaces_.empty(); }
-    [[nodiscard]] bool contains(NodeId surface) const { return surfaces_.contains(surface); }
+    [[nodiscard]] bool active() const noexcept { return active_.load(); }
+    [[nodiscard]] bool empty() const;
+    [[nodiscard]] bool contains(NodeId surface) const;
     [[nodiscard]] std::vector<NodeId> surfaces() const;
     void set_active(bool active);
     // Runtimes can publish these transitions into a window-scoped Rx<bool>.
@@ -46,12 +49,16 @@ private:
         Rect clip{};
     };
 
+    void close();
     void set_provider(NodeId surface, VirtualAccessibilityProvider provider);
+    void remove_provider(NodeId surface);
     void update_geometry(NodeId surface, Composite transform, Rect clip);
 
+    mutable std::mutex mutex_;
     std::map<NodeId, Surface> surfaces_;
     std::shared_ptr<const std::function<void(bool)>> activity_handler_;
-    bool active_ = false;
+    std::atomic<bool> active_{false};
+    bool closed_ = false;
     mutable bool projecting_ = false;
 };
 

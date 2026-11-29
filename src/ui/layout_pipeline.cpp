@@ -441,9 +441,7 @@ NodeId LayoutPipeline::create_node(NodeId parent, NodeSpec spec, NodeId before) 
 
 LayoutPipeline::~LayoutPipeline() {
     // Native hosts can retain the sidecar after the originating scene closes.
-    accessibility_->surfaces_.clear();
-    accessibility_->activity_handler_.reset();
-    accessibility_->active_ = false;
+    accessibility_->close();
 }
 
 void LayoutPipeline::set_virtual_accessibility(NodeId id, VirtualAccessibilityProvider provider) {
@@ -495,7 +493,7 @@ void LayoutPipeline::retire_subtree(NodeId id) {
         retire_subtree(child);
     }
     n.removed = true;
-    if (n.has_virtual_accessibility) accessibility_->surfaces_.erase(id);
+    if (n.has_virtual_accessibility) accessibility_->remove_provider(id);
     overflow_count_ -= n.overflow;
     overlap_count_ -= n.overlap;
     retired_.push_back(id);

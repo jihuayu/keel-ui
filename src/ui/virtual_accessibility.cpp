@@ -3,56 +3,117 @@
 #include <algorithm>
 #include <cmath>
 #include <unordered_set>
+#include <utility>
 
 namespace kovar::ui {
 
+bool VirtualAccessibilityScene::empty() const {
+    const std::lock_guard lock(mutex_);
+    return surfaces_.empty();
+}
+
+bool VirtualAccessibilityScene::contains(NodeId surface) const {
+    const std::lock_guard lock(mutex_);
+    return surfaces_.contains(surface);
+}
+
 std::vector<NodeId> VirtualAccessibilityScene::surfaces() const {
     std::vector<NodeId> ids;
-    if (!active_) return ids;
+    if (!active()) return ids;
+    const std::lock_guard lock(mutex_);
+    if (!active()) return ids;
     ids.reserve(surfaces_.size());
     for (const auto& [id, surface] : surfaces_) ids.push_back(id);
     return ids;
 }
 
-void VirtualAccessibilityScene::set_active(bool active) {
-    if (active_ == active) return;
-    active_ = active;
-    if (const auto handler = activity_handler_) (*handler)(active);
+void VirtualAccessibilityScene::set_active(bool enabled) {
+    std::shared_ptr<const std::function<void(bool)>> handler;
+    {
+        const std::lock_guard lock(mutex_);
+        if (closed_ || active() == enabled) return;
+        active_.store(enabled);
+        handler = activity_handler_;
+    }
+    if (handler) (*handler)(enabled);
 }
 
 void VirtualAccessibilityScene::on_activity(std::function<void(bool)> handler) {
-    activity_handler_ = handler ? std::make_shared<const std::function<void(bool)>>(std::move(handler)) : nullptr;
-    if (const auto current = activity_handler_) (*current)(active_);
+    auto current = handler ? std::make_shared<const std::function<void(bool)>>(std::move(handler)) : nullptr;
+    std::shared_ptr<const std::function<void(bool)>> previous;
+    bool enabled;
+    {
+        const std::lock_guard lock(mutex_);
+        if (closed_) return;
+        previous = std::exchange(activity_handler_, current);
+        enabled = active();
+    }
+    if (current) (*current)(enabled);
+}
+
+void VirtualAccessibilityScene::close() {
+    decltype(surfaces_) retired;
+    decltype(activity_handler_) handler;
+    {
+        const std::lock_guard lock(mutex_);
+        closed_ = true;
+        active_.store(false);
+        retired.swap(surfaces_);
+        handler = std::move(activity_handler_);
+    }
 }
 
 void VirtualAccessibilityScene::set_provider(NodeId surface, VirtualAccessibilityProvider provider) {
-    if (provider) {
-        auto shared = std::make_shared<const VirtualAccessibilityProvider>(std::move(provider));
-        surfaces_[surface].provider = std::move(shared);
-    } else {
-        surfaces_.erase(surface);
+    if (!provider) {
+        remove_provider(surface);
+        return;
+    }
+    auto shared = std::make_shared<const VirtualAccessibilityProvider>(std::move(provider));
+    {
+        const std::lock_guard lock(mutex_);
+        shared.swap(surfaces_[surface].provider);
+    }
+}
+
+void VirtualAccessibilityScene::remove_provider(NodeId surface) {
+    decltype(surfaces_)::node_type retired;
+    {
+        const std::lock_guard lock(mutex_);
+        retired = surfaces_.extract(surface);
     }
 }
 
 void VirtualAccessibilityScene::update_geometry(NodeId surface, Composite transform, Rect clip) {
+    const std::lock_guard lock(mutex_);
     auto& entry = surfaces_.at(surface);
     entry.transform = transform;
     entry.clip = clip;
 }
 
 std::vector<ProjectedAccessNode> VirtualAccessibilityScene::project(NodeId surface) const {
-    if (!active_ || projecting_) return {};
-    const auto found = surfaces_.find(surface);
-    if (found == surfaces_.end() || found->second.clip.w <= 0 || found->second.clip.h <= 0) return {};
-    const auto entry = found->second;
+    if (!active()) return {};
+    Surface entry;
+    {
+        const std::lock_guard lock(mutex_);
+        const auto found = surfaces_.find(surface);
+        if (!active() || projecting_ || found == surfaces_.end() ||
+            found->second.clip.w <= 0 || found->second.clip.h <= 0) return {};
+        entry = found->second;
+        projecting_ = true;
+    }
     struct Projection {
-        bool& in_progress;
-        ~Projection() { in_progress = false; }
-    } projection{projecting_};
-    projecting_ = true;
+        const VirtualAccessibilityScene& scene;
+        ~Projection() {
+            const std::lock_guard lock(scene.mutex_);
+            scene.projecting_ = false;
+        }
+    } projection{*this};
     auto descriptors = (*entry.provider)();
-    const auto current = surfaces_.find(surface);
-    if (!active_ || current == surfaces_.end() || current->second.provider != entry.provider) return {};
+    {
+        const std::lock_guard lock(mutex_);
+        const auto found = surfaces_.find(surface);
+        if (!active() || found == surfaces_.end() || found->second.provider != entry.provider) return {};
+    }
 
     std::unordered_set<std::string_view> keys;
     keys.reserve(descriptors.size());
