@@ -2266,8 +2266,12 @@ struct Gtk4NativeHost::Impl {
             const auto found = nodes.find(focused);
             return found != nodes.end() && found->second.text_input == client;
         };
-        if (client && still_bound() && client->composing() && still_bound()) {
-            client->set_marked_text(std::nullopt, u"", {});
+        try {
+            if (client && still_bound() && client->composing() && still_bound()) {
+                client->set_marked_text(std::nullopt, u"", {});
+            }
+        } catch (...) {
+            // Text callbacks must not unwind through native teardown.
         }
     }
 #endif

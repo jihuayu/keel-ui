@@ -12,6 +12,7 @@
 #include <iostream>
 #include <source_location>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -954,6 +955,9 @@ void test_custom_text_input() {
     Rect caret{22, 31, 2, 14};
     unsigned cancels = 0;
     bool detach_on_mark_query = false;
+    bool throw_on_mark_query = false;
+    bool throw_on_cancel = false;
+    unsigned teardown_exceptions = 0;
     auto client = std::make_shared<TextInputClient>(TextInputClient{
         .replace_text = [&](auto range, auto value) {
             check(!range && mark == Utf16Range{2, 5});
@@ -962,6 +966,10 @@ void test_custom_text_input() {
         },
         .set_marked_text = [&](auto range, auto value, Utf16Range local) {
             check(!range);
+            if (throw_on_cancel && value.empty()) {
+                ++teardown_exceptions;
+                throw std::runtime_error("text cancellation failed");
+            }
             selected = local;
             text = value;
             if (text.empty()) {
@@ -977,6 +985,10 @@ void test_custom_text_input() {
         .delete_forward = [] {},
         .selection = [] { return TextSelection{2, 4}; },
         .marked_range = [&] {
+            if (throw_on_mark_query) {
+                ++teardown_exceptions;
+                throw std::runtime_error("marked range query failed");
+            }
             const auto result = mark;
             if (detach_on_mark_query) check(host.bind_text_input(canvas, nullptr));
             return result;
@@ -1068,6 +1080,21 @@ void test_custom_text_input() {
     check(host.focus_text_input(canvas) && !host.has_marked_text());
     host.shutdown_native();
     check(cancels == 3);
+
+    for (bool query_throws : {true, false}) {
+        check(host.initialize_native() && host.native_input_context(canvas));
+        host.present_native();
+        gtk_test_widget_wait_for_draw(host.native_window());
+        check(host.focus_text_input(canvas));
+        client->set_marked_text(std::nullopt, u"你好", {2, 2});
+        throw_on_mark_query = query_throws;
+        throw_on_cancel = !query_throws;
+        host.shutdown_native();
+        check(!host.native_ready() && !host.native_window() && !host.native_input_context(canvas));
+        check(teardown_exceptions == (query_throws ? 1u : 2u));
+        throw_on_mark_query = false;
+        throw_on_cancel = false;
+    }
 }
 #endif
 
