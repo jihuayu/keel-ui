@@ -926,7 +926,7 @@ void test_custom_text_input() {
     const auto canvas = sim.create_node(kNoNode, {.primitive = PrimitiveKind::Canvas});
     Win32NativeHost host;
     host.apply(sim.commit());
-    std::optional<TextRange> mark;
+    std::optional<Utf16Range> mark;
     std::u16string text;
     Rect caret{16, 24, 2, 10};
     unsigned commands = 0;
@@ -937,13 +937,13 @@ void test_custom_text_input() {
             text = value;
             mark.reset();
         },
-        .set_marked_text = [&](auto, auto value, TextRange) {
+        .set_marked_text = [&](auto, auto value, Utf16Range) {
             text = value;
             if (text.empty()) {
                 ++cancels;
                 mark.reset();
             } else {
-                mark = TextRange{2, 2 + static_cast<uint32_t>(text.size())};
+                mark = Utf16Range{2, 2 + static_cast<uint32_t>(text.size())};
             }
         },
         .unmark_text = [&] { mark.reset(); },
@@ -952,9 +952,9 @@ void test_custom_text_input() {
         .delete_forward = [&] { commands |= 4; },
         .selection = [] { return TextSelection{2, 4}; },
         .marked_range = [&] { return mark; },
-        .text_for_range = [](TextRange) { return std::u16string{}; },
-        .bounds_for_range = [&](TextRange range) -> std::optional<Rect> {
-            check(range == TextRange{4, 4});
+        .text_for_range = [](Utf16Range) { return std::u16string{}; },
+        .bounds_for_range = [&](Utf16Range range) -> std::optional<Rect> {
+            check(range == Utf16Range{4, 4});
             return caret;
         },
         .character_index_at = [&](TextPoint point) -> std::optional<uint32_t> {
@@ -971,7 +971,7 @@ void test_custom_text_input() {
     const auto start = [&] {
         SendMessageW(window, WM_IME_STARTCOMPOSITION, 0, 0);
         client->set_marked_text(std::nullopt, u"\u4f60\U00020bb7", {1, 3});
-        check(host.text_input_composing(canvas) && mark == TextRange{2, 5});
+        check(host.text_input_composing(canvas) && mark == Utf16Range{2, 5});
     };
     start();
     auto* owner = host.text_input_context_owner(canvas);

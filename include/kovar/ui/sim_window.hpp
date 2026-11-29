@@ -21,15 +21,15 @@ using SignalId = uint32_t;
 // The mounted surface owns the document, selection and rendering of preedit.
 // All offsets are half-open UTF-16 code units. Geometry is in logical units
 // from the top left of the host content area, after layout, scrolling and scale.
-struct TextRange {
+struct Utf16Range {
     uint32_t start = 0, end = 0;
-    bool operator==(const TextRange&) const = default;
+    bool operator==(const Utf16Range&) const = default;
 };
 
 struct TextSelection {
     uint32_t anchor = 0, focus = 0;
-    [[nodiscard]] TextRange range() const noexcept {
-        return anchor <= focus ? TextRange{anchor, focus} : TextRange{focus, anchor};
+    [[nodiscard]] Utf16Range range() const noexcept {
+        return anchor <= focus ? Utf16Range{anchor, focus} : Utf16Range{focus, anchor};
     }
 };
 
@@ -40,13 +40,13 @@ struct TextPoint { float x, y; };
 // to set_marked_text is relative to the new preedit. Empty preedit restores the
 // original text and selection. Unmark accepts the current preedit as text.
 struct TextInputClient {
-    std::function<void(std::optional<TextRange>, std::u16string_view)> replace_text;
-    std::function<void(std::optional<TextRange>, std::u16string_view, TextRange)> set_marked_text;
+    std::function<void(std::optional<Utf16Range>, std::u16string_view)> replace_text;
+    std::function<void(std::optional<Utf16Range>, std::u16string_view, Utf16Range)> set_marked_text;
     std::function<void()> unmark_text, insert_newline, delete_backward, delete_forward;
     std::function<TextSelection()> selection;
-    std::function<std::optional<TextRange>()> marked_range;
-    std::function<std::u16string(TextRange)> text_for_range;
-    std::function<std::optional<Rect>(TextRange)> bounds_for_range;
+    std::function<std::optional<Utf16Range>()> marked_range;
+    std::function<std::u16string(Utf16Range)> text_for_range;
+    std::function<std::optional<Rect>(Utf16Range)> bounds_for_range;
     std::function<std::optional<uint32_t>(TextPoint)> character_index_at;
 
     [[nodiscard]] bool complete() const noexcept;
@@ -58,9 +58,9 @@ struct TextInputClient {
 struct TextInputStep {
     enum class Kind { SetMarked, Replace, Unmark, Newline, DeleteBackward, DeleteForward, Escape };
     Kind kind;
-    std::optional<TextRange> replacement;
+    std::optional<Utf16Range> replacement;
     std::u16string_view text;
-    TextRange selected_in_preedit;
+    Utf16Range selected_in_preedit;
 };
 
 enum class EventKind : uint8_t { Click, Input, Scroll };

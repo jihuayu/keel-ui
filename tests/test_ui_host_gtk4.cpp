@@ -948,18 +948,18 @@ void test_custom_text_input() {
     const auto canvas = sim.create_node(root, primitive_box(Canvas, 220, 80, Role::TextBox));
     Gtk4NativeHost host({300, 160});
     host.apply(sim.commit());
-    std::optional<TextRange> mark;
+    std::optional<Utf16Range> mark;
     std::u16string text;
-    TextRange selected;
+    Utf16Range selected;
     Rect caret{22, 31, 2, 14};
     unsigned cancels = 0;
     auto client = std::make_shared<TextInputClient>(TextInputClient{
         .replace_text = [&](auto range, auto value) {
-            check(!range && mark == TextRange{2, 5});
+            check(!range && mark == Utf16Range{2, 5});
             text = value;
             mark.reset();
         },
-        .set_marked_text = [&](auto range, auto value, TextRange local) {
+        .set_marked_text = [&](auto range, auto value, Utf16Range local) {
             check(!range);
             selected = local;
             text = value;
@@ -967,7 +967,7 @@ void test_custom_text_input() {
                 ++cancels;
                 mark.reset();
             } else {
-                mark = TextRange{2, 2 + static_cast<uint32_t>(text.size())};
+                mark = Utf16Range{2, 2 + static_cast<uint32_t>(text.size())};
             }
         },
         .unmark_text = [] {},
@@ -976,9 +976,9 @@ void test_custom_text_input() {
         .delete_forward = [] {},
         .selection = [] { return TextSelection{2, 4}; },
         .marked_range = [&] { return mark; },
-        .text_for_range = [](TextRange) { return std::u16string{}; },
-        .bounds_for_range = [&](TextRange range) -> std::optional<Rect> {
-            check(range == TextRange{4, 4});
+        .text_for_range = [](Utf16Range) { return std::u16string{}; },
+        .bounds_for_range = [&](Utf16Range range) -> std::optional<Rect> {
+            check(range == Utf16Range{4, 4});
             return caret;
         },
         .character_index_at = [](TextPoint) -> std::optional<uint32_t> { return {}; },
@@ -1009,12 +1009,12 @@ void test_custom_text_input() {
         static_cast<ImeState*>(g_object_get_data(G_OBJECT(context), "kovar-test-ime"))->anchor = *range;
     };
     g_signal_emit_by_name(im, "preedit-changed");
-    check(text == u"nihao" && selected == TextRange{3, 3});
+    check(text == u"nihao" && selected == Utf16Range{3, 3});
     check(host.has_marked_text() && host.text_input_composing(canvas) && !host.text_input_composing(root));
     ime.text = "𠮷好";
     ime.cursor = 1;
     g_signal_emit_by_name(im, "preedit-changed");
-    check(text == u"𠮷好" && selected == TextRange{2, 2} && mark == TextRange{2, 5});
+    check(text == u"𠮷好" && selected == Utf16Range{2, 2} && mark == Utf16Range{2, 5});
     const auto first_anchor = ime.anchor;
     caret.y += 12;
     host.apply(sim.commit());

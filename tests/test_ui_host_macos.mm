@@ -389,20 +389,20 @@ void test_custom_text_input() {
     host.attach_to_view((__bridge void*)container);
     host.apply(sim.commit());
 
-    std::optional<kovar::ui::TextRange> mark;
-    std::optional<kovar::ui::TextRange> replacement;
-    kovar::ui::TextRange selected{};
+    std::optional<kovar::ui::Utf16Range> mark;
+    std::optional<kovar::ui::Utf16Range> replacement;
+    kovar::ui::Utf16Range selected{};
     std::u16string text;
     float caret_y = 30;
     unsigned commands = 0;
     auto surface = std::make_shared<TextInputClient>(TextInputClient{
         .replace_text = [&](auto range, auto value) { replacement = range; text = value; mark.reset(); },
-        .set_marked_text = [&](auto range, auto value, kovar::ui::TextRange local) {
+        .set_marked_text = [&](auto range, auto value, kovar::ui::Utf16Range local) {
             replacement = range;
             text = value;
             selected = {local.start + 2, local.end + 2};
             if (value.empty()) mark.reset();
-            else mark = kovar::ui::TextRange{2, 2 + static_cast<uint32_t>(value.size())};
+            else mark = kovar::ui::Utf16Range{2, 2 + static_cast<uint32_t>(value.size())};
         },
         .unmark_text = [&] { mark.reset(); },
         .insert_newline = [&] { commands |= 1; },
@@ -410,8 +410,8 @@ void test_custom_text_input() {
         .delete_forward = [&] { commands |= 4; },
         .selection = [&] { return TextSelection{selected.end, selected.start}; },
         .marked_range = [&] { return mark; },
-        .text_for_range = [&](kovar::ui::TextRange range) { return text.substr(range.start - 2, range.end - range.start); },
-        .bounds_for_range = [&](kovar::ui::TextRange range) -> std::optional<kovar::ui::Rect> {
+        .text_for_range = [&](kovar::ui::Utf16Range range) { return text.substr(range.start - 2, range.end - range.start); },
+        .bounds_for_range = [&](kovar::ui::Utf16Range range) -> std::optional<kovar::ui::Rect> {
             if (range.start < 2) return {};
             return kovar::ui::Rect{15, caret_y, 4, 12};
         },
@@ -425,7 +425,7 @@ void test_custom_text_input() {
     check(window.firstResponder == native(host, canvas) && host.focused_editing_node() == canvas);
 
     [input setMarkedText:@"nihao" selectedRange:NSMakeRange(2, 3) replacementRange:NSMakeRange(2, 0)];
-    check(text == u"nihao" && replacement == kovar::ui::TextRange{2, 2} && host.is_human_editing());
+    check(text == u"nihao" && replacement == kovar::ui::Utf16Range{2, 2} && host.is_human_editing());
     [input setMarkedText:[[NSAttributedString alloc] initWithString:@"你𠮷"]
            selectedRange:NSMakeRange(1, 2) replacementRange:NSMakeRange(NSNotFound, 0)];
     check(host.has_marked_text() && NSEqualRanges(input.markedRange, NSMakeRange(2, 3)));
@@ -463,7 +463,7 @@ void test_custom_text_input() {
     check(text.empty() && !host.has_marked_text() && !host.is_human_editing());
     [input setMarkedText:@"你好" selectedRange:NSMakeRange(2, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
     [input insertText:@"您好" replacementRange:NSMakeRange(2, 2)];
-    check(text == u"您好" && replacement == kovar::ui::TextRange{2, 4} && !host.has_marked_text());
+    check(text == u"您好" && replacement == kovar::ui::Utf16Range{2, 4} && !host.has_marked_text());
     [input doCommandBySelector:@selector(insertNewline:)];
     [input doCommandBySelector:@selector(deleteBackward:)];
     [input doCommandBySelector:@selector(deleteForward:)];

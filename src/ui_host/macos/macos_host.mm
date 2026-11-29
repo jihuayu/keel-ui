@@ -24,16 +24,16 @@
 @end
 
 namespace {
-using kovar::ui::TextRange;
+using kovar::ui::Utf16Range;
 
-std::optional<TextRange> text_range(NSRange range) {
+std::optional<Utf16Range> text_range(NSRange range) {
     constexpr auto limit = std::numeric_limits<uint32_t>::max();
     if (range.location == NSNotFound || range.location > limit ||
         range.length > limit - range.location) return {};
-    return TextRange{static_cast<uint32_t>(range.location), static_cast<uint32_t>(NSMaxRange(range))};
+    return Utf16Range{static_cast<uint32_t>(range.location), static_cast<uint32_t>(NSMaxRange(range))};
 }
 
-NSRange ns_range(TextRange range) {
+NSRange ns_range(Utf16Range range) {
     return NSMakeRange(range.start, range.end - range.start);
 }
 
@@ -61,7 +61,7 @@ NSRect content_rect(NSView* content, kovar::ui::Rect rect) {
 @public
     std::shared_ptr<const kovar::ui::TextInputClient> client;
 }
-- (BOOL)showTextDefinition:(kovar::ui::TextRange)range;
+- (BOOL)showTextDefinition:(kovar::ui::Utf16Range)range;
 @end
 
 @implementation KovarTextInputView
@@ -92,7 +92,7 @@ NSRect content_rect(NSView* content, kovar::ui::Rect rect) {
     const auto text = input_string(value);
     if (text.size() > std::numeric_limits<uint32_t>::max()) return;
     const auto end = static_cast<uint32_t>(text.size());
-    const auto local = text_range(selected).value_or(kovar::ui::TextRange{end, end});
+    const auto local = text_range(selected).value_or(kovar::ui::Utf16Range{end, end});
     active->set_marked_text(text_range(range), text, {std::min(local.start, end), std::min(local.end, end)});
     [self.inputContext invalidateCharacterCoordinates];
 }
@@ -153,7 +153,7 @@ NSRect content_rect(NSView* content, kovar::ui::Rect rect) {
         static_cast<float>(content.flipped ? local.y - NSMinY(bounds) : NSMaxY(bounds) - local.y)});
     return index ? static_cast<NSUInteger>(*index) : NSNotFound;
 }
-- (BOOL)showTextDefinition:(kovar::ui::TextRange)range {
+- (BOOL)showTextDefinition:(kovar::ui::Utf16Range)range {
     NSView* content = self.window.contentView;
     if (!client || !content || range.start >= range.end) return NO;
     const auto text = client->text_for_range(range);
@@ -898,7 +898,7 @@ bool MacOsNativeHost::focus_text_input(NodeId id) {
     return view && view->client && [view.window makeFirstResponder:view];
 }
 
-bool MacOsNativeHost::show_text_definition(NodeId id, ui::TextRange range) {
+bool MacOsNativeHost::show_text_definition(NodeId id, ui::Utf16Range range) {
     require_main_thread();
     return [text_input_view((__bridge NSView*)native_view_of(id)) showTextDefinition:range];
 }

@@ -592,7 +592,7 @@ std::optional<std::u16string> composition_string(HIMC context, DWORD kind) {
     return text;
 }
 
-ui::TextRange composition_selection(HIMC context, uint32_t length) {
+ui::Utf16Range composition_selection(HIMC context, uint32_t length) {
     const auto cursor = ImmGetCompositionStringW(context, GCS_CURSORPOS, nullptr, 0);
     const auto caret = cursor < 0 ? length : std::min(static_cast<uint32_t>(cursor), length);
     const auto bytes = ImmGetCompositionStringW(context, GCS_COMPATTR, nullptr, 0);

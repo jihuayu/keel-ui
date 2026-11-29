@@ -1475,9 +1475,9 @@ void test_sim_text_input() {
     fixture.attach();
     (void)fixture.mount(canvas);
     std::u16string text = u"😀abc";
-    const TextRange original_selection{2, 5};
-    TextRange selected = original_selection;
-    std::optional<TextRange> mark;
+    const Utf16Range original_selection{2, 5};
+    Utf16Range selected = original_selection;
+    std::optional<Utf16Range> mark;
     auto range_or_selection = [&](auto range) { return range.value_or(mark.value_or(selected)); };
     const auto client = std::make_shared<TextInputClient>(TextInputClient{
         .replace_text = [&](auto range, auto replacement) {
@@ -1487,7 +1487,7 @@ void test_sim_text_input() {
             selected = {caret, caret};
             mark.reset();
         },
-        .set_marked_text = [&](auto range, auto preedit, TextRange local) {
+        .set_marked_text = [&](auto range, auto preedit, Utf16Range local) {
             const auto target = range_or_selection(range);
             if (preedit.empty()) {
                 text.replace(target.start, target.end - target.start, u"abc");
@@ -1496,7 +1496,7 @@ void test_sim_text_input() {
                 return;
             }
             text.replace(target.start, target.end - target.start, preedit);
-            mark = TextRange{target.start, target.start + static_cast<uint32_t>(preedit.size())};
+            mark = Utf16Range{target.start, target.start + static_cast<uint32_t>(preedit.size())};
             selected = {target.start + local.start, target.start + local.end};
         },
         .unmark_text = [&] { mark.reset(); },
@@ -1505,8 +1505,8 @@ void test_sim_text_input() {
         .delete_forward = [&] { text.erase(selected.end); },
         .selection = [&] { return TextSelection{selected.start, selected.end}; },
         .marked_range = [&] { return mark; },
-        .text_for_range = [&](TextRange range) { return text.substr(range.start, range.end - range.start); },
-        .bounds_for_range = [](TextRange range) -> std::optional<Rect> {
+        .text_for_range = [&](Utf16Range range) { return text.substr(range.start, range.end - range.start); },
+        .bounds_for_range = [](Utf16Range range) -> std::optional<Rect> {
             return Rect{8.0f * range.start, 30, 8.0f * (range.end - range.start), 16};
         },
         .character_index_at = [](TextPoint point) -> std::optional<uint32_t> {
@@ -1520,9 +1520,9 @@ void test_sim_text_input() {
     };
     using enum TextInputStep::Kind;
     check(sim.step_text_input({.kind = SetMarked, .text = u"nihao", .selected_in_preedit = {2, 5}}));
-    check(mark == TextRange{2, 7} && selected == TextRange{4, 7});
+    check(mark == Utf16Range{2, 7} && selected == Utf16Range{4, 7});
     check(sim.step_text_input({.kind = SetMarked, .text = u"你好𠮷", .selected_in_preedit = {1, 2}}));
-    check(mark == TextRange{2, 6} && selected == TextRange{3, 4});
+    check(mark == Utf16Range{2, 6} && selected == Utf16Range{3, 4});
     check(client->text_for_range(*mark) == u"你好𠮷");
     check(client->caret_bounds()->x == 32 && client->character_index_at({32, 30}) == 4);
     check(!hit().at("ok").flag() && !hit().at("ok").flag() && fixture.dispatches == 0);
