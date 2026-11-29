@@ -847,6 +847,11 @@ std::shared_ptr<ParagraphData> shape_sim_paragraph(const ParagraphInput& input) 
     return output;
 }
 
+CaretMetrics make_caret_metrics(const LineMetrics& line, float x) {
+    return {{x, line.baseline - line.ascent, 1, line.ascent + line.descent},
+            line.baseline, line.ascent, line.descent};
+}
+
 } // namespace
 
 ShapedParagraph::ShapedParagraph(std::shared_ptr<const ParagraphData> data) : data_(std::move(data)) {}
@@ -877,9 +882,20 @@ CaretHit ShapedParagraph::hit_test(float x, float y) const {
         if (current > distance || (current == distance && (!inside || inside_hit))) continue;
         distance = current;
         inside_hit = inside;
-        hit = {trailing ? cell->end : cell->start, cell->start == cell->end ? !trailing : trailing, index};
+        hit = {trailing ? cell->end : cell->start, cell->start == cell->end ? !trailing : trailing, index,
+               static_cast<uint32_t>(cell - data_->cells.begin())};
     }
     return hit;
+}
+
+CaretMetrics ShapedParagraph::caret_metrics_for_hit(const CaretHit& hit) const {
+    if (hit.cell_index < data_->cells.size()) {
+        const auto& cell = data_->cells[hit.cell_index];
+        const bool trailing = cell.start == cell.end ? !hit.trailing_affinity : hit.trailing_affinity;
+        if (cell.line == hit.line_index && (trailing ? cell.end : cell.start) == hit.utf16_offset)
+            return make_caret_metrics(lines()[cell.line], trailing ? cell.trailing : cell.leading);
+    }
+    return caret_metrics_on_line(hit.utf16_offset, hit.trailing_affinity, hit.line_index);
 }
 
 CaretMetrics ShapedParagraph::caret_metrics(uint32_t offset, bool trailing) const {
@@ -889,9 +905,7 @@ CaretMetrics ShapedParagraph::caret_metrics(uint32_t offset, bool trailing) cons
 CaretMetrics ShapedParagraph::caret_metrics_on_line(uint32_t offset, bool trailing, uint32_t line_index) const {
     offset = std::min(offset, data_->length);
     const auto make = [&](size_t i, float x) {
-        const auto& line = lines()[i];
-        return CaretMetrics{{x, line.baseline - line.ascent, 1, line.ascent + line.descent},
-                            line.baseline, line.ascent, line.descent};
+        return make_caret_metrics(lines()[i], x);
     };
     // At a wrap, a boundary belongs to both lines. Search for the requested
     // edge first, then use the other edge at the ends of the paragraph.

@@ -73,6 +73,7 @@ struct CaretHit {
     uint32_t utf16_offset;
     bool trailing_affinity; // Prefer the end of the preceding cluster at a shared offset.
     uint32_t line_index;
+    uint32_t cell_index = UINT32_MAX; // Paragraph-local cell selected by hit_test, if any.
 };
 
 struct TextRect {
@@ -108,8 +109,10 @@ namespace text_detail { struct ParagraphData; }
 class ShapedParagraph {
 public:
     [[nodiscard]] CaretHit hit_test(float x, float y) const;
+    // Preserve the visual edge selected by hit_test on this paragraph.
+    [[nodiscard]] CaretMetrics caret_metrics_for_hit(const CaretHit& hit) const;
     [[nodiscard]] CaretMetrics caret_metrics(uint32_t utf16_offset, bool trailing_affinity) const;
-    // Resolve a hit's line first when an offset is shared across a wrap.
+    // Resolve an offset on the requested line first when it is shared across a wrap.
     // At the start of the wrapped line, an inline box takes precedence over text at the same offset.
     [[nodiscard]] CaretMetrics caret_metrics_on_line(uint32_t utf16_offset, bool trailing_affinity,
                                                      uint32_t line_index) const;

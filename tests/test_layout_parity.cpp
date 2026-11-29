@@ -319,7 +319,7 @@ void test_wrapped_inline_box_caret() {
     const auto hit = paragraph->hit_test(rect.x + 1, rect.y + 1);
     check(hit.utf16_offset == 1 && hit.trailing_affinity && hit.line_index == 1,
           "hit the leading edge of the wrapped box");
-    const auto caret = paragraph->caret_metrics_on_line(hit.utf16_offset, hit.trailing_affinity, hit.line_index);
+    const auto caret = paragraph->caret_metrics_for_hit(hit);
     check(caret.baseline == lines[1].baseline && caret.rect.x == rect.x,
           "the caret should stay on the hit's line");
     check(paragraph->caret_metrics(hit.utf16_offset, hit.trailing_affinity).baseline == lines[0].baseline,
@@ -330,11 +330,21 @@ void test_wrapped_inline_box_caret() {
     const auto trailing_hit = paragraph->hit_test(rect.x + rect.w - 1, rect.y + 1);
     check(trailing_hit.utf16_offset == 1 && !trailing_hit.trailing_affinity && trailing_hit.line_index == 1,
           "hit the trailing edge of the wrapped box");
-    const auto trailing_caret = paragraph->caret_metrics_on_line(
-        trailing_hit.utf16_offset, trailing_hit.trailing_affinity, trailing_hit.line_index);
+    const auto trailing_caret = paragraph->caret_metrics_for_hit(trailing_hit);
     check(trailing_caret.baseline == lines[1].baseline && trailing_caret.rect.x == rect.x + rect.w,
           "the caret should stay on the wrapped box's trailing edge before RTL text");
-    check(paragraph->caret_metrics(1, false).rect.x > rect.x + rect.w,
+    check(paragraph->caret_metrics_on_line(1, false, 1).rect.x == rect.x + rect.w,
+          "line-aware offset lookup should still use the wrapped box's edge");
+
+    const auto hebrew_edge = lines[1].width;
+    check(hebrew_edge > rect.x + rect.w, "the RTL leading edge should be distinct from the box edge");
+    const auto hebrew_hit = paragraph->hit_test(hebrew_edge - 1, lines[1].baseline);
+    check(hebrew_hit.utf16_offset == 1 && !hebrew_hit.trailing_affinity && hebrew_hit.line_index == 1 &&
+          hebrew_hit.cell_index != trailing_hit.cell_index, "hit the leading edge of the Hebrew glyph");
+    const auto hebrew_caret = paragraph->caret_metrics_for_hit(hebrew_hit);
+    check(hebrew_caret.baseline == lines[1].baseline && hebrew_caret.rect.x == hebrew_edge,
+          "the caret should stay on the Hebrew glyph's leading edge");
+    check(paragraph->caret_metrics(1, false).rect.x == hebrew_edge,
           "offset-only lookup should still use the RTL text's leading edge");
 }
 
