@@ -246,6 +246,71 @@ void CanvasRecorder::draw_text(std::string_view text, CanvasValue x, CanvasValue
     append_string(bytes_, font.family);
 }
 
+void CanvasRecorder::draw_paragraph_colors(const ShapedParagraph& paragraph, CanvasValue x, CanvasValue y,
+                                           std::span<const CanvasColor> colors) {
+    if (colors.size() != paragraph.span_count()) throw std::invalid_argument("wrong paragraph color count");
+    const auto start = bytes_.size();
+    const auto revision = revision_;
+    try {
+        for (const auto& outline : paragraph.outlines()) {
+            const bool explicit_color = outline.span_index != UINT32_MAX;
+            const auto ink = explicit_color ? colors[outline.span_index] : CanvasColor{};
+            size_t length = 0;
+            for (const auto& element : outline.elements) {
+                const auto verb = static_cast<size_t>(element.verb);
+                length += 1 + 4 * canvas_detail::outline_operand_counts[verb];
+            }
+            if (length > CanvasTape::max_bytes) throw std::length_error("canvas paragraph outline is too large");
+            reserve_append(36 + length);
+            emit(CanvasOpcode::DrawParagraphColors, {x, y, float(explicit_color), ink.r, ink.g, ink.b, ink.a});
+            append_word(bytes_, static_cast<uint32_t>(length));
+            for (const auto& element : outline.elements) {
+                const auto verb = static_cast<size_t>(element.verb);
+                bytes_.push_back(static_cast<std::byte>(verb));
+                for (unsigned j = 0; j < canvas_detail::outline_operand_counts[verb]; ++j)
+                    append_word(bytes_, std::bit_cast<uint32_t>(element.points[j]));
+            }
+        }
+    } catch (...) {
+        bytes_.resize(start);
+        revision_ = revision;
+        throw;
+    }
+}
+
+void CanvasRecorder::push_linear_gradient_mask(CanvasValue x0, CanvasValue y0, CanvasValue x1, CanvasValue y1,
+                                               std::span<const ColorStop> stops) {
+    const auto start = bytes_.size();
+    const auto revision = revision_;
+    try {
+        emit(CanvasOpcode::PushLinearGradientMask, {x0, y0, x1, y1});
+        add_stops(stops);
+    } catch (...) {
+        bytes_.resize(start);
+        revision_ = revision;
+        throw;
+    }
+}
+
+void CanvasRecorder::pop_mask() { emit(CanvasOpcode::PopMask, {}); }
+
+bool CanvasRecorder::draw_bitmap(const BitmapHandle& handle, CanvasValue x, CanvasValue y,
+                                 CanvasValue w, CanvasValue h) {
+    if (!handle.valid()) throw std::invalid_argument("invalid canvas bitmap handle");
+    if (handle.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+    const auto& bitmap = handle.get();
+    if (!canvas_detail::valid_bitmap_size(bitmap.width, bitmap.height) ||
+        bitmap.rgba.size() != size_t{bitmap.width} * bitmap.height * 4)
+        throw std::invalid_argument("invalid canvas bitmap pixels");
+    reserve_append(28 + bitmap.rgba.size());
+    emit(CanvasOpcode::DrawBitmap, {x, y, w, h});
+    append_word(bytes_, bitmap.width);
+    append_word(bytes_, bitmap.height);
+    const auto data = std::as_bytes(std::span(bitmap.rgba));
+    bytes_.insert(bytes_.end(), data.begin(), data.end());
+    return true;
+}
+
 Path2D Path2D::from_svg(std::string_view svg) {
     SvgCursor input(svg);
     CanvasRecorder output(0);

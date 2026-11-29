@@ -114,6 +114,142 @@ void test_retained_tape() {
     check(layout.commit().size() == 0, "an identical canvas tape should not repaint");
 }
 
+void test_paragraph_paint_only() {
+    ShapedParagraphCache cache;
+    LayoutPipeline layout({32, 32});
+    const auto root = layout.create_node(kNoNode, {});
+    NodeSpec spec;
+    spec.primitive = PrimitiveKind::Canvas;
+    spec.style.width = 32;
+    spec.style.height = 32;
+    const TextSpan span{{0, 1}, 0, 15, 700};
+    constexpr size_t count = 500;
+    std::array<NodeId, count> nodes;
+    std::array<std::string, count> texts;
+    for (size_t i = 0; i < count; ++i) {
+        nodes[i] = layout.create_node(root, spec);
+        texts[i] = "A" + std::to_string(i);
+    }
+    (void)layout.commit();
+    CanvasRecorder recorder;
+    const auto frame = [&](CanvasColor ink) {
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const auto paragraph = cache.shape(texts[i], std::span(&span, 1), {});
+            recorder.reset();
+            recorder.draw_paragraph_colors(*paragraph, 0, 0, std::span(&ink, 1));
+            layout.set_canvas_tape(nodes[i], {recorder.snapshot_tape()});
+        }
+        (void)layout.commit();
+    };
+    frame({1, 1, 1, 1});
+    const auto misses = cache.cache_misses();
+    check(misses == count, "paragraphs should shape once");
+    for (unsigned step = 1; step <= 4; ++step) {
+        const float light = 1 - step / 4.0f;
+        frame({light, light, light, 1});
+        check(cache.cache_misses() == misses, "ink updates reshaped paragraphs");
+        check(layout.trace().relayout_nodes == 0 && layout.trace().repaint_layers == count,
+              "ink updates did not remain paint-only");
+    }
+}
+
+void test_paragraph_subpixel_translation() {
+    ShapedParagraphCache cache(1, TextBackend::Native);
+    const TextSpan spans[]{{{0, 5}, 0, 15, 700}, {{5, 8}, 4, 16, 400, true}};
+    const auto paragraph = cache.shape("A中 123", spans, {});
+    const CanvasColor inks[]{{1, 0, 0, 1}, {0, 0, 1, 1}};
+    for (int dpi : {1, 2}) {
+        CanvasRaster animated(160, 64), resting(160, 64);
+        CanvasRecorder live, still;
+        live.scale(static_cast<float>(dpi), static_cast<float>(dpi));
+        live.rect(0, 0, 100, 32);
+        live.draw_paragraph_colors(*paragraph, AnimSlot{1}, 2, inks);
+        check(is_point_in_path(live.frame(), 1, 1, FillRule::NonZero, std::array{0.0f}),
+              "paragraph draw replaced the current path");
+        for (int step = 0; step < 8; ++step) {
+            const float x = 3 + step / 8.0f;
+            const std::array slots{x};
+            animated.render(live.frame(), slots);
+            still.reset();
+            still.scale(static_cast<float>(dpi), static_cast<float>(dpi));
+            still.translate(x + 2, 2);
+            still.draw_paragraph_colors(*paragraph, 0, 0, inks);
+            resting.render_tape({still.snapshot_tape()});
+            bool red = false, blue = false;
+            for (int y = 0; y < 64; ++y) {
+                for (int px = 0; px < 160 - 2 * dpi; ++px) {
+                    const auto sample = animated.pixel_at(px, y);
+                    const auto expected = resting.pixel_at(px + 2 * dpi, y);
+                    const auto near = [](uint8_t a, uint8_t b) { return std::abs(int(a) - b) <= 2; };
+                    check(near(sample.r, expected.r) && near(sample.g, expected.g) &&
+                          near(sample.b, expected.b) && near(sample.a, expected.a),
+                          "moving paragraph altered glyph spacing or raster phase");
+                    red |= sample.r > 220 && sample.a > 0;
+                    blue |= sample.b > 220 && sample.a > 0;
+                }
+            }
+            check(red && blue, "paragraph did not use both span inks");
+        }
+    }
+    check(cache.cache_misses() == 1, "draw commands reshaped the paragraph");
+}
+
+void test_gradient_masks_and_bitmaps() {
+    CanvasRecorder image_commands;
+    image_commands.rect(0, 0, 2, 4);
+    image_commands.set_fill_color({1, 0, 0, 1});
+    image_commands.fill();
+    CanvasRaster image(2, 4);
+    image.render(image_commands.frame());
+
+    const auto png = decode_canvas_bitmap(image.encode(CanvasImageFormat::PNG));
+    const auto webp = decode_canvas_bitmap(image.encode(CanvasImageFormat::WebP));
+    check(png.get().width == 2 && png.get().height == 4 && png.get().rgba[0] == 255,
+          "asynchronous PNG decode lost dimensions or color");
+    check(webp.get().rgba == png.get().rgba, "WebP decode differs from PNG");
+    const uint8_t invalid[]{1, 2, 3};
+    try {
+        (void)decode_canvas_bitmap(invalid).get();
+        check(false, "invalid bitmap decoded successfully");
+    } catch (const std::invalid_argument&) {}
+
+    CanvasRecorder recorder;
+    std::promise<CanvasBitmap> pending;
+    check(!recorder.draw_bitmap(pending.get_future().share(), 0, 0, 16, 16) && recorder.frame().empty(),
+          "pending bitmap must not block or record");
+    const ColorStop fade[]{{0, {0, 0, 0, AnimSlot{1}}}, {1, {0, 0, 0, 1}}};
+    const ColorStop half[]{{0, {0, 0, 0, 0.5f}}, {1, {0, 0, 0, 0.5f}}};
+    recorder.rect(0, 0, 16, 16);
+    recorder.clip();
+    recorder.push_linear_gradient_mask(0, 0, 0, 16, fade);
+    check(recorder.draw_bitmap(png, 0, 0, 16, 16), "ready bitmap was not recorded");
+    recorder.push_linear_gradient_mask(0, 0, 16, 0, half);
+    recorder.set_fill_color({0, 0, 1, 1});
+    recorder.begin_path();
+    recorder.rect(8, 0, 8, 16);
+    recorder.fill();
+    recorder.fill();
+    recorder.pop_mask();
+    recorder.pop_mask();
+    const std::array first{0.0f}, second{1.0f};
+    CanvasRaster actual(20, 16), expected(20, 16);
+    actual.render_tape({recorder.snapshot_tape(first)});
+    const auto left = actual.pixel_at(3, 7), right = actual.pixel_at(12, 7);
+    check(left.r == 255 && left.a > 110 && left.a < 130, "bitmap gradient alpha");
+    check(right.r > 115 && right.b > 115 && std::abs(int(left.a) - right.a) <= 1,
+          "nested mask must attenuate the composited group once");
+    check(actual.pixel_at(17, 7).a == 0, "mask escaped inherited clip");
+
+    const auto damage = compute_damage_rects(recorder.frame(), first, second, {0, 0, 20, 16});
+    check(!damage.empty(), "animated mask stop must dirty the group");
+    actual.redraw(recorder.frame(), second, damage);
+    expected.render_tape({recorder.snapshot_tape(second)});
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 20; ++x)
+            check(actual.pixel_at(x, y) == expected.pixel_at(x, y), "mask damage missed changed pixels");
+    }
+}
+
 void test_canvas_html(std::ostream* browser) {
     using namespace kovar::view_backend;
     CanvasRecorder recorder;
@@ -592,6 +728,9 @@ int main(int argc, char** argv) {
         check(argc == 1, "expected --browser-canvas or no arguments");
         test_recorder();
         test_retained_tape();
+        test_paragraph_paint_only();
+        test_paragraph_subpixel_translation();
+        test_gradient_masks_and_bitmaps();
         test_canvas_html(nullptr);
         test_svg();
         test_svg_arc_preserves_unrounded_start();

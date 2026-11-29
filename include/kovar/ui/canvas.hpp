@@ -19,6 +19,7 @@ enum class CanvasOpcode : uint8_t {
     Save, Restore, Translate, Rotate, Scale, Transform,
     FillColor, StrokeColor, StrokeWidth, LinearGradient, RadialGradient, ColorStop,
     Shadow, Clip, Fill, Stroke, DrawText,
+    DrawParagraphColors, PushLinearGradientMask, PopMask, DrawBitmap,
 };
 
 // Wire order is opcode:u8, operand_count:u8, animated_operands:u16, then
@@ -74,20 +75,62 @@ using AnimSnapshot = std::span<const float>;
 struct CanvasTape {
     static constexpr size_t max_bytes = 4 * 1024 * 1024;
     static constexpr size_t max_save_depth = 256;
+    static constexpr size_t max_mask_depth = 8;
+    // Four bytes per pixel, plus the DrawBitmap command and dimensions.
+    static constexpr uint32_t max_bitmap_pixels = (max_bytes - 28) / 4;
+    static constexpr uint32_t max_bitmap_dimension = 16384;
     CanvasFrame bytes;
 };
 
 namespace canvas_detail {
 
-inline constexpr std::array<uint8_t, static_cast<size_t>(CanvasOpcode::DrawText) + 1> operand_counts{
-    0, 2, 2, 4, 6, 5, 7, 4, 5, 0, 0, 0, 2, 1, 2, 6, 4, 4, 1, 5, 7, 5, 7, 1, 1, 0, 4,
+inline constexpr std::array<uint8_t, static_cast<size_t>(CanvasOpcode::DrawBitmap) + 1> operand_counts{
+    0, 2, 2, 4, 6, 5, 7, 4, 5, 0, 0, 0, 2, 1, 2, 6, 4, 4, 1, 5, 7, 5, 7, 1, 1, 0, 4, 7, 4, 0, 4,
 };
 
 struct CanvasCommand {
     CanvasOp op;
     std::array<uint32_t, 7> words;
     std::string_view text, family;
+    CanvasFrame payload;
+    uint32_t bitmap_width = 0, bitmap_height = 0;
 };
+
+inline bool valid_bitmap_size(uint32_t width, uint32_t height) {
+    return width > 0 && height > 0 && width <= CanvasTape::max_bitmap_dimension &&
+           height <= CanvasTape::max_bitmap_dimension && width <= CanvasTape::max_bitmap_pixels / height;
+}
+
+inline uint32_t canvas_word(CanvasFrame bytes) noexcept {
+    uint32_t value = 0;
+    for (unsigned i = 0; i < 4; ++i)
+        value |= std::to_integer<uint32_t>(bytes[i]) << (8 * i);
+    return value;
+}
+
+inline constexpr std::array<uint8_t, 4> outline_operand_counts{2, 2, 6, 0};
+
+// Outline verbs follow TextOutlineVerb and carry little-endian f32 points.
+template<class Visitor>
+void visit_outline(CanvasFrame bytes, Visitor visitor) {
+    bool contour = false;
+    while (!bytes.empty()) {
+        const auto verb = std::to_integer<uint8_t>(bytes.front());
+        bytes = bytes.subspan(1);
+        if (verb >= outline_operand_counts.size() || (!contour && verb != 0))
+            throw std::invalid_argument("invalid canvas glyph contour");
+        const auto count = outline_operand_counts[verb];
+        if (bytes.size() < 4u * count) throw std::invalid_argument("truncated canvas glyph contour");
+        std::array<float, 6> points{};
+        for (unsigned i = 0; i < count; ++i) {
+            points[i] = std::bit_cast<float>(canvas_word(bytes.subspan(4 * i, 4)));
+            if (!std::isfinite(points[i])) throw std::invalid_argument("non-finite canvas glyph point");
+        }
+        bytes = bytes.subspan(4u * count);
+        visitor(verb, points);
+        contour = verb != 3;
+    }
+}
 
 // Shared by the native and wire readers. Strings and commands may be unaligned.
 class CanvasCommandReader {
@@ -100,7 +143,7 @@ public:
         const auto header = word();
         CanvasCommand cmd{{static_cast<CanvasOpcode>(header & 255),
                            static_cast<uint8_t>(header >> 8), static_cast<uint16_t>(header >> 16)},
-                          {}, {}, {}};
+                          {}, {}, {}, {}};
         const auto index = static_cast<size_t>(cmd.op.opcode);
         if (index >= operand_counts.size() || cmd.op.operand_count != operand_counts[index] ||
             (cmd.op.animated_operands >> cmd.op.operand_count) != 0)
@@ -114,6 +157,16 @@ public:
         if (cmd.op.opcode == CanvasOpcode::DrawText) {
             cmd.text = string();
             cmd.family = string();
+        } else if (cmd.op.opcode == CanvasOpcode::DrawParagraphColors) {
+            cmd.payload = take(word());
+            if ((cmd.op.animated_operands & 4) || (cmd.words[2] != 0 && cmd.words[2] != 0x3f800000))
+                throw std::invalid_argument("invalid canvas paragraph color mode");
+        } else if (cmd.op.opcode == CanvasOpcode::DrawBitmap) {
+            cmd.bitmap_width = word();
+            cmd.bitmap_height = word();
+            if (!valid_bitmap_size(cmd.bitmap_width, cmd.bitmap_height))
+                throw std::invalid_argument("invalid canvas bitmap dimensions");
+            cmd.payload = take(size_t{cmd.bitmap_width} * cmd.bitmap_height * 4);
         }
         return cmd;
     }
@@ -129,11 +182,7 @@ private:
     }
 
     [[nodiscard]] uint32_t word() {
-        const auto bytes = take(4);
-        uint32_t value = 0;
-        for (unsigned i = 0; i < 4; ++i)
-            value |= std::to_integer<uint32_t>(bytes[i]) << (8 * i);
-        return value;
+        return canvas_word(take(4));
     }
 
     [[nodiscard]] std::string_view string() {
@@ -146,7 +195,8 @@ template<class Utf8Validator>
 void validate_tape(CanvasTape tape, Utf8Validator valid_utf8) {
     if (tape.bytes.size() > CanvasTape::max_bytes) throw std::invalid_argument("canvas tape too large");
     CanvasCommandReader reader(tape.bytes);
-    size_t saved = 0;
+    size_t saved = 0, masks = 0;
+    std::array<size_t, CanvasTape::max_mask_depth> mask_saves{};
     bool gradient = false;
     while (!reader.done()) {
         const auto cmd = reader.next();
@@ -158,7 +208,20 @@ void validate_tape(CanvasTape tape, Utf8Validator valid_utf8) {
                 throw std::invalid_argument("canvas tape save stack too deep");
             break;
         case Restore:
+            if (masks && saved == mask_saves[masks - 1])
+                throw std::invalid_argument("canvas restore crosses a mask");
             if (saved) --saved;
+            break;
+        case PushLinearGradientMask:
+            if (masks == mask_saves.size()) throw std::invalid_argument("canvas mask stack too deep");
+            mask_saves[masks++] = saved;
+            break;
+        case PopMask:
+            if (!masks || mask_saves[--masks] != saved)
+                throw std::invalid_argument("unbalanced canvas mask");
+            break;
+        case DrawParagraphColors:
+            visit_outline(cmd.payload, [](auto, const auto&) {});
             break;
         case ColorStop:
             if (!gradient) throw std::invalid_argument("canvas color stop without a gradient");
@@ -170,8 +233,10 @@ void validate_tape(CanvasTape tape, Utf8Validator valid_utf8) {
         default:
             break;
         }
-        gradient = cmd.op.opcode == LinearGradient || cmd.op.opcode == RadialGradient;
+        gradient = cmd.op.opcode == LinearGradient || cmd.op.opcode == RadialGradient ||
+                   cmd.op.opcode == PushLinearGradientMask;
     }
+    if (masks) throw std::invalid_argument("unclosed canvas mask");
 }
 
 } // namespace canvas_detail
@@ -203,6 +268,19 @@ private:
     friend class CanvasRecorder;
     std::vector<std::byte> commands_;
 };
+
+class ShapedParagraph;
+
+struct CanvasBitmap {
+    uint32_t width = 0, height = 0;
+    std::vector<uint8_t> rgba;
+};
+
+using BitmapHandle = std::shared_future<CanvasBitmap>;
+
+// Copies the encoded PNG or WebP for background decoding. The handle becomes
+// ready with the bitmap or a decoding exception.
+[[nodiscard]] BitmapHandle decode_canvas_bitmap(std::span<const uint8_t> encoded);
 
 // One linear allocation for headers, operands and strings. Reserve once or
 // supply a frame memory resource. Reset retains capacity for subsequent frames.
@@ -256,6 +334,16 @@ public:
     void stroke();
     // Coordinates locate the start of the text baseline. Uses the fill style.
     void draw_text(std::string_view text, CanvasValue x, CanvasValue y, CanvasFont font = {});
+    // The origin is the paragraph's top-left corner. Supply one ink per span.
+    void draw_paragraph_colors(const ShapedParagraph& paragraph, CanvasValue x, CanvasValue y,
+                               std::span<const CanvasColor> colors);
+    // Masks apply stop alpha to one composited group. Push/pop scope clip,
+    // transform and paint state, while the current path follows Canvas rules.
+    void push_linear_gradient_mask(CanvasValue x0, CanvasValue y0, CanvasValue x1, CanvasValue y1,
+                                   std::span<const ColorStop> stops);
+    void pop_mask();
+    // Returns false while decode is pending. A settled handle never blocks.
+    bool draw_bitmap(const BitmapHandle& bitmap, CanvasValue x, CanvasValue y, CanvasValue w, CanvasValue h);
 
 private:
     friend class Path2D;

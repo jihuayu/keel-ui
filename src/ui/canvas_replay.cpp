@@ -57,6 +57,27 @@ cairo_fill_rule_t fill_rule(bool even_odd) {
     return even_odd ? CAIRO_FILL_RULE_EVEN_ODD : CAIRO_FILL_RULE_WINDING;
 }
 
+Surface bitmap_surface(const CanvasCommand& cmd) {
+    Surface surface(cairo_image_surface_create(CAIRO_FORMAT_ARGB32, cmd.bitmap_width, cmd.bitmap_height),
+                    cairo_surface_destroy);
+    check_status(cairo_surface_status(surface.get()));
+    auto* pixels = cairo_image_surface_get_data(surface.get());
+    const auto stride = cairo_image_surface_get_stride(surface.get());
+    for (uint32_t y = 0; y < cmd.bitmap_height; ++y) {
+        for (uint32_t x = 0; x < cmd.bitmap_width; ++x) {
+            const auto offset = (size_t{y} * cmd.bitmap_width + x) * 4;
+            const auto alpha = std::to_integer<uint32_t>(cmd.payload[offset + 3]);
+            const auto channel = [&](size_t component) {
+                return (std::to_integer<uint32_t>(cmd.payload[offset + component]) * alpha + 127) / 255;
+            };
+            const uint32_t argb = (alpha << 24) | (channel(0) << 16) | (channel(1) << 8) | channel(2);
+            std::memcpy(pixels + y * size_t(stride) + size_t{x} * 4, &argb, sizeof(argb));
+        }
+    }
+    cairo_surface_mark_dirty(surface.get());
+    return surface;
+}
+
 struct Point {
     double x = 0, y = 0;
 };
@@ -333,6 +354,13 @@ bool replay(cairo_t* cr, CanvasFrame frame, AnimSnapshot slots,
     cairo_get_matrix(cr, &state.transform);
     cairo_set_line_width(cr, 1);
     std::vector<State> stack;
+    struct Mask {
+        State saved;
+        PaintStyle paint;
+        size_t save_depth;
+        bool active;
+    };
+    std::vector<Mask> masks;
     bool path_changed = false;
     PaintStyle* gradient = nullptr;
     CanvasCommandReader reader(frame);
@@ -352,6 +380,9 @@ bool replay(cairo_t* cr, CanvasFrame frame, AnimSnapshot slots,
             }
         }
 
+        const bool mask_changed = compare && std::ranges::any_of(masks, [](const auto& mask) {
+            return mask.paint.changed;
+        });
         if (op.opcode != CanvasOpcode::ColorStop) gradient = nullptr;
         if (op.opcode >= CanvasOpcode::MoveTo && op.opcode <= CanvasOpcode::ClosePath) {
             path_changed |= changed || state.transform_changed;
@@ -427,6 +458,8 @@ bool replay(cairo_t* cr, CanvasFrame frame, AnimSnapshot slots,
             cairo_save(cr);
             break;
         case CanvasOpcode::Restore:
+            if (!masks.empty() && masks.back().save_depth == stack.size())
+                throw std::invalid_argument("canvas restore crosses a mask");
             if (!stack.empty()) {
                 state = std::move(stack.back());
                 stack.pop_back();
@@ -494,14 +527,14 @@ bool replay(cairo_t* cr, CanvasFrame frame, AnimSnapshot slots,
         case CanvasOpcode::Fill:
             if (draw) {
                 cairo_set_fill_rule(cr, fill_rule(v[0] != 0));
-                draw(cr, {false, changed || path_changed || state.clip_changed ||
+                draw(cr, {false, mask_changed || changed || path_changed || state.clip_changed ||
                                   state.fill.changed || state.shadow_changed,
                           state.shadow, set_source(cr, state.fill)});
             }
             break;
         case CanvasOpcode::Stroke:
             if (draw && state.transform_valid && cairo_get_line_width(cr) > 0) {
-                draw(cr, {true, path_changed || state.transform_changed || state.clip_changed ||
+                draw(cr, {true, mask_changed || path_changed || state.transform_changed || state.clip_changed ||
                                  state.width_changed || state.stroke.changed || state.shadow_changed,
                           state.shadow, set_source(cr, state.stroke)});
             }
@@ -509,7 +542,7 @@ bool replay(cairo_t* cr, CanvasFrame frame, AnimSnapshot slots,
         case CanvasOpcode::DrawText: {
             const auto text = cmd.text;
             const auto family = cmd.family;
-            const bool affected = changed || state.transform_changed || state.clip_changed ||
+            const bool affected = mask_changed || changed || state.transform_changed || state.clip_changed ||
                                   state.fill.changed || state.shadow_changed;
             if (!draw || !state.transform_valid || v[2] <= 0 || text.empty() || (compare && !affected))
                 break;
@@ -525,8 +558,92 @@ bool replay(cairo_t* cr, CanvasFrame frame, AnimSnapshot slots,
             cairo_append_path(cr, path.get());
             break;
         }
+        case CanvasOpcode::DrawParagraphColors:
+        case CanvasOpcode::DrawBitmap: {
+            const bool is_bitmap = op.opcode == CanvasOpcode::DrawBitmap;
+            const auto fill = is_bitmap || v[2] != 0
+                ? PaintStyle{color(v.data() + 3), {}, {}, changed} : state.fill;
+            const bool affected = mask_changed || changed || state.transform_changed || state.clip_changed ||
+                                  fill.changed || state.shadow_changed;
+            if (!draw || !state.transform_valid || (compare && !affected) || (is_bitmap && (v[2] <= 0 || v[3] <= 0)))
+                break;
+            const Path saved(cairo_copy_path(cr), cairo_path_destroy);
+            check_status(saved->status);
+            cairo_save(cr);
+            cairo_new_path(cr);
+            auto source = set_source(cr, fill);
+            if (is_bitmap) {
+                cairo_rectangle(cr, v[0], v[1], v[2], v[3]);
+                if (!compare) {
+                    const auto surface = bitmap_surface(cmd);
+                    cairo_translate(cr, v[0], v[1]);
+                    cairo_scale(cr, v[2] / cmd.bitmap_width, v[3] / cmd.bitmap_height);
+                    cairo_get_matrix(cr, &source);
+                    cairo_set_source_surface(cr, surface.get(), 0, 0);
+                    cairo_pattern_set_extend(cairo_get_source(cr), CAIRO_EXTEND_PAD);
+                    cairo_set_matrix(cr, &state.transform);
+                }
+            } else {
+                // Translate the complete positioned outline in one CTM.
+                cairo_translate(cr, v[0], v[1]);
+                visit_outline(cmd.payload, [&](uint8_t verb, const auto& p) {
+                    switch (verb) {
+                    case 0: cairo_move_to(cr, p[0], p[1]); break;
+                    case 1: cairo_line_to(cr, p[0], p[1]); break;
+                    case 2: cairo_curve_to(cr, p[0], p[1], p[2], p[3], p[4], p[5]); break;
+                    case 3: cairo_close_path(cr); break;
+                    }
+                });
+                cairo_set_matrix(cr, &state.transform);
+            }
+            cairo_set_fill_rule(cr, CAIRO_FILL_RULE_WINDING);
+            draw(cr, {false, affected, state.shadow, source});
+            cairo_restore(cr);
+            cairo_new_path(cr);
+            cairo_append_path(cr, saved.get());
+            break;
+        }
+        case CanvasOpcode::PushLinearGradientMask: {
+            if (masks.size() == CanvasTape::max_mask_depth)
+                throw std::invalid_argument("canvas mask stack too deep");
+            masks.push_back({state, {}, stack.size(), state.transform_valid && bool(draw) && !compare});
+            auto& mask = masks.back();
+            if (mask.active) {
+                cairo_push_group(cr);
+                cairo_reset_clip(cr);
+            } else {
+                cairo_save(cr);
+            }
+            gradient = &mask.paint;
+            auto* pattern = cairo_pattern_create_linear(v[0], v[1], v[2], v[3]);
+            gradient->gradient = {pattern, cairo_pattern_destroy};
+            check_status(cairo_pattern_status(pattern));
+            cairo_pattern_set_extend(pattern, CAIRO_EXTEND_PAD);
+            gradient->changed = changed || state.transform_changed;
+            break;
+        }
+        case CanvasOpcode::PopMask: {
+            if (masks.empty() || masks.back().save_depth != stack.size())
+                throw std::invalid_argument("unbalanced canvas mask");
+            auto mask = std::move(masks.back());
+            masks.pop_back();
+            state = std::move(mask.saved);
+            if (mask.active) {
+                const std::unique_ptr<cairo_pattern_t, decltype(&cairo_pattern_destroy)> group(
+                    cairo_pop_group(cr), cairo_pattern_destroy);
+                check_status(cairo_pattern_status(group.get()));
+                cairo_save(cr);
+                cairo_set_source(cr, group.get());
+                cairo_mask(cr, mask.paint.gradient.get());
+                cairo_restore(cr);
+            } else {
+                cairo_restore(cr);
+            }
+            break;
+        }
         }
     }
+    if (!masks.empty()) throw std::invalid_argument("unclosed canvas mask");
     check_status(cairo_status(cr));
     return state.transform_valid;
 }
