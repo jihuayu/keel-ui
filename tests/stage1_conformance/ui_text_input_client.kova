@@ -44,8 +44,19 @@ fn run(graph: WriteCtx) {
     let client = TextInputClient.attach(7, focus, surface)
     let range = TextRange { start: 2, end: 4 }
     marked.set(Some(range))
-    focus.request(Some(7), ChangeSource.Keyboard, |target| { assert(target == Some(7)) })
+    focus.request(Some(7), ChangeSource.Keyboard, |target| {
+        assert(target == Some(7))
+        assert(focus.human().composing && !focus.allows_escape_dismissal())
+    })
     assert(focus.human().composing && !focus.allows_escape_dismissal())
+
+    marked.set(None)
+    focus.request(Some(7), ChangeSource.Keyboard, |_| { assert(false) })
+    assert(focus.allows_escape_dismissal())
+    marked.set(Some(range))
+    focus.request(Some(7), ChangeSource.Keyboard, |_| { assert(false) })
+    assert(!focus.allows_escape_dismissal())
+
     client.set_marked_text(None, "ni", TextRange { start: 2, end: 2 })
     assert(focus.human().composing)
     assert_eq(client.selection().focus, 4)

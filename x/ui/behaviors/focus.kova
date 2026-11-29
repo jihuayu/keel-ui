@@ -251,8 +251,12 @@ impl DualFocusChannel {
                 let _ = self.state.set(0, FocusState { agent: agent, ..state })
             },
             _ => {
-                if self.human().target != target {
+                let changed = self.human().target != target
+                if changed {
                     self.observe_human(HumanFocus { target: target })
+                }
+                self.refresh_composition(target)
+                if changed {
                     platform_focus(target)
                     self.refresh_composition(target)
                 }
