@@ -774,7 +774,7 @@ struct Win32NativeHost::Impl {
 
     ~Impl() {
 #ifdef _WIN32
-        close_native_window();
+        close_native_window(false);
 #endif
         clear_surfaces();
     }
@@ -1251,13 +1251,13 @@ struct Win32NativeHost::Impl {
         return text_focus == id && GetFocus() == hwnd && client && client->composing();
     }
 
-    void clear_text_focus(bool cancel) {
+    std::shared_ptr<const ui::TextInputClient> clear_text_focus(bool cancel) {
         auto old = std::move(text_context);
         text_focus = kNoNode;
         pending_surrogate = 0;
         candidate_mask = 1;
         const bool composing = std::exchange(ime_session, false);
-        if (!old) return;
+        if (!old) return {};
         const auto client = old->client;
         old->detach();
         if (composing && hwnd && GetFocus() == hwnd) {
@@ -1265,6 +1265,21 @@ struct Win32NativeHost::Impl {
             if (input.value) ImmNotifyIME(input.value, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
         }
         if (cancel) client->cancel_composition();
+        return client;
+    }
+
+    void cancel_retained_composition(NodeId id, const std::shared_ptr<const ui::TextInputClient>& client) noexcept {
+        const auto still_bound = [&] {
+            const auto found = text_inputs.find(id);
+            return found != text_inputs.end() && found->second == client;
+        };
+        try {
+            if (client && still_bound() && client->composing() && still_bound()) {
+                client->set_marked_text(std::nullopt, {}, {});
+            }
+        } catch (...) {
+            // Text callbacks must not unwind through native teardown.
+        }
     }
 
     void refresh_text_geometry() const noexcept {
@@ -1582,7 +1597,8 @@ struct Win32NativeHost::Impl {
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
             if (hwnd == window) hwnd = nullptr;
             native_window_created = false;
-            clear_text_focus(false);
+            const auto focused = text_focus;
+            const auto client = clear_text_focus(false);
             clear_hatches();
             clear_surfaces();
             gpu_timer = false;
@@ -1591,6 +1607,7 @@ struct Win32NativeHost::Impl {
                 layers.clear();
                 release_graphics();
             }
+            cancel_retained_composition(focused, client);
             return result;
         }
         default:
@@ -1752,12 +1769,13 @@ struct Win32NativeHost::Impl {
         return cancel.stop_requested() ? Cancel : Deny;
     }
 
-    void close_native_window() noexcept {
+    void close_native_window(bool retain_bindings = true) noexcept {
         if (painting) {
             deferred_close = DeferredClose::Host;
             return;
         }
-        clear_text_focus(false);
+        const auto focused = text_focus;
+        const auto client = clear_text_focus(false);
         const HWND window = hwnd;
         hwnd = nullptr;
         native_window_created = false;
@@ -1775,6 +1793,7 @@ struct Win32NativeHost::Impl {
             CoUninitialize();
             com_initialized = false;
         }
+        if (retain_bindings) cancel_retained_composition(focused, client);
     }
 
     void initialize_graphics() noexcept {

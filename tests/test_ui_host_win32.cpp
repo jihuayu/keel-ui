@@ -1006,7 +1006,10 @@ void test_custom_text_input() {
     SendMessageW(window, WM_CHAR, L'\b', 0);
     SendMessageW(window, WM_KEYDOWN, VK_DELETE, 0);
     check(commands == 7);
-    check(host.bind_text_input(canvas, nullptr) && !host.text_input_context_owner(canvas));
+    start();
+    host.close_window();
+    check(!host.window_created() && !mark && cancels == 3);
+    check(!host.text_input_context_owner(canvas));
 #if defined(__ITfContextOwner_INTERFACE_DEFINED__)
     HWND detached = window;
     check(FAILED(owner->GetWnd(&detached)) && !detached);
@@ -1014,6 +1017,16 @@ void test_custom_text_input() {
 #else
     reinterpret_cast<IUnknown*>(owner)->Release();
 #endif
+    check(host.create_window() && host.show_window() && host.focus_text_input(canvas));
+    check(!host.text_input_composing(canvas));
+    const auto recreated = static_cast<HWND>(host.native_window_handle());
+    client->set_marked_text(std::nullopt, u"\u4f60", {1, 1});
+    check(host.text_input_composing(canvas));
+    SendMessageW(recreated, WM_CLOSE, 0, 0);
+    check(!host.window_created() && !mark && cancels == 4);
+    MSG quit{};
+    PeekMessageW(&quit, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE);
+    check(host.bind_text_input(canvas, nullptr));
 #else
     check(!host.text_input_composing(canvas));
     check(host.bind_text_input(canvas, nullptr));
