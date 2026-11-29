@@ -165,7 +165,7 @@ public:
     [[nodiscard]] MountBatch last_batch() const {
         if (trace_frame_ == 0) return {};
         const auto batch = arena_.last_batch();
-        return MountBatch{batch.bytes(), batch.prepared_texts(), accessibility_};
+        return MountBatch{batch.bytes(), batch.prepared_texts(), committed_accessibility_};
     }
     [[nodiscard]] const FrameTrace& trace() const noexcept { return trace_; }
     void clear_trace() noexcept;
@@ -296,6 +296,7 @@ private:
     TextBackend text_backend_;
     FrameTrace trace_;
     std::shared_ptr<VirtualAccessibilityScene> accessibility_ = std::make_shared<VirtualAccessibilityScene>();
+    std::shared_ptr<VirtualAccessibilityScene> committed_accessibility_;
     uint64_t frame_ = 0, trace_frame_ = 0;
     size_t string_bytes_ = 0, overflow_count_ = 0, overlap_count_ = 0;
 };

@@ -1,39 +1,84 @@
 #include "kovar/ui/virtual_accessibility.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <mutex>
 #include <unordered_set>
 #include <utility>
 
 namespace kovar::ui {
 
+struct VirtualAccessibilityScene::State {
+    struct Surface {
+        std::shared_ptr<const VirtualAccessibilityProvider> provider;
+        Geometry geometry;
+    };
+
+    std::mutex mutex;
+    std::map<NodeId, Surface> surfaces;
+    std::weak_ptr<VirtualAccessibilityScene> committed;
+    std::shared_ptr<const std::function<void(bool)>> activity_handler;
+    std::atomic<bool> active{false};
+    bool closed = false;
+    bool projecting = false;
+};
+
+VirtualAccessibilityScene::VirtualAccessibilityScene()
+    : state_(std::make_shared<State>()) {}
+
+VirtualAccessibilityScene::VirtualAccessibilityScene(std::shared_ptr<State> state, GeometryMap geometry)
+    : state_(std::move(state)), geometry_(std::move(geometry)) {}
+
+std::shared_ptr<VirtualAccessibilityScene> VirtualAccessibilityScene::snapshot() const {
+    const std::lock_guard lock(state_->mutex);
+    if (auto committed = state_->committed.lock()) return committed;
+    GeometryMap geometry;
+    for (const auto& [id, surface] : state_->surfaces) {
+        geometry.emplace_hint(geometry.end(), id, surface.geometry);
+    }
+    auto committed = std::shared_ptr<VirtualAccessibilityScene>(
+        new VirtualAccessibilityScene(state_, std::move(geometry)));
+    state_->committed = committed;
+    return committed;
+}
+
+bool VirtualAccessibilityScene::active() const noexcept {
+    return state_->active.load();
+}
+
 bool VirtualAccessibilityScene::empty() const {
-    const std::lock_guard lock(mutex_);
-    return surfaces_.empty();
+    const std::lock_guard lock(state_->mutex);
+    if (state_->surfaces.empty()) return true;
+    return geometry_ && std::ranges::none_of(*geometry_, [&](const auto& entry) {
+        return state_->surfaces.contains(entry.first);
+    });
 }
 
 bool VirtualAccessibilityScene::contains(NodeId surface) const {
-    const std::lock_guard lock(mutex_);
-    return surfaces_.contains(surface);
+    const std::lock_guard lock(state_->mutex);
+    return state_->surfaces.contains(surface) && (!geometry_ || geometry_->contains(surface));
 }
 
 std::vector<NodeId> VirtualAccessibilityScene::surfaces() const {
     std::vector<NodeId> ids;
     if (!active()) return ids;
-    const std::lock_guard lock(mutex_);
+    const std::lock_guard lock(state_->mutex);
     if (!active()) return ids;
-    ids.reserve(surfaces_.size());
-    for (const auto& [id, surface] : surfaces_) ids.push_back(id);
+    ids.reserve(state_->surfaces.size());
+    for (const auto& [id, surface] : state_->surfaces) {
+        if (!geometry_ || geometry_->contains(id)) ids.push_back(id);
+    }
     return ids;
 }
 
 void VirtualAccessibilityScene::set_active(bool enabled) {
     std::shared_ptr<const std::function<void(bool)>> handler;
     {
-        const std::lock_guard lock(mutex_);
-        if (closed_ || active() == enabled) return;
-        active_.store(enabled);
-        handler = activity_handler_;
+        const std::lock_guard lock(state_->mutex);
+        if (state_->closed || active() == enabled) return;
+        state_->active.store(enabled);
+        handler = state_->activity_handler;
     }
     if (handler) (*handler)(enabled);
 }
@@ -43,23 +88,23 @@ void VirtualAccessibilityScene::on_activity(std::function<void(bool)> handler) {
     std::shared_ptr<const std::function<void(bool)>> previous;
     bool enabled;
     {
-        const std::lock_guard lock(mutex_);
-        if (closed_) return;
-        previous = std::exchange(activity_handler_, current);
+        const std::lock_guard lock(state_->mutex);
+        if (state_->closed) return;
+        previous = std::exchange(state_->activity_handler, current);
         enabled = active();
     }
     if (current) (*current)(enabled);
 }
 
 void VirtualAccessibilityScene::close() {
-    decltype(surfaces_) retired;
-    decltype(activity_handler_) handler;
+    decltype(state_->surfaces) retired;
+    decltype(state_->activity_handler) handler;
     {
-        const std::lock_guard lock(mutex_);
-        closed_ = true;
-        active_.store(false);
-        retired.swap(surfaces_);
-        handler = std::move(activity_handler_);
+        const std::lock_guard lock(state_->mutex);
+        state_->closed = true;
+        state_->active.store(false);
+        retired.swap(state_->surfaces);
+        handler = std::move(state_->activity_handler);
     }
 }
 
@@ -70,49 +115,59 @@ void VirtualAccessibilityScene::set_provider(NodeId surface, VirtualAccessibilit
     }
     auto shared = std::make_shared<const VirtualAccessibilityProvider>(std::move(provider));
     {
-        const std::lock_guard lock(mutex_);
-        shared.swap(surfaces_[surface].provider);
+        const std::lock_guard lock(state_->mutex);
+        const auto [entry, inserted] = state_->surfaces.try_emplace(surface);
+        if (inserted) state_->committed.reset();
+        shared.swap(entry->second.provider);
     }
 }
 
 void VirtualAccessibilityScene::remove_provider(NodeId surface) {
-    decltype(surfaces_)::node_type retired;
+    decltype(state_->surfaces)::node_type retired;
     {
-        const std::lock_guard lock(mutex_);
-        retired = surfaces_.extract(surface);
+        const std::lock_guard lock(state_->mutex);
+        retired = state_->surfaces.extract(surface);
+        if (!retired.empty()) state_->committed.reset();
     }
 }
 
 void VirtualAccessibilityScene::update_geometry(NodeId surface, Composite transform, Rect clip) {
-    const std::lock_guard lock(mutex_);
-    auto& entry = surfaces_.at(surface);
-    entry.transform = transform;
-    entry.clip = clip;
+    const std::lock_guard lock(state_->mutex);
+    auto& current = state_->surfaces.at(surface).geometry;
+    const Geometry next{transform, clip};
+    if (current == next) return;
+    current = next;
+    state_->committed.reset();
 }
 
 std::vector<ProjectedAccessNode> VirtualAccessibilityScene::project(NodeId surface) const {
     if (!active()) return {};
-    Surface entry;
+    State::Surface entry;
     {
-        const std::lock_guard lock(mutex_);
-        const auto found = surfaces_.find(surface);
-        if (!active() || projecting_ || found == surfaces_.end() ||
-            found->second.clip.w <= 0 || found->second.clip.h <= 0) return {};
+        const std::lock_guard lock(state_->mutex);
+        const auto found = state_->surfaces.find(surface);
+        if (!active() || state_->projecting || found == state_->surfaces.end()) return {};
         entry = found->second;
-        projecting_ = true;
+        if (geometry_) {
+            const auto committed = geometry_->find(surface);
+            if (committed == geometry_->end()) return {};
+            entry.geometry = committed->second;
+        }
+        if (entry.geometry.clip.w <= 0 || entry.geometry.clip.h <= 0) return {};
+        state_->projecting = true;
     }
     struct Projection {
-        const VirtualAccessibilityScene& scene;
+        State& state;
         ~Projection() {
-            const std::lock_guard lock(scene.mutex_);
-            scene.projecting_ = false;
+            const std::lock_guard lock(state.mutex);
+            state.projecting = false;
         }
-    } projection{*this};
+    } projection{*state_};
     auto descriptors = (*entry.provider)();
     {
-        const std::lock_guard lock(mutex_);
-        const auto found = surfaces_.find(surface);
-        if (!active() || found == surfaces_.end() || found->second.provider != entry.provider) return {};
+        const std::lock_guard lock(state_->mutex);
+        const auto found = state_->surfaces.find(surface);
+        if (!active() || found == state_->surfaces.end() || found->second.provider != entry.provider) return {};
     }
 
     std::unordered_set<std::string_view> keys;
@@ -131,8 +186,7 @@ std::vector<ProjectedAccessNode> VirtualAccessibilityScene::project(NodeId surfa
         }
     }
 
-    const auto& m = entry.transform;
-    const auto& clip = entry.clip;
+    const auto& [m, clip] = entry.geometry;
     for (auto& descriptor : descriptors) {
         const auto [x, y, w, h] = descriptor.bounds_in_surface;
         const double left = double(m.a) * x + double(m.c) * y + m.tx;

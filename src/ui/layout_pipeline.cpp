@@ -1528,7 +1528,8 @@ MountBatch LayoutPipeline::commit() {
     prepaint_.clear();
     overlap_.clear();
     trace_.heap_allocs = frame_memory_.allocations - allocations;
-    return MountBatch{batch.bytes(), batch.prepared_texts(), accessibility_};
+    committed_accessibility_ = accessibility_->snapshot();
+    return MountBatch{batch.bytes(), batch.prepared_texts(), committed_accessibility_};
 }
 
 void LayoutPipeline::clear_trace() noexcept {

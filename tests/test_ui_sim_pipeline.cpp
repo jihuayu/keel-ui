@@ -1079,6 +1079,41 @@ void test_virtual_accessibility() {
     check(!scene->contains(canvas));
 }
 
+void test_owned_virtual_accessibility_clipping() {
+    SimWindow sim({220, 100});
+    const auto root = sim.create_node(kNoNode, {});
+    NodeSpec scroll_spec{.primitive = PrimitiveKind::Scroll};
+    scroll_spec.style.height = 45;
+    const auto scroll = sim.create_node(root, scroll_spec);
+    NodeSpec canvas_spec{.primitive = PrimitiveKind::Canvas};
+    canvas_spec.style.height = 200;
+    size_t calls = 0;
+    canvas_spec.virtual_accessibility = [&] {
+        ++calls;
+        return std::vector<VirtualAccessNode>{{.stable_key = "title", .role = Role::Heading,
+            .bounds_in_surface = {5, 24, 100, 30}}};
+    };
+    const auto canvas = sim.create_node(scroll, std::move(canvas_spec));
+    const OwnedMountBatch first(sim.commit());
+    sim.scroll_node(scroll, 0, 30);
+    const OwnedMountBatch second(sim.last_batch());
+    sim.scroll_node(scroll, 0, 60);
+    const auto latest = sim.last_batch().virtual_accessibility();
+    check(calls == 0 && !latest->active());
+
+    const auto original = first.view().virtual_accessibility();
+    const auto scrolled = second.view().virtual_accessibility();
+    original->set_active(true);
+    check(sim.assistive_tech_active() && scrolled->active() && latest->active());
+    check(latest->project(canvas).empty() && calls == 1);
+    const auto first_fragments = original->project(canvas);
+    check(first_fragments.size() == 1 && first_fragments.front().bounds == Rect{5, 24, 100, 21},
+          "the original batch must retain its clipping");
+    const auto second_fragments = scrolled->project(canvas);
+    check(second_fragments.size() == 1 && second_fragments.front().bounds == Rect{5, 0, 100, 24},
+          "the scrolled batch must retain its clipping");
+}
+
 void test_owned_virtual_accessibility_lifetime() {
     std::shared_ptr<VirtualAccessibilityScene> scene;
     {
@@ -2778,6 +2813,7 @@ int main(int argc, char** argv) {
     test_mount_abi();
     test_accessibility_metadata();
     test_virtual_accessibility();
+    test_owned_virtual_accessibility_clipping();
     test_owned_virtual_accessibility_lifetime();
     test_agent_virtual_accessibility();
     test_hir_virtual_accessibility();

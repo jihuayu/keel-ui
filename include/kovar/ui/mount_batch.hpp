@@ -224,7 +224,8 @@ private:
     return {level, std::string(batch.string(create.role_description))};
 }
 
-// Copy a sealed frame across threads while retaining its immutable render data.
+// Copy a sealed frame across threads while retaining its immutable render data
+// and committed virtual accessibility geometry.
 class OwnedMountBatch {
 public:
     explicit OwnedMountBatch(const MountBatch& batch)
