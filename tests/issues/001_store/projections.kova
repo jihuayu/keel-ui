@@ -1,4 +1,4 @@
-import std.mem.{ArenaMgr, malloc, free}
+import std.mem.{ArenaMgr, UnsafeCell, malloc, free}
 import x.ui.{BindingSlot, BindingSource, DIRTY_PAINT, MemoHandle, ReactiveGraph, ReadCtx, TrackCtx, WriteCtx, state}
 import x.ui.store.{Lens, Store, store_batch}
 
@@ -160,6 +160,56 @@ fn verify(mut write: WriteCtx) {
     assert_eq(write.active_nodes(), 0)
 }
 
+fn project_value(write: WriteCtx) -> Lens[i64] {
+    return Lens[i64].create(write, 42)
+}
+
+@no_suspend fn read_stale(track: TrackCtx, ctx: i64) -> i64 {
+    let lens = unsafe { ptr_load[Lens[i64]](ctx, 0) }
+    assert(lens.get(track).is_none())
+    assert(lens.rx(track).is_none())
+    return 0
+}
+
+fn verify_graph_replacement() {
+    let saved = UnsafeCell[Option[Store[Lens[i64]]]].create(None)
+    let mut original = ReactiveGraph.create()
+    original.with_write(|write: WriteCtx| {
+        saved.set(Some(Store[Lens[i64]].create(write, project_value)))
+    })
+    original.destroy()
+    let stale = saved.get() orelse {
+        assert_msg(false, "expected store from original graph")
+        return
+    }
+
+    let mut replacement = ReactiveGraph.create()
+    replacement.with_write(|ctx: WriteCtx| {
+        let mut write = ctx
+        let current = Store[Lens[i64]].create(write, project_value)
+        assert(stale.fields.field_id().index == current.fields.field_id().index)
+        assert(stale.fields.field_id().generation == current.fields.field_id().generation)
+
+        write.with_read(|read: ReadCtx| { assert(stale.fields.peek(read).is_none()) })
+        assert(!stale.fields.set(write, 99))
+        assert(!stale.dispose(write))
+
+        let owner = write.push_owner()
+        let probe = unsafe { malloc(sizeof[Lens[i64]]()) }
+        defer { unsafe { free(probe) } }
+        unsafe { ptr_store[Lens[i64]](probe, 0, stale.fields) }
+        let memo = write.create_memo(read_stale, probe)
+        assert_eq(write.refresh_memo(memo) orelse -1, 0)
+        assert(write.dispose_owner(owner))
+
+        write.with_read(|read: ReadCtx| { assert_eq(current.fields.peek(read) orelse -1, 42) })
+        assert(current.fields.set(write, 43))
+        assert(current.dispose(write))
+        assert_eq(write.active_nodes(), 0)
+    })
+    replacement.destroy()
+}
+
 fn main() {
     let arena = ArenaMgr.create(1048576)
     defer { arena.destroy() }
@@ -167,5 +217,6 @@ fn main() {
         let mut graph = ReactiveGraph.create()
         graph.with_write(verify)
         graph.destroy()
+        verify_graph_replacement()
     }
 }

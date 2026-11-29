@@ -6,6 +6,7 @@ package x.ui.store
 
 import grid_layout
 import store_vec
+import graph_identity.{StoreGraphIdentity}
 import x.ui.{OwnerHandle, ReadCtx, Rx, SignalHandle, TrackCtx, WriteCtx}
 
 // A generation-checked leaf identity within one ReactiveGraph.
@@ -16,6 +17,7 @@ pub struct FieldId {
 
 pub struct Lens[T] {
     id: FieldId,
+    graph: StoreGraphIdentity,
 }
 
 // Adapters use one compatible graph slot per value. The tracked read must
@@ -67,20 +69,31 @@ impl[T: StoreValue] Lens[T] {
     // The current graph owner controls the lifetime of the new slot.
     @no_suspend pub fn create(write: WriteCtx, value: T) -> Lens[T] {
         let signal = T::mount(write, value)
-        return Lens[T] { id: FieldId { index: signal.idx, generation: signal.generation } }
+        return Lens[T] {
+            id: FieldId { index: signal.idx, generation: signal.generation },
+            graph: StoreGraphIdentity.capture(write),
+        }
     }
 
     @no_suspend pub fn field_id(self) -> FieldId { return self.id }
 
+    // The raw signal handle is local to the creating graph.
     @no_suspend pub fn signal(self) -> SignalHandle {
         return SignalHandle { idx: self.id.index, generation: self.id.generation }
     }
 
-    @no_suspend pub fn get(self, track: TrackCtx) -> Option[T] { return T::read(track, self.signal()) }
+    @no_suspend pub fn get(self, track: TrackCtx) -> Option[T] {
+        if !self.graph.matches_track(track) { return None }
+        return T::read(track, self.signal())
+    }
 
-    @no_suspend pub fn peek(self, read: ReadCtx) -> Option[T] { return T::peek(read, self.signal()) }
+    @no_suspend pub fn peek(self, read: ReadCtx) -> Option[T] {
+        if !self.graph.matches_read(read) { return None }
+        return T::peek(read, self.signal())
+    }
 
     @no_suspend pub fn set(self, write: WriteCtx, value: T) -> bool {
+        if !self.graph.matches_write(write) { return false }
         return T::write(write, self.signal(), value)
     }
 
@@ -93,6 +106,7 @@ impl[T: StoreValue] Lens[T] {
 pub struct Store[T] {
     pub fields: T,
     owner: OwnerHandle,
+    graph: StoreGraphIdentity,
 }
 
 impl[T] Store[T] {
@@ -102,10 +116,11 @@ impl[T] Store[T] {
         let previous = graph.current_owner()
         let owner = graph.push_owner()
         defer { graph.restore_owner(previous) }
-        return Store[T] { fields: project(graph), owner: owner }
+        return Store[T] { fields: project(graph), owner: owner, graph: StoreGraphIdentity.capture(graph) }
     }
 
     @no_suspend pub fn dispose(self, write: WriteCtx) -> bool {
+        if !self.graph.matches_write(write) { return false }
         let mut graph = write
         return graph.dispose_owner(self.owner)
     }
