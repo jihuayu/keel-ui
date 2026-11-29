@@ -1904,7 +1904,7 @@ struct Gtk4NativeHost::Impl {
     void apply_batch(const MountBatch& batch) {
         if (batch.virtual_accessibility()) accessibility_scene = batch.virtual_accessibility();
 #if defined(KOVAR_HAVE_GTK4)
-        virtual_dirty = true;
+        ++virtual_revision;
 #endif
         ++stats.batches;
         stats.ops += batch.size();
@@ -2028,7 +2028,8 @@ struct Gtk4NativeHost::Impl {
     GtkWidget* native_root_widget = nullptr;
     KovarGtkVirtualLayer* virtual_layer = nullptr;
     std::map<std::pair<NodeId, std::string>, GtkWidget*> virtual_widgets;
-    bool virtual_dirty = true, inspecting_virtual = false;
+    uint64_t virtual_revision = 1, virtual_published_revision = 0;
+    bool inspecting_virtual = false;
     std::unordered_map<NodeId, NativeNode> native_nodes;
     std::unordered_map<NodeId, std::unique_ptr<GtkGpuMount>> gpu_mounts;
     ui::HatchRegistry hatches;
@@ -2227,33 +2228,48 @@ struct Gtk4NativeHost::Impl {
             ~InspectGuard() { inspecting = false; }
         } guard{inspecting_virtual};
         inspecting_virtual = true;
-        if (!virtual_layer) {
-            virtual_layer = static_cast<KovarGtkVirtualLayer*>(
-                g_object_new(kovar_gtk_virtual_layer_get_type(), nullptr));
-            virtual_layer->host = this;
-            virtual_layer->inspect = +[](void* host) noexcept {
-                static_cast<Impl*>(host)->native_refresh_virtual(true);
-            };
-            gtk_overlay_add_overlay(GTK_OVERLAY(native_overlay_widget), GTK_WIDGET(virtual_layer));
-            gtk_overlay_set_measure_overlay(GTK_OVERLAY(native_overlay_widget), GTK_WIDGET(virtual_layer), false);
-        }
-        auto* layer = GTK_WIDGET(virtual_layer);
         try {
-            gtk_widget_set_visible(layer, scene && !scene->empty());
+            const auto revision = virtual_revision;
             const bool was_active = scene && scene->active();
-            if (demand && scene && !scene->empty()) scene->set_active(true);
-            if (!scene || !scene->active() || scene->empty()) {
+            const bool visible = scene && !scene->empty();
+            if (demand && visible) scene->set_active(true);
+            if (revision != virtual_revision) return;
+            const bool active = visible && scene->active();
+            if (active && was_active && virtual_published_revision == revision) return;
+
+            // Keep the last published widgets intact until every provider succeeds.
+            std::vector<std::pair<NodeId, std::vector<ui::ProjectedAccessNode>>> projections;
+            if (active) {
+                for (const auto surface : scene->surfaces()) {
+                    if (!nodes.contains(surface)) continue;
+                    auto fragments = scene->project(surface);
+                    if (revision != virtual_revision || !scene->active()) return;
+                    if (!fragments.empty()) projections.emplace_back(surface, std::move(fragments));
+                }
+            }
+
+            if (!virtual_layer) {
+                virtual_layer = static_cast<KovarGtkVirtualLayer*>(
+                    g_object_new(kovar_gtk_virtual_layer_get_type(), nullptr));
+                virtual_layer->host = this;
+                virtual_layer->inspect = +[](void* host) noexcept {
+                    static_cast<Impl*>(host)->native_refresh_virtual(true);
+                };
+                gtk_overlay_add_overlay(GTK_OVERLAY(native_overlay_widget), GTK_WIDGET(virtual_layer));
+                gtk_overlay_set_measure_overlay(GTK_OVERLAY(native_overlay_widget), GTK_WIDGET(virtual_layer), false);
+            }
+            auto* layer = GTK_WIDGET(virtual_layer);
+            gtk_widget_set_visible(layer, visible);
+            if (!active) {
                 for (const auto& [key, widget] : virtual_widgets) gtk_fixed_remove(GTK_FIXED(layer), widget);
                 virtual_widgets.clear();
-                virtual_dirty = true;
+                virtual_published_revision = 0;
                 return;
             }
-            if (!virtual_dirty && was_active) return;
             std::set<std::pair<NodeId, std::string>> seen;
             GtkWidget* previous = nullptr;
-            for (const NodeId surface : scene->surfaces()) {
-                if (!nodes.contains(surface)) continue;
-                for (const auto& fragment : scene->project(surface)) {
+            for (const auto& [surface, fragments] : projections) {
+                for (const auto& fragment : fragments) {
                     const auto& descriptor = fragment.descriptor;
                     if (descriptor.role == Role::None) continue;
                     const auto role = native_role(descriptor.role);
@@ -2299,9 +2315,9 @@ struct Gtk4NativeHost::Impl {
                 if (it->second) gtk_fixed_remove(GTK_FIXED(layer), it->second);
                 it = virtual_widgets.erase(it);
             }
-            virtual_dirty = false;
+            virtual_published_revision = revision;
         } catch (...) {
-            virtual_dirty = true;
+            virtual_published_revision = 0;
         }
     }
 
@@ -2787,7 +2803,7 @@ struct Gtk4NativeHost::Impl {
             virtual_layer = nullptr;
         }
         virtual_widgets.clear();
-        virtual_dirty = true;
+        ++virtual_revision;
         native_overlay_widget = nullptr;
         native_box_widget = nullptr;
         if (auto* window = std::exchange(native_window_widget, nullptr)) {
