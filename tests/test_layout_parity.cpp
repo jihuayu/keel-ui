@@ -308,6 +308,35 @@ void test_shaped_paragraph_geometry() {
     } catch (const std::invalid_argument&) {}
 }
 
+void test_deterministic_rtl_paragraph() {
+    ShapedParagraphCache cache(4);
+    const TextSpan spans[]{
+        {{0, 2}, 0, 20},
+        {{2, 4}, 0, 20},
+    };
+    const auto paragraph = cache.shape("אב", spans, {});
+    const auto line = paragraph->lines().front();
+    const auto left = paragraph->hit_test(1, line.baseline);
+    const auto right = paragraph->hit_test(line.width - 1, line.baseline);
+    check(left.utf16_offset == 2 && left.trailing_affinity, "RTL hit at the visual left");
+    check(right.utf16_offset == 0 && !right.trailing_affinity, "RTL hit at the visual right");
+    check(paragraph->caret_metrics(2, true).rect.x == 0 &&
+          paragraph->caret_metrics(0, false).rect.x == line.width, "RTL caret edges");
+    const auto selected = paragraph->selection_rects(0, 1);
+    check(selected.size() == 1 && selected.front().x == line.width / 2, "RTL logical selection");
+    const auto outlines = paragraph->outlines();
+    check(outlines.size() == 2 && outlines[0].span_index == 1 && outlines[1].span_index == 0,
+          "RTL outlines must be in visual order");
+    check(outlines[0].elements.front().points[0] < outlines[1].elements.front().points[0],
+          "RTL outlines must be positioned in visual order");
+
+    // A wrapped line starts with a neutral but inherits its paragraph's RTL direction.
+    const auto wrapped = cache.shape("אב (ג", spans, {}, 20);
+    check(wrapped->lines().size() == 2, "RTL paragraph wraps");
+    const auto second = wrapped->lines()[1];
+    check(wrapped->hit_test(0, second.baseline).utf16_offset == 5, "wrapped RTL line");
+}
+
 void test_native_paragraph_geometry() {
     ShapedParagraphCache cache(4, TextBackend::Native);
     const std::string_view text = "A中ffi\r\n🙂";
@@ -645,6 +674,7 @@ int main(int argc, char** argv) {
         test_prepared_cache();
         test_sim_font_metrics();
         test_shaped_paragraph_geometry();
+        test_deterministic_rtl_paragraph();
         test_native_paragraph_geometry();
         test_text_measure_bridge();
         test_native_wrapped_paragraph(nullptr);

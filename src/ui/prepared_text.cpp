@@ -2,7 +2,9 @@
 #include "prepared_text_platform.hpp"
 #include "kovar/ui/layout_pipeline.hpp"
 
+#include <unicode/ubidi.h>
 #include <unicode/ubrk.h>
+#include <unicode/uchar.h>
 #include <pango/pangocairo.h>
 #if defined(KOVAR_HAVE_GTK4)
 #include "prepared_text_pango.hpp"
@@ -412,8 +414,9 @@ ParagraphInput::ParagraphInput(std::string_view text, std::span<const TextSpan> 
                 while (next < static_cast<uint32_t>(end) && positions[next].box == no_index) ++next;
             const auto pos = positions[start];
             clusters.push_back({pos.byte, positions[next].byte, start, next, pos.span, pos.box,
-                                std::u16string_view(u"\r\n\v\f\u0085\u2028\u2029").find(utf16[start]) !=
-                                    std::u16string_view::npos,
+                                u_charDirection(utf16[start]) == U_BLOCK_SEPARATOR ||
+                                    std::u16string_view(u"\v\f\u2028").find(utf16[start]) !=
+                                        std::u16string_view::npos,
                                 utf16[start] == u' ' || utf16[start] == u'\u200b',
                                 line_breaks[start]});
             start = next;
@@ -632,6 +635,17 @@ using text_detail::ParagraphInput;
 
 std::shared_ptr<ParagraphData> shape_sim_paragraph(const ParagraphInput& input) {
     auto output = std::make_shared<ParagraphData>(input);
+    using Bidi = std::unique_ptr<UBiDi, decltype(&ubidi_close)>;
+    const Bidi paragraph_bidi(ubidi_open(), ubidi_close);
+    const Bidi line_bidi(ubidi_open(), ubidi_close);
+    if (!paragraph_bidi || !line_bidi) throw std::bad_alloc();
+    if (!input.utf16.empty()) {
+        UErrorCode error = U_ZERO_ERROR;
+        ubidi_setPara(paragraph_bidi.get(), input.utf16.data(), static_cast<int32_t>(input.utf16.size()),
+                      UBIDI_DEFAULT_LTR, nullptr, &error);
+        if (U_FAILURE(error)) throw std::runtime_error("could not resolve paragraph bidi levels");
+    }
+
     struct Metrics { float advance, ascent, descent; };
     std::vector<Metrics> metrics;
     metrics.reserve(input.clusters.size());
@@ -668,11 +682,27 @@ std::shared_ptr<ParagraphData> shape_sim_paragraph(const ParagraphInput& input) 
         output->lines.push_back({start_offset, end_offset, output->bounds.h + ascent, ascent, descent, width});
         output->bounds.w = std::max(output->bounds.w, width);
         output->bounds.h += ascent + descent;
+        if (first == end) return;
+
+        const auto line_start = input.clusters[first].utf16_start;
+        const auto line_end = input.clusters[end - 1].utf16_end;
+        UErrorCode error = U_ZERO_ERROR;
+        ubidi_setLine(paragraph_bidi.get(), line_start, line_end, line_bidi.get(), &error);
+        if (U_FAILURE(error)) throw std::runtime_error("could not resolve line bidi levels");
+        std::vector<UBiDiLevel> levels(end - first);
+        for (size_t i = first; i < end; ++i)
+            levels[i - first] = ubidi_getLevelAt(line_bidi.get(), input.clusters[i].utf16_start - line_start);
+        std::vector<int32_t> visual_order(levels.size());
+        ubidi_reorderVisual(levels.data(), static_cast<int32_t>(levels.size()), visual_order.data());
+
+        // Walk whole graphemes in visual order, then emit cells in logical order for offset queries.
+        std::vector<float> left_edges(levels.size());
         float x = 0;
-        for (size_t i = first; i < end; ++i) {
+        for (const auto logical : visual_order) {
+            const auto i = first + logical;
             const auto& m = metrics[i];
             const auto& cluster = input.clusters[i];
-            output->add_cell(input, cluster, x, x + m.advance, m.ascent, m.descent);
+            left_edges[logical] = x;
             if (cluster.box_index == text_detail::no_index && m.advance > 0) {
                 const auto& style = input.style(cluster.span_index);
                 const auto text = std::string_view(input.utf8).substr(cluster.byte_start,
@@ -682,6 +712,14 @@ std::shared_ptr<ParagraphData> shape_sim_paragraph(const ParagraphInput& input) 
                 if (!outline.elements.empty()) output->outlines.push_back(std::move(outline));
             }
             x += m.advance;
+        }
+        for (size_t i = first; i < end; ++i) {
+            const auto& m = metrics[i];
+            const auto left = left_edges[i - first];
+            const auto right = left + m.advance;
+            const bool rtl = levels[i - first] & 1;
+            output->add_cell(input, input.clusters[i], rtl ? right : left, rtl ? left : right,
+                             m.ascent, m.descent);
         }
     };
     const auto cluster_start = [&](size_t index) {
