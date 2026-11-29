@@ -430,6 +430,35 @@ void test_native_wrapped_paragraph(TextMeasure measure) {
     check(layout.has_layout_overflow(), "a short text box clips the mounted runs and reports overflow");
 }
 
+void test_sim_tabular_paragraph() {
+    LayoutPipeline layout({100, 100});
+    const auto root = layout.create_node(kNoNode, {});
+    for (const auto font : {FontToken::Body, FontToken::TabularNums}) {
+        NodeSpec spec;
+        spec.primitive = PrimitiveKind::Text;
+        spec.text = "界界";
+        spec.style.width = 15;
+        spec.style.font_size = 10;
+        spec.style.font_token = static_cast<uint32_t>(font);
+        if (font == FontToken::Body) spec.style.font_variant_numeric = FontVariantNumeric::TabularNums;
+        const auto label = layout.create_node(root, spec);
+        const auto mount = layout.commit();
+        PreparedTextHandle prepared;
+        for (uint32_t i = 0; i < mount.size(); ++i) {
+            const auto op = mount.op(i);
+            if (op.node_id == label && op.opcode == KOVAR_MOUNT_SET_TEXT)
+                prepared = mount.prepared_text(op.payload.text);
+        }
+        const auto measured = layout.measure_text(spec.text, font, 10, 15);
+        check(measured == ShapedText{10, 24, 2} && prepared && prepared->bounds == measured &&
+              layout.node(label).bounds.h == measured.h && !layout.has_layout_overflow(),
+              "tabular CJK measurement, preparation and mounted height agree");
+        check(prepared->glyphs == std::vector<ShapedGlyph>{{U'界', 0, 3, 0, 0, 10},
+                                                           {U'界', 3, 3, 0, 12, 10}},
+              "tabular CJK runs preserve UTF-8 offsets and wrap by grapheme");
+    }
+}
+
 void test_counter(TextBackend backend, bool formatted) {
     LayoutPipeline layout({250, 100}, 32, nullptr, backend);
     NodeSpec row;
@@ -492,6 +521,7 @@ int main(int argc, char** argv) {
         test_native_wrapped_paragraph([](std::string_view, uint32_t, float, float) {
             return ShapedText{10, 10, 1};
         });
+        test_sim_tabular_paragraph();
         for (bool formatted : {false, true}) {
             test_counter(TextBackend::Deterministic, formatted);
             test_counter(TextBackend::Native, formatted);

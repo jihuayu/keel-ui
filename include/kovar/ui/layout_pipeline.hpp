@@ -315,8 +315,7 @@ private:
     float flex_baseline(NodeId id, float width, float height);
     void layout_child(NodeId id, Rect rect, uint32_t z, bool ordered);
     void layout_overlays(NodeId id, Rect inner, uint32_t z, bool ordered);
-    ShapedText measure_text(const Node& node, float width);
-    [[nodiscard]] PreparedTextHandle prepare_text(const Node& node, float width);
+    [[nodiscard]] TextMeasureBridge::Result measure_text(const Node& node, float width);
     void update_prepared_text(Node& node, Rect inner);
     Viewport measure(NodeId id, Viewport available, Viewport forced = {-1, -1});
     void prepaint(NodeId id);

@@ -535,6 +535,7 @@ bool hangul_syllable(uint32_t scalar) { return scalar >= 0xac00 && scalar <= 0xd
 
 struct Scalar {
     uint32_t value, line, grapheme;
+    uint8_t bytes;
 
     LB lb() const {
         if (hangul_syllable(value)) return (value - 0xac00) % 28 == 0 ? LB::H2 : LB::H3;
@@ -653,6 +654,7 @@ bool line_break(std::span<const LineClass> text, size_t i) {
 }
 
 struct Cluster {
+    size_t byte_offset;
     float advance = 0;
     bool newline = false, space = false, break_before = false;
 };
@@ -664,7 +666,7 @@ std::vector<Cluster> make_clusters(std::string_view utf8, float font_size, float
         const auto [scalar, bytes] = decode_scalar(utf8, offset);
         offset += bytes;
         scalars.push_back({scalar, properties(line_properties, scalar),
-                           properties(grapheme_properties, scalar)});
+                           properties(grapheme_properties, scalar), bytes});
     }
 
     std::vector<LineClass> line;
@@ -688,11 +690,14 @@ std::vector<Cluster> make_clusters(std::string_view utf8, float font_size, float
     std::vector<Cluster> clusters;
     clusters.reserve(scalars.size());
     size_t preceding_ri = 0;
+    size_t offset = 0;
     for (size_t first = 0; first < scalars.size();) {
         size_t end = first;
+        const size_t cluster_offset = offset;
         bool wide = false, emoji = false, variation = false, visible = false;
         do {
             const auto& scalar = scalars[end++];
+            offset += scalar.bytes;
             const auto gb = scalar.gb();
             const bool base = !one_of(gb, GB::Extend, GB::ZWJ, GB::Control, GB::CR, GB::LF);
             visible |= base;
@@ -710,7 +715,7 @@ std::vector<Cluster> make_clusters(std::string_view utf8, float font_size, float
             : visible && !newline ? base_advance : 0.0f;
         const bool allowed = first && scalars[first - 1].lb() != LB::ZWJ &&
                              line_index[first] && line_break(line, line_index[first]);
-        clusters.push_back({advance, newline, lb == LB::SP || lb == LB::ZW, allowed});
+        clusters.push_back({cluster_offset, advance, newline, lb == LB::SP || lb == LB::ZW, allowed});
         first = end;
     }
     return clusters;
@@ -999,28 +1004,41 @@ Rect transformed(Viewport v, const Composite& m) {
 
 constexpr Composite identity{1, 0, 0, 1, 0, 0, 1, 0, 0};
 
-} // namespace
-
-bool SimFontMetrics::is_east_asian_wide(uint32_t scalar) noexcept {
-    return scalar <= 0x10ffff && (properties(line_properties, scalar) & wide_flag);
-}
-
-ShapedText SimFontMetrics::measure(std::string_view text, uint32_t font_token,
-                                   float font_size, float max_width_px) {
+ShapedText layout_sim_paragraph(std::string_view text, uint32_t font_token, float font_size,
+                               float max_width_px, PreparedText* prepared) {
     if (text.empty()) return {};
     if (!std::isfinite(font_size) || font_size <= 0 || std::isnan(max_width_px))
         throw std::invalid_argument("invalid simulator text measurement");
     const float width = std::max(0.0f, max_width_px);
+    const float line_height = font_size * SimFontMetrics::line_height_ratio;
     const float base_advance = font_size * (font_token == static_cast<uint32_t>(FontToken::Mono)
-                                               ? mono_advance_ratio : latin_advance_ratio);
+        ? SimFontMetrics::mono_advance_ratio : SimFontMetrics::latin_advance_ratio);
     const auto clusters = make_clusters(text, font_size, base_advance);
     ShapedText result{};
-    const auto add_line = [&](float advance) {
+    if (prepared) prepared->first_baseline = font_size * 0.9f;
+    const auto add_line = [&](size_t first, size_t end, float advance) {
+        if (prepared) {
+            float x = 0;
+            const float y = static_cast<float>(result.lines) * line_height;
+            for (size_t i = first; i < end; ++i) {
+                const auto& cluster = clusters[i];
+                const size_t limit = i + 1 < clusters.size() ? clusters[i + 1].byte_offset : text.size();
+                // All scalars in a grapheme share its position and only the first carries its advance.
+                float glyph_advance = cluster.advance;
+                for (size_t offset = cluster.byte_offset; offset < limit;) {
+                    const auto [scalar, bytes] = decode_scalar(text, offset);
+                    prepared->glyphs.push_back({scalar, offset, bytes, x, y, glyph_advance});
+                    glyph_advance = 0;
+                    offset += bytes;
+                }
+                x += cluster.advance;
+            }
+        }
         result.w = std::max(result.w, advance);
         ++result.lines;
     };
     const auto wrap = [&](size_t first, size_t end) {
-        if (first == end) add_line(0);
+        if (first == end) add_line(first, end, 0);
         while (first < end) {
             float advance = 0, visible_advance = 0, break_advance = 0;
             size_t cursor = first, last_break = first;
@@ -1036,11 +1054,11 @@ ShapedText SimFontMetrics::measure(std::string_view text, uint32_t font_token,
                 if (!cluster.space) visible_advance = advance;
             }
             if (cursor < end && last_break > first) {
-                add_line(break_advance);
+                add_line(first, last_break, break_advance);
                 first = last_break;
             } else {
                 // Emergency wrapping always consumes at least one whole grapheme.
-                add_line(visible_advance);
+                add_line(first, cursor, visible_advance);
                 first = cursor;
             }
         }
@@ -1053,8 +1071,19 @@ ShapedText SimFontMetrics::measure(std::string_view text, uint32_t font_token,
         paragraph = i + 1;
     }
     wrap(paragraph, clusters.size());
-    result.h = static_cast<float>(result.lines) * (font_size * line_height_ratio);
+    result.h = static_cast<float>(result.lines) * line_height;
     return result;
+}
+
+} // namespace
+
+bool SimFontMetrics::is_east_asian_wide(uint32_t scalar) noexcept {
+    return scalar <= 0x10ffff && (properties(line_properties, scalar) & wide_flag);
+}
+
+ShapedText SimFontMetrics::measure(std::string_view text, uint32_t font_token,
+                                   float font_size, float max_width_px) {
+    return layout_sim_paragraph(text, font_token, font_size, max_width_px, nullptr);
 }
 
 struct TextMeasureBridge::Impl {
@@ -1089,6 +1118,11 @@ struct TextMeasureBridge::Impl {
     Result invoke(std::string_view text, uint32_t font_token, float font_size,
                   float width, FontVariantNumeric numeric) {
         ++calls;
+        if (backend == TextBackend::Deterministic && numeric == FontVariantNumeric::TabularNums) {
+            auto prepared = std::make_shared<PreparedText>();
+            prepared->bounds = layout_sim_paragraph(text, font_token, font_size, width, prepared.get());
+            return {prepared->bounds, std::move(prepared)};
+        }
         if (host_measure) return {host_measure(text, font_token, font_size, width), {}};
         if (backend == TextBackend::Native) {
             auto prepared = prepare_native_text(text, font_token, font_size, width, numeric);
@@ -1762,7 +1796,7 @@ Viewport LayoutPipeline::measure(NodeId id, Viewport available, Viewport forced)
         const Viewport inner{std::max(0.0f, limit_box.w - pad_x), std::max(0.0f, limit_box.h - pad_y)};
         Viewport content{};
         if (has_text(n.primitive)) {
-            const auto shape = measure_text(n, inner.w);
+            const auto shape = measure_text(n, inner.w).bounds;
             content = {shape.w, shape.h};
         } else if (s.display == Display::Grid) {
             content = layout_grid(id, {0, 0, inner.w, inner.h}, false, !auto_w, !auto_h);
@@ -1797,38 +1831,17 @@ Viewport LayoutPipeline::measure(NodeId id, Viewport available, Viewport forced)
     return n.measured;
 }
 
-ShapedText LayoutPipeline::measure_text(const Node& n, float width) {
+TextMeasureBridge::Result LayoutPipeline::measure_text(const Node& n, float width) {
     const auto& s = n.style;
-    const auto numeric = text_numeric(s);
-    if (text_backend_ == TextBackend::Deterministic && numeric == FontVariantNumeric::TabularNums)
-        return text_cache_.prepare(n.text, n.fingerprint, s.font_token, s.font_size, width, numeric)->bounds;
-    return measure_bridge_.lookup(n.text, n.fingerprint, s.font_token, s.font_size, width, numeric).bounds;
-}
-
-PreparedTextHandle LayoutPipeline::prepare_text(const Node& n, float width) {
-    const auto& s = n.style;
-    if (text_backend_ == TextBackend::Native) {
-        return measure_bridge_.lookup(n.text, n.fingerprint, s.font_token, s.font_size,
-                                      width, text_numeric(s)).prepared;
-    }
-    return text_cache_.prepare(n.text, n.fingerprint, s.font_token, s.font_size, width, text_numeric(s));
+    return measure_bridge_.lookup(n.text, n.fingerprint, s.font_token, s.font_size, width, text_numeric(s));
 }
 
 void LayoutPipeline::update_prepared_text(Node& n, Rect inner) {
-    const auto& s = n.style;
-    if (text_backend_ == TextBackend::Native || text_numeric(s) == FontVariantNumeric::TabularNums) {
-        const auto prepared = prepare_text(n, inner.w);
-        if (n.prepared != prepared || n.text_box.x != inner.x || n.text_box.y != inner.y)
-            n.text_dirty = true;
-        n.prepared = prepared;
-        const auto bounds = prepared->bounds;
-        n.text_overflow = outside({inner.x, inner.y, bounds.w, bounds.h}, inner);
-    } else {
-        n.prepared.reset();
-        const auto shaped = measure_text(n, inner.w);
-        if (n.text_box.x != inner.x || n.text_box.y != inner.y) n.text_dirty = true;
-        n.text_overflow = outside({inner.x, inner.y, shaped.w, shaped.h}, inner);
-    }
+    auto [bounds, prepared] = measure_text(n, inner.w);
+    if (n.prepared != prepared || n.text_box.x != inner.x || n.text_box.y != inner.y)
+        n.text_dirty = true;
+    n.prepared = std::move(prepared);
+    n.text_overflow = outside({inner.x, inner.y, bounds.w, bounds.h}, inner);
     n.text_box = inner;
 }
 
@@ -1873,7 +1886,7 @@ float LayoutPipeline::flex_baseline(NodeId id, float width, float height) {
                              border_inset(s.border_width, quantum_.w),
                              border_inset(s.border_width, quantum_.h));
     if (text_backend_ == TextBackend::Native) {
-        return inner.y + prepare_text(node, inner.w)->first_baseline;
+        return inner.y + measure_text(node, inner.w).prepared->first_baseline;
     }
     return inner.y + s.font_size * 0.9f;
 }
