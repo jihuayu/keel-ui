@@ -139,6 +139,13 @@ kovar_ui_test(kovar_ui_host_gpui_tests test_ui_host_gpui.cpp kovar_ui_host_gpui)
 set_tests_properties(kovar_ui_host_gpui_tests PROPERTIES TIMEOUT 20)
 
 kovar_ui_test(kovar_ui_host_gtk4_tests test_ui_host_gtk4.cpp kovar_ui_host_gtk4)
+if(KOVAR_UI_ENABLE_GTK4 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(X11 QUIET)
+    if(X11_FOUND)
+        target_link_libraries(kovar_ui_host_gtk4_tests PRIVATE X11::X11)
+        target_compile_definitions(kovar_ui_host_gtk4_tests PRIVATE KOVAR_GTK4_TEST_X11=1)
+    endif()
+endif()
 kovar_ui_test(kovar_ui_host_win32_tests test_ui_host_win32.cpp kovar_ui_host_win32)
 target_compile_definitions(kovar_ui_host_win32_tests PRIVATE
     KOVAR_UI_FIXTURES_DIR="${PROJECT_SOURCE_DIR}/conformance/fixtures")

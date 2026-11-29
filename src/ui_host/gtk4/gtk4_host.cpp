@@ -826,16 +826,13 @@ struct GtkRichInput {
     ~GtkRichInput() { reset_cursor(); }
 
     void reset_cursor() {
-        if (cursor_widget) {
-            gtk_widget_set_cursor(cursor_widget, old_cursor);
-            g_clear_object(&cursor_widget);
-        }
-        if (root_cursor) {
-            gtk_widget_set_cursor(root, old_cursor);
-            root_cursor = false;
-        }
-        g_clear_object(&old_cursor);
+        const auto widget = own_object(std::exchange(cursor_widget, nullptr));
+        const auto cursor = own_object(std::exchange(old_cursor, nullptr));
+        const auto restore_root = std::exchange(root_cursor, false);
         active_cursor = ui::CursorStyle::Auto;
+        // Setting a cursor emits notify::cursor synchronously.
+        if (widget) gtk_widget_set_cursor(widget.get(), cursor.get());
+        else if (restore_root) gtk_widget_set_cursor(root, cursor.get());
     }
 
     void refresh_cursor() {
@@ -846,8 +843,9 @@ struct GtkRichInput {
         GtkWidget* widget = name ? gtk_widget_pick(root, point.x, point.y, GTK_PICK_DEFAULT) : nullptr;
         if (!widget && name) widget = root;
         if (style == active_cursor && widget == (root_cursor ? root : cursor_widget)) return;
+        const auto picked = own_object(widget ? GTK_WIDGET(g_object_ref(widget)) : nullptr);
         reset_cursor();
-        if (!widget) return;
+        if (!widget || scene.lock() != target) return;
         auto* cursor = gdk_cursor_new_from_name(name, nullptr);
         if (!cursor) return;
         // GTK's text widgets can provide their own cursor. Preserve it while
@@ -856,9 +854,9 @@ struct GtkRichInput {
         if (!root_cursor) cursor_widget = GTK_WIDGET(g_object_ref(widget));
         old_cursor = gtk_widget_get_cursor(widget);
         if (old_cursor) g_object_ref(old_cursor);
+        active_cursor = style;
         gtk_widget_set_cursor(widget, cursor);
         g_object_unref(cursor);
-        active_cursor = style;
     }
 
     bool event(GdkEvent* event) {
@@ -2905,20 +2903,22 @@ bool bind_input(Gtk4NativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
 #ifdef KOVAR_HAVE_GTK4
     auto* root = host.native_root();
     if (!root) return false;
+    const auto root_ref = own_object(GTK_WIDGET(g_object_ref(root)));
     const auto next = scene.lock();
     std::shared_ptr<ui::SimWindow> previous;
     graphene_point_t point{};
-    auto* controller = static_cast<GtkEventController*>(g_object_get_data(G_OBJECT(root), kRichInputKey));
-    if (controller) {
-        auto* input = static_cast<GtkRichInput*>(g_object_get_data(G_OBJECT(controller), kRichInputKey));
-        previous = input->scene.lock();
+    auto* previous_controller = static_cast<GtkEventController*>(g_object_get_data(G_OBJECT(root), kRichInputKey));
+    const auto retained_controller = own_object(
+        previous_controller ? GTK_EVENT_CONTROLLER(g_object_ref(previous_controller)) : nullptr);
+    GtkRichInput* previous_input = nullptr;
+    if (previous_controller) {
+        previous_input = static_cast<GtkRichInput*>(g_object_get_data(G_OBJECT(previous_controller), kRichInputKey));
+        previous = previous_input->scene.lock();
         if (previous && previous == next) return true;
-        point = input->point;
-        input->scene.reset();
-        input->reset_cursor();
-        g_object_set_data(G_OBJECT(root), kRichInputKey, nullptr);
-        gtk_widget_remove_controller(root, controller);
+        point = previous_input->point;
+        previous_input->scene.reset();
     }
+    GtkEventController* controller = nullptr;
     if (next) {
         controller = gtk_event_controller_legacy_new();
         gtk_event_controller_set_propagation_phase(controller, GTK_PHASE_CAPTURE);
@@ -2930,8 +2930,14 @@ bool bind_input(Gtk4NativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
             }), input, +[](gpointer data, GClosure*) { delete static_cast<GtkRichInput*>(data); },
             G_CONNECT_DEFAULT);
         g_object_set_data(G_OBJECT(controller), kRichInputKey, input);
-        gtk_widget_add_controller(root, controller);
-        g_object_set_data(G_OBJECT(root), kRichInputKey, controller);
+    }
+    // A cursor notification can rebind again. Publish the new binding before
+    // restoring the old cursor, and retain the old controller through the call.
+    g_object_set_data(G_OBJECT(root), kRichInputKey, controller);
+    if (controller) gtk_widget_add_controller(root, controller);
+    if (previous_controller) {
+        gtk_widget_remove_controller(root, previous_controller);
+        previous_input->reset_cursor();
     }
     if (previous && previous->has_pointer_capture()) {
         try { previous->pointer_event({ui::PointerKind::Cancel, point.x, point.y}); }

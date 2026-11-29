@@ -21,6 +21,12 @@
 #if defined(KOVAR_HAVE_GTK4)
 #include "../src/ui_host/gtk4/gtk4_agent_bridge.hpp"
 #include <gtk/gtk.h>
+#if defined(KOVAR_GTK4_TEST_X11) && defined(GDK_WINDOWING_X11)
+#include <gdk/x11/gdkx.h>
+#undef None
+#undef Status
+#undef Success
+#endif
 #if defined(__linux__) && GTK_CHECK_VERSION(4, 14, 0) && __has_include(<linux/dma-heap.h>)
 #include <fcntl.h>
 #include <linux/dma-heap.h>
@@ -985,6 +991,89 @@ void test_input_rebinding() {
     scene->pointer_event({PointerKind::Move, 20, 20});
     check(!scene->has_pointer_capture() && cancels == 3);
 }
+
+#if defined(KOVAR_GTK4_TEST_X11) && defined(GDK_WINDOWING_X11)
+void test_input_rebinding_from_cursor_notification() {
+    Gtk4NativeHost host({100, 80});
+    if (!host.initialize_native()) return;
+    auto* root = host.native_root();
+    auto* display = gtk_widget_get_display(root);
+    if (!GDK_IS_X11_DISPLAY(display)) return;
+    auto* xdisplay = gdk_x11_display_get_xdisplay(display);
+    auto scene = std::make_shared<SimWindow>(Viewport{100, 80});
+    const auto node = scene->create_node(kNoNode, primitive_box(View, 100, 80));
+    scene->set_cursor(node, CursorStyle::Crosshair);
+    host.apply(scene->commit());
+
+    auto* controllers = gtk_widget_observe_controllers(root);
+    const auto controller_count = g_list_model_get_n_items(controllers);
+    g_object_unref(controllers);
+    host.present_native();
+    auto* window = host.native_window();
+    gtk_test_widget_wait_for_draw(window);
+    const graphene_point_t point{20, 20};
+    auto* widget = gtk_widget_pick(root, point.x, point.y, GTK_PICK_DEFAULT);
+    check(widget != nullptr);
+    auto* original_cursor = gdk_cursor_new_from_name("default", nullptr);
+    check(original_cursor != nullptr);
+    gtk_widget_set_cursor(widget, original_cursor);
+    check(bind_input(host, scene));
+
+    auto* native = GTK_NATIVE(window);
+    auto* surface = gtk_native_get_surface(native);
+    const auto xid = gdk_x11_surface_get_xid(surface);
+    Window pointer_root = 0, pointer_child = 0;
+    int old_x = 0, old_y = 0, window_x = 0, window_y = 0;
+    unsigned pointer_mask = 0;
+    const bool restore_pointer = XQueryPointer(xdisplay, xid, &pointer_root, &pointer_child,
+        &old_x, &old_y, &window_x, &window_y, &pointer_mask);
+    graphene_point_t native_point{};
+    check(gtk_widget_compute_point(root, window, &point, &native_point));
+    double offset_x = 0, offset_y = 0;
+    gtk_native_get_surface_transform(native, &offset_x, &offset_y);
+    const auto scale = gdk_surface_get_scale_factor(surface);
+    const auto x = std::lround((native_point.x - offset_x) * scale);
+    const auto y = std::lround((native_point.y - offset_y) * scale);
+    XWarpPointer(xdisplay, 0, xid, 0, 0, 0, 0, x - 1, y);
+    XWarpPointer(xdisplay, 0, xid, 0, 0, 0, 0, x, y);
+    XFlush(xdisplay);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (gtk_widget_get_cursor(widget) == original_cursor && std::chrono::steady_clock::now() < deadline) {
+        if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(1000);
+    }
+    auto* installed = gtk_widget_get_cursor(widget);
+    const auto* cursor_name = installed ? gdk_cursor_get_name(installed) : nullptr;
+    check(cursor_name && std::string_view(cursor_name) == "crosshair");
+
+    struct Rebind {
+        Gtk4NativeHost& host;
+        std::shared_ptr<SimWindow> scene;
+        unsigned notifications = 0;
+    } rebind{host, std::make_shared<SimWindow>(Viewport{100, 80})};
+    rebind.scene->create_node(kNoNode, {});
+    (void)rebind.scene->commit();
+    const auto handler = g_signal_connect(widget, "notify::cursor", G_CALLBACK(+[](
+        GtkWidget*, GParamSpec*, gpointer data) {
+        auto& binding = *static_cast<Rebind*>(data);
+        ++binding.notifications;
+        check(bind_input(binding.host, binding.scene));
+    }), &rebind);
+
+    auto replacement = std::make_shared<SimWindow>(Viewport{100, 80});
+    check(bind_input(host, replacement));
+    g_signal_handler_disconnect(widget, handler);
+    check(rebind.notifications == 1 && gtk_widget_get_cursor(widget) == original_cursor);
+    g_object_unref(original_cursor);
+    rebind.scene->pointer_event({PointerKind::Down, 10, 10, PointerButton::Primary});
+    check(rebind.scene->has_pointer_capture());
+    check(bind_input(host, {}) && !rebind.scene->has_pointer_capture());
+    controllers = gtk_widget_observe_controllers(root);
+    check(g_list_model_get_n_items(controllers) == controller_count);
+    g_object_unref(controllers);
+    if (restore_pointer) XWarpPointer(xdisplay, 0, pointer_root, 0, 0, 0, 0, old_x, old_y);
+    XFlush(xdisplay);
+}
+#endif
 
 void test_native_transfer() {
     Gtk4NativeHost host({100, 80});
@@ -2054,6 +2143,9 @@ int main() {
         test_prepared_text,
 #if defined(KOVAR_HAVE_GTK4)
         test_input_rebinding,
+#if defined(KOVAR_GTK4_TEST_X11) && defined(GDK_WINDOWING_X11)
+        test_input_rebinding_from_cursor_notification,
+#endif
         test_native_transfer,
         test_native_text_typography,
         test_native_text_wraps_at_content_width,
