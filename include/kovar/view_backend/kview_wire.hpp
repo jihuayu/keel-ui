@@ -1,6 +1,5 @@
 #pragma once
 
-#include "kovar/ui/canvas.hpp"
 #include "kovar/view_backend/view_hir.hpp"
 
 #include <array>
@@ -105,7 +104,7 @@ struct KviewHtml {
 struct KviewCanvasTape {
     uint32_t template_id;
     uint32_t structural_slot_id;
-    ui::CanvasTape tape;
+    std::span<const std::byte> bytes;
 };
 
 [[nodiscard]] constexpr bool is_canvas_tape_target(const ViewNode& node) noexcept {

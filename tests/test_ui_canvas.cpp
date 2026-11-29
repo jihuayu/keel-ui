@@ -151,7 +151,7 @@ void test_canvas_html(std::ostream* browser) {
     hir.state_layout_fingerprint = compute_state_layout_fingerprint(hir.target_abi_id, {});
     hir.templates = {{0, {root, canvas}}};
 
-    const std::array records{KviewCanvasTape{0, 2, {first}}};
+    const std::array records{KviewCanvasTape{0, 2, first}};
     const auto wire = encode_kview_module(hir, {.canvas_tapes = records});
     ViewHostRegistry registry;
     registry.target_abi_id = hir.target_abi_id;
@@ -187,9 +187,9 @@ void test_canvas_html(std::ostream* browser) {
         }
         check(false, message);
     };
-    rejects({0, 1, {first}}, "SSR CanvasTape attached to a non-Canvas node");
-    rejects({0, 3, {first}}, "SSR CanvasTape attached to an unknown slot");
-    rejects({0, 2, {std::span(first).first(first.size() - 1)}}, "SSR accepted a truncated tape");
+    rejects({0, 1, first}, "SSR CanvasTape attached to a non-Canvas node");
+    rejects({0, 3, first}, "SSR CanvasTape attached to an unknown slot");
+    rejects({0, 2, std::span(first).first(first.size() - 1)}, "SSR accepted a truncated tape");
     hir.templates[0].nodes[1].boundary_flags = 0;
     rejects(decoded.front(), "SSR CanvasTape attached without a paint boundary");
     check(encode_ssr_canvas_tape({}).empty(), "an empty tape should clear the frame");

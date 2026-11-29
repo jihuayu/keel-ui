@@ -3,6 +3,7 @@
 
 #include "kovar/common/sha256.hpp"
 #include "kovar/runtime/rt_types.h"
+#include "kovar/ui/canvas.hpp"
 #include "kovar/view_backend/kview_verifier.hpp"
 #include "kovar/view_backend/wgsl.hpp"
 #include "utf8.hpp"
@@ -823,7 +824,8 @@ public:
             events_[slot_key(event.node)].push_back(&event);
         for (const auto& canvas : options_.canvas_tapes)
             require(canvas_tapes_.emplace(SlotKey{canvas.template_id, canvas.structural_slot_id},
-                                          canvas.tape).second, "duplicate SSR canvas tape slot");
+                                          ui::CanvasTape{canvas.bytes}).second,
+                    "duplicate SSR canvas tape slot");
 
         program_->fields = unit_.field_imports;
         program_->callbacks = unit_.callback_imports;

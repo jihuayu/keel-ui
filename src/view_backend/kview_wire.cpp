@@ -1,6 +1,7 @@
 #include "kovar/view_backend/kview_wire.hpp"
 
 #include "kovar/common/sha256.hpp"
+#include "kovar/ui/canvas.hpp"
 #include "kovar/view_backend/agent_schema.hpp"
 #include "utf8.hpp"
 
@@ -307,7 +308,7 @@ SectionData encode_canvas_tapes(const ViewHirUnit& unit, std::span<const KviewCa
     std::map<CanvasSlot, Binding> ordered;
     for (const auto& record : tapes) {
         const CanvasSlot slot{record.template_id, record.structural_slot_id};
-        if (!ordered.emplace(slot, Binding{record.tape}).second)
+        if (!ordered.emplace(slot, Binding{{record.bytes}}).second)
             throw std::runtime_error("duplicate KVW1 canvas tape slot");
     }
     for (const auto& view : unit.templates) {
@@ -609,7 +610,7 @@ KviewCanvasTape KviewCanvasTapeReader::next() {
     if (--remaining_ == 0 && cursor_.remaining() != 0)
         throw std::runtime_error("trailing bytes in KVW1 CTAP section");
     previous_ = slot;
-    return {slot.first, slot.second, tape};
+    return {slot.first, slot.second, tape.bytes};
 }
 
 KviewProgram read_kview_program(const KviewSection& section, uint32_t index) {

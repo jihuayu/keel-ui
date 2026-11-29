@@ -6,6 +6,8 @@
 #include <memory>
 #include <optional>
 
+namespace kovar::ui { struct CanvasTape; }
+
 namespace kovar::view_backend {
 
 struct ViewHostRegistry;

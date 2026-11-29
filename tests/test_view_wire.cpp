@@ -1,3 +1,4 @@
+#include "kovar/ui/canvas.hpp"
 #include "kovar/view_backend/kview_verifier.hpp"
 
 #include <algorithm>
@@ -540,7 +541,7 @@ void test_canvas_tape_wire() {
     command(CanvasOpcode::Restore, {});
 
     std::array records{KviewCanvasTape{4, 3, {}},
-                       KviewCanvasTape{0, 3, {std::as_bytes(std::span(tape))}}};
+                       KviewCanvasTape{0, 3, std::as_bytes(std::span(tape))}};
     const auto bytes = encode_kview_module(hir, {.canvas_tapes = records});
     std::ranges::reverse(records);
     check(bytes == encode_kview_module(hir, {.canvas_tapes = records}), "canonical CTAP order");
@@ -552,10 +553,10 @@ void test_canvas_tape_wire() {
     KviewCanvasTapeReader reader(ctap);
     const auto record = reader.next();
     check(record.template_id == 0 && record.structural_slot_id == 3 &&
-          std::ranges::equal(record.tape.bytes, std::as_bytes(std::span(tape))) &&
-          record.tape.bytes.data() == std::as_bytes(ctap.bytes).data() + 12);
+          std::ranges::equal(record.bytes, std::as_bytes(std::span(tape))) &&
+          record.bytes.data() == std::as_bytes(ctap.bytes).data() + 12);
     const auto empty = reader.next();
-    check(empty.template_id == 4 && empty.structural_slot_id == 3 && empty.tape.bytes.empty());
+    check(empty.template_id == 4 && empty.structural_slot_id == 3 && empty.bytes.empty());
     check(reader.done());
     throws([&] { (void)reader.next(); });
 
