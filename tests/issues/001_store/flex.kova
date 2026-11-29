@@ -92,6 +92,23 @@ fn exact_percentage_fit() {
     }
     expect_rect(flex, 1, 14.0, 0.0, 14.0, 1.0)
     expect_rect(flex, 0, 0.0, 0.0, 14.0, 1.0)
+
+    let uneven: []FlexItem = [
+        FlexItem { basis: Dimension.Percent(20.0), cross_size: 1.0 },
+        FlexItem { basis: Dimension.Percent(80.0), cross_size: 1.0 },
+    ]
+    flex.solve(uneven, LayoutRect { width: 48.0, height: 1.0 }, Style { overflow: Overflow.Hidden, ..style }, 0)
+        catch |_error| {
+            assert_msg(false, "20% and 80% should fit on one line")
+            return
+        }
+    let second = flex.rect_at(1) orelse {
+        assert_msg(false, "expected the 80% item")
+        return
+    }
+    assert_msg(second.y == 0.0 && second.height == 1.0, "the 80% item should stay visible on the first line")
+    assert(second.x > 9.6 - 1e-12 && second.x < 9.6 + 1e-12)
+    assert(second.width > 38.4 - 1e-12 && second.width < 38.4 + 1e-12)
 }
 
 fn main() {

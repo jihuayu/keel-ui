@@ -546,6 +546,8 @@ impl FlexWorkspace {
         let y_gap = axis_gap(style.row_gap, style.gap)
         let main_gap = if horizontal { x_gap } else { y_gap }
         let cross_gap = if horizontal { y_gap } else { x_gap }
+        // Allow a few f64 rounding steps when resolved bases fill the line.
+        let wrap_tolerance = main * 1e-15
 
         self.tracks.clear()
         for item in items {
@@ -569,7 +571,7 @@ impl FlexWorkspace {
             let mut line_cross = items[start].cross_size
             while end < items.len {
                 let next = line_main + main_gap + self.tracks.index_get(end).size
-                if wrap && next > main { break }
+                if wrap && next - main > wrap_tolerance { break }
                 line_main = next
                 line_cross = max_extent(line_cross, items[end].cross_size)
                 end += 1
