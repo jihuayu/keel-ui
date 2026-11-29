@@ -98,6 +98,104 @@ ui::WheelPhase input_wheel_phase(NSEvent* event) {
 
 
 
+NSPasteboardType transfer_type(std::string_view mime) {
+    if (mime == "text/plain") return NSPasteboardTypeString;
+    if (mime == "text/html") return NSPasteboardTypeHTML;
+    if (mime == "text/tab-separated-values") return NSPasteboardTypeTabularText;
+    if (mime == "image/png") return NSPasteboardTypePNG;
+    if (mime == "image/jpeg") return @"public.jpeg";
+    if (mime == "image/webp") return @"org.webmproject.webp";
+    if (mime == ui::kTransferEnvelope) return @"org.keel.transfer-envelope.v1";
+    constexpr std::string_view prefix = "application/x-keel-";
+    constexpr char hex[] = "0123456789abcdef";
+    std::string uti = "org.keel.transfer.";
+    for (unsigned char byte : mime.substr(prefix.size())) {
+        uti.push_back(hex[byte >> 4]);
+        uti.push_back(hex[byte & 15]);
+    }
+    return [NSString stringWithUTF8String:uti.c_str()];
+}
+
+std::string transfer_mime(NSPasteboardType type) {
+    if ([type isEqualToString:NSPasteboardTypeString]) return "text/plain";
+    if ([type isEqualToString:NSPasteboardTypeHTML]) return "text/html";
+    if ([type isEqualToString:NSPasteboardTypeTabularText]) return "text/tab-separated-values";
+    if ([type isEqualToString:NSPasteboardTypePNG]) return "image/png";
+    if ([type isEqualToString:@"public.jpeg"]) return "image/jpeg";
+    if ([type isEqualToString:@"org.webmproject.webp"] || [type isEqualToString:@"public.webp"])
+        return "image/webp";
+    constexpr std::string_view prefix = "org.keel.transfer.";
+    const auto* name = type.UTF8String;
+    std::string_view encoded = name ? name : "";
+    if (!encoded.starts_with(prefix)) return {};
+    encoded.remove_prefix(prefix.size());
+    if (encoded.size() % 2 || encoded.size() > 216) return {};
+    const auto digit = [](char ch) -> int {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+        return -1;
+    };
+    std::string mime = "application/x-keel-";
+    for (size_t index = 0; index < encoded.size(); index += 2) {
+        const int first = digit(encoded[index]), second = digit(encoded[index + 1]);
+        if (first < 0 || second < 0) return {};
+        mime.push_back(static_cast<char>((first << 4) | second));
+    }
+    return mime;
+}
+
+NSArray<NSPasteboardItem*>* pasteboard_items(const ui::TransferData& data) {
+    const auto envelope = ui::encode_transfer(data);
+    if (!envelope || data.empty()) return nil;
+    auto* items = [NSMutableArray<NSPasteboardItem*> arrayWithCapacity:data.size()];
+    for (const auto& item : data) {
+        auto* native = [[NSPasteboardItem alloc] init];
+        for (const auto& [mime, bytes] : item.formats) {
+            if (![native setData:[NSData dataWithBytes:bytes.data() length:bytes.size()]
+                          forType:transfer_type(mime)]) return nil;
+        }
+        if (items.count == 0 && ![native setData:[NSData dataWithBytes:envelope->data() length:envelope->size()]
+                                         forType:transfer_type(ui::kTransferEnvelope)]) return nil;
+        [items addObject:native];
+    }
+    return items;
+}
+
+std::optional<ui::TransferData> read_pasteboard(NSPasteboard* pasteboard, bool offer = false) {
+    auto* items = pasteboard.pasteboardItems;
+    if (items.count > 256) return {};
+    if (!offer && items.count) {
+        NSData* envelope = [items[0] dataForType:transfer_type(ui::kTransferEnvelope)];
+        if (envelope.length) {
+            if (auto data = ui::decode_transfer({static_cast<const uint8_t*>(envelope.bytes), envelope.length}))
+                return data;
+        }
+    }
+    size_t budget = ui::kMaxTransferBytes;
+    ui::TransferData data;
+    for (NSPasteboardItem* native in items) {
+        ui::TransferItem item;
+        for (NSPasteboardType type in native.types) {
+            const auto mime = transfer_mime(type);
+            if (!ui::transfer_mime_supported(mime) || item.formats.contains(mime)) continue;
+            if (item.formats.size() == 64 || budget < mime.size() + 12) return {};
+            budget -= mime.size() + 12;
+            auto* bytes = offer ? nil : [native dataForType:type];
+            if (!offer && !bytes) continue;
+            if (bytes.length > budget) return {};
+            budget -= bytes.length;
+            ui::TransferBytes value;
+            if (bytes.length) {
+                const auto* start = static_cast<const uint8_t*>(bytes.bytes);
+                value.assign(start, start + bytes.length);
+            }
+            item.formats.emplace(mime, std::move(value));
+        }
+        if (!item.formats.empty()) data.push_back(std::move(item));
+    }
+    return data;
+}
+
 std::optional<Utf16Range> text_range(NSRange range) {
     constexpr auto limit = std::numeric_limits<uint32_t>::max();
     if (range.location == NSNotFound || range.location > limit ||
@@ -129,9 +227,11 @@ NSRect host_rect(NSView* root, kovar::ui::Rect rect) {
 }
 } // namespace
 
-@interface KovarInputRoot : KovarFlippedView {
+@interface KovarInputRoot : KovarFlippedView<NSDraggingSource> {
 @public
     std::weak_ptr<kovar::ui::SimWindow> inputScene;
+    std::weak_ptr<kovar::ui::SimWindow> dropScene;
+    NSArray<NSPasteboardItem*>* pendingDrag;
     id monitor;
     id resignObserver;
     NSTrackingArea* tracking;
@@ -190,9 +290,53 @@ NSRect host_rect(NSView* root, kovar::ui::Rect rect) {
     [super cursorUpdate:event];
     [self refreshInputCursor];
 }
+- (NSDragOperation)sendDrop:(id<NSDraggingInfo>)drag phase:(ui::DropPhase)phase {
+    const auto scene = dropScene.lock();
+    if (!scene) return NSDragOperationNone;
+    const auto point = [self convertPoint:drag.draggingLocation fromView:nil];
+    try {
+        auto items = phase == ui::DropPhase::Leave ? std::optional(ui::TransferData{})
+            : read_pasteboard(drag.draggingPasteboard, phase == ui::DropPhase::Hover);
+        if (!items || (phase == ui::DropPhase::Drop && items->empty())) return NSDragOperationNone;
+        const auto accepted = scene->drop_event({float(point.x), float(point.y), phase, std::move(*items)});
+        return accepted && (drag.draggingSourceOperationMask & NSDragOperationCopy)
+            ? NSDragOperationCopy : NSDragOperationNone;
+    } catch (...) { return NSDragOperationNone; }
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)drag {
+    return [self sendDrop:drag phase:ui::DropPhase::Hover];
+}
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)drag {
+    return [self sendDrop:drag phase:ui::DropPhase::Hover];
+}
+- (void)draggingExited:(id<NSDraggingInfo>)drag { [self sendDrop:drag phase:ui::DropPhase::Leave]; }
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)drag {
+    return [self sendDrop:drag phase:ui::DropPhase::Drop] != NSDragOperationNone;
+}
+- (NSDragOperation)draggingSession:(NSDraggingSession*)session sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+    return NSDragOperationCopy;
+}
+- (BOOL)startPendingDrag:(NSEvent*)event {
+    if (!pendingDrag || event.type != NSEventTypeLeftMouseDragged) return NO;
+    auto* items = [NSMutableArray<NSDraggingItem*> arrayWithCapacity:pendingDrag.count];
+    const auto point = [self convertPoint:event.locationInWindow fromView:nil];
+    auto* image = [[NSImage alloc] initWithSize:NSMakeSize(1, 1)];
+    for (NSPasteboardItem* writer in pendingDrag) {
+        auto* item = [[NSDraggingItem alloc] initWithPasteboardWriter:writer];
+        [item setDraggingFrame:NSMakeRect(point.x, point.y, 1, 1) contents:image];
+        [items addObject:item];
+    }
+    pendingDrag = nil;
+    if (const auto scene = inputScene.lock(); scene && scene->has_pointer_capture())
+        scene->pointer_event({ui::PointerKind::Cancel, float(point.x), float(point.y)});
+    return [self beginDraggingSessionWithItems:items event:event source:self] != nil;
+}
 - (NSEvent*)routeInput:(NSEvent*)event {
     const auto scene = inputScene.lock();
-    if (!scene || !self.window || event.window != self.window) return event;
+    if (!self.window || event.window != self.window) return event;
+    if (!scene && pendingDrag && event.type == NSEventTypeLeftMouseDragged)
+        return [self startPendingDrag:event] ? nil : event;
+    if (!scene) return event;
     const auto mods = input_modifiers(event.modifierFlags);
     const auto time = static_cast<uint64_t>(event.timestamp * 1000);
     if (event.type == NSEventTypeKeyDown) {
@@ -239,7 +383,7 @@ NSRect host_rect(NSView* root, kovar::ui::Rect rect) {
     const bool handled = scene->pointer_event({kind, x, y, button, static_cast<uint8_t>(clicks), mods, time});
     const bool menu = kind == Down && (button == ui::PointerButton::Secondary ||
         (button == ui::PointerButton::Primary && (mods & kovar::view_backend::Modifier::Control)));
-    return (menu && scene->context_menu(x, y)) || handled ? nil : event;
+    return [self startPendingDrag:event] || (menu && scene->context_menu(x, y)) || handled ? nil : event;
 }
 @end
 
@@ -1076,12 +1220,8 @@ void MacOsNativeHost::attach_to_view(void* parent_view) {
     state_->refresh_text_input_geometry();
 }
 
-bool bind_input(MacOsNativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
-    require_main_thread();
-    auto* root = (__bridge KovarInputRoot*)host.native_view();
-    root->inputScene = std::move(scene);
-    [root refreshInputCursor];
-    if (root->inputScene.expired() || root->monitor) return true;
+static bool install_input_monitor(KovarInputRoot* root) {
+    if (root->monitor) return true;
     __weak KovarInputRoot* weak = root;
     constexpr auto mask = NSEventMaskKeyDown | NSEventMaskMouseMoved | NSEventMaskMouseEntered |
         NSEventMaskMouseExited | NSEventMaskScrollWheel | NSEventMaskLeftMouseDown |
@@ -1111,6 +1251,62 @@ bool bind_input(MacOsNativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
             }
         }];
     return root->monitor != nil;
+}
+
+bool bind_input(MacOsNativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
+    require_main_thread();
+    auto* root = (__bridge KovarInputRoot*)host.native_view();
+    root->inputScene = std::move(scene);
+    [root refreshInputCursor];
+    return root->inputScene.expired() || install_input_monitor(root);
+}
+
+ui::Transfer host_transfer(MacOsNativeHost&, void* pasteboard) {
+    require_main_thread();
+    NSPasteboard* board = pasteboard ? (__bridge NSPasteboard*)pasteboard : NSPasteboard.generalPasteboard;
+    return {
+        .write_clipboard = [board](const ui::TransferData& data) {
+            require_main_thread();
+            auto* items = pasteboard_items(data);
+            if (!items) return false;
+            [board clearContents];
+            return bool([board writeObjects:items]);
+        },
+        .read_clipboard = [board](ui::TransferRead complete) {
+            require_main_thread();
+            complete(read_pasteboard(board));
+        },
+    };
+}
+
+bool bind_drop_target(MacOsNativeHost& host, std::weak_ptr<ui::SimWindow> scene,
+                      std::span<const std::string_view> custom_mimes) {
+    require_main_thread();
+    auto* root = (__bridge KovarInputRoot*)host.native_view();
+    if (scene.expired()) {
+        root->dropScene.reset();
+        [root unregisterDraggedTypes];
+        return true;
+    }
+    auto* types = [NSMutableArray<NSPasteboardType> arrayWithArray:@[NSPasteboardTypeString, NSPasteboardTypeHTML,
+        NSPasteboardTypeTabularText, NSPasteboardTypePNG, @"public.jpeg", @"public.webp", @"org.webmproject.webp",
+        transfer_type(ui::kTransferEnvelope)]];
+    for (auto mime : custom_mimes) {
+        if (!ui::transfer_mime_supported(mime)) return false;
+        [types addObject:transfer_type(mime)];
+    }
+    root->dropScene = std::move(scene);
+    [root registerForDraggedTypes:types];
+    return true;
+}
+
+bool set_drag_data(MacOsNativeHost& host, const ui::TransferData& data) {
+    require_main_thread();
+    auto* root = (__bridge KovarInputRoot*)host.native_view();
+    auto* items = data.empty() ? nil : pasteboard_items(data);
+    if (!data.empty() && (!items || !install_input_monitor(root))) return false;
+    root->pendingDrag = items;
+    return true;
 }
 
 bool MacOsNativeHost::bind_text_input(NodeId id, std::shared_ptr<const ui::TextInputClient> client) {

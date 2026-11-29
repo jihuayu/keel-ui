@@ -330,6 +330,14 @@ bool bind_input(MacOsNativeHost& host, std::weak_ptr<ui::SimWindow> scene);
 bool bind_input(Win32NativeHost& host, std::weak_ptr<ui::SimWindow> scene);
 bool bind_input(Gtk4NativeHost& host, std::weak_ptr<ui::SimWindow> scene);
 
+// Pass a borrowed NSPasteboard for an isolated or application-owned clipboard.
+// The default is AppKit's general clipboard.
+[[nodiscard]] ui::Transfer host_transfer(MacOsNativeHost& host, void* pasteboard = nullptr);
+bool bind_drop_target(MacOsNativeHost& host, std::weak_ptr<ui::SimWindow> scene,
+                      std::span<const std::string_view> custom_mimes = {});
+// Arm the next primary-button drag. Empty data clears the source.
+bool set_drag_data(MacOsNativeHost& host, const ui::TransferData& data);
+
 } // namespace kovar::ui_host
 
 // The application passes a borrowed pointer to a UI-thread Transfer endpoint

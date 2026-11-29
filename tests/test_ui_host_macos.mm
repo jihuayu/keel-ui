@@ -486,6 +486,33 @@ void test_custom_text_input() {
     [window close];
 }
 
+void test_native_transfer() {
+    MacOsNativeHost host;
+    auto* board = [NSPasteboard pasteboardWithUniqueName];
+    const auto transfer = host_transfer(host, (__bridge void*)board);
+    const TransferData expected{
+        {{{"text/plain", {'a', 'b'}}, {"text/html", {'<', 'p', '>'}},
+          {"application/x-keel-cells", {0, 2, 0}}}},
+        {{{"image/webp", {'R', 'I', 'F', 'F', 0}}, {"image/png", {0x89, 0x50, 0}}}},
+    };
+    check(transfer.write_clipboard(expected));
+    check(board.pasteboardItems.count == 2);
+    check([board.pasteboardItems[0].types containsObject:NSPasteboardTypeHTML]);
+    check([board.pasteboardItems[1].types containsObject:NSPasteboardTypePNG]);
+    transfer.read_clipboard([&](auto data) { check(data == expected); });
+
+    [board clearContents];
+    auto* external = [[NSPasteboardItem alloc] init];
+    check([external setString:@"Grüße" forType:NSPasteboardTypeString]);
+    check([board writeObjects:@[external]]);
+    transfer.read_clipboard([](auto data) {
+        const std::string utf8 = "Grüße";
+        check(data && data->size() == 1 &&
+              data->front().formats.at("text/plain") == TransferBytes(utf8.begin(), utf8.end()));
+    });
+    [board releaseGlobally];
+}
+
 void test_native_paint_order() {
     MacOsNativeHost host;
     SimWindow sim({120, 80});
@@ -1949,6 +1976,8 @@ void test_agent_dispatch_generation_recheck() {
 
 int main() {
     @autoreleasepool {
+        test_native_transfer();
+        std::cout << "PASS native multi-MIME clipboard\n";
         test_native_paint_order();
         std::cout << "PASS native CSS paint order\n";
         test_native_mount_and_parity();
@@ -1979,6 +2008,6 @@ int main() {
         std::cout << "PASS agent exact closed integer domains\n";
         test_agent_dispatch_generation_recheck();
         std::cout << "PASS agent dispatch generation recheck\n";
-        std::cout << "14/14 macOS native host contracts passed\n";
+        std::cout << "15/15 macOS native host contracts passed\n";
     }
 }
