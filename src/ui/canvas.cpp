@@ -450,12 +450,22 @@ struct NativeCaretHit {
     uint32_t utf16_offset, trailing_affinity, line_index;
 };
 
+struct NativeCaretHitWithCell {
+    NativeCaretHit hit;
+    uint32_t cell_index;
+};
+
 struct SelectionRects {
     std::vector<TextRect> rects;
 };
 
 static_assert(sizeof(NativeSpan) == 24 && sizeof(InlineBoxSpec) == 16 && sizeof(NativeCaretHit) == 12);
+static_assert(sizeof(NativeCaretHitWithCell) == 16);
 static_assert(sizeof(LineMetrics) == 24 && sizeof(CaretMetrics) == 28 && sizeof(TextRect) == 16);
+
+NativeCaretHit native_caret_hit(const CaretHit& hit) {
+    return {hit.utf16_offset, hit.trailing_affinity ? 1u : 0u, hit.line_index};
+}
 
 template<class F, class R>
 R text_call(F operation, R failure) noexcept {
@@ -501,8 +511,16 @@ TEXT_ABI void kovar_paragraph_destroy(ShapedParagraphHandle* handle) noexcept { 
 TEXT_ABI int32_t kovar_paragraph_hit(const ShapedParagraphHandle* handle, float x, float y,
                                     NativeCaretHit* out) noexcept {
     return text_call([&] {
+        *out = native_caret_hit((*handle)->hit_test(x, y));
+        return int32_t{1};
+    }, int32_t{0});
+}
+
+TEXT_ABI int32_t kovar_paragraph_hit_with_cell(const ShapedParagraphHandle* handle, float x, float y,
+                                              NativeCaretHitWithCell* out) noexcept {
+    return text_call([&] {
         const auto hit = (*handle)->hit_test(x, y);
-        *out = {hit.utf16_offset, hit.trailing_affinity ? 1u : 0u, hit.line_index};
+        *out = {native_caret_hit(hit), hit.cell_index};
         return int32_t{1};
     }, int32_t{0});
 }
@@ -515,6 +533,12 @@ TEXT_ABI void kovar_paragraph_caret(const ShapedParagraphHandle* handle, uint32_
 TEXT_ABI void kovar_paragraph_caret_on_line(const ShapedParagraphHandle* handle, uint32_t offset,
                                            uint32_t trailing, uint32_t line, CaretMetrics* out) noexcept {
     *out = (*handle)->caret_metrics_on_line(offset, trailing != 0, line);
+}
+
+TEXT_ABI void kovar_paragraph_caret_for_hit(const ShapedParagraphHandle* handle, uint32_t offset,
+                                           uint32_t trailing, uint32_t line, uint32_t cell,
+                                           CaretMetrics* out) noexcept {
+    *out = (*handle)->caret_metrics_for_hit({offset, trailing != 0, line, cell});
 }
 
 TEXT_ABI int32_t kovar_paragraph_box(const ShapedParagraphHandle* handle, size_t i, TextRect* out) noexcept {
