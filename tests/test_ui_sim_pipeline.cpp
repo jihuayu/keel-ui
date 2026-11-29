@@ -1848,6 +1848,41 @@ void test_rich_focus_and_text_input() {
     check(sim.focus_input(first) && focus.size() == 3 && focus.back() == std::pair{first, true});
 }
 
+void test_subtree_deactivation_retries_after_blur_route_allocation_failure() {
+    SimWindow sim({100, 80});
+    const auto root = sim.create_node(kNoNode, {});
+    const auto subtree = sim.create_node(root, {});
+    const auto target = sim.create_node(subtree, {});
+    (void)sim.commit();
+
+    std::vector<bool> focus;
+    sim.on_input_event(target, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* change = std::get_if<FocusEvent>(&event)) focus.push_back(change->focused);
+        return std::holds_alternative<KeyEvent>(event);
+    });
+    check(sim.focus_input(target));
+
+    // Layout storage is already reserved, so the next allocation is for the blur route.
+    fail_next_allocation = true;
+    bool failed = false;
+    try {
+        sim.set_subtree_inactive(subtree, true);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    check(failed, "expected blur route allocation to fail");
+    check(sim.is_interactive(target), "failed blur snapshot must leave the subtree active");
+    check(sim.key_event({Key::Escape}));
+    check(focus == std::vector{true});
+
+    sim.set_subtree_inactive(subtree, true);
+    check(!sim.is_interactive(target));
+    sim.set_subtree_inactive(subtree, false);
+    check(!sim.key_event({Key::Escape}), "reactivation must not restore stale keyboard focus");
+    check(sim.focus_input(target));
+    check(focus == std::vector{true, false, true});
+}
+
 void test_sim_text_input() {
     AgentLifecycleFixture fixture;
     auto& sim = fixture.sim;
@@ -2575,6 +2610,7 @@ int main(int argc, char** argv) {
     test_cursor_composition();
     test_transfer_service();
     test_rich_focus_and_text_input();
+    test_subtree_deactivation_retries_after_blur_route_allocation_failure();
     test_sim_text_input();
     test_settings_agent_full_loop();
     test_settings_agent_denied_and_expired();

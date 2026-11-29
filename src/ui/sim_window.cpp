@@ -1211,10 +1211,11 @@ void SimWindow::on(NodeId id, EventKind event, EventHandler handler) {
 }
 
 void SimWindow::set_subtree_inactive(NodeId id, bool inactive) {
+    // Snapshot blur before deactivating the subtree so allocation failure leaves it active.
+    if (inactive) state_->invalidate_input_focus({&id, 1});
     state_->layout.set_subtree_inactive(id, inactive);
     if (!inactive) return;
     state_->clear_capture_if_inactive();
-    state_->invalidate_input_focus({&id, 1});
     if (state_->text_focus != kNoNode && !is_interactive(state_->text_focus)) {
         // This may be called during an existing frame.
         const auto node = std::exchange(state_->text_focus, kNoNode);
