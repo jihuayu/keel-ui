@@ -1,5 +1,7 @@
 #include "kovar/ui/canvas.hpp"
 
+#include "../view_backend/utf8.hpp"
+
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -8,14 +10,14 @@
 namespace kovar::ui {
 namespace {
 
-template<class T>
-void append(std::pmr::vector<std::byte>& bytes, const T& value) {
-    const auto data = std::as_bytes(std::span(&value, 1));
-    bytes.insert(bytes.end(), data.begin(), data.end());
+template<class Bytes>
+void append_word(Bytes& bytes, uint32_t value) {
+    for (unsigned i = 0; i < 32; i += 8)
+        bytes.push_back(static_cast<std::byte>((value >> i) & 255u));
 }
 
 void append_string(std::pmr::vector<std::byte>& bytes, std::string_view value) {
-    append(bytes, static_cast<uint32_t>(value.size()));
+    append_word(bytes, static_cast<uint32_t>(value.size()));
     const auto data = std::as_bytes(std::span(value));
     bytes.insert(bytes.end(), data.begin(), data.end());
 }
@@ -119,12 +121,38 @@ void CanvasRecorder::emit(CanvasOpcode opcode, std::initializer_list<CanvasValue
         ++index;
     }
     reserve_append(sizeof(op) + operands.size() * sizeof(uint32_t));
-    append(bytes_, op);
-    for (const auto& operand : operands) {
-        if (operand.slot.id != 0) append(bytes_, operand.slot.id);
-        else append(bytes_, operand.value);
-    }
+    append_word(bytes_, static_cast<uint32_t>(op.opcode) | (uint32_t{op.operand_count} << 8) |
+                        (uint32_t{op.animated_operands} << 16));
+    for (const auto& operand : operands)
+        append_word(bytes_, operand.slot.id ? operand.slot.id : std::bit_cast<uint32_t>(operand.value));
     ++revision_;
+}
+
+void validate_canvas_tape(CanvasTape tape) {
+    canvas_detail::validate_tape(tape, view_backend::detail::valid_utf8);
+}
+
+std::vector<std::byte> CanvasRecorder::snapshot_tape(AnimSnapshot slots) const {
+    if (bytes_.size() > CanvasTape::max_bytes) throw std::length_error("canvas tape too large");
+    std::vector<std::byte> tape(bytes_.begin(), bytes_.end());
+    canvas_detail::CanvasCommandReader reader(frame());
+    while (!reader.done()) {
+        // The reader advances over variable-length strings as well as words.
+        const auto offset = bytes_.size() - reader.remaining();
+        const auto cmd = reader.next();
+        if (!cmd.op.animated_operands) continue;
+        tape[offset + 2] = tape[offset + 3] = std::byte{0};
+        for (unsigned i = 0; i < cmd.op.operand_count; ++i) {
+            if (!(cmd.op.animated_operands & (1u << i))) continue;
+            const auto id = cmd.words[i];
+            if (!id || id > slots.size()) throw std::out_of_range("canvas animation slot");
+            const auto value = std::bit_cast<uint32_t>(slots[id - 1]);
+            for (unsigned byte = 0; byte < 4; ++byte)
+                tape[offset + 4 * (i + 1) + byte] = static_cast<std::byte>((value >> (8 * byte)) & 255u);
+        }
+    }
+    validate_canvas_tape({tape});
+    return tape;
 }
 
 void CanvasRecorder::begin_path() { emit(CanvasOpcode::BeginPath, {}); }

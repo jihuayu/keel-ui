@@ -221,6 +221,11 @@ void CanvasRaster::render(CanvasFrame frame, AnimSnapshot slots) {
     redraw(frame, slots, std::span(&area, 1));
 }
 
+void CanvasRaster::render_tape(CanvasTape tape) {
+    validate_canvas_tape(tape);
+    render(tape.bytes);
+}
+
 void CanvasRaster::redraw(CanvasFrame frame, AnimSnapshot slots, std::span<const Rect> damage) {
     if (!damage.empty()) render_into(image_->surface.get(), frame, slots, damage);
 }

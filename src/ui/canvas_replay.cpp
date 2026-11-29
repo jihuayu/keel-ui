@@ -19,33 +19,6 @@ float resolve(uint32_t id, AnimSnapshot slots) {
     return value;
 }
 
-class Reader {
-public:
-    explicit Reader(CanvasFrame frame) : frame_(frame) {}
-
-    [[nodiscard]] bool done() const { return frame_.empty(); }
-
-    template<class T>
-    T read() {
-        if (frame_.size() < sizeof(T)) throw std::invalid_argument("truncated canvas frame");
-        T value;
-        std::memcpy(&value, frame_.data(), sizeof(value));
-        frame_ = frame_.subspan(sizeof(value));
-        return value;
-    }
-
-    std::string_view string() {
-        const auto size = read<uint32_t>();
-        if (size > frame_.size()) throw std::invalid_argument("invalid canvas string length");
-        const std::string_view result(reinterpret_cast<const char*>(frame_.data()), size);
-        frame_ = frame_.subspan(size);
-        return result;
-    }
-
-private:
-    CanvasFrame frame_;
-};
-
 struct PaintStyle {
     Color color{0, 0, 0, 1};
     std::shared_ptr<cairo_pattern_t> gradient;
@@ -335,10 +308,6 @@ Rect bounds(double x0, double y0, double x1, double y1) {
             static_cast<float>(std::max(0., x1 - x0)), static_cast<float>(std::max(0., y1 - y0))};
 }
 
-constexpr std::array<uint8_t, static_cast<size_t>(CanvasOpcode::DrawText) + 1> operand_counts{
-    0, 2, 2, 4, 6, 5, 7, 4, 5, 0, 0, 0, 2, 1, 2, 6, 4, 4, 1, 5, 7, 5, 7, 1, 1, 0, 4,
-};
-
 } // namespace
 
 Context make_context(cairo_surface_t* surface) {
@@ -366,25 +335,20 @@ bool replay(cairo_t* cr, CanvasFrame frame, AnimSnapshot slots,
     std::vector<State> stack;
     bool path_changed = false;
     PaintStyle* gradient = nullptr;
-    Reader reader(frame);
+    CanvasCommandReader reader(frame);
 
     while (!reader.done()) {
-        const auto op = reader.read<CanvasOp>();
-        const size_t index = static_cast<size_t>(op.opcode);
-        if (index >= operand_counts.size() || operand_counts[index] != op.operand_count ||
-            (op.animated_operands >> op.operand_count) != 0)
-            throw std::invalid_argument("invalid canvas operation");
-
+        const auto cmd = reader.next();
+        const auto& op = cmd.op;
         std::array<double, 7> v{};
         bool changed = false;
         for (unsigned i = 0; i < op.operand_count; ++i) {
-            if ((op.animated_operands >> i) & 1) {
-                const auto id = reader.read<uint32_t>();
-                v[i] = resolve(id, slots);
-                if (compare) changed |= v[i] != resolve(id, *compare);
+            const auto word = cmd.words[i];
+            if (op.animated_operands & (1u << i)) {
+                v[i] = resolve(word, slots);
+                if (compare) changed |= v[i] != resolve(word, *compare);
             } else {
-                v[i] = reader.read<float>();
-                if (!std::isfinite(v[i])) throw std::invalid_argument("non-finite canvas operand");
+                v[i] = std::bit_cast<float>(word);
             }
         }
 
@@ -543,8 +507,8 @@ bool replay(cairo_t* cr, CanvasFrame frame, AnimSnapshot slots,
             }
             break;
         case CanvasOpcode::DrawText: {
-            const auto text = reader.string();
-            const auto family = reader.string();
+            const auto text = cmd.text;
+            const auto family = cmd.family;
             const bool affected = changed || state.transform_changed || state.clip_changed ||
                                   state.fill.changed || state.shadow_changed;
             if (!draw || !state.transform_valid || v[2] <= 0 || text.empty() || (compare && !affected))

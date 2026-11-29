@@ -2,10 +2,14 @@
 
 #include "kovar/ui/mount_batch.hpp"
 
+#include <array>
+#include <bit>
+#include <cmath>
 #include <future>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 
 namespace kovar::ui {
 
@@ -17,9 +21,10 @@ enum class CanvasOpcode : uint8_t {
     Shadow, Clip, Fill, Stroke, DrawText,
 };
 
-// Each header is followed by operand_count 32-bit words. A set bit in
-// animated_operands selects an animation slot instead of a literal float.
-// DrawText then carries two length-prefixed UTF-8 strings (text and family).
+// Wire order is opcode:u8, operand_count:u8, animated_operands:u16, then
+// operand_count u32 words. All multibyte values are little-endian. A set bit
+// in animated_operands selects a slot instead of f32 bits. DrawText appends
+// two UTF-8 strings (text and font family), each prefixed by its u32 length.
 struct CanvasOp {
     CanvasOpcode opcode;
     uint8_t operand_count;
@@ -65,6 +70,116 @@ struct CanvasTextMetrics {
 using CanvasFrame = std::span<const std::byte>;
 using AnimSnapshot = std::span<const float>;
 
+// A borrowed, self-contained CanvasFrame with animation slots resolved.
+struct CanvasTape {
+    static constexpr size_t max_bytes = 4 * 1024 * 1024;
+    static constexpr size_t max_save_depth = 256;
+    CanvasFrame bytes;
+};
+
+namespace canvas_detail {
+
+inline constexpr std::array<uint8_t, static_cast<size_t>(CanvasOpcode::DrawText) + 1> operand_counts{
+    0, 2, 2, 4, 6, 5, 7, 4, 5, 0, 0, 0, 2, 1, 2, 6, 4, 4, 1, 5, 7, 5, 7, 1, 1, 0, 4,
+};
+
+struct CanvasCommand {
+    CanvasOp op;
+    std::array<uint32_t, 7> words;
+    std::string_view text, family;
+};
+
+// Shared by the native and wire readers. Strings and commands may be unaligned.
+class CanvasCommandReader {
+public:
+    explicit CanvasCommandReader(CanvasFrame frame) : remaining_(frame) {}
+    [[nodiscard]] bool done() const noexcept { return remaining_.empty(); }
+    [[nodiscard]] size_t remaining() const noexcept { return remaining_.size(); }
+
+    [[nodiscard]] CanvasCommand next() {
+        const auto header = word();
+        CanvasCommand cmd{{static_cast<CanvasOpcode>(header & 255),
+                           static_cast<uint8_t>(header >> 8), static_cast<uint16_t>(header >> 16)},
+                          {}, {}, {}};
+        const auto index = static_cast<size_t>(cmd.op.opcode);
+        if (index >= operand_counts.size() || cmd.op.operand_count != operand_counts[index] ||
+            (cmd.op.animated_operands >> cmd.op.operand_count) != 0)
+            throw std::invalid_argument("invalid canvas operation");
+        for (unsigned i = 0; i < cmd.op.operand_count; ++i) {
+            const auto value = word();
+            if (!(cmd.op.animated_operands & (1u << i)) && !std::isfinite(std::bit_cast<float>(value)))
+                throw std::invalid_argument("non-finite canvas operand");
+            cmd.words[i] = value;
+        }
+        if (cmd.op.opcode == CanvasOpcode::DrawText) {
+            cmd.text = string();
+            cmd.family = string();
+        }
+        return cmd;
+    }
+
+private:
+    CanvasFrame remaining_;
+
+    [[nodiscard]] CanvasFrame take(size_t length) {
+        if (length > remaining_.size()) throw std::invalid_argument("truncated canvas command");
+        const auto bytes = remaining_.first(length);
+        remaining_ = remaining_.subspan(length);
+        return bytes;
+    }
+
+    [[nodiscard]] uint32_t word() {
+        const auto bytes = take(4);
+        uint32_t value = 0;
+        for (unsigned i = 0; i < 4; ++i)
+            value |= std::to_integer<uint32_t>(bytes[i]) << (8 * i);
+        return value;
+    }
+
+    [[nodiscard]] std::string_view string() {
+        const auto bytes = take(word());
+        return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+    }
+};
+
+template<class Utf8Validator>
+void validate_tape(CanvasTape tape, Utf8Validator valid_utf8) {
+    if (tape.bytes.size() > CanvasTape::max_bytes) throw std::invalid_argument("canvas tape too large");
+    CanvasCommandReader reader(tape.bytes);
+    size_t saved = 0;
+    bool gradient = false;
+    while (!reader.done()) {
+        const auto cmd = reader.next();
+        if (cmd.op.animated_operands) throw std::invalid_argument("canvas tape contains animation slots");
+        using enum CanvasOpcode;
+        switch (cmd.op.opcode) {
+        case Save:
+            if (++saved > CanvasTape::max_save_depth)
+                throw std::invalid_argument("canvas tape save stack too deep");
+            break;
+        case Restore:
+            if (saved) --saved;
+            break;
+        case ColorStop:
+            if (!gradient) throw std::invalid_argument("canvas color stop without a gradient");
+            continue;
+        case DrawText:
+            if (!valid_utf8(cmd.text) || !valid_utf8(cmd.family))
+                throw std::invalid_argument("invalid canvas text UTF-8");
+            break;
+        default:
+            break;
+        }
+        gradient = cmd.op.opcode == LinearGradient || cmd.op.opcode == RadialGradient;
+    }
+}
+
+} // namespace canvas_detail
+
+// Throws std::invalid_argument for malformed or unresolved tape.
+void validate_canvas_tape(CanvasTape tape);
+
+
 // The engine allocates slots while recording. A frame driver supplies sampled
 // values with set() and takes one coherent snapshot for each replay.
 class AnimSlots {
@@ -102,6 +217,9 @@ public:
     void reset() noexcept;
     [[nodiscard]] CanvasFrame frame() const noexcept { return bytes_; }
     [[nodiscard]] uint64_t revision() const noexcept { return revision_; }
+    // Owns the frame bytes independently of the recorder. Use one animation
+    // snapshot to resolve every slot. The result is ready for KVW1 or replay.
+    [[nodiscard]] std::vector<std::byte> snapshot_tape(AnimSnapshot slots = {}) const;
 
     void begin_path();
     void move_to(CanvasValue x, CanvasValue y);
@@ -177,6 +295,7 @@ public:
     ~CanvasRaster();
 
     void render(CanvasFrame frame, AnimSnapshot slots = {});
+    void render_tape(CanvasTape tape);
     void redraw(CanvasFrame frame, AnimSnapshot slots, std::span<const Rect> damage);
     [[nodiscard]] RgbaPixel pixel_at(int x, int y) const;
     [[nodiscard]] bool probe_far_corner(RgbaPixel expected) const;

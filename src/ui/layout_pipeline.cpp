@@ -1,5 +1,7 @@
 #include "kovar/ui/layout_pipeline.hpp"
 
+#include "kovar/ui/canvas.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1470,6 +1472,23 @@ void LayoutPipeline::Node::update_shader_geometry() noexcept {
                                     composite_visible ? hitbox.rect : Rect{}, style.paint.radius);
 }
 
+void LayoutPipeline::set_canvas_tape(NodeId id, CanvasTape tape) {
+    auto& n = require_node(id);
+    if (n.primitive != PrimitiveKind::Canvas)
+        throw std::invalid_argument("canvas tape requires a Canvas node");
+    if (std::ranges::equal(n.canvas_bytes, tape.bytes)) return;
+    validate_canvas_tape(tape);
+    std::vector<std::byte> bytes(tape.bytes.begin(), tape.bytes.end());
+    n.canvas_bytes.swap(bytes);
+    mark_dirty(id, DIRTY_PAINT);
+}
+
+CanvasTape LayoutPipeline::canvas_tape(NodeId id) const {
+    if (node(id).primitive != PrimitiveKind::Canvas)
+        throw std::invalid_argument("canvas tape requires a Canvas node");
+    return {get(id).canvas_bytes};
+}
+
 void LayoutPipeline::set_shader(NodeId id, std::unique_ptr<ShaderView> shader) {
     auto& node = require_node(id);
     node.shader = std::move(shader);
@@ -1624,7 +1643,8 @@ bool LayoutPipeline::relayout_stops_here(const Node& node) const {
 uint8_t LayoutPipeline::boundaries(const Node& node) const {
     uint8_t flags = node.declared_boundaries & ~BOUNDARY_RELAYOUT_RIGID;
     if (relayout_stops_here(node)) flags |= BOUNDARY_RELAYOUT_RIGID;
-    if (node.style.repaint_boundary || scrolls(node.primitive)) flags |= BOUNDARY_REPAINT_LAYER;
+    if (node.style.repaint_boundary || scrolls(node.primitive) || node.primitive == PrimitiveKind::Canvas)
+        flags |= BOUNDARY_REPAINT_LAYER;
     return flags;
 }
 

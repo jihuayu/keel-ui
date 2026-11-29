@@ -1,4 +1,5 @@
 #include "kovar/ui/canvas.hpp"
+#include "kovar/ui/layout_pipeline.hpp"
 
 #include "../src/ui/canvas_replay.hpp"
 
@@ -49,6 +50,66 @@ void test_recorder() {
     recorder.draw_text("123", 0, 0, {"test", 12, true});
     check(recorder.frame().data() == storage.data(), "reset should reuse frame storage");
     check(recorder.frame().size() == 35, "text bytes should be inline");
+}
+
+void test_retained_tape() {
+    LayoutPipeline layout({48, 24});
+    const auto root = layout.create_node(kNoNode, {});
+    NodeSpec spec;
+    spec.primitive = PrimitiveKind::Canvas;
+    spec.style.width = 48;
+    spec.style.height = 24;
+    const auto node = layout.create_node(root, spec);
+    (void)layout.commit();
+    check((layout.node(node).boundary_flags & kovar::view_backend::BOUNDARY_REPAINT_LAYER) != 0, "canvas owns a paint layer");
+
+    CanvasRecorder recorder;
+    recorder.save();
+    recorder.rect(0, 0, 36, 24);
+    recorder.clip();
+    recorder.translate(AnimSlot{1}, 0);
+    recorder.begin_path();
+    recorder.rect(0, 0, 12, 12);
+    recorder.set_fill_color({1, 0, 0, 1});
+    recorder.fill();
+    recorder.set_stroke_color({0, 0, 1, 1});
+    recorder.stroke();
+    recorder.draw_text("A", 0, 23);
+    // The next opcode can start at an unaligned byte after the two strings.
+    recorder.restore();
+    const std::array first_slots{2.0f};
+    const std::array next_slots{27.0f};
+    auto first = recorder.snapshot_tape(first_slots);
+    auto next = recorder.snapshot_tape(next_slots);
+
+    CanvasRaster expected(48, 24), actual(48, 24);
+    expected.render(recorder.frame(), next_slots);
+    recorder.reset();
+    layout.set_canvas_tape(node, {first});
+    (void)layout.commit();
+    layout.set_canvas_tape(node, {next});
+    std::ranges::fill(next, std::byte{});
+    const auto repaint = layout.commit();
+    check(layout.trace().relayout_nodes == 0 && !layout.visited_in_last_layout(root),
+          "canvas update leaves parent layout untouched");
+    check(layout.trace().repaint_layers == 1 && repaint.size() == 1 &&
+          repaint.op(0).opcode == KOVAR_MOUNT_SET_PAINT && repaint.op(0).node_id == node,
+          "canvas update repaints only its own layer");
+    actual.render_tape(layout.canvas_tape(node));
+    for (int y = 0; y < 24; ++y) {
+        for (int x = 0; x < 48; ++x)
+            check(actual.pixel_at(x, y) == expected.pixel_at(x, y), "tape differs from live replay");
+    }
+    check(actual.pixel_at(30, 5) == RgbaPixel{255, 0, 0, 255}, "translated tape fill is missing");
+    check(actual.pixel_at(36, 5).a == 0, "canvas tape escaped its clip");
+
+    first.pop_back();
+    bool rejected = false;
+    try { layout.set_canvas_tape(node, {first}); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected && layout.commit().size() == 0, "malformed update disturbed the retained layer");
+    layout.set_canvas_tape(node, layout.canvas_tape(node));
+    check(layout.commit().size() == 0, "an identical canvas tape should not repaint");
 }
 
 void test_svg() {
@@ -363,6 +424,7 @@ void test_export() {
 int main() {
     try {
         test_recorder();
+        test_retained_tape();
         test_svg();
         test_svg_arc_preserves_unrounded_start();
         test_svg_arc_coincident_endpoints_under_transform();

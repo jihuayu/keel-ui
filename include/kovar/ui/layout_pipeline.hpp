@@ -14,6 +14,8 @@
 
 namespace kovar::ui {
 
+struct CanvasTape;
+
 using view_backend::BOUNDARY_RELAYOUT_RIGID;
 using view_backend::BOUNDARY_REPAINT_LAYER;
 using view_backend::DirtyTier;
@@ -203,6 +205,10 @@ public:
     // Feedback for a retired node is ignored while the host catches up.
     void sync_scroll_offset(NodeId id, ScrollAxis axis, float offset);
     void set_text(NodeId id, std::string_view text);
+    // Canvas commands are retained independently of layout and mount ABI.
+    void set_canvas_tape(NodeId id, CanvasTape tape);
+    // The view remains valid until the tape is replaced or the node is removed.
+    [[nodiscard]] CanvasTape canvas_tape(NodeId id) const;
     void set_shader(NodeId id, std::unique_ptr<ShaderView> shader);
     [[nodiscard]] ShaderView* shader(NodeId id);
     [[nodiscard]] const ShaderView* shader(NodeId id) const;
@@ -232,6 +238,7 @@ public:
 
 private:
     struct Node : RetainedNode {
+        std::vector<std::byte> canvas_bytes;
         uint32_t depth = 1;
         uint8_t declared_boundaries = 0;
         uint8_t pending = 0;
