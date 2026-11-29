@@ -238,7 +238,9 @@ set_tests_properties(kovar_ui_fmt_lint_tests PROPERTIES WORKING_DIRECTORY "${PRO
     add_test(NAME kovar_stage1_ui_rx_selector COMMAND "${CMAKE_COMMAND}" -E env "KOVAR_CACHE_DIR=${PROJECT_BINARY_DIR}/.kovar-cache" "${KOVAR_UI_KOVAR_BIN}" run "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_rx_selector.kova")
     add_test(NAME kovar_stage1_ui_behaviors_base COMMAND "${KOVAR_UI_KOVAR_BIN}" run
         "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_behaviors_base.kova")
-    set_tests_properties(kovar_stage1_ui_behaviors_base PROPERTIES
+    add_test(NAME kovar_stage1_ui_text_input_client COMMAND "${KOVAR_UI_KOVAR_BIN}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_text_input_client.kova")
+    set_tests_properties(kovar_stage1_ui_behaviors_base kovar_stage1_ui_text_input_client PROPERTIES
         TIMEOUT 60 ENVIRONMENT "KOVAR_CACHE_DIR=${PROJECT_BINARY_DIR}/.kovar-cache")
     add_test(NAME kovar_showcase_app COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/test_showcase.py" "$<TARGET_FILE:kovar-ui>"

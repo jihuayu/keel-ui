@@ -256,7 +256,8 @@ impl DualFocusChannel {
                     self.observe_human(HumanFocus { target: target })
                 }
                 self.refresh_composition(target)
-                if changed {
+                // The composition probe can synchronously change or clear focus.
+                if changed && self.human().target == target {
                     platform_focus(target)
                     self.refresh_composition(target)
                 }
