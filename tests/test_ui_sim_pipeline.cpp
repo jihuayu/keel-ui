@@ -1535,6 +1535,33 @@ void test_rich_input() {
     check(!sim.has_pointer_capture() && other_pointers == 0);
 }
 
+void test_cursor_composition() {
+    SimWindow sim({80, 40});
+    const auto root = sim.create_node(kNoNode, {.style = {.direction = Direction::Row}});
+    const auto child = sim.create_node(root, {.style = {.width = 40}});
+    const auto signal = sim.create_signal({EnumTag32, static_cast<uint64_t>(CursorStyle::Grab), {}});
+    sim.bind_signal(root, PropertyId::Cursor, signal);
+    (void)sim.commit();
+    check(sim.cursor_at(10, 10) == CursorStyle::Grab);
+    check(sim.cursor_at(100, 10) == CursorStyle::Auto);
+    check(property_schema(PropertyId::Cursor)->dirty_tier == DIRTY_COMPOSITE);
+
+    sim.pointer_event({PointerKind::Down, 10, 10, PointerButton::Primary});
+    sim.set_signal(signal, {EnumTag32, static_cast<uint64_t>(CursorStyle::Grabbing), {}});
+    const auto batch = sim.commit();
+    check(batch.size() == 0 && sim.last_commit_composite_ops() == 1);
+    check(sim.last_commit_relayout_nodes() == 0 && sim.last_commit_repaint_layers() == 0);
+    check(sim.cursor_at(100, 10) == CursorStyle::Grabbing);
+
+    sim.pointer_event({PointerKind::Cancel, 100, 10});
+    sim.set_cursor(child, CursorStyle::Auto);
+    (void)sim.commit();
+    check(sim.cursor_at(10, 10) == CursorStyle::Auto && sim.cursor_at(50, 10) == CursorStyle::Grabbing);
+    sim.set_cursor(child, CursorStyle::Auto);
+    (void)sim.commit();
+    check(sim.last_commit_composite_ops() == 0);
+}
+
 void test_rich_hir_input() {
     using namespace kovar::view_backend;
     ViewHirUnit unit;
@@ -2247,6 +2274,7 @@ int main(int argc, char** argv) {
     test_sim_agent_generation_across_attachments();
     test_rich_input();
     test_rich_hir_input();
+    test_cursor_composition();
     test_sim_text_input();
     test_settings_agent_full_loop();
     test_settings_agent_denied_and_expired();

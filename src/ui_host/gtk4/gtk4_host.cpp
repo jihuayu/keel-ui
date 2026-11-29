@@ -787,6 +787,25 @@ ui::Key logical_key(guint keyval) {
     }
 }
 
+constexpr auto kRichInputKey = "kovar-rich-input";
+
+const char* cursor_name(ui::CursorStyle style) {
+    using enum ui::CursorStyle;
+    switch (style) {
+    case Auto: return nullptr;
+    case Default: return "default";
+    case IBeam: return "text";
+    case Pointer: return "pointer";
+    case Crosshair: return "crosshair";
+    case ResizeEW: return "ew-resize";
+    case ResizeNS: return "ns-resize";
+    case Grab: return "grab";
+    case Grabbing: return "grabbing";
+    case NotAllowed: return "not-allowed";
+    }
+    return nullptr;
+}
+
 struct GtkRichInput {
     GtkWidget* root;
     std::weak_ptr<ui::SimWindow> scene;
@@ -797,6 +816,49 @@ struct GtkRichInput {
     guint click_button = 0;
     uint8_t clicks = 0;
     bool scrolling = false;
+    bool pointer_inside = false;
+    GtkWidget* cursor_widget = nullptr;
+    GdkCursor* old_cursor = nullptr;
+    bool root_cursor = false;
+    ui::CursorStyle active_cursor = ui::CursorStyle::Auto;
+
+    ~GtkRichInput() { reset_cursor(); }
+
+    void reset_cursor() {
+        if (cursor_widget) {
+            gtk_widget_set_cursor(cursor_widget, old_cursor);
+            g_clear_object(&cursor_widget);
+        }
+        if (root_cursor) {
+            gtk_widget_set_cursor(root, old_cursor);
+            root_cursor = false;
+        }
+        g_clear_object(&old_cursor);
+        active_cursor = ui::CursorStyle::Auto;
+    }
+
+    void refresh_cursor() {
+        const auto target = scene.lock();
+        const auto style = target && (pointer_inside || target->has_pointer_capture())
+            ? target->cursor_at(point.x, point.y) : ui::CursorStyle::Auto;
+        const auto* name = cursor_name(style);
+        GtkWidget* widget = name ? gtk_widget_pick(root, point.x, point.y, GTK_PICK_DEFAULT) : nullptr;
+        if (!widget && name) widget = root;
+        if (style == active_cursor && widget == (root_cursor ? root : cursor_widget)) return;
+        reset_cursor();
+        if (!widget) return;
+        auto* cursor = gdk_cursor_new_from_name(name, nullptr);
+        if (!cursor) return;
+        // GTK's text widgets can provide their own cursor. Preserve it while
+        // a Keel cursor is installed on the widget under the pointer.
+        root_cursor = widget == root;
+        if (!root_cursor) cursor_widget = GTK_WIDGET(g_object_ref(widget));
+        old_cursor = gtk_widget_get_cursor(widget);
+        if (old_cursor) g_object_ref(old_cursor);
+        gtk_widget_set_cursor(widget, cursor);
+        g_object_unref(cursor);
+        active_cursor = style;
+    }
 
     bool event(GdkEvent* event) {
         const auto target = scene.lock();
@@ -886,7 +948,10 @@ struct GtkRichInput {
         case GDK_LEAVE_NOTIFY: pointer.kind = Leave; break;
         default: return false;
         }
+        pointer_inside = pointer.kind != Leave && point.x >= 0 && point.y >= 0 &&
+            point.x < gtk_widget_get_width(root) && point.y < gtk_widget_get_height(root);
         const bool handled = target->pointer_event(pointer);
+        refresh_cursor();
         return (pointer.kind == Down && gdk_event_triggers_context_menu(event) &&
                 target->context_menu(point.x, point.y)) || handled;
     }
@@ -2455,6 +2520,14 @@ Gtk4NativeHost& Gtk4NativeHost::operator=(Gtk4NativeHost&&) noexcept = default;
 void Gtk4NativeHost::apply_mount_batch(const MountBatch& batch) {
     if (batch.bytes().empty()) return;
     impl_->apply_batch(batch);
+#if defined(KOVAR_HAVE_GTK4)
+    if (auto* root = native_root()) {
+        if (auto* controller = g_object_get_data(G_OBJECT(root), kRichInputKey)) {
+            auto* input = static_cast<GtkRichInput*>(g_object_get_data(G_OBJECT(controller), kRichInputKey));
+            input->refresh_cursor();
+        }
+    }
+#endif
 }
 
 void Gtk4NativeHost::set_linux_props(NodeId id, const LinuxProps& props) {
@@ -2642,11 +2715,10 @@ bool bind_input(Gtk4NativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
 #ifdef KOVAR_HAVE_GTK4
     auto* root = host.native_root();
     if (!root) return false;
-    constexpr auto key = "kovar-rich-input";
-    auto* controller = static_cast<GtkEventController*>(g_object_get_data(G_OBJECT(root), key));
+    auto* controller = static_cast<GtkEventController*>(g_object_get_data(G_OBJECT(root), kRichInputKey));
     if (controller) {
+        g_object_set_data(G_OBJECT(root), kRichInputKey, nullptr);
         gtk_widget_remove_controller(root, controller);
-        g_object_set_data(G_OBJECT(root), key, nullptr);
     }
     if (scene.expired()) return true;
     controller = gtk_event_controller_legacy_new();
@@ -2658,8 +2730,9 @@ bool bind_input(Gtk4NativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
             catch (...) { return FALSE; }
         }), input, +[](gpointer data, GClosure*) { delete static_cast<GtkRichInput*>(data); },
         G_CONNECT_DEFAULT);
+    g_object_set_data(G_OBJECT(controller), kRichInputKey, input);
     gtk_widget_add_controller(root, controller);
-    g_object_set_data(G_OBJECT(root), key, controller);
+    g_object_set_data(G_OBJECT(root), kRichInputKey, controller);
     return true;
 #else
     (void)host;

@@ -22,6 +22,7 @@ using view_backend::Literal;
 using view_backend::PropertyId;
 using view_backend::ViewHirUnit;
 using view_backend::ContextMenuEvent;
+using view_backend::CursorStyle;
 using view_backend::Key;
 using view_backend::KeyEvent;
 using view_backend::ModMask;
@@ -201,6 +202,10 @@ public:
     void on_input_event(NodeId id, InputHandler handler);
     bool focus_input(NodeId id);
     [[nodiscard]] NodeId hit_test(float x, float y) const;
+    // Cursor metadata is delivered alongside the render batch by the scene
+    // binding. It does not create a render operation.
+    void set_cursor(NodeId id, CursorStyle style);
+    [[nodiscard]] CursorStyle cursor_at(float x, float y) const;
     [[nodiscard]] bool has_pointer_capture() const;
     bool key_event(KeyEvent event);
     // Native hosts pass false to let the OS own text translation and IME.

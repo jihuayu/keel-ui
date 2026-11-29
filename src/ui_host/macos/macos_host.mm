@@ -136,8 +136,10 @@ NSRect host_rect(NSView* root, kovar::ui::Rect rect) {
     id resignObserver;
     NSTrackingArea* tracking;
     NSPoint lastPoint;
+    BOOL cursorOverridden;
 }
 - (NSEvent*)routeInput:(NSEvent*)event;
+- (void)refreshInputCursor;
 @end
 
 @implementation KovarInputRoot
@@ -149,9 +151,44 @@ NSRect host_rect(NSView* root, kovar::ui::Rect rect) {
     [super updateTrackingAreas];
     if (tracking) [self removeTrackingArea:tracking];
     tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect
-        options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveInKeyWindow |
+        options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingCursorUpdate | NSTrackingActiveInKeyWindow |
                 NSTrackingInVisibleRect owner:self userInfo:nil];
     [self addTrackingArea:tracking];
+}
+- (void)refreshInputCursor {
+    if (!self.window) return;
+    const auto point = [self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
+    const auto scene = inputScene.lock();
+    const bool over = NSPointInRect(point, self.visibleRect);
+    const auto style = scene && (over || scene->has_pointer_capture())
+        ? scene->cursor_at(static_cast<float>(point.x), static_cast<float>(point.y)) : ui::CursorStyle::Auto;
+    using enum ui::CursorStyle;
+    NSCursor* cursor = nil;
+    switch (style) {
+    case Auto: break;
+    case Default: cursor = NSCursor.arrowCursor; break;
+    case IBeam: cursor = NSCursor.IBeamCursor; break;
+    case Pointer: cursor = NSCursor.pointingHandCursor; break;
+    case Crosshair: cursor = NSCursor.crosshairCursor; break;
+    case ResizeEW: cursor = NSCursor.resizeLeftRightCursor; break;
+    case ResizeNS: cursor = NSCursor.resizeUpDownCursor; break;
+    case Grab: cursor = NSCursor.openHandCursor; break;
+    case Grabbing: cursor = NSCursor.closedHandCursor; break;
+    case NotAllowed: cursor = NSCursor.operationNotAllowedCursor; break;
+    }
+    if (!cursor && cursorOverridden && over) {
+        const auto parent_point = [self.superview convertPoint:point fromView:self];
+        auto* hit = [self hitTest:parent_point];
+        cursor = [hit isKindOfClass:NSTextField.class] && ((NSTextField*)hit).isSelectable
+            ? NSCursor.IBeamCursor : NSCursor.arrowCursor;
+    }
+    if (!cursor && cursorOverridden) cursor = NSCursor.arrowCursor;
+    cursorOverridden = style != Auto;
+    [cursor set];
+}
+- (void)cursorUpdate:(NSEvent*)event {
+    [super cursorUpdate:event];
+    [self refreshInputCursor];
 }
 - (NSEvent*)routeInput:(NSEvent*)event {
     const auto scene = inputScene.lock();
@@ -1043,6 +1080,7 @@ bool bind_input(MacOsNativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
     require_main_thread();
     auto* root = (__bridge KovarInputRoot*)host.native_view();
     root->inputScene = std::move(scene);
+    [root refreshInputCursor];
     if (root->inputScene.expired() || root->monitor) return true;
     __weak KovarInputRoot* weak = root;
     constexpr auto mask = NSEventMaskKeyDown | NSEventMaskMouseMoved | NSEventMaskMouseEntered |
@@ -1052,7 +1090,12 @@ bool bind_input(MacOsNativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
         NSEventMaskOtherMouseUp | NSEventMaskOtherMouseDragged;
     root->monitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent*(NSEvent* event) {
         auto* active = weak;
-        try { return active ? [active routeInput:event] : event; }
+        if (!active) return event;
+        try {
+            NSEvent* routed = [active routeInput:event];
+            if (event.window == active.window) [active refreshInputCursor];
+            return routed;
+        }
         catch (...) { return event; }
     }];
     root->resignObserver = [NSNotificationCenter.defaultCenter
@@ -1443,6 +1486,8 @@ void MacOsNativeHost::apply(ui::MountBatch batch) {
         }
     }
     state_->refresh_text_input_geometry();
+    auto* root = (KovarInputRoot*)state_->root.view;
+    [root refreshInputCursor];
 }
 
 void MacOsNativeHost::set_spring(NodeId id, std::optional<Spring> spring) {

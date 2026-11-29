@@ -282,6 +282,8 @@ constexpr std::array displays{"flex"sv, "flex"sv, "grid"sv};
 constexpr std::array wrapping{"nowrap"sv, "wrap"sv, "wrap-reverse"sv};
 constexpr std::array content_alignment{"stretch"sv, "flex-start"sv, "center"sv, "flex-end"sv,
                                        "space-between"sv, "space-around"sv, "space-evenly"sv};
+constexpr std::array cursors{"auto"sv, "default"sv, "text"sv, "pointer"sv, "crosshair"sv,
+                            "ew-resize"sv, "ns-resize"sv, "grab"sv, "grabbing"sv, "not-allowed"sv};
 constexpr std::array font_numbers{"normal"sv, "tabular-nums"sv};
 constexpr std::array justifications{"flex-start"sv, "center"sv, "flex-end"sv,
                                     "space-between"sv, "space-around"sv, "space-evenly"sv};
@@ -298,6 +300,7 @@ constexpr CssProperty css_property(PropertyId id) {
     using enum CssProperty::Format;
     switch (id) {
         case Transform: return {"transform", CssTransform};
+        case Cursor: return {"cursor", Keyword, cursors};
         case Opacity: return {"opacity", Scalar};
         case Bg: return {"background-color", Rgba};
         case Color: return {"color", Rgba};

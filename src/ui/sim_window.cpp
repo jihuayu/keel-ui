@@ -93,6 +93,11 @@ T style_enum(uint32_t tag, T last) {
     return static_cast<T>(tag);
 }
 
+CursorStyle cursor_style(const Literal& value) {
+    require(value.bits <= static_cast<uint64_t>(CursorStyle::NotAllowed), "invalid HIR cursor style");
+    return static_cast<CursorStyle>(value.bits);
+}
+
 void apply_style(Style& s, PropertyId property, const Literal& v) {
     using enum PropertyId;
     const auto u = low(v);
@@ -349,6 +354,7 @@ struct SimWindow::State {
     struct NodeState {
         std::array<std::shared_ptr<EventHandler>, 3> handlers;
         std::shared_ptr<InputHandler> input_handler;
+        std::optional<CursorStyle> cursor;
         std::vector<std::pair<uint32_t, CallbackImport>> events;
         std::vector<SubscriptionId> subscriptions;
         std::vector<Group> groups;
@@ -363,6 +369,7 @@ struct SimWindow::State {
     struct PlannedGroup;
     struct PlannedNode {
         NodeSpec spec;
+        std::optional<CursorStyle> cursor;
         std::unique_ptr<ShaderView> shader;
         std::vector<Property> properties;
         std::vector<std::pair<uint32_t, CallbackImport>> events;
@@ -381,7 +388,7 @@ struct SimWindow::State {
     };
     struct SignalUpdate {
         SubscriptionId subscription;
-        std::variant<std::string, Style, GroupSyncPlan> value;
+        std::variant<std::string, Style, CursorStyle, GroupSyncPlan> value;
     };
 
     State(Viewport viewport, TextMeasure measure, TextBackend backend, Viewport quantum)
@@ -389,9 +396,14 @@ struct SimWindow::State {
 
     LayoutPipeline layout;
     double frame_ms = 0;
+    FrameTrace last_trace;
+    std::set<NodeId> dirty_cursors;
     bool updating_frame = false;
     MountBatch finish_frame(std::chrono::steady_clock::time_point start) {
         auto batch = layout.commit();
+        last_trace = layout.trace();
+        last_trace.composite_ops += dirty_cursors.size();
+        dirty_cursors.clear();
         frame_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start).count();
         return batch;
@@ -589,8 +601,16 @@ SimWindow::State::PlannedNode SimWindow::State::plan_node(
         plan.spec.role = a.role;
         plan.spec.name = std::move(a.name);
     }
+    const auto apply = [&](const PropertyWrite& p) {
+        if (p.property_id == PropertyId::Cursor) {
+            check_property(p.property_id, p.dirty_tier, p.value);
+            plan.cursor = cursor_style(p.value);
+        } else {
+            apply_property(plan.spec, p);
+        }
+    };
     if (n.style_idx != kNoIndex) {
-        for (const auto& p : unit->style_constants.at(n.style_idx).props) apply_property(plan.spec, p);
+        for (const auto& p : unit->style_constants.at(n.style_idx).props) apply(p);
     }
     const Literal* shader_source = nullptr;
     const Literal* shader_uniforms = nullptr;
@@ -601,7 +621,7 @@ SimWindow::State::PlannedNode SimWindow::State::plan_node(
             require(!value, "duplicate shader property");
             value = &p.value;
         } else {
-            apply_property(plan.spec, p);
+            apply(p);
         }
     }
     require(!shader_uniforms || shader_source, "shader uniforms without a source");
@@ -616,12 +636,12 @@ SimWindow::State::PlannedNode SimWindow::State::plan_node(
     }
     for (const auto& bag : n.platform_bags) {
         if (bag.platform_mask & PLATFORM_SIM) {
-            for (const auto& p : bag.props) apply_property(plan.spec, p);
+            for (const auto& p : bag.props) apply(p);
         }
     }
     for (const auto& rx : n.rx_bindings) {
         auto e = expression(unit, rx.expression);
-        apply_property(plan.spec, {rx.property_id, rx.dirty_tier, evaluate(e, proposed)});
+        apply({rx.property_id, rx.dirty_tier, evaluate(e, proposed)});
         if (!e.dependencies.empty()) plan.properties.push_back({rx.property_id, rx.dirty_tier, std::move(e)});
     }
     LayoutPipeline::validate_style(plan.spec.style);
@@ -674,6 +694,7 @@ std::vector<NodeId> SimWindow::State::mount_nodes(
         roots.push_back(id);
         auto& state = runtime[id];
         state.hir = true;
+        state.cursor = plan.cursor;
         state.events = std::move(plan.events);
         for (auto& property : plan.properties) subscribe(id, std::move(property));
         for (auto& child : plan.groups) {
@@ -691,6 +712,7 @@ void SimWindow::State::forget(NodeId id) {
     for (NodeId child = layout.node(id).first_child; child != kNoNode; child = layout.node(child).next_sibling) {
         forget(child);
     }
+    dirty_cursors.erase(id);
     if (text_focus == id) text_focus = kNoNode;
     const auto it = runtime.find(id);
     if (it == runtime.end()) return;
@@ -903,6 +925,8 @@ void SimWindow::set_property(NodeId id, PropertyId property, const Literal& valu
     require(schema && schema->codec_id == value.codec_id, "invalid SimWindow property codec");
     if (property == PropertyId::Text) {
         set_text(id, value.text);
+    } else if (property == PropertyId::Cursor) {
+        set_cursor(id, cursor_style(value));
     } else {
         auto style = layout().node(id).style;
         apply_style(style, property, value);
@@ -952,6 +976,8 @@ void SimWindow::set_signal(SignalId id, Literal value) {
             check_property(p.id, p.tier, result);
             if (p.id == PropertyId::Text) {
                 updates.push_back({subscription, std::move(result.text)});
+            } else if (p.id == PropertyId::Cursor) {
+                updates.push_back({subscription, cursor_style(result)});
             } else {
                 auto& style = styles.try_emplace(binding.node, s.layout.node(binding.node).style).first->second;
                 apply_style(style, p.id, result);
@@ -975,6 +1001,8 @@ void SimWindow::set_signal(SignalId id, Literal value) {
             set_text(binding.node, *text);
         } else if (const auto* style = std::get_if<Style>(&update.value)) {
             set_style(binding.node, *style);
+        } else if (const auto* cursor = std::get_if<CursorStyle>(&update.value)) {
+            set_cursor(binding.node, *cursor);
         } else {
             s.apply_sync_group(binding.node, binding.group, std::move(std::get<State::GroupSyncPlan>(update.value)));
         }
@@ -1096,6 +1124,25 @@ NodeId SimWindow::hit_test(float x, float y) const {
         return inside ? id : kNoNode;
     };
     return hit(hit, layout().root());
+}
+
+void SimWindow::set_cursor(NodeId id, CursorStyle style) {
+    (void)layout().node(id);
+    require(style <= CursorStyle::NotAllowed, "invalid cursor style");
+    auto& cursor = state_->runtime[id].cursor;
+    if (cursor == style) return;
+    state_->dirty_cursors.insert(id);
+    cursor = style;
+}
+
+CursorStyle SimWindow::cursor_at(float x, float y) const {
+    auto target = state_->pointer_capture;
+    if (!is_interactive(target)) target = hit_test(x, y);
+    for (; target != kNoNode; target = layout().node(target).parent) {
+        if (const auto found = state_->runtime.find(target);
+            found != state_->runtime.end() && found->second.cursor) return *found->second.cursor;
+    }
+    return CursorStyle::Auto;
 }
 
 bool SimWindow::has_pointer_capture() const {
@@ -1422,10 +1469,11 @@ MountBatch SimWindow::last_batch() const { return layout().last_batch(); }
 
 void SimWindow::clear_trace() noexcept {
     state_->layout.clear_trace();
+    state_->last_trace = {};
     state_->frame_ms = 0;
 }
 
-const FrameTrace& SimWindow::trace() const noexcept { return layout().trace(); }
+const FrameTrace& SimWindow::trace() const noexcept { return state_->last_trace; }
 
 std::string SimWindow::trace_json() const {
     std::ostringstream out;
@@ -1436,11 +1484,11 @@ std::string SimWindow::trace_json() const {
     return result;
 }
 
-size_t SimWindow::last_commit_mount_ops() const noexcept { return layout().trace().mount_ops; }
-size_t SimWindow::last_commit_relayout_nodes() const noexcept { return layout().trace().relayout_nodes; }
-size_t SimWindow::last_commit_repaint_layers() const noexcept { return layout().trace().repaint_layers; }
-size_t SimWindow::last_commit_composite_ops() const noexcept { return layout().trace().composite_ops; }
-size_t SimWindow::frame_heap_allocs() const noexcept { return layout().trace().heap_allocs; }
+size_t SimWindow::last_commit_mount_ops() const noexcept { return trace().mount_ops; }
+size_t SimWindow::last_commit_relayout_nodes() const noexcept { return trace().relayout_nodes; }
+size_t SimWindow::last_commit_repaint_layers() const noexcept { return trace().repaint_layers; }
+size_t SimWindow::last_commit_composite_ops() const noexcept { return trace().composite_ops; }
+size_t SimWindow::frame_heap_allocs() const noexcept { return trace().heap_allocs; }
 bool SimWindow::has_layout_overflow() const noexcept { return layout().has_layout_overflow(); }
 bool SimWindow::has_overlapping_hitboxes() const noexcept { return layout().has_overlapping_hitboxes(); }
 const LayoutPipeline& SimWindow::layout() const noexcept { return state_->layout; }

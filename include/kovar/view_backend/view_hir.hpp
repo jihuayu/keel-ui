@@ -57,7 +57,11 @@ enum class PropertyId : uint16_t {
     RowGap = 40, ColumnGap = 41, Order = 42, FontVariantNumeric = 43,
     GridTemplateColumns = 44, GridTemplateRows = 45, GridColumn = 46, GridRow = 47,
     UseSafeArea = 48, UseKeyboardInset = 49,
-    ShaderSource = 50, ShaderUniforms = 51,
+    ShaderSource = 50, ShaderUniforms = 51, Cursor = 52,
+};
+
+enum class CursorStyle : uint8_t {
+    Auto, Default, IBeam, Pointer, Crosshair, ResizeEW, ResizeNS, Grab, Grabbing, NotAllowed,
 };
 
 struct PropertySchema {

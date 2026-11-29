@@ -42,6 +42,7 @@ pub struct UiNode {
     pub on_key: Option[fn(KeyEvent) -> bool] = None,
     pub on_pointer: Option[fn(PointerEvent) -> bool] = None,
     pub on_wheel: Option[fn(WheelEvent) -> bool] = None,
+    pub cursor: Option[Rx[CursorStyle]] = None,
     pub on_context_menu: Option[fn(f32, f32) -> bool] = None,
     pub on_click_ctx: Option[fn(WriteCtx) -> void] = None,
     pub on_input: Option[fn(String) -> void] = None,
@@ -251,6 +252,7 @@ pub fn View(props: ViewProps) -> UiNode {
         on_pointer: props.on_pointer,
         on_wheel: props.on_wheel,
         on_context_menu: props.on_context_menu,
+        cursor: props.cursor,
         children: copy_children(props.children),
     }
 }
@@ -273,6 +275,7 @@ pub fn Column(props: ColumnProps) -> UiNode {
         on_pointer: props.on_pointer,
         on_wheel: props.on_wheel,
         on_context_menu: props.on_context_menu,
+        cursor: props.cursor,
         children: copy_children(props.children),
     }
 }
@@ -295,6 +298,7 @@ pub fn Row(props: RowProps) -> UiNode {
         on_pointer: props.on_pointer,
         on_wheel: props.on_wheel,
         on_context_menu: props.on_context_menu,
+        cursor: props.cursor,
         children: copy_children(props.children),
     }
 }
@@ -315,6 +319,7 @@ pub fn Container(props: ContainerProps) -> UiNode {
         on_pointer: props.on_pointer,
         on_wheel: props.on_wheel,
         on_context_menu: props.on_context_menu,
+        cursor: props.cursor,
         on_click_ctx: props.on_click_ctx,
         children: copy_children(props.children),
     }
@@ -336,6 +341,7 @@ pub fn Text(props: TextProps) -> UiNode {
         on_pointer: props.on_pointer,
         on_wheel: props.on_wheel,
         on_context_menu: props.on_context_menu,
+        cursor: props.cursor,
         text: Some(props.text),
         font: props.font,
         color: props.color,
@@ -358,6 +364,7 @@ pub fn Image(props: ImageProps) -> UiNode {
         on_pointer: props.on_pointer,
         on_wheel: props.on_wheel,
         on_context_menu: props.on_context_menu,
+        cursor: props.cursor,
         src: Some(props.src),
         alt: props.alt,
     }
@@ -379,6 +386,7 @@ pub fn Scroll(props: ScrollProps) -> UiNode {
         on_pointer: props.on_pointer,
         on_wheel: props.on_wheel,
         on_context_menu: props.on_context_menu,
+        cursor: props.cursor,
         scroll_x: props.scroll_x,
         scroll_y: props.scroll_y,
         children: copy_children(props.children),
@@ -401,6 +409,7 @@ pub fn VirtualList[T, K: ListKey](props: VirtualListProps[T, K]) -> UiNode {
         on_pointer: props.on_pointer,
         on_wheel: props.on_wheel,
         on_context_menu: props.on_context_menu,
+        cursor: props.cursor,
         control: UiControl.Keyed(list_rows[T, K](
             props.items, props.key, props.render_row, props.row_height, props.overscan,
         )),
@@ -423,6 +432,7 @@ pub fn Input(props: InputProps) -> UiNode {
         on_pointer: props.on_pointer,
         on_wheel: props.on_wheel,
         on_context_menu: props.on_context_menu,
+        cursor: props.cursor,
         value: Some(props.value),
         placeholder: props.placeholder,
         on_input: props.on_input,
@@ -445,6 +455,7 @@ pub fn Canvas(props: CanvasProps) -> UiNode {
         on_pointer: props.on_pointer,
         on_wheel: props.on_wheel,
         on_context_menu: props.on_context_menu,
+        cursor: props.cursor,
     }
 }
 
@@ -464,6 +475,7 @@ pub fn Overlay(props: OverlayProps) -> UiNode {
         on_pointer: props.on_pointer,
         on_wheel: props.on_wheel,
         on_context_menu: props.on_context_menu,
+        cursor: props.cursor,
         children: copy_children(props.children),
     }
 }

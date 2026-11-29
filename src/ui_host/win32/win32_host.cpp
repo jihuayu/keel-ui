@@ -308,6 +308,27 @@ ui::Key logical_key(WPARAM key, LPARAM flags) {
     return static_cast<ui::Key>(scalar);
 }
 
+bool set_input_cursor(ui::CursorStyle style) {
+    using enum ui::CursorStyle;
+    const wchar_t* name = nullptr;
+    switch (style) {
+    case Auto: return false;
+    case Default: name = MAKEINTRESOURCEW(32512); break; // IDC_ARROW
+    case IBeam: name = MAKEINTRESOURCEW(32513); break; // IDC_IBEAM
+    case Pointer: case Grab: name = MAKEINTRESOURCEW(32649); break; // IDC_HAND
+    case Crosshair: name = MAKEINTRESOURCEW(32515); break; // IDC_CROSS
+    case ResizeEW: name = MAKEINTRESOURCEW(32644); break; // IDC_SIZEWE
+    case ResizeNS: name = MAKEINTRESOURCEW(32645); break; // IDC_SIZENS
+    case Grabbing: name = MAKEINTRESOURCEW(32646); break; // IDC_SIZEALL
+    case NotAllowed: name = MAKEINTRESOURCEW(32648); break; // IDC_NO
+    }
+    if (!name) return false;
+    const auto cursor = LoadCursorW(nullptr, name);
+    if (!cursor) return false;
+    SetCursor(cursor);
+    return true;
+}
+
 struct WinRichInput {
     std::weak_ptr<ui::SimWindow> scene;
     POINT point{};
@@ -352,6 +373,13 @@ struct WinRichInput {
                 tracking = TrackMouseEvent(&request) != FALSE;
             }
             break;
+        }
+        case WM_SETCURSOR: {
+            if (LOWORD(lparam) != HTCLIENT) return {};
+            POINT cursor{};
+            if (!GetCursorPos(&cursor) || !ScreenToClient(window, &cursor)) return {};
+            return set_input_cursor(target->cursor_at(cursor.x / scale, cursor.y / scale))
+                ? std::optional<LRESULT>{TRUE} : std::nullopt;
         }
         case WM_MOUSELEAVE: kind = Leave; tracking = false; break;
         case WM_CAPTURECHANGED: case WM_CANCELMODE: case WM_KILLFOCUS:
@@ -411,6 +439,14 @@ using WinInputBinding = std::shared_ptr<WinRichInput>;
 WinInputBinding win_input(HWND window) {
     auto* binding = static_cast<WinInputBinding*>(GetPropW(window, kRichInputProperty));
     return binding ? *binding : nullptr;
+}
+
+void refresh_input_cursor(HWND window) {
+    if (!window || !win_input(window)) return;
+    POINT cursor{};
+    if (!GetCursorPos(&cursor)) return;
+    if (WindowFromPoint(cursor) == window || GetCapture() == window)
+        SendMessageW(window, WM_SETCURSOR, reinterpret_cast<WPARAM>(window), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
 }
 
 thread_local const MSG* translated_key = nullptr;
@@ -2556,7 +2592,16 @@ Win32NativeHost& Win32NativeHost::operator=(Win32NativeHost&&) noexcept = defaul
 
 void Win32NativeHost::apply(const kovar::ui::MountBatch& batch) {
     if (batch.bytes().empty()) return;
+#ifdef _WIN32
+    if (batch.size() == 0 && win_input(impl_->hwnd)) {
+        refresh_input_cursor(impl_->hwnd);
+        return;
+    }
+#endif
     impl_->apply_owned(batch);
+#ifdef _WIN32
+    refresh_input_cursor(impl_->hwnd);
+#endif
 }
 
 void Win32NativeHost::apply(std::span<const std::byte> bytes) {
@@ -2784,6 +2829,7 @@ bool bind_input(Win32NativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
     if (!window || GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId()) return false;
     if (const auto input = win_input(window)) {
         input->scene = std::move(scene);
+        refresh_input_cursor(window);
         return true;
     }
     if (scene.expired()) return true;
@@ -2791,6 +2837,7 @@ bool bind_input(Win32NativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
     (*binding)->scene = std::move(scene);
     if (!SetPropW(window, kRichInputProperty, binding.get())) return false;
     binding.release();
+    refresh_input_cursor(window);
     return true;
 #else
     (void)host;
