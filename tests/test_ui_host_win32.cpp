@@ -621,7 +621,7 @@ void test_native_pointer_down_up() {
     std::vector<PointerButton> buttons;
     scene->on_input_event(node, [&](SimWindow&, NodeId id, const InputEvent& event) {
         const auto* pointer = std::get_if<PointerEvent>(&event);
-        if (!pointer) return false;
+        if (!pointer || (pointer->kind != PointerKind::Down && pointer->kind != PointerKind::Up)) return false;
         check(id == node);
         seen.push_back(pointer->kind);
         buttons.push_back(pointer->button);
@@ -632,33 +632,23 @@ void test_native_pointer_down_up() {
     const auto send = [&](UINT message, WPARAM wparam) {
         return SendMessageW(window, message, wparam, MAKELPARAM(20, 20));
     };
-    send(WM_LBUTTONDOWN, MK_LBUTTON);
-    check(scene->has_pointer_capture() && GetCapture() == window);
-    send(WM_LBUTTONUP, 0);
-    check(!scene->has_pointer_capture() && GetCapture() != window);
-    check(seen == std::vector{PointerKind::Down, PointerKind::Up});
-    check(buttons == std::vector{PointerButton::Primary, PointerButton::Primary});
-
-    seen.clear();
-    buttons.clear();
-    send(WM_RBUTTONDOWN, MK_RBUTTON);
-    send(WM_RBUTTONUP, 0);
-    check(seen == std::vector{PointerKind::Down, PointerKind::Up});
-    check(buttons == std::vector{PointerButton::Secondary, PointerButton::Secondary});
-
-    seen.clear();
-    buttons.clear();
-    send(WM_MBUTTONDOWN, MK_MBUTTON);
-    send(WM_MBUTTONUP, 0);
-    check(seen == std::vector{PointerKind::Down, PointerKind::Up});
-    check(buttons == std::vector{PointerButton::Middle, PointerButton::Middle});
-
-    seen.clear();
-    buttons.clear();
-    send(WM_XBUTTONDOWN, MAKEWPARAM(MK_XBUTTON1, XBUTTON1));
-    send(WM_XBUTTONUP, MAKEWPARAM(0, XBUTTON1));
-    check(seen == std::vector{PointerKind::Down, PointerKind::Up});
-    check(buttons == std::vector{PointerButton::Back, PointerButton::Back});
+    const auto check_button = [&](UINT down, UINT up, WPARAM pressed, WPARAM released, PointerButton button) {
+        seen.clear();
+        buttons.clear();
+        send(down, pressed);
+        check(scene->has_pointer_capture() && GetCapture() == window);
+        send(up, released);
+        check(!scene->has_pointer_capture() && GetCapture() != window);
+        check(seen == std::vector{PointerKind::Down, PointerKind::Up});
+        check(buttons == std::vector{button, button});
+    };
+    check_button(WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON, 0, PointerButton::Primary);
+    check_button(WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON, 0, PointerButton::Secondary);
+    check_button(WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON, 0, PointerButton::Middle);
+    check_button(WM_XBUTTONDOWN, WM_XBUTTONUP, MAKEWPARAM(MK_XBUTTON1, XBUTTON1),
+                 MAKEWPARAM(0, XBUTTON1), PointerButton::Back);
+    check_button(WM_XBUTTONDOWN, WM_XBUTTONUP, MAKEWPARAM(MK_XBUTTON2, XBUTTON2),
+                 MAKEWPARAM(0, XBUTTON2), PointerButton::Forward);
 
     check(bind_input(host, {}));
     host.close_window();
