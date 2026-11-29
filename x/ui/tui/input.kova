@@ -218,7 +218,11 @@ impl InputParser {
             return true
         }
         let second = byte_at(self.pending, 1)
-        return second == 91 || second == 79 || second == 93 || second == 80
+        if second == 91 {
+            // ESC [ M begins an X10 mouse report with three payload bytes.
+            return size == 2 || byte_at(self.pending, 2) != 77
+        }
+        return second == 79 || second == 93 || second == 80
     }
 
     pub fn in_paste(self) -> bool {
@@ -577,8 +581,8 @@ impl InputParser {
         return events
     }
 
-    // At EOF, resolve ambiguous escape prefixes and discard incomplete UTF-8
-    // and paste payloads.
+    // At EOF, resolve ambiguous escape prefixes and discard incomplete UTF-8,
+    // paste payloads and X10 mouse reports.
     pub fn flush(mut self) -> Vec[InputEvent] {
         let events = Vec[InputEvent].with_capacity(1)
         while self.escape_pending() {

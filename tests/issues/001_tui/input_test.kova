@@ -190,6 +190,46 @@ fn escape_timeout_replays_trailing_input() -> void {
     assert_eq(dcs.index_get(1).text, "p")
 }
 
+fn x10_mouse_report_survives_escape_timeout() -> void {
+    let esc = ansi_escape()
+    let mut parser = InputParser.create()
+    let partial = parser.feed(esc ++ "[M ")
+    defer partial.destroy()
+    assert_eq(partial.len(), 0)
+
+    let timeout = parser.flush_escape()
+    defer timeout.destroy()
+    assert_eq(timeout.len(), 0)
+    assert_eq(parser.escape_pending(), false)
+    assert_eq(parser.pending_len(), 4)
+
+    let complete = parser.feed("#!")
+    defer complete.destroy()
+    assert_eq(complete.len(), 1)
+    assert_eq(complete.index_get(0).kind, InputEventKind.MouseDown)
+    assert_eq(complete.index_get(0).button, 1)
+    assert_eq(complete.index_get(0).x, 2)
+    assert_eq(complete.index_get(0).y, 0)
+    assert_eq(parser.pending_len(), 0)
+}
+
+fn truncated_x10_mouse_report_is_discarded_at_eof() -> void {
+    let mut parser = InputParser.create()
+    let partial = parser.feed(ansi_escape() ++ "[M #")
+    defer partial.destroy()
+    assert_eq(partial.len(), 0)
+
+    let eof = parser.flush()
+    defer eof.destroy()
+    assert_eq(eof.len(), 0)
+    assert_eq(parser.pending_len(), 0)
+
+    let next = parser.feed("a")
+    defer next.destroy()
+    assert_eq(next.len(), 1)
+    assert_eq(next.index_get(0).text, "a")
+}
+
 fn split_control_strings_complete_before_timeout() -> void {
     let esc = ansi_escape()
     let mut parser = InputParser.create()
@@ -251,6 +291,8 @@ fn run_all() -> void {
     sgr_and_x10_mouse_events()
     incomplete_sequences_flush_deterministically()
     escape_timeout_replays_trailing_input()
+    x10_mouse_report_survives_escape_timeout()
+    truncated_x10_mouse_report_is_discarded_at_eof()
     split_control_strings_complete_before_timeout()
     recovers_at_byte_boundaries()
 }
