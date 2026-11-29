@@ -153,6 +153,7 @@ pub struct AgentFocus {
 struct FocusState {
     human: HumanFocus = HumanFocus {},
     agent: AgentFocus = AgentFocus {},
+    human_focus_epoch: u64 = 0,
 }
 
 struct CompositionProbe {
@@ -179,7 +180,12 @@ impl DualFocusChannel {
     // Hosts report platform focus and composition through this channel.
     pub fn observe_human(self, focus: HumanFocus) -> void {
         let state = self.state.index_get(0)
-        let _ = self.state.set(0, FocusState { human: focus, ..state })
+        let epoch = if state.human.target != focus.target {
+            state.human_focus_epoch + 1
+        } else {
+            state.human_focus_epoch
+        }
+        let _ = self.state.set(0, FocusState { human: focus, human_focus_epoch: epoch, ..state })
     }
 
     // Changes from an old or virtual target cannot alter platform composition.
@@ -255,9 +261,10 @@ impl DualFocusChannel {
                 if changed {
                     self.observe_human(HumanFocus { target: target })
                 }
+                let epoch = self.state.index_get(0).human_focus_epoch
                 self.refresh_composition(target)
-                // The composition probe can synchronously change or clear focus.
-                if changed && self.human().target == target {
+                // The composition probe can change focus and then restore the same target.
+                if changed && self.state.index_get(0).human_focus_epoch == epoch {
                     platform_focus(target)
                     self.refresh_composition(target)
                 }
