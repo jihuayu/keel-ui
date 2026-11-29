@@ -488,7 +488,7 @@ struct SimWindow::State {
     std::set<NodeId> dirty_cursors;
     bool updating_frame = false;
     MountBatch finish_frame(SimWindow& sim, std::chrono::steady_clock::time_point start) {
-        flush_input_focus(sim);
+        flush_input_events(sim);
         auto batch = layout.commit();
         last_trace = layout.trace();
         last_trace.composite_ops += dirty_cursors.size();
@@ -506,6 +506,7 @@ struct SimWindow::State {
     std::shared_ptr<TransferData> clipboard;
     NodeId pointer_capture = kNoNode;
     PointerButton capture_button = PointerButton::None;
+    std::optional<std::pair<NodeId, PointerEvent>> pending_pointer_cancel;
     HirHostBindings host;
     std::shared_ptr<AgentBridge> agent;
     uint64_t next_agent_generation = 1;
@@ -537,7 +538,7 @@ struct SimWindow::State {
     void apply_sync_group(NodeId parent, size_t index, GroupSyncPlan plan);
     void dispatch(SimWindow& sim, SimEvent event);
     bool dispatch_input(SimWindow& sim, NodeId id, BuiltinEventId kind, const InputEvent& event);
-    void flush_input_focus(SimWindow& sim);
+    void flush_input_events(SimWindow& sim);
     std::optional<bool> step_text_input(SimWindow& sim, TextInputStep step,
                                         std::chrono::steady_clock::time_point start);
     NodeId key_target(const SimWindow& sim, NodeId native_focus) const;
@@ -1211,9 +1212,12 @@ void SimWindow::on_input_event(NodeId id, InputHandler handler) {
     state_->runtime[id].input_handler = handler ? std::make_shared<InputHandler>(std::move(handler)) : nullptr;
 }
 
-void SimWindow::State::flush_input_focus(SimWindow& sim) {
-    while (input_focus != notified_input_focus) {
-        if (notified_input_focus != kNoNode) {
+void SimWindow::State::flush_input_events(SimWindow& sim) {
+    while (pending_pointer_cancel || input_focus != notified_input_focus) {
+        if (pending_pointer_cancel) {
+            const auto [target, event] = *std::exchange(pending_pointer_cancel, std::nullopt);
+            dispatch_input(sim, target, BuiltinEventId::Pointer, event);
+        } else if (notified_input_focus != kNoNode) {
             const auto previous = std::exchange(notified_input_focus, kNoNode);
             dispatch_input(sim, previous, BuiltinEventId::Focus, FocusEvent{previous, false});
         } else {
@@ -1227,7 +1231,7 @@ void SimWindow::State::flush_input_focus(SimWindow& sim) {
 bool SimWindow::focus_input(NodeId id) {
     if (id != kNoNode && !is_interactive(id)) return false;
     state_->input_focus = id;
-    if (!state_->dispatching && !state_->updating_frame) state_->flush_input_focus(*this);
+    if (!state_->dispatching && !state_->updating_frame) state_->flush_input_events(*this);
     return true;
 }
 
@@ -1295,7 +1299,7 @@ bool SimWindow::key_event(KeyEvent event, bool text_fallback, NodeId native_focu
         (void)s.finish_frame(*this, start);
         return true;
     }
-    s.flush_input_focus(*this);
+    s.flush_input_events(*this);
     if (text_fallback && !(event.mods & (Modifier::Control | Modifier::Alt | Modifier::Meta))) {
         using Kind = TextInputStep::Kind;
         const auto translate = [&](Kind kind, std::u16string_view text = {}) {
@@ -1328,16 +1332,17 @@ bool SimWindow::key_event(KeyEvent event, bool text_fallback, NodeId native_focu
 
 bool SimWindow::pointer_event(PointerEvent event) {
     auto& s = *state_;
+    if (event.timestamp_ms == 0) event.timestamp_ms = clock().now_ms();
     // A host can detach from inside an input handler or frame update.
-    // Release capture immediately without dispatching another callback on that stack.
+    // Release capture now and notify its target before committing the enclosing frame.
     if (event.kind == PointerKind::Cancel && (s.dispatching || s.updating_frame)) {
-        s.pointer_capture = kNoNode;
+        const auto target = std::exchange(s.pointer_capture, kNoNode);
         s.capture_button = PointerButton::None;
+        if (target != kNoNode) s.pending_pointer_cancel.emplace(target, event);
         return false;
     }
     require(!s.dispatching && !s.updating_frame, "nested SimWindow event");
     const auto start = std::chrono::steady_clock::now();
-    if (event.timestamp_ms == 0) event.timestamp_ms = clock().now_ms();
     using enum PointerKind;
     const auto hit = event.kind == Leave || event.kind == Cancel ? kNoNode : hit_test(event.x, event.y);
     const bool was_captured = has_pointer_capture();

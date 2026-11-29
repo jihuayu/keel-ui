@@ -534,14 +534,24 @@ void test_input_rebinding() {
     check(bind_input(host, {}));
     check(!scene->has_pointer_capture() && cancels == 2);
 
+    bool dragging = false;
     scene->on_input_event(node, [&](SimWindow&, NodeId, const InputEvent& event) {
-        if (const auto* pointer = std::get_if<PointerEvent>(&event); pointer && pointer->kind == PointerKind::Down)
-            check(bind_input(host, {}));
+        const auto* pointer = std::get_if<PointerEvent>(&event);
+        if (!pointer) return false;
+        if (pointer->kind == PointerKind::Down) {
+            check(bind_input(host, replacement));
+            check(!scene->has_pointer_capture() && cancels == 2);
+            dragging = true;
+        } else if (pointer->kind == PointerKind::Cancel) {
+            check(dragging);
+            dragging = false;
+            ++cancels;
+        }
         return false;
     });
     check(bind_input(host, scene));
     scene->pointer_event(down);
-    check(!scene->has_pointer_capture());
+    check(!dragging && !scene->has_pointer_capture() && cancels == 3);
 }
 
 void test_native_transfer() {

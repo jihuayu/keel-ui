@@ -1536,6 +1536,14 @@ void test_rich_input() {
     sim.pointer_event({Cancel, -20, -20});
     check(!sim.has_pointer_capture() && seen.back() == Cancel);
     sim.pointer_event({Down, 10, 20, PointerButton::Primary, 2});
+    (void)sim.frame([&] {
+        check(sim.has_pointer_capture() && seen.back() == Down);
+        sim.pointer_event({Cancel, -20, -20});
+        sim.pointer_event({Cancel, -20, -20});
+        check(!sim.has_pointer_capture() && seen.back() == Down);
+    });
+    check(seen.back() == Cancel && std::count(seen.begin(), seen.end(), Cancel) == 2);
+    sim.pointer_event({Down, 10, 20, PointerButton::Primary, 2});
     sim.remove_node(canvas);
     sim.pointer_event({Up, 90, 20, PointerButton::Primary});
     check(!sim.has_pointer_capture());

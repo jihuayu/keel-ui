@@ -666,6 +666,24 @@ void test_native_pointer_down_up() {
     check(scene->has_pointer_capture() && GetCapture() == window);
     check(bind_input(host, {}));
     check(!scene->has_pointer_capture() && GetCapture() != window && cancels == 2);
+
+    scene->on_input_event(node, [&](SimWindow&, NodeId, const InputEvent& event) {
+        const auto* pointer = std::get_if<PointerEvent>(&event);
+        if (!pointer) return false;
+        if (pointer->kind == PointerKind::Move) {
+            check(bind_input(host, replacement));
+            check(!scene->has_pointer_capture() && GetCapture() != window && cancels == 2);
+        } else if (pointer->kind == PointerKind::Cancel) {
+            ++cancels;
+        }
+        return false;
+    });
+    check(bind_input(host, scene));
+    send(WM_LBUTTONDOWN, MK_LBUTTON);
+    check(scene->has_pointer_capture() && GetCapture() == window);
+    send(WM_MOUSEMOVE, MK_LBUTTON);
+    check(!scene->has_pointer_capture() && GetCapture() != window && cancels == 3);
+
     check(bind_input(host, scene));
     send(WM_LBUTTONDOWN, MK_LBUTTON);
     check(scene->has_pointer_capture() && GetCapture() == window);
