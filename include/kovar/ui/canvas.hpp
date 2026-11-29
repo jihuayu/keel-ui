@@ -26,6 +26,11 @@ enum class CanvasOpcode : uint8_t {
 // operand_count u32 words. All multibyte values are little-endian. A set bit
 // in animated_operands selects a slot instead of f32 bits. DrawText appends
 // two UTF-8 strings (text and font family), each prefixed by its u32 length.
+// DrawParagraphColors appends {length:u32, outline:u8[length]}. Each outline
+// verb is followed by the corresponding f32 points. The third operand
+// selects paint-time RGBA (1) or the current fill (0).
+// DrawBitmap appends {width:u32, height:u32, rgba:u8[width * height * 4]}
+// in top-down straight RGBA order. A mask takes consecutive ColorStop ops.
 struct CanvasOp {
     CanvasOpcode opcode;
     uint8_t operand_count;
@@ -192,16 +197,17 @@ private:
 };
 
 template<class Utf8Validator>
-void validate_tape(CanvasTape tape, Utf8Validator valid_utf8) {
+bool validate_tape(CanvasTape tape, Utf8Validator valid_utf8) {
     if (tape.bytes.size() > CanvasTape::max_bytes) throw std::invalid_argument("canvas tape too large");
     CanvasCommandReader reader(tape.bytes);
     size_t saved = 0, masks = 0;
     std::array<size_t, CanvasTape::max_mask_depth> mask_saves{};
-    bool gradient = false;
+    bool gradient = false, prose = false;
     while (!reader.done()) {
         const auto cmd = reader.next();
         if (cmd.op.animated_operands) throw std::invalid_argument("canvas tape contains animation slots");
         using enum CanvasOpcode;
+        prose |= cmd.op.opcode >= DrawParagraphColors;
         switch (cmd.op.opcode) {
         case Save:
             if (++saved > CanvasTape::max_save_depth)
@@ -237,6 +243,7 @@ void validate_tape(CanvasTape tape, Utf8Validator valid_utf8) {
                    cmd.op.opcode == PushLinearGradientMask;
     }
     if (masks) throw std::invalid_argument("unclosed canvas mask");
+    return prose;
 }
 
 } // namespace canvas_detail

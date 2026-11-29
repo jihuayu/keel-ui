@@ -356,8 +356,39 @@ void test_canvas_html(std::ostream* browser) {
     check(encode_ssr_canvas_tape({}).empty(), "an empty tape should clear the frame");
     if (!browser) return;
 
+    ShapedParagraphCache paragraphs(1, TextBackend::Native);
+    const TextSpan prose_spans[]{{{0, 1}, 0, 11, 700}, {{1, 4}, 4, 11, 400, true}};
+    const auto paragraph = paragraphs.shape("A中", prose_spans, {});
+    CanvasRecorder prose;
+    const CanvasColor inks[]{{1, 0, 0, 1}, {0, 0, 1, 1}};
+    prose.draw_paragraph_colors(*paragraph, 1.125f, 0, inks);
+    const ColorStop fade[]{{0, {0, 0, 0, 0}}, {1, {0, 0, 0, 1}}};
+    const ColorStop half[]{{0, {0, 0, 0, 0.5f}}, {1, {0, 0, 0, 0.5f}}};
+    std::promise<CanvasBitmap> decoded_image;
+    decoded_image.set_value({1, 1, {0, 255, 0, 255}});
+    prose.begin_path();
+    prose.rect(0, 12, 24, 12);
+    prose.clip();
+    prose.push_linear_gradient_mask(0, 12, 0, 24, fade);
+    check(prose.draw_bitmap(decoded_image.get_future().share(), 0, 12, 24, 12), "ready browser bitmap");
+    prose.push_linear_gradient_mask(0, 12, 0, 24, half);
+    prose.set_fill_color({0, 0, 1, 1});
+    prose.begin_path();
+    prose.rect(12, 12, 12, 12);
+    prose.fill();
+    prose.fill();
+    prose.pop_mask();
+    prose.pop_mask();
+    // The path recorded inside a mask also survives when the parent resumes.
+    prose.save();
+    prose.set_stroke_color({1, 0, 0, 1});
+    prose.stroke();
+    prose.restore();
+    const auto prose_tape = prose.snapshot_tape();
+
     *browser << "<!doctype html><meta charset=utf-8><style>" << assets->css << "</style>"
              << assets->html << "<script>const nextTape = '" << encode_ssr_canvas_tape({next}) << "';"
+             << "const proseTape = '" << encode_ssr_canvas_tape({prose_tape}) << "';"
              << R"JS(
 const frame = () => new Promise(requestAnimationFrame);
 const assert = (test, message) => { if (!test) throw new Error(message); };
@@ -399,6 +430,27 @@ new MutationObserver(records => mutations.push(...records)).observe(parent, {att
         assert(geometry() === before, 'paint update changed extent');
         assert(mutations.length === 1 && mutations[0].attributeName === attribute,
                'paint update touched geometry attributes');
+        canvas.setAttribute(attribute, proseTape);
+        await frame(); await frame();
+        assert(geometry() === before, 'prose tape affected geometry');
+        let redInk = 0, blueInk = 0;
+        for (let y = 0; y < 12; ++y) {
+            for (let x = 0; x < 30; ++x) {
+                const [r, g, b, a] = pixel(x, y).split(',').map(Number);
+                if (r > 200 && g === 0 && b === 0 && a > 50) ++redInk;
+                if (r === 0 && g === 0 && b > 200 && a > 50) ++blueInk;
+            }
+        }
+        assert(redInk > 0 && blueInk > 0, 'paragraph span inks missing');
+        const greenFade = pixel(4, 18).split(',').map(Number);
+        assert(greenFade[1] === 255 && greenFade[3] >= 125 && greenFade[3] <= 150,
+               'gradient mask did not fade the bitmap');
+        const overlap = pixel(18, 18).split(',').map(Number);
+        assert(overlap[1] > 115 && overlap[2] > 115 && Math.abs(overlap[3] - greenFade[3]) <= 1,
+               'nested mask did not composite the layer once');
+        assert(pixel(26, 18) === '0,0,0,0', 'mask escaped its parent clip');
+        const [borderR, borderG] = pixel(12, 18).split(',').map(Number);
+        assert(borderR > 50 && borderG < 180, 'mask pop replaced the current path');
         canvas.setAttribute(attribute, '');
         await frame(); await frame();
         assert(pixel(30, 5) === '0,0,0,0', 'empty tape did not clear the frame');

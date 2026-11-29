@@ -292,15 +292,16 @@ SectionData encode_html(StringPool& strings, const KviewHtml& html) {
 using CanvasSlot = std::pair<uint32_t, uint32_t>;
 constexpr size_t kCanvasRecordHeaderSize = 3 * sizeof(uint32_t);
 
-void validate_canvas_payload(ui::CanvasTape tape) {
+bool validate_canvas_payload(ui::CanvasTape tape) {
     try {
-        ui::canvas_detail::validate_tape(tape, detail::valid_utf8);
+        return ui::canvas_detail::validate_tape(tape, detail::valid_utf8);
     } catch (const std::invalid_argument& error) {
         throw std::runtime_error(error.what());
     }
 }
 
-SectionData encode_canvas_tapes(const ViewHirUnit& unit, std::span<const KviewCanvasTape> tapes) {
+SectionData encode_canvas_tapes(const ViewHirUnit& unit, std::span<const KviewCanvasTape> tapes,
+                                bool& uses_prose) {
     struct Binding {
         ui::CanvasTape tape;
         bool found = false;
@@ -327,7 +328,7 @@ SectionData encode_canvas_tapes(const ViewHirUnit& unit, std::span<const KviewCa
     for (const auto& [slot, binding] : ordered) {
         if (!binding.found) throw std::runtime_error("unknown KVW1 canvas tape slot");
         const auto tape = binding.tape;
-        validate_canvas_payload(tape);
+        uses_prose |= validate_canvas_payload(tape);
         (void)wire_size(uint64_t{result.bytes.size()} + kCanvasRecordHeaderSize + tape.bytes.size());
         write(result.bytes, slot.first);
         write(result.bytes, slot.second);
@@ -460,10 +461,13 @@ std::vector<uint8_t> encode_module(const ViewHirUnit& unit, const KviewEncodeOpt
     }
     if (!agents.empty()) sections[8] = encode_agents(strings, agents);
     const bool has_canvas = !options.canvas_tapes.empty();
+    bool uses_prose = false;
     if (has_canvas) {
         features |= FEAT_CANVAS_TAPE;
-        sections[9] = encode_canvas_tapes(unit, options.canvas_tapes);
+        sections[9] = encode_canvas_tapes(unit, options.canvas_tapes, uses_prose);
     }
+    if (uses_prose) features |= FEAT_CANVAS_PROSE;
+    else if (features & FEAT_CANVAS_PROSE) throw std::runtime_error("missing KVW1 Canvas prose commands");
     sections[0] = strings.release();
 
     const auto count = static_cast<uint16_t>(
@@ -472,7 +476,8 @@ std::vector<uint8_t> encode_module(const ViewHirUnit& unit, const KviewEncodeOpt
     Bytes out;
     write(out, kKviewMagic);
     write(out, kKviewMajor);
-    write(out, agents.empty() && !has_canvas ? uint16_t{0} : kKviewMinor);
+    const uint16_t minor = uses_prose ? kKviewCanvasProseMinor : agents.empty() && !has_canvas ? 0 : 1;
+    write(out, minor);
     write(out, features);
     write(out, unit.target_abi_id);
     write(out, uint32_t{0}); // Patched total_byte_len.
@@ -578,9 +583,14 @@ KviewModuleView KviewModuleView::read(std::span<const uint8_t> bytes) {
     if (canvas.has_value() != bool(header.required_features & FEAT_CANVAS_TAPE) ||
         (canvas && header.wire_minor == 0))
         throw std::runtime_error("KVW1 CTAP version or feature mismatch");
+    const bool prose_feature = (header.required_features & FEAT_CANVAS_PROSE) != 0;
+    if (prose_feature && (!canvas || header.wire_minor < kKviewCanvasProseMinor))
+        throw std::runtime_error("KVW1 Canvas prose version or feature mismatch");
     if (canvas) {
         KviewCanvasTapeReader reader(*canvas);
         while (!reader.done()) (void)reader.next();
+        if (reader.uses_prose() != prose_feature)
+            throw std::runtime_error("KVW1 Canvas prose version or feature mismatch");
     }
     return module;
 }
@@ -606,7 +616,7 @@ KviewCanvasTape KviewCanvasTapeReader::next() {
     if (previous_ && slot <= *previous_)
         throw std::runtime_error("duplicate or unordered KVW1 canvas tape slot");
     const ui::CanvasTape tape{std::as_bytes(cursor_.take(cursor_.read<uint32_t>()))};
-    validate_canvas_payload(tape);
+    uses_prose_ |= validate_canvas_payload(tape);
     if (--remaining_ == 0 && cursor_.remaining() != 0)
         throw std::runtime_error("trailing bytes in KVW1 CTAP section");
     previous_ = slot;

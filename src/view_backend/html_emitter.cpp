@@ -525,8 +525,13 @@ SlotKey slot_key(SsrSlot slot) { return {slot.template_id, slot.structural_slot_
 std::string canvas_2d_bootstrap() {
     std::string script = "<script>(() => {\nconst operands = [";
     for (const auto count : ui::canvas_detail::operand_counts) script += number(count) + ',';
+    script += "];\nconst outlineOperands = [";
+    for (const auto count : ui::canvas_detail::outline_operand_counts) script += number(count) + ',';
     script += "];\nconst maxBytes = " + number(ui::CanvasTape::max_bytes) +
-              ", maxDepth = " + number(ui::CanvasTape::max_save_depth) + ";\n";
+              ", maxDepth = " + number(ui::CanvasTape::max_save_depth) +
+              ", maxMasks = " + number(ui::CanvasTape::max_mask_depth) +
+              ", maxPixels = " + number(ui::CanvasTape::max_bitmap_pixels) +
+              ", maxDimension = " + number(ui::CanvasTape::max_bitmap_dimension) + ";\n";
     script += R"JS(
 const installed = Symbol.for('kovar.canvas2d');
 if (document[installed]) return;
@@ -563,24 +568,39 @@ function text(ctx, value, family, x, y, size, tabular) {
     }
 }
 
-function replay(ctx, encoded, scaleX, scaleY) {
+function newCanvas(width, height) {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    return canvas;
+}
+
+const inheritedStyles = ['fillStyle', 'strokeStyle', 'lineWidth', 'shadowColor',
+    'shadowBlur', 'shadowOffsetX', 'shadowOffsetY', 'textAlign', 'textBaseline', 'font'];
+
+function replay(target, encoded, scaleX, scaleY) {
     if (encoded.length > 4 * Math.ceil(maxBytes / 3)) throw new RangeError('canvas tape size');
     const raw = atob(encoded);
     if (raw.length > maxBytes) throw new RangeError('canvas tape size');
     const bytes = Uint8Array.from(raw, ch => ch.charCodeAt(0));
     const data = new DataView(bytes.buffer);
     let offset = 0;
-    const string = () => {
-        const length = data.getUint32(offset, true);
+    const word = () => {
+        const value = data.getUint32(offset, true);
         offset += 4;
+        return value;
+    };
+    const string = () => {
+        const length = word();
         if (length > data.byteLength - offset) throw new RangeError('canvas string length');
         const value = utf8.decode(bytes.subarray(offset, offset + length));
         offset += length;
         return value;
     };
 
-    ctx.save();
-    const states = [];
+    target.save();
+    let ctx = target;
+    const states = [], masks = [];
     try {
         ctx.textAlign = 'left';
         ctx.textBaseline = 'alphabetic';
@@ -602,11 +622,26 @@ function replay(ctx, encoded, scaleX, scaleY) {
             if (!current || move) start = next;
             current = next;
         };
+        // The current path is outside the saved paint state. Rebuild it
+        // with its original transforms when switching layer contexts.
+        const path = [];
+        const pathCall = (method, ...args) => {
+            ctx[method](...args);
+            path.push({matrix, method, args});
+        };
+        const rebuildPath = () => {
+            ctx.beginPath();
+            for (const entry of path) {
+                ctx.setTransform(entry.matrix);
+                ctx[entry.method](...entry.args);
+            }
+            if (transformValid) ctx.setTransform(matrix);
+            else ctx.resetTransform();
+        };
         ctx.beginPath();
-        const v = new Array(7);
+        const v = new Array(7), glyph = new Array(6);
         while (offset < data.byteLength) {
-            const header = data.getUint32(offset, true);
-            offset += 4;
+            const header = word();
             const op = header & 255, count = operands[op];
             if (count === undefined || header >>> 8 !== count) throw new RangeError('canvas operation');
             for (let i = 0; i < count; ++i, offset += 4) {
@@ -619,27 +654,27 @@ function replay(ctx, encoded, scaleX, scaleY) {
             const [a, b, c, d, e, f, g] = v;
             switch (op) {
             case 0: // BeginPath
-                ctx.beginPath(); current = start = undefined; break;
-            case 1: ctx.moveTo(a, b); point(a, b, true); break;
-            case 2: ctx.lineTo(a, b); point(a, b); break;
+                ctx.beginPath(); path.length = 0; current = start = undefined; break;
+            case 1: pathCall('moveTo', a, b); point(a, b, true); break;
+            case 2: pathCall('lineTo', a, b); point(a, b); break;
             case 3:
                 if (!current) point(a, b);
-                ctx.quadraticCurveTo(a, b, c, d); point(c, d); break;
+                pathCall('quadraticCurveTo', a, b, c, d); point(c, d); break;
             case 4:
                 if (!current) point(a, b);
-                ctx.bezierCurveTo(a, b, c, d, e, f); point(e, f); break;
+                pathCall('bezierCurveTo', a, b, c, d, e, f); point(e, f); break;
             case 5: { // ArcTo. Track the outgoing tangent for a subsequent ellipse.
                 if (!current) {
-                    ctx.moveTo(a, b); point(a, b, true); break;
+                    pathCall('moveTo', a, b); point(a, b, true); break;
                 }
                 const from = inverse.transformPoint(current);
                 const ux = from.x - a, uy = from.y - b, vx = c - a, vy = d - b;
                 const u = Math.hypot(ux, uy), w = Math.hypot(vx, vy);
                 const cross = (ux * vy - uy * vx) / (u * w);
                 if (!Number.isFinite(cross) || Math.abs(cross) < 1e-12 || e <= 0) {
-                    ctx.lineTo(a, b); point(a, b); break;
+                    pathCall('lineTo', a, b); point(a, b); break;
                 }
-                ctx.arcTo(a, b, c, d, e);
+                pathCall('arcTo', a, b, c, d, e);
                 const distance = e * (1 + (ux * vx + uy * vy) / (u * w)) / Math.abs(cross);
                 point(a + vx * distance / w, b + vy * distance / w);
                 break;
@@ -649,7 +684,7 @@ function replay(ctx, encoded, scaleX, scaleY) {
                 if (from.x === f && from.y === g) break;
                 let rx = Math.abs(a), ry = Math.abs(b);
                 if (!rx || !ry) {
-                    ctx.lineTo(f, g); point(f, g); break;
+                    pathCall('lineTo', f, g); point(f, g); break;
                 }
                 const cos = Math.cos(c), sin = Math.sin(c);
                 const dx = (from.x - f) / 2, dy = (from.y - g) / 2;
@@ -663,30 +698,32 @@ function replay(ctx, encoded, scaleX, scaleY) {
                 const u = factor * y / length, w = -factor * x / length;
                 const cx = (from.x + f) / 2 + cos * rx * u - sin * ry * w;
                 const cy = (from.y + g) / 2 + sin * rx * u + cos * ry * w;
-                if (!current) { ctx.moveTo(from.x, from.y); point(from.x, from.y, true); }
-                ctx.ellipse(cx, cy, rx, ry, c, Math.atan2(y - w, x - u), Math.atan2(-y - w, -x - u), !e);
+                if (!current) { pathCall('moveTo', from.x, from.y); point(from.x, from.y, true); }
+                pathCall('ellipse', cx, cy, rx, ry, c, Math.atan2(y - w, x - u), Math.atan2(-y - w, -x - u), !e);
                 point(f, g);
                 break;
             }
-            case 7: ctx.rect(a, b, c, d); point(a, b, true); break;
+            case 7: pathCall('rect', a, b, c, d); point(a, b, true); break;
             case 8: { // RoundedRect. Match the initial point used by retained replay.
                 const r = clamp(e, Math.min(Math.abs(c), Math.abs(d)) / 2);
-                if (!r) { ctx.rect(a, b, c, d); point(a, b, true); break; }
+                if (!r) { pathCall('rect', a, b, c, d); point(a, b, true); break; }
                 const firstX = a + c - Math.sign(c) * r;
-                ctx.moveTo(firstX, b);
-                ctx.arcTo(a + c, b, a + c, b + d, r);
-                ctx.arcTo(a + c, b + d, a, b + d, r);
-                ctx.arcTo(a, b + d, a, b, r);
-                ctx.arcTo(a, b, a + c, b, r);
-                ctx.closePath();
+                pathCall('moveTo', firstX, b);
+                pathCall('arcTo', a + c, b, a + c, b + d, r);
+                pathCall('arcTo', a + c, b + d, a, b + d, r);
+                pathCall('arcTo', a, b + d, a, b, r);
+                pathCall('arcTo', a, b, a + c, b, r);
+                pathCall('closePath');
                 point(firstX, b, true);
                 break;
             }
-            case 9: ctx.closePath(); current = start; break;
+            case 9: pathCall('closePath'); current = start; break;
             case 10:
                 if (states.length === maxDepth) throw new RangeError('canvas save depth');
-                ctx.save(); states.push({stroke, matrix}); break;
+                ctx.save(); states.push({stroke, matrix, ctx}); break;
             case 11: {
+                if (masks.length && masks.at(-1).saveDepth === states.length)
+                    throw new RangeError('canvas restore crosses a mask');
                 if (!states.length) break;
                 const state = states.pop();
                 ctx.restore();
@@ -707,7 +744,9 @@ function replay(ctx, encoded, scaleX, scaleY) {
                     ctx.createRadialGradient(b, c, Math.max(0, d), e, f, Math.max(0, g));
                 ctx[a ? 'strokeStyle' : 'fillStyle'] = gradient;
                 break;
-            case 21: gradient.addColorStop(clamp(a), rgba(b, c, d, e)); break;
+            case 21:
+                if (!gradient) throw new RangeError('canvas stop without a gradient');
+                gradient.addColorStop(clamp(a), rgba(b, c, d, e)); break;
             case 22:
                 ctx.shadowColor = rgba(a, b, c, d);
                 ctx.shadowOffsetX = e * scaleX; ctx.shadowOffsetY = f * scaleY;
@@ -721,12 +760,109 @@ function replay(ctx, encoded, scaleX, scaleY) {
                 if (transformValid) text(ctx, value, family, a, b, c, d);
                 break;
             }
+            case 27: {
+                const length = word();
+                if (length > data.byteLength - offset || (c !== 0 && c !== 1))
+                    throw new RangeError('canvas paragraph');
+                const end = offset + length;
+                const outline = new Path2D();
+                let contour = false;
+                while (offset < end) {
+                    const verb = bytes[offset++];
+                    const count = outlineOperands[verb];
+                    if (count === undefined || (!contour && verb !== 0) || count * 4 > end - offset)
+                        throw new RangeError('canvas glyph contour');
+                    for (let i = 0; i < count; ++i, offset += 4) {
+                        glyph[i] = data.getFloat32(offset, true);
+                        if (!Number.isFinite(glyph[i])) throw new RangeError('canvas glyph point');
+                    }
+                    switch (verb) {
+                    case 0: outline.moveTo(glyph[0], glyph[1]); break;
+                    case 1: outline.lineTo(glyph[0], glyph[1]); break;
+                    case 2: outline.bezierCurveTo(...glyph); break;
+                    case 3: outline.closePath(); break;
+                    }
+                    contour = verb !== 3;
+                }
+                if (transformValid) {
+                    const translated = new Path2D();
+                    translated.addPath(outline, new DOMMatrix().translate(a, b));
+                    const fill = ctx.fillStyle;
+                    if (c) ctx.fillStyle = rgba(d, e, f, g);
+                    ctx.fill(translated);
+                    if (c) ctx.fillStyle = fill;
+                }
+                break;
+            }
+            case 28: {
+                if (masks.length === maxMasks) throw new RangeError('canvas mask depth');
+                const layer = newCanvas(target.canvas.width, target.canvas.height);
+                const mask = {parent: ctx, matrix, inverse, transformValid, stroke, saveDepth: states.length};
+                ctx = layer.getContext('2d');
+                for (const key of inheritedStyles) ctx[key] = mask.parent[key];
+                updateTransform(mask.matrix);
+                gradient = ctx.createLinearGradient(a, b, c, d);
+                mask.gradient = gradient;
+                masks.push(mask);
+                ctx.save(); // Restore the layer's initial clip before applying its alpha mask.
+                rebuildPath();
+                break;
+            }
+            case 29: {
+                const mask = masks.pop();
+                if (!mask || mask.saveDepth !== states.length) throw new RangeError('unbalanced canvas mask');
+                ctx.restore();
+                const layer = ctx.canvas;
+                if (mask.transformValid) {
+                    ctx.setTransform(mask.matrix);
+                    ctx.globalCompositeOperation = 'destination-in';
+                    ctx.shadowColor = 'transparent';
+                    ctx.fillStyle = mask.gradient;
+                    const points = [[0, 0], [layer.width, 0], [0, layer.height], [layer.width, layer.height]]
+                        .map(([x, y]) => mask.inverse.transformPoint({x, y}));
+                    const x = Math.min(...points.map(point => point.x));
+                    const y = Math.min(...points.map(point => point.y));
+                    const w = Math.max(...points.map(point => point.x)) - x;
+                    const h = Math.max(...points.map(point => point.y)) - y;
+                    ctx.fillRect(x, y, w, h);
+
+                    mask.parent.save();
+                    try {
+                        mask.parent.resetTransform();
+                        mask.parent.shadowColor = 'transparent';
+                        mask.parent.drawImage(layer, 0, 0);
+                    } finally {
+                        mask.parent.restore();
+                    }
+                }
+                ctx = mask.parent;
+                stroke = mask.stroke;
+                updateTransform(mask.matrix);
+                rebuildPath();
+                break;
+            }
+            case 30: {
+                const width = word(), height = word();
+                const length = width * height * 4;
+                if (!width || !height || width > maxDimension || height > maxDimension ||
+                    width * height > maxPixels || length > data.byteLength - offset)
+                    throw new RangeError('canvas bitmap size');
+                if (transformValid && c > 0 && d > 0) {
+                    const image = newCanvas(width, height);
+                    const pixels = new Uint8ClampedArray(bytes.buffer, offset, length);
+                    image.getContext('2d').putImageData(new ImageData(pixels, width, height), 0, 0);
+                    ctx.drawImage(image, a, b, c, d);
+                }
+                offset += length;
+                break;
+            }
             }
         }
+        if (masks.length) throw new RangeError('unclosed canvas mask');
     } finally {
-        for (const _ of states) ctx.restore();
-        ctx.restore();
-        ctx.beginPath();
+        while (states.length) states.pop().ctx.restore();
+        target.restore();
+        target.beginPath();
     }
 }
 

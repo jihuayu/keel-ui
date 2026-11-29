@@ -623,6 +623,76 @@ void test_canvas_tape_wire() {
     throws([&] { (void)encode_kview_module(hir, {.canvas_tapes = entry}); });
 }
 
+void test_canvas_prose_wire() {
+    using kovar::ui::CanvasOpcode;
+    ViewHirUnit hir;
+    hir.target_abi_id = target_abi_id(8);
+    hir.state_layout_fingerprint = compute_state_layout_fingerprint(hir.target_abi_id, {});
+    auto canvas = node(3, PrimitiveKind::Canvas);
+    canvas.dirty_tier = DIRTY_PAINT;
+    canvas.boundary_flags = BOUNDARY_REPAINT_LAYER;
+    hir.templates = {{0, {canvas}}};
+    ViewHostRegistry registry;
+    registry.target_abi_id = hir.target_abi_id;
+    registry.state_layout_fingerprint = hir.state_layout_fingerprint;
+    Bytes tape;
+    const auto command = [&](CanvasOpcode opcode, std::initializer_list<float> operands) {
+        append32(tape, static_cast<uint32_t>(opcode) | (uint32_t(operands.size()) << 8));
+        for (const auto operand : operands) append32(tape, std::bit_cast<uint32_t>(operand));
+    };
+    command(CanvasOpcode::PushLinearGradientMask, {0, 0, 32, 0});
+    command(CanvasOpcode::ColorStop, {0, 0, 0, 0, 1});
+    command(CanvasOpcode::ColorStop, {1, 0, 0, 0, 0});
+    command(CanvasOpcode::DrawParagraphColors, {1, 1, 1, 0, 0, 0, 1});
+    append32(tape, 19);
+    const auto contour = tape.size();
+    tape.push_back(0); // moveTo
+    append32(tape, 0);
+    append32(tape, 0);
+    tape.push_back(1); // lineTo
+    append32(tape, std::bit_cast<uint32_t>(5.0f));
+    append32(tape, std::bit_cast<uint32_t>(5.0f));
+    tape.push_back(3); // close
+    command(CanvasOpcode::DrawBitmap, {1, 2, 3, 4});
+    const auto bitmap_width = tape.size();
+    append32(tape, 1);
+    append32(tape, 1);
+    tape.insert(tape.end(), {255, 0, 0, 255});
+    command(CanvasOpcode::PopMask, {});
+    const KviewCanvasTape entry{0, 3, std::as_bytes(std::span(tape))};
+    const auto bytes = encode_kview_module(hir, {.canvas_tapes = std::span(&entry, 1)});
+    accepts(bytes, registry);
+    const auto module = KviewModuleView::read(bytes);
+    check(module.header().wire_minor == kKviewCanvasProseMinor);
+    check((module.header().required_features & FEAT_CANVAS_PROSE) != 0);
+    const auto section = module.section(SectionTag::CTAP).value();
+    KviewCanvasTapeReader reader(section);
+    check(std::ranges::equal(reader.next().bytes, entry.bytes) && reader.done() && reader.uses_prose());
+
+    auto bad = bytes;
+    bad[6] = 1;
+    rejects(bad, registry, "Canvas prose version or feature");
+    bad = bytes;
+    patch32(bad, 8, module.header().required_features & ~FEAT_CANVAS_PROSE);
+    rejects(bad, registry, "Canvas prose version or feature");
+    const size_t at = section.offset + 12;
+    bad = bytes;
+    bad[at + contour] = 1;
+    rejects(bad, registry, "glyph contour");
+    bad = bytes;
+    patch32(bad, at + contour + 1, 0x7fc00000);
+    rejects(bad, registry, "non-finite canvas glyph point");
+    bad = bytes;
+    patch32(bad, at + bitmap_width, UINT32_MAX);
+    rejects(bad, registry, "bitmap dimensions");
+    bad = bytes;
+    patch32(bad, at + tape.size() - 4, static_cast<uint32_t>(CanvasOpcode::BeginPath));
+    rejects(bad, registry, "unclosed canvas mask");
+    bad = bytes;
+    patch32(bad, at + tape.size() - 4, static_cast<uint32_t>(CanvasOpcode::Restore));
+    rejects(bad, registry, "restore crosses a mask");
+}
+
 void test_bytecode_validation() {
     const auto sample = fixture();
     const auto& registry = sample.registry;
@@ -797,6 +867,7 @@ int main(int argc, char** argv) {
     test_json_and_digests();
     test_header_and_directory();
     test_canvas_tape_wire();
+    test_canvas_prose_wire();
     test_authority();
     test_bytecode_validation();
     test_depth();
