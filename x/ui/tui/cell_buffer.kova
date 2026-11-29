@@ -6,7 +6,7 @@ import std.collections.{Vec}
 import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte,
     keel_buf_push_i64, keel_buf_push_str,
 }
-import std.text.{byte_at, byte_len, byte_slice}
+import std.text.{byte_at, byte_len, byte_slice, ends_with}
 
 pub const WIDTH_ZERO: i32 = 0
 pub const WIDTH_NARROW: i32 = 1
@@ -752,6 +752,19 @@ fn cell_visible(cell: Cell) -> bool {
         cell.attrs.dim || cell.attrs.reverse)
 }
 
+fn joins_previous(back: CellBuffer, x: i32, y: i32, right: Cell) -> bool {
+    if x == 0 || right.ch < 0xa9 {
+        return false
+    }
+    let previous = back.at(x - 1, y)
+    let left = if previous.wide_continuation { back.at(x - 2, y) } else { previous }
+    // The final literal is U+200D, the zero-width joiner.
+    return (right.ch >= 0x300 && is_zero_width_scalar(right.ch)) ||
+        is_emoji_modifier(right.ch) ||
+        (is_regional_indicator(left.ch) && is_regional_indicator(right.ch)) ||
+        (ends_with(left.grapheme, "‍") && is_pictographic_scalar(right.ch))
+}
+
 fn push_param(buffer: i64, first: bool, value: String) -> bool {
     if !first {
         unsafe { keel_buf_push_str(buffer, ";") }
@@ -929,6 +942,19 @@ impl TerminalEmitter {
         self.cursor_y = 0
     }
 
+    fn emit_cell(mut self, buffer: i64, back: CellBuffer, x: i32, y: i32, cell: Cell) -> void {
+        // A cursor move also breaks a terminal grapheme at the current position.
+        if self.cursor_x != x || self.cursor_y != y || joins_previous(back, x, y, cell) {
+            unsafe { keel_buf_push_str(buffer, cursor_position(y, x)) }
+        }
+        let style = current_style(cell)
+        unsafe { keel_buf_push_str(buffer, sgr_sequence(self.current_style, style)) }
+        unsafe { keel_buf_push_str(buffer, if cell.grapheme.len == 0 { " " } else { cell.grapheme }) }
+        self.current_style = style
+        self.cursor_x = x + cell.width as i32
+        self.cursor_y = y
+    }
+
     fn emit_full(mut self, back: CellBuffer) -> String {
         let buffer = unsafe { keel_buf_new() }
         defer { unsafe { keel_buf_free(buffer) } }
@@ -943,40 +969,10 @@ impl TerminalEmitter {
             let mut x: i32 = 0
             while x < back.columns {
                 let cell = back.at(x, y)
-                if !cell_visible(cell) {
-                    x += 1
-                    continue
+                if cell_visible(cell) {
+                    self.emit_cell(buffer, back, x, y, cell)
                 }
-                let start = x
-                let mut end = x
-                while end < back.columns && cell_visible(back.at(end, y)) {
-                    end += 1
-                }
-                if self.cursor_x != start || self.cursor_y != y {
-                    unsafe { keel_buf_push_str(buffer, cursor_position(y, start)) }
-                    self.cursor_x = start
-                    self.cursor_y = y
-                }
-                while x < end {
-                    let current = back.at(x, y)
-                    if !current.wide_continuation {
-                        unsafe {
-                            keel_buf_push_str(
-                                buffer,
-                                sgr_sequence(self.current_style, current_style(current)),
-                            )
-                        }
-                        self.current_style = current_style(current)
-                        unsafe {
-                            keel_buf_push_str(
-                                buffer,
-                                if current.grapheme.len == 0 { " " } else { current.grapheme },
-                            )
-                        }
-                        self.cursor_x += current.width as i32
-                    }
-                    x += 1
-                }
+                x += 1
             }
             y += 1
         }
@@ -990,42 +986,11 @@ impl TerminalEmitter {
         while y < back.rows {
             let mut x: i32 = 0
             while x < back.columns {
-                if cells_equal(self.front.at(x, y), back.at(x, y)) {
-                    x += 1
-                    continue
+                let cell = back.at(x, y)
+                if !cell.wide_continuation && !cells_equal(self.front.at(x, y), cell) {
+                    self.emit_cell(buffer, back, x, y, cell)
                 }
-                let start = x
-                let mut end = x + 1
-                while end < back.columns &&
-                !cells_equal(self.front.at(end, y), back.at(end, y)) {
-                    end += 1
-                }
-                if self.cursor_x != start || self.cursor_y != y {
-                    unsafe { keel_buf_push_str(buffer, cursor_position(y, start)) }
-                    self.cursor_x = start
-                    self.cursor_y = y
-                }
-                x = start
-                while x < end {
-                    let current = back.at(x, y)
-                    if !current.wide_continuation {
-                        unsafe {
-                            keel_buf_push_str(
-                                buffer,
-                                sgr_sequence(self.current_style, current_style(current)),
-                            )
-                        }
-                        self.current_style = current_style(current)
-                        unsafe {
-                            keel_buf_push_str(
-                                buffer,
-                                if current.grapheme.len == 0 { " " } else { current.grapheme },
-                            )
-                        }
-                        self.cursor_x += current.width as i32
-                    }
-                    x += 1
-                }
+                x += 1
             }
             y += 1
         }
