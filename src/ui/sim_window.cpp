@@ -530,6 +530,7 @@ struct SimWindow::State {
     std::vector<NodeId> mount_nodes(NodeId parent, NodeId before, std::vector<PlannedNode> plans);
     void subscribe(NodeId id, std::optional<Property> property, size_t group = 0);
     void forget(NodeId id);
+    void clear_capture_if_inactive();
     std::optional<GroupSyncPlan> plan_sync_group(const Group& group, const ProposedSignal* proposed = nullptr);
     void apply_sync_group(NodeId parent, size_t index, GroupSyncPlan plan);
     void dispatch(SimWindow& sim, SimEvent event);
@@ -816,6 +817,22 @@ void SimWindow::State::forget(NodeId id) {
     runtime.erase(it);
 }
 
+void SimWindow::State::clear_capture_if_inactive() {
+    if (pointer_capture == kNoNode) return;
+    NodeId id = pointer_capture;
+    if (!layout.contains(id)) {
+        pointer_capture = kNoNode;
+        capture_button = PointerButton::None;
+        return;
+    }
+    for (; id != kNoNode; id = layout.node(id).parent) {
+        if (!layout.node(id).inactive) continue;
+        pointer_capture = kNoNode;
+        capture_button = PointerButton::None;
+        return;
+    }
+}
+
 std::optional<SimWindow::State::GroupSyncPlan> SimWindow::State::plan_sync_group(
     const Group& group, const ProposedSignal* proposed) {
     auto desired = keys(group, proposed);
@@ -879,6 +896,7 @@ void SimWindow::State::apply_sync_group(NodeId parent, size_t index, GroupSyncPl
     }
     group.keys = std::move(plan.keys);
     group.roots = std::move(plan.roots);
+    clear_capture_if_inactive();
 }
 
 void SimWindow::State::dispatch(SimWindow& sim, SimEvent event) {
@@ -993,6 +1011,7 @@ void SimWindow::remove_node(NodeId id) {
     require(it == state_->runtime.end() || !it->second.hir, "HIR owns its child order");
     state_->forget(id);
     state_->layout.remove_node(id);
+    state_->clear_capture_if_inactive();
 }
 
 void SimWindow::reorder_children(NodeId parent, std::span<const NodeId> order) {
@@ -1108,6 +1127,7 @@ void SimWindow::on(NodeId id, EventKind event, EventHandler handler) {
 
 void SimWindow::set_subtree_inactive(NodeId id, bool inactive) {
     state_->layout.set_subtree_inactive(id, inactive);
+    if (inactive) state_->clear_capture_if_inactive();
     if (inactive && state_->text_focus != kNoNode && !is_interactive(state_->text_focus)) {
         // This may be called during an existing frame.
         const auto node = std::exchange(state_->text_focus, kNoNode);
