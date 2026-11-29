@@ -428,7 +428,7 @@ struct AgentLifecycleFixture {
         sim.attach_agent(unit, sidecar, std::move(host));
     }
 
-    AgentHandle mount() {
+    AgentHandle mount(std::optional<NodeId> node = {}) {
         return sim.mount_agent({
             .template_id = 0,
             .structural_slot_id = 1,
@@ -441,6 +441,7 @@ struct AgentLifecycleFixture {
                 if (during_dispatch) during_dispatch();
                 return AgentDispatch{.committed = true};
             },
+            .preview_node = node,
         });
     }
 
@@ -1466,6 +1467,80 @@ void test_sim_agent_generation_across_attachments() {
     check(fresh.at("ok").flag() && fixture.dispatches == 1);
 }
 
+void test_sim_text_input() {
+    AgentLifecycleFixture fixture;
+    auto& sim = fixture.sim;
+    const auto view = sim.create_node(kNoNode, {.primitive = PrimitiveKind::View});
+    const auto canvas = sim.create_node(view, {.primitive = PrimitiveKind::Canvas});
+    fixture.attach();
+    (void)fixture.mount(canvas);
+    std::u16string text = u"😀abc";
+    const TextRange original_selection{2, 5};
+    TextRange selected = original_selection;
+    std::optional<TextRange> mark;
+    auto range_or_selection = [&](auto range) { return range.value_or(mark.value_or(selected)); };
+    const auto client = std::make_shared<TextInputClient>(TextInputClient{
+        .replace_text = [&](auto range, auto replacement) {
+            const auto target = range_or_selection(range);
+            text.replace(target.start, target.end - target.start, replacement);
+            const auto caret = target.start + static_cast<uint32_t>(replacement.size());
+            selected = {caret, caret};
+            mark.reset();
+        },
+        .set_marked_text = [&](auto range, auto preedit, TextRange local) {
+            const auto target = range_or_selection(range);
+            if (preedit.empty()) {
+                text.replace(target.start, target.end - target.start, u"abc");
+                selected = original_selection;
+                mark.reset();
+                return;
+            }
+            text.replace(target.start, target.end - target.start, preedit);
+            mark = TextRange{target.start, target.start + static_cast<uint32_t>(preedit.size())};
+            selected = {target.start + local.start, target.start + local.end};
+        },
+        .unmark_text = [&] { mark.reset(); },
+        .insert_newline = [&] { text.push_back(u'\n'); },
+        .delete_backward = [&] { text.pop_back(); },
+        .delete_forward = [&] { text.erase(selected.end); },
+        .selection = [&] { return TextSelection{selected.start, selected.end}; },
+        .marked_range = [&] { return mark; },
+        .text_for_range = [&](TextRange range) { return text.substr(range.start, range.end - range.start); },
+        .bounds_for_range = [](TextRange range) -> std::optional<Rect> {
+            return Rect{8.0f * range.start, 30, 8.0f * (range.end - range.start), 16};
+        },
+        .character_index_at = [](TextPoint point) -> std::optional<uint32_t> {
+            return static_cast<uint32_t>(point.x / 8);
+        },
+    });
+    sim.bind_text_input(canvas, client);
+    check(sim.focus_text_input(canvas));
+    auto hit = [&] {
+        return Reply(sim.act(R"({"steps":[{"ref":"Lifecycle action","action":"press","args":[]}]})"));
+    };
+    using enum TextInputStep::Kind;
+    check(sim.step_text_input({.kind = SetMarked, .text = u"nihao", .selected_in_preedit = {2, 5}}));
+    check(mark == TextRange{2, 7} && selected == TextRange{4, 7});
+    check(sim.step_text_input({.kind = SetMarked, .text = u"你好𠮷", .selected_in_preedit = {1, 2}}));
+    check(mark == TextRange{2, 6} && selected == TextRange{3, 4});
+    check(client->text_for_range(*mark) == u"你好𠮷");
+    check(client->caret_bounds()->x == 32 && client->character_index_at({32, 30}) == 4);
+    check(!hit().at("ok").flag() && !hit().at("ok").flag() && fixture.dispatches == 0);
+    check(text == u"😀你好𠮷");
+
+    check(sim.step_text_input({.kind = Escape}));
+    check(!sim.step_text_input({.kind = Escape}) && text == u"😀abc" && selected == original_selection);
+    check(sim.step_text_input({.kind = SetMarked, .text = u"你好", .selected_in_preedit = {2, 2}}));
+    check(sim.step_text_input({.kind = Replace, .replacement = mark, .text = u"您好"}));
+    check(text == u"😀您好" && !client->composing());
+    check(hit().at("ok").flag() && fixture.dispatches == 1);
+    check(sim.step_text_input({.kind = Newline}) && text == u"😀您好\n");
+    check(sim.step_text_input({.kind = DeleteBackward}) && text == u"😀您好");
+    check(sim.step_text_input({.kind = DeleteForward}) && text == u"😀您好");
+    sim.remove_node(view);
+    check(!sim.focused_text_input() && !sim.step_text_input({.kind = Unmark}));
+}
+
 void test_settings_agent_full_loop() {
     SettingsPage page(ApprovalMode::Allow);
     const auto snapshot_fixture = load_fixture("settings_snapshot.expected.json");
@@ -2048,6 +2123,7 @@ int main(int argc, char** argv) {
     test_sim_agent_generation_scope();
     test_sim_agent_detach_during_callbacks();
     test_sim_agent_generation_across_attachments();
+    test_sim_text_input();
     test_settings_agent_full_loop();
     test_settings_agent_denied_and_expired();
     test_settings_reject_after_commit();

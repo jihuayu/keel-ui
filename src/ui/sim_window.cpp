@@ -16,6 +16,29 @@
 #include <variant>
 
 namespace kovar::ui {
+
+bool TextInputClient::complete() const noexcept {
+    return replace_text && set_marked_text && unmark_text && insert_newline &&
+           delete_backward && delete_forward && selection && marked_range &&
+           text_for_range && bounds_for_range && character_index_at;
+}
+
+bool TextInputClient::composing() const {
+    const auto mark = marked_range();
+    return mark && mark->start < mark->end;
+}
+
+std::optional<Rect> TextInputClient::caret_bounds() const {
+    const auto caret = selection().focus;
+    return bounds_for_range({caret, caret});
+}
+
+bool TextInputClient::cancel_composition() const {
+    if (!composing()) return false;
+    set_marked_text(std::nullopt, {}, {});
+    return true;
+}
+
 namespace {
 
 using namespace view_backend;
@@ -328,6 +351,7 @@ struct SimWindow::State {
         std::vector<std::pair<uint32_t, CallbackImport>> events;
         std::vector<SubscriptionId> subscriptions;
         std::vector<Group> groups;
+        std::shared_ptr<const TextInputClient> text_input;
         bool hir = false;
     };
     struct Subscription {
@@ -372,6 +396,7 @@ struct SimWindow::State {
         return batch;
     }
     SimClock clock;
+    NodeId text_focus = kNoNode;
     HirHostBindings host;
     std::shared_ptr<AgentBridge> agent;
     uint64_t next_agent_generation = 1;
@@ -655,6 +680,7 @@ void SimWindow::State::forget(NodeId id) {
     for (NodeId child = layout.node(id).first_child; child != kNoNode; child = layout.node(child).next_sibling) {
         forget(child);
     }
+    if (text_focus == id) text_focus = kNoNode;
     const auto it = runtime.find(id);
     if (it == runtime.end()) return;
     for (auto subscription : it->second.subscriptions) {
@@ -921,6 +947,12 @@ void SimWindow::on(NodeId id, EventKind event, EventHandler handler) {
 
 void SimWindow::set_subtree_inactive(NodeId id, bool inactive) {
     state_->layout.set_subtree_inactive(id, inactive);
+    if (inactive && state_->text_focus != kNoNode && !is_interactive(state_->text_focus)) {
+        // This may be called during an existing frame.
+        const auto node = std::exchange(state_->text_focus, kNoNode);
+        const auto client = state_->runtime.at(node).text_input;
+        client->cancel_composition();
+    }
 }
 
 bool SimWindow::is_interactive(NodeId id) const {
@@ -988,6 +1020,54 @@ void SimWindow::scroll_node(NodeId id, float dx, float dy) {
     (void)state_->finish_frame(start);
 }
 
+void SimWindow::bind_text_input(NodeId id, std::shared_ptr<const TextInputClient> client) {
+    const auto kind = layout().node(id).primitive;
+    require(kind == PrimitiveKind::Canvas || kind == PrimitiveKind::View,
+            "text input requires a Canvas or View");
+    require(!client || client->complete(), "incomplete text input client");
+    auto previous = std::exchange(state_->runtime[id].text_input, std::move(client));
+    if (state_->text_focus == id && previous != state_->runtime.at(id).text_input) {
+        state_->text_focus = kNoNode;
+        previous->cancel_composition();
+    }
+}
+
+bool SimWindow::focus_text_input(NodeId id) {
+    if (id != kNoNode) {
+        const auto it = state_->runtime.find(id);
+        if (!is_interactive(id) || it == state_->runtime.end() || !it->second.text_input) return false;
+    }
+    if (state_->text_focus == id) return true;
+    const auto previous = focused_text_input();
+    state_->text_focus = id;
+    if (previous) previous->cancel_composition();
+    return true;
+}
+
+std::shared_ptr<const TextInputClient> SimWindow::focused_text_input() const {
+    const auto node = state_->text_focus;
+    return is_interactive(node) ? state_->runtime.at(node).text_input : nullptr;
+}
+
+bool SimWindow::step_text_input(TextInputStep step) {
+    const auto client = focused_text_input();
+    if (!client) return false;
+    using enum TextInputStep::Kind;
+    if (step.kind == Escape && !client->composing()) return false;
+    (void)frame([&] {
+        switch (step.kind) {
+        case SetMarked: client->set_marked_text(step.replacement, step.text, step.selected_in_preedit); break;
+        case Replace: client->replace_text(step.replacement, step.text); break;
+        case Unmark: client->unmark_text(); break;
+        case Newline: client->insert_newline(); break;
+        case DeleteBackward: client->delete_backward(); break;
+        case DeleteForward: client->delete_forward(); break;
+        case Escape: client->cancel_composition(); break;
+        }
+    });
+    return true;
+}
+
 SimClock& SimWindow::clock() noexcept { return state_->clock; }
 const SimClock& SimWindow::clock() const noexcept { return state_->clock; }
 
@@ -1029,6 +1109,18 @@ AgentHandle SimWindow::mount_agent(AgentMount mount) {
         mount.preview_rect = [this, node = *mount.preview_node]() -> std::optional<Rect> {
             if (!layout().contains(node)) return {};
             return layout().node(node).hitbox.rect;
+        };
+    }
+    if (mount.preview_node && mount.dispatch) {
+        mount.dispatch = [this, node = *mount.preview_node, dispatch = std::move(mount.dispatch)](
+                             const AgentInvocation& call, std::stop_token cancel) {
+            if (call.change.source == ChangeSource::Agent && state_->text_focus == node) {
+                const auto client = focused_text_input();
+                if (client && client->composing()) {
+                    return AgentDispatch{.error = "text input composition active; retry the action after it ends"};
+                }
+            }
+            return dispatch(call, cancel);
         };
     }
     return bridge->mount(std::move(mount));

@@ -18,6 +18,51 @@ using view_backend::ViewHirUnit;
 class SimWindow;
 using SignalId = uint32_t;
 
+// The mounted surface owns the document, selection and rendering of preedit.
+// All offsets are half-open UTF-16 code units. Geometry is in logical units
+// from the top left of the host content area, after layout, scrolling and scale.
+struct TextRange {
+    uint32_t start = 0, end = 0;
+    bool operator==(const TextRange&) const = default;
+};
+
+struct TextSelection {
+    uint32_t anchor = 0, focus = 0;
+    [[nodiscard]] TextRange range() const noexcept {
+        return anchor <= focus ? TextRange{anchor, focus} : TextRange{focus, anchor};
+    }
+};
+
+struct TextPoint { float x, y; };
+
+// Callbacks run synchronously on the UI thread. An unspecified replacement
+// targets the mark if present, otherwise the selection. The selection passed
+// to set_marked_text is relative to the new preedit. Empty preedit restores the
+// original text and selection. Unmark accepts the current preedit as text.
+struct TextInputClient {
+    std::function<void(std::optional<TextRange>, std::u16string_view)> replace_text;
+    std::function<void(std::optional<TextRange>, std::u16string_view, TextRange)> set_marked_text;
+    std::function<void()> unmark_text, insert_newline, delete_backward, delete_forward;
+    std::function<TextSelection()> selection;
+    std::function<std::optional<TextRange>()> marked_range;
+    std::function<std::u16string(TextRange)> text_for_range;
+    std::function<std::optional<Rect>(TextRange)> bounds_for_range;
+    std::function<std::optional<uint32_t>(TextPoint)> character_index_at;
+
+    [[nodiscard]] bool complete() const noexcept;
+    [[nodiscard]] bool composing() const;
+    [[nodiscard]] std::optional<Rect> caret_bounds() const;
+    bool cancel_composition() const;
+};
+
+struct TextInputStep {
+    enum class Kind { SetMarked, Replace, Unmark, Newline, DeleteBackward, DeleteForward, Escape };
+    Kind kind;
+    std::optional<TextRange> replacement;
+    std::u16string_view text;
+    TextRange selected_in_preedit;
+};
+
 enum class EventKind : uint8_t { Click, Input, Scroll };
 
 struct SimEvent {
@@ -126,6 +171,13 @@ public:
     void click_node(NodeId id);
     void input_text(NodeId id, std::string_view text);
     void scroll_node(NodeId id, float dx, float dy);
+
+    // An empty binding detaches the client. Focus is explicitly driven by the
+    // simulator and is independent of any virtual agent focus.
+    void bind_text_input(NodeId id, std::shared_ptr<const TextInputClient> client);
+    bool focus_text_input(NodeId id);
+    [[nodiscard]] std::shared_ptr<const TextInputClient> focused_text_input() const;
+    bool step_text_input(TextInputStep step);
 
     [[nodiscard]] SimClock& clock() noexcept;
     [[nodiscard]] const SimClock& clock() const noexcept;
