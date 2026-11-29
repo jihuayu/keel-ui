@@ -1,7 +1,9 @@
 package tests.issues._001_tui.cell_buffer_test
 
+import std.collections.{Vec}
+
 import x.ui.tui.cell_buffer.{AnsiColor, CellAttrs, CellBuffer, CellStyle, TerminalEmitter,
-    ansi_escape, decode_utf8, encode_utf8, next_grapheme, scalar_cells,
+    ansi_escape, decode_utf8, encode_utf8, next_grapheme, scalar_cells, with_terminal,
 }
 
 fn samples_unicode_widths() -> void {
@@ -119,15 +121,37 @@ fn lifecycle_sequences_are_paired() -> void {
     defer emitter.destroy()
     let esc = ansi_escape()
     let enter_expected = esc ++ "[?1049h" ++ esc ++ "[?25l" ++ esc ++ "[?7l" ++
-        esc ++ "[?2004h" ++ esc ++ "[?1004h" ++ esc ++ "[?1006h" ++ esc ++ "[0m"
+        esc ++ "[?2004h" ++ esc ++ "[?1004h" ++ esc ++ "[?1002h" ++ esc ++ "[?1006h" ++ esc ++ "[0m"
     assert_eq(emitter.enter(), enter_expected)
     assert_eq(emitter.enter(), "")
     assert_eq(TerminalEmitter.raw_mode_enter_sequence(), esc ++ "[?1h")
     assert_eq(TerminalEmitter.raw_mode_leave_sequence(), esc ++ "[?1l")
-    let leave_expected = esc ++ "[0m" ++ esc ++ "[?1006l" ++ esc ++ "[?1004l" ++
+    let leave_expected = esc ++ "[0m" ++ esc ++ "[?1006l" ++ esc ++ "[?1002l" ++ esc ++ "[?1004l" ++
         esc ++ "[?2004l" ++ esc ++ "[?25h" ++ esc ++ "[?7h" ++ esc ++ "[?1049l"
     assert_eq(emitter.leave(), leave_expected)
     assert_eq(emitter.leave(), "")
+
+    let log = Vec[String].create()
+    defer log.destroy()
+    let output = |bytes: String| { log.push(bytes) }
+    let body = || -> i32 {
+        log.push("body")
+        return 42
+    }
+    let unavailable = with_terminal(|| None, output, body)
+    assert(unavailable.is_none())
+    assert_eq(log.len(), 0)
+    let result = with_terminal(|| -> Option[fn() -> void] {
+        log.push("raw")
+        return Some(|| { log.push("restore") })
+    }, output, body)
+    assert(result == Some(42))
+    assert_eq(log.len(), 5)
+    assert_eq(log.index_get(0), "raw")
+    assert_eq(log.index_get(1), enter_expected)
+    assert_eq(log.index_get(2), "body")
+    assert_eq(log.index_get(3), leave_expected)
+    assert_eq(log.index_get(4), "restore")
 }
 
 fn run_all() -> void {

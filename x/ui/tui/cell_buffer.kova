@@ -844,8 +844,7 @@ impl TerminalEmitter {
         return self.active
     }
 
-    // Raw mode itself is a host termios/font-api operation. These ANSI
-    // sequences select the matching terminal input modes around it.
+    // The host sets raw input mode. These sequences configure the terminal.
     pub fn enter(mut self) -> String {
         if self.active {
             return ""
@@ -858,6 +857,7 @@ impl TerminalEmitter {
         ansi_escape() ++ "[?7l" ++
         ansi_escape() ++ "[?2004h" ++
         ansi_escape() ++ "[?1004h" ++
+        ansi_escape() ++ "[?1002h" ++
         ansi_escape() ++ "[?1006h" ++
         ansi_escape() ++ "[0m"
     }
@@ -871,6 +871,7 @@ impl TerminalEmitter {
         self.current_style = CellStyle {}
         return ansi_escape() ++ "[0m" ++
         ansi_escape() ++ "[?1006l" ++
+        ansi_escape() ++ "[?1002l" ++
         ansi_escape() ++ "[?1004l" ++
         ansi_escape() ++ "[?2004l" ++
         ansi_escape() ++ "[?25h" ++
@@ -1015,6 +1016,23 @@ impl TerminalEmitter {
         self.has_front = true
         return output
     }
+}
+
+// The host enables raw input and returns a closure that restores its saved
+// terminal settings. Write must send and flush the bytes in order.
+pub fn with_terminal[T](
+    acquire_raw: fn() -> Option[fn() -> void],
+    write: fn(String) -> void,
+    body: fn() -> T,
+) -> Option[T] {
+    let restore = acquire_raw() orelse { return None }
+    defer { restore() }
+    let mut session = TerminalEmitter.create()
+    defer { session.destroy() }
+    let enter = session.enter()
+    defer { write(session.leave()) }
+    write(enter)
+    return Some(body())
 }
 
 fn current_style(cell: Cell) -> CellStyle {
