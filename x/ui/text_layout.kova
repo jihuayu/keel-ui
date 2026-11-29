@@ -132,6 +132,9 @@ impl ShapedParagraph {
 
     pub fn destroy(self) -> void { unsafe { kovar_paragraph_destroy(self.handle) } }
 
+    // Borrowed pointer for native Canvas recording. Valid until destroy().
+    pub fn native_handle(self) -> usize { return self.handle }
+
     pub fn hit_test(self, x: f32, y: f32) -> CaretHit {
         let buffer = result_buffer[NativeHit]()
         defer buffer.destroy()

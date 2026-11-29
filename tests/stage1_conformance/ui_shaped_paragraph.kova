@@ -1,6 +1,90 @@
 package conformance.ui_shaped_paragraph
 
+import std.bytes.{Bytes}
+import std.time.{Instant}
+import x.ui.canvas.{BitmapHandle, Canvas, CanvasColor, CanvasError, CanvasImageFormat, CanvasValue, ColorStop,
+                    FillRule, OffscreenCanvas}
 import x.ui.text_layout.{ByteRange, InlineBoxSpec, ShapedParagraph, TextBackend, TextSpan}
+
+fn green_png() -> Result[Bytes, CanvasError] {
+    let source = OffscreenCanvas.create(1, 1) catch |err| { return Err(err) }
+    defer source.destroy()
+    let ctx = source.context()
+    let zero = CanvasValue.literal(0.0)
+    let one = CanvasValue.literal(1.0)
+    ctx.rect(zero, zero, one, one)
+    ctx.set_fill_color(CanvasColor.rgba(0.0, 1.0, 0.0, 1.0))
+    ctx.fill(FillRule.NonZero)
+    let request = source.export_image(CanvasImageFormat.PNG) catch |err| { return Err(err) }
+    defer request.destroy()
+    let start = Instant.now()
+    while start.elapsed_ns() < 5000000000 {
+        let ready = request.poll() catch |err| { return Err(err) }
+        if let Some(bytes) = ready { return Ok(bytes) }
+    }
+    return Err(CanvasError.Backend)
+}
+
+fn test_canvas_prose() -> void {
+    let canvas = Canvas.create(32, 32) catch |_| { assert_msg(false, "create Canvas"); return }
+    defer canvas.destroy()
+    let ctx = canvas.context()
+    let zero = CanvasValue.literal(0.0)
+    let one = CanvasValue.literal(1.0)
+    let eight = CanvasValue.literal(8.0)
+    let bottom = CanvasValue.literal(24.0)
+    let spans = [TextSpan { byte_range: ByteRange { start: 0, end: 1 }, font_size: 22.0 },
+                 TextSpan { byte_range: ByteRange { start: 1, end: 2 }, font_size: 22.0 }]
+    let paragraph = ShapedParagraph.shape_with_backend("AB", spans, [], 32.0, TextBackend.Deterministic)
+        catch |_| { assert_msg(false, "shape Canvas paragraph"); return }
+    let red = CanvasColor.rgba(1.0, 0.0, 0.0, 1.0)
+    let blue = CanvasColor.rgba(0.0, 0.0, 1.0, 1.0)
+    let paragraph_draw = ctx.draw_paragraph_colors(paragraph, one, zero, [red, blue])
+    paragraph.destroy()
+    paragraph_draw catch |_| { assert_msg(false, "record paragraph colors"); return }
+
+    let alpha = CanvasColor.rgba(0.0, 0.0, 0.0, 0.5)
+    let stops = [ColorStop { offset: zero, color: alpha }, ColorStop { offset: one, color: alpha }]
+    ctx.push_linear_gradient_mask(zero, bottom, eight, bottom, stops)
+        catch |_| { assert_msg(false, "push alpha mask"); return }
+    ctx.rect(zero, bottom, eight, eight)
+    ctx.set_fill_color(red)
+    ctx.fill(FillRule.NonZero)
+    ctx.pop_mask()
+
+    let bytes = green_png() catch |_| { assert_msg(false, "export bitmap source"); return }
+    let decode = BitmapHandle.decode(bytes)
+    bytes.destroy()
+    let bitmap = decode catch |_| { assert_msg(false, "start bitmap decode"); return }
+    defer bitmap.destroy()
+    let start = Instant.now()
+    let mut recorded = false
+    while !recorded && start.elapsed_ns() < 5000000000 {
+        recorded = ctx.draw_bitmap(bitmap, bottom, bottom, eight, eight)
+            catch |_| { assert_msg(false, "draw decoded bitmap"); return }
+    }
+    assert_msg(recorded, "bitmap decode timed out")
+
+    let _ = canvas.repaint() catch |_| { assert_msg(false, "repaint Canvas"); return }
+    assert_eq(canvas.pixel_at(4, 28) orelse 0, 0xff000080)
+    assert_eq(canvas.pixel_at(28, 28) orelse 0, 0x00ff00ff)
+    let mut red_ink = false
+    let mut blue_ink = false
+    let mut y: i32 = 0
+    while y < 24 {
+        let mut x: i32 = 0
+        while x < 24 {
+            let pixel = canvas.pixel_at(x, y) orelse 0
+            if (pixel & 0xff) > 128 {
+                if (pixel >> 8) == 0xff0000 { red_ink = true }
+                if (pixel >> 8) == 0x0000ff { blue_ink = true }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    assert_msg(red_ink && blue_ink, "both paragraph colors should reach the raster")
+}
 
 fn main() -> void {
     let spans = [
@@ -44,4 +128,6 @@ fn main() -> void {
                                                     wrapped_hit.line_index)
     assert_msg(wrapped_caret.rect.x == wrapped_box.x && wrapped_caret.baseline == wrapped_box.y + 9.0,
                "caret should stay on the wrapped box's line")
+
+    test_canvas_prose()
 }
