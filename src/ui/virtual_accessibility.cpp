@@ -47,10 +47,19 @@ std::shared_ptr<VirtualAccessibilityScene> VirtualAccessibilityScene::finish_sna
     std::shared_ptr<VirtualAccessibilityScene> prepared) const {
     const std::lock_guard lock(state_->mutex);
     if (auto committed = state_->committed.lock()) return committed;
-    for (auto& [id, geometry] : *prepared->geometry_) {
-        geometry = state_->surfaces.at(id).geometry;
+    auto& geometry = *prepared->geometry_;
+    // Text measurement can detach providers after the snapshot was allocated.
+    for (auto it = geometry.begin(); it != geometry.end();) {
+        const auto surface = state_->surfaces.find(it->first);
+        if (surface == state_->surfaces.end()) {
+            it = geometry.erase(it);
+        } else {
+            it->second = surface->second.geometry;
+            ++it;
+        }
     }
-    state_->committed = prepared;
+    // Providers attached during measurement need a fresh snapshot next frame.
+    if (geometry.size() == state_->surfaces.size()) state_->committed = prepared;
     return prepared;
 }
 

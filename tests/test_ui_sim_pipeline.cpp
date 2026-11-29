@@ -1153,6 +1153,48 @@ void test_layout_commit_retries_after_snapshot_allocation_failure() {
     check(layout.commit().size() == 0, "the next commit must have no pending changes");
 }
 
+void test_layout_commit_removes_provider_during_text_measurement() {
+    static std::function<void()> on_measure;
+    LayoutPipeline layout({100, 80}, 256, [](std::string_view, uint32_t, float, float) {
+        if (on_measure) std::exchange(on_measure, {})();
+        return ShapedText{20, 10, 1};
+    });
+    const auto provider = [] {
+        return std::vector<VirtualAccessNode>{{.stable_key = "content", .role = Role::Text,
+            .bounds_in_surface = {0, 0, 100, 20}}};
+    };
+    const auto root = layout.create_node(kNoNode, {.virtual_accessibility = provider});
+    auto surface_spec = box(100, 20);
+    surface_spec.primitive = PrimitiveKind::Canvas;
+    surface_spec.virtual_accessibility = provider;
+    const auto surface = layout.create_node(root, std::move(surface_spec));
+    const auto label = layout.create_node(root, text("Before"));
+    const auto original_scene = layout.commit().virtual_accessibility();
+    original_scene->set_active(true);
+    check(original_scene->contains(surface));
+
+    layout.resize({60, 80});
+    layout.set_text(label, "After");
+    layout.set_name(root, "Updated");
+    on_measure = [&] { layout.set_virtual_accessibility(surface, {}); };
+    const auto batch = layout.commit();
+    check(!on_measure, "expected text measurement to remove the provider during commit");
+    check(count_ops(batch, SetBounds) > 0 && count_ops(batch, SetText) == 1 && count_ops(batch, SetName) == 1);
+    const auto scene = batch.virtual_accessibility();
+    check(layout.last_batch().bytes().data() == batch.bytes().data() &&
+          layout.last_batch().virtual_accessibility() == scene);
+    check(!original_scene->contains(surface) && scene->surfaces() == std::vector<NodeId>{root});
+    const auto previous = original_scene->project(root);
+    const auto current = scene->project(root);
+    check(previous.size() == 1 && previous.front().bounds == Rect{0, 0, 100, 20});
+    check(current.size() == 1 && current.front().bounds == Rect{0, 0, 60, 20});
+
+    layout.set_virtual_accessibility(surface, provider);
+    check(!scene->contains(surface), "the committed frame must exclude the detached surface");
+    const auto next = layout.commit();
+    check(next.size() == 0 && next.virtual_accessibility()->contains(surface));
+}
+
 void test_owned_virtual_accessibility_lifetime() {
     std::shared_ptr<VirtualAccessibilityScene> scene;
     {
@@ -2854,6 +2896,7 @@ int main(int argc, char** argv) {
     test_virtual_accessibility();
     test_owned_virtual_accessibility_clipping();
     test_layout_commit_retries_after_snapshot_allocation_failure();
+    test_layout_commit_removes_provider_during_text_measurement();
     test_owned_virtual_accessibility_lifetime();
     test_agent_virtual_accessibility();
     test_hir_virtual_accessibility();
