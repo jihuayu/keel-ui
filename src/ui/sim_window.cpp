@@ -348,6 +348,7 @@ struct SimWindow::State {
     };
     struct NodeState {
         std::array<std::shared_ptr<EventHandler>, 3> handlers;
+        std::shared_ptr<InputHandler> input_handler;
         std::vector<std::pair<uint32_t, CallbackImport>> events;
         std::vector<SubscriptionId> subscriptions;
         std::vector<Group> groups;
@@ -397,6 +398,10 @@ struct SimWindow::State {
     }
     SimClock clock;
     NodeId text_focus = kNoNode;
+    NodeId input_focus = kNoNode;
+    NodeId pointer_hover = kNoNode;
+    NodeId pointer_capture = kNoNode;
+    PointerButton capture_button = PointerButton::None;
     HirHostBindings host;
     std::shared_ptr<AgentBridge> agent;
     uint64_t next_agent_generation = 1;
@@ -426,6 +431,7 @@ struct SimWindow::State {
     std::optional<GroupSyncPlan> plan_sync_group(const Group& group, const ProposedSignal* proposed = nullptr);
     void apply_sync_group(NodeId parent, size_t index, GroupSyncPlan plan);
     void dispatch(SimWindow& sim, SimEvent event);
+    bool dispatch_input(SimWindow& sim, NodeId id, BuiltinEventId kind, const InputEvent& event);
 };
 
 SimWindow::State::Expression SimWindow::State::expression(Unit unit, const std::vector<ExprInstruction>& code) {
@@ -621,7 +627,12 @@ SimWindow::State::PlannedNode SimWindow::State::plan_node(
     LayoutPipeline::validate_style(plan.spec.style);
     for (const auto& event : n.event_bindings) {
         const auto& import = unit->callback_imports.at(event.callback_idx);
-        require(import.role == CallbackRole::EventVoid && bool(host.dispatch_event), "unbound HIR event import");
+        const bool legacy = std::ranges::find(host.event_ids, event.event_id) != host.event_ids.end();
+        const bool rich = !legacy && event.event_id >= static_cast<uint32_t>(BuiltinEventId::Key) &&
+            event.event_id <= static_cast<uint32_t>(BuiltinEventId::ContextMenu);
+        require(import.role == CallbackRole::EventInput ? rich && bool(host.dispatch_input) :
+                import.role == CallbackRole::EventVoid && bool(host.dispatch_event),
+                "unbound HIR event import");
         plan.events.emplace_back(event.event_id, import);
     }
     for (const auto& child : n.children) {
@@ -778,6 +789,37 @@ void SimWindow::State::dispatch(SimWindow& sim, SimEvent event) {
     } finish{dispatching};
     if (import) host.dispatch_event(sim, *import, event);
     if (handler && layout.contains(event.node_id)) (*handler)(sim, event);
+}
+
+bool SimWindow::State::dispatch_input(SimWindow& sim, NodeId id, BuiltinEventId kind,
+                                      const InputEvent& event) {
+    require(!dispatching && !updating_frame, "nested SimWindow event");
+    if (!sim.is_interactive(id)) return false;
+    dispatching = true;
+    struct EndDispatch {
+        bool& active;
+        ~EndDispatch() { active = false; }
+    } finish{dispatching};
+    const auto event_id = static_cast<uint32_t>(kind);
+    const bool dispatch_hir = host.dispatch_input &&
+        std::ranges::find(host.event_ids, event_id) == host.event_ids.end();
+    while (sim.is_interactive(id)) {
+        const auto parent = layout.node(id).parent;
+        if (const auto node = runtime.find(id); node != runtime.end()) {
+            const auto handler = node->second.input_handler;
+            if (dispatch_hir) {
+                const auto match = std::ranges::find(node->second.events, event_id,
+                                                    &std::pair<uint32_t, CallbackImport>::first);
+                if (match != node->second.events.end() && match->second.role == CallbackRole::EventInput) {
+                    const auto callback = match->second;
+                    if (host.dispatch_input(sim, callback, id, event)) return true;
+                }
+            }
+            if (handler && sim.is_interactive(id) && (*handler)(sim, id, event)) return true;
+        }
+        id = parent;
+    }
+    return false;
 }
 
 SimWindow::SimWindow(Viewport viewport, TextMeasure measure, TextBackend backend, Viewport quantum)
@@ -1018,6 +1060,150 @@ void SimWindow::scroll_node(NodeId id, float dx, float dy) {
     set_style(id, style);
     state_->dispatch(*this, {EventKind::Scroll, id, {}, dx, dy});
     (void)state_->finish_frame(start);
+}
+
+void SimWindow::on_input_event(NodeId id, InputHandler handler) {
+    (void)layout().node(id);
+    state_->runtime[id].input_handler = handler ? std::make_shared<InputHandler>(std::move(handler)) : nullptr;
+}
+
+bool SimWindow::focus_input(NodeId id) {
+    if (id != kNoNode && !is_interactive(id)) return false;
+    state_->input_focus = id;
+    return true;
+}
+
+NodeId SimWindow::hit_test(float x, float y) const {
+    const auto hit = [&](const auto& self, NodeId id) -> NodeId {
+        if (id == kNoNode) return kNoNode;
+        const auto& node = layout().node(id);
+        if (node.inactive || node.style.composite.opacity <= 0) return kNoNode;
+        const auto& box = node.hitbox.rect;
+        const bool inside = x >= box.x && y >= box.y && x < box.x + box.w && y < box.y + box.h;
+        if (!inside && (node.primitive == PrimitiveKind::Scroll || node.primitive == PrimitiveKind::VirtualList))
+            return kNoNode;
+        NodeId top = kNoNode;
+        uint32_t rank = 0;
+        for (NodeId child = node.first_child; child != kNoNode; child = layout().node(child).next_sibling) {
+            const auto child_rank = layout().node(child).hitbox.z_index;
+            if (top != kNoNode && child_rank < rank) continue;
+            if (const auto target = self(self, child); target != kNoNode) {
+                top = target;
+                rank = child_rank;
+            }
+        }
+        if (top != kNoNode) return top;
+        return inside ? id : kNoNode;
+    };
+    return hit(hit, layout().root());
+}
+
+bool SimWindow::has_pointer_capture() const {
+    return state_->pointer_capture != kNoNode;
+}
+
+bool SimWindow::key_event(KeyEvent event) { return key_event(event, true); }
+
+bool SimWindow::key_event(KeyEvent event, bool text_fallback) {
+    auto& s = *state_;
+    const auto start = std::chrono::steady_clock::now();
+    if (event.timestamp_ms == 0) event.timestamp_ms = clock().now_ms();
+    const auto target = is_interactive(s.text_focus) ? s.text_focus :
+        is_interactive(s.input_focus) ? s.input_focus : layout().root();
+    if (s.dispatch_input(*this, target, BuiltinEventId::Key, event)) {
+        (void)s.finish_frame(start);
+        return true;
+    }
+    if (text_fallback && !(event.mods & (Modifier::Control | Modifier::Alt | Modifier::Meta))) {
+        using Kind = TextInputStep::Kind;
+        switch (event.key) {
+        case Key::Escape: if (step_text_input({Kind::Escape, {}, {}, {}})) return true; break;
+        case Key::Enter: if (step_text_input({Kind::Newline, {}, {}, {}})) return true; break;
+        case Key::Backspace: if (step_text_input({Kind::DeleteBackward, {}, {}, {}})) return true; break;
+        case Key::Delete: if (step_text_input({Kind::DeleteForward, {}, {}, {}})) return true; break;
+        default: {
+            const auto scalar = static_cast<uint32_t>(event.key);
+            if (scalar >= 0x20 && scalar <= 0x10ffff && !(scalar >= 0x7f && scalar <= 0x9f) &&
+                !(scalar >= 0xd800 && scalar <= 0xdfff)) {
+                const auto offset = scalar - 0x10000;
+                const char16_t text[] = {
+                    static_cast<char16_t>(scalar < 0x10000 ? scalar : 0xd800 + (offset >> 10)),
+                    static_cast<char16_t>(0xdc00 + (offset & 0x3ff)),
+                };
+                if (step_text_input({Kind::Replace, {}, {text, scalar < 0x10000 ? 1u : 2u}, {}})) return true;
+            }
+            break;
+        }
+        }
+    }
+    if (target != kNoNode) (void)s.finish_frame(start);
+    return false;
+}
+
+bool SimWindow::pointer_event(PointerEvent event) {
+    auto& s = *state_;
+    require(!s.dispatching && !s.updating_frame, "nested SimWindow event");
+    const auto start = std::chrono::steady_clock::now();
+    if (event.timestamp_ms == 0) event.timestamp_ms = clock().now_ms();
+    using enum PointerKind;
+    const auto hit = event.kind == Leave || event.kind == Cancel ? kNoNode : hit_test(event.x, event.y);
+    if (event.kind == Down && hit != kNoNode && !has_pointer_capture()) {
+        s.pointer_capture = s.input_focus = hit;
+        s.capture_button = event.button;
+    }
+    const auto capture = s.pointer_capture;
+    const auto dispatch = [&](NodeId target, PointerEvent value) {
+        return s.dispatch_input(*this, target, BuiltinEventId::Pointer, value);
+    };
+    bool handled = false;
+    if (event.kind != Cancel && (!capture || event.kind == Down)) {
+        const auto previous = std::exchange(s.pointer_hover, hit);
+        if (previous != hit) {
+            auto crossing = event;
+            crossing.button = PointerButton::None;
+            crossing.clicks = 0;
+            crossing.kind = Leave;
+            handled = dispatch(previous, crossing);
+            crossing.kind = Enter;
+            handled = dispatch(hit, crossing) || handled;
+        }
+    }
+    if (event.kind == Cancel || (event.kind == Up && s.capture_button == event.button)) {
+        s.pointer_capture = kNoNode;
+        s.capture_button = PointerButton::None;
+    }
+    if (event.kind != Enter && event.kind != Leave)
+        handled = dispatch(capture ? capture : hit, event) || handled;
+    (void)s.finish_frame(start);
+    return handled;
+}
+
+bool SimWindow::wheel_event(float x, float y, WheelEvent event) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto target = hit_test(x, y);
+    const bool handled = state_->dispatch_input(*this, target, BuiltinEventId::Wheel, event);
+    if (target != kNoNode) (void)state_->finish_frame(start);
+    return handled;
+}
+
+bool SimWindow::context_menu(float x, float y) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto target = hit_test(x, y);
+    const bool handled = state_->dispatch_input(*this, target, BuiltinEventId::ContextMenu, ContextMenuEvent{x, y});
+    if (target != kNoNode) (void)state_->finish_frame(start);
+    return handled;
+}
+
+bool SimWindow::context_menu() {
+    const auto start = std::chrono::steady_clock::now();
+    const auto target = is_interactive(state_->text_focus) ? state_->text_focus :
+        is_interactive(state_->input_focus) ? state_->input_focus : layout().root();
+    if (target == kNoNode) return false;
+    const auto& box = layout().node(target).hitbox.rect;
+    const bool handled = state_->dispatch_input(*this, target, BuiltinEventId::ContextMenu,
+                                              ContextMenuEvent{box.x + box.w / 2, box.y + box.h / 2});
+    (void)state_->finish_frame(start);
+    return handled;
 }
 
 void SimWindow::bind_text_input(NodeId id, std::shared_ptr<const TextInputClient> client) {

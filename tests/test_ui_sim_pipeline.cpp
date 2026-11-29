@@ -1468,6 +1468,93 @@ void test_sim_agent_generation_across_attachments() {
     check(fresh.at("ok").flag() && fixture.dispatches == 1);
 }
 
+void test_rich_input() {
+    using enum PointerKind;
+    SimWindow sim({120, 80});
+    const auto root = sim.create_node(kNoNode, {.style = {.direction = Direction::Row}});
+    const auto scroll = sim.create_node(root, {.primitive = PrimitiveKind::Scroll,
+                                              .style = {.width = 60, .height = 30}});
+    const auto canvas = sim.create_node(scroll, {.primitive = PrimitiveKind::Canvas,
+                                                .style = {.width = 60, .height = 80}});
+    const auto other = sim.create_node(root, {.style = {.width = 60}});
+    (void)sim.commit();
+    check(sim.hit_test(20, 20) == canvas);
+    check(sim.hit_test(20, 45) == root);
+    check(sim.hit_test(70, 20) == other);
+    sim.clock().advance(17);
+    std::vector<PointerKind> seen;
+    int key = 0, wheel = 0, menu = 0, other_pointers = 0;
+    sim.on_input_event(canvas, [&](SimWindow&, NodeId id, const InputEvent& event) {
+        check(id == canvas);
+        if (const auto* pointer = std::get_if<PointerEvent>(&event)) {
+            check(pointer->timestamp_ms == 17);
+            seen.push_back(pointer->kind);
+            if (pointer->kind == Down)
+                check(pointer->button == PointerButton::Primary && pointer->clicks == 2);
+        } else if (const auto* press = std::get_if<KeyEvent>(&event)) {
+            check(press->timestamp_ms == 17 && press->key == static_cast<Key>('z') &&
+                  press->code == PhysicalKey::Y && press->mods == kovar::view_backend::Modifier::Control && press->repeat);
+            ++key;
+            return true;
+        }
+        return false;
+    });
+    sim.on_input_event(root, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* scroll = std::get_if<WheelEvent>(&event)) {
+            check(scroll->precise && scroll->phase == WheelPhase::Momentum && scroll->dy == -2);
+            ++wheel;
+            return true;
+        }
+        if (const auto* context = std::get_if<ContextMenuEvent>(&event)) {
+            check(context->x == 10 && context->y == 20);
+            ++menu;
+            return true;
+        }
+        return false;
+    });
+    sim.on_input_event(other, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (std::holds_alternative<PointerEvent>(event)) ++other_pointers;
+        return false;
+    });
+    sim.pointer_event({Down, 10, 20, PointerButton::Primary, 2});
+    check(sim.has_pointer_capture());
+    sim.pointer_event({Move, 90, 20});
+    sim.pointer_event({Up, 140, 20, PointerButton::Primary});
+    check(!sim.has_pointer_capture() && other_pointers == 0);
+    check((seen == std::vector{Enter, Down, Move, Up}));
+    check(sim.key_event({static_cast<Key>('z'), PhysicalKey::Y, kovar::view_backend::Modifier::Control, true}));
+    check(sim.wheel_event(10, 20, {0, -2, true, WheelPhase::Momentum}));
+    check(sim.context_menu(10, 20) && key == 1 && wheel == 1 && menu == 1);
+
+    sim.pointer_event({Down, 10, 20, PointerButton::Primary, 2});
+    sim.pointer_event({Cancel, -20, -20});
+    check(!sim.has_pointer_capture() && seen.back() == Cancel);
+    sim.pointer_event({Down, 10, 20, PointerButton::Primary, 2});
+    sim.remove_node(canvas);
+    sim.pointer_event({Up, 90, 20, PointerButton::Primary});
+    check(!sim.has_pointer_capture() && other_pointers == 0);
+}
+
+void test_rich_hir_input() {
+    using namespace kovar::view_backend;
+    ViewHirUnit unit;
+    unit.callback_imports.push_back({5, 7, CallbackRole::EventInput});
+    ViewNode node;
+    node.event_bindings.push_back({static_cast<uint32_t>(BuiltinEventId::Key), 0});
+    unit.templates.push_back({0, {node}});
+    SimWindow sim({100, 100});
+    int keys = 0;
+    HirHostBindings host;
+    host.dispatch_input = [&](SimWindow&, const CallbackImport& import, NodeId id, const InputEvent& event) {
+        check(import.callback_id == 5 && id == sim.layout().root());
+        check(std::get<KeyEvent>(event).key == Key::Enter);
+        ++keys;
+        return true;
+    };
+    sim.mount_view_hir(unit, std::move(host));
+    check(sim.key_event({Key::Enter}) && keys == 1);
+}
+
 void test_sim_text_input() {
     AgentLifecycleFixture fixture;
     auto& sim = fixture.sim;
@@ -1555,7 +1642,12 @@ void test_sim_text_input() {
     check(sim.step_text_input({.kind = Replace, .replacement = mark, .text = u"您好"}));
     check(text == u"😀您好" && !client->composing());
     check(hit().at("ok").flag() && fixture.dispatches == 1 && text == u"😀您好!");
-    check(sim.step_text_input({.kind = Newline}) && text == u"😀您好!\n");
+    sim.on_input_event(canvas, [](SimWindow&, NodeId, const InputEvent& event) {
+        return std::get<KeyEvent>(event).key == Key::Backspace;
+    });
+    check(sim.key_event({Key::Backspace}) && text == u"😀您好!");
+    check(sim.key_event({Key::Enter}) && text == u"😀您好!\n");
+    sim.on_input_event(canvas, {});
     check(sim.step_text_input({.kind = DeleteBackward}) && text == u"😀您好!");
     check(sim.step_text_input({.kind = DeleteForward}) && text == u"😀您好!");
     check(sim.step_text_input({.kind = Replace, .replacement = Utf16Range{5, 5}, .text = u"?"}));
@@ -2153,6 +2245,8 @@ int main(int argc, char** argv) {
     test_sim_agent_generation_scope();
     test_sim_agent_detach_during_callbacks();
     test_sim_agent_generation_across_attachments();
+    test_rich_input();
+    test_rich_hir_input();
     test_sim_text_input();
     test_settings_agent_full_loop();
     test_settings_agent_denied_and_expired();

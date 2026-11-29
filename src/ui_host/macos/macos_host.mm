@@ -24,7 +24,79 @@
 @end
 
 namespace {
+namespace ui = kovar::ui;
 using kovar::ui::Utf16Range;
+
+ui::ModMask input_modifiers(NSEventModifierFlags flags) {
+    using kovar::view_backend::Modifier;
+    return ((flags & NSEventModifierFlagShift) ? Modifier::Shift : 0) |
+           ((flags & NSEventModifierFlagControl) ? Modifier::Control : 0) |
+           ((flags & NSEventModifierFlagOption) ? Modifier::Alt : 0) |
+           ((flags & NSEventModifierFlagCommand) ? Modifier::Meta : 0) |
+           ((flags & NSEventModifierFlagCapsLock) ? Modifier::CapsLock : 0);
+}
+
+ui::PhysicalKey physical_key(unsigned code) {
+    // AppKit virtual key codes (ANSI, ISO and keypad) to HID usages.
+    constexpr uint8_t usages[] = {
+        4,22,7,9,11,10,29,27,6,25,100,5,20,26,8,21,28,23,
+        30,31,32,33,35,34,46,38,36,45,37,39,48,18,24,47,12,19,
+        40,15,13,52,14,51,49,54,56,17,16,55,43,44,53,42,0,41,
+        231,227,225,57,226,224,229,230,228,0,0,0,108,99,0,85,0,87,0,83,
+        0,0,0,84,88,0,86,109,110,103,98,89,90,91,92,93,94,95,111,96,97,
+        0,0,0,62,63,64,60,65,61,66,107,68,0,69,0,104,0,105,0,106,
+        0,0,73,74,75,76,67,77,59,78,58,80,79,81,82,
+    };
+    return code < std::size(usages) ? static_cast<ui::PhysicalKey>(usages[code]) : ui::PhysicalKey::Unknown;
+}
+
+ui::Key logical_key(NSEvent* event) {
+    using enum ui::Key;
+    NSString* chars = event.characters;
+    if (chars.length == 0) return Unknown;
+    if (event.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagCommand))
+        chars = event.charactersIgnoringModifiers;
+    if (chars.length == 0) return Unknown;
+    const auto first = [chars characterAtIndex:0];
+    switch (first) {
+    case '\r': case '\n': case 3: return Enter;
+    case '\t': case NSBackTabCharacter: return Tab;
+    case 0x1b: return Escape;
+    case 8: case 0x7f: return Backspace;
+    case NSDeleteFunctionKey: return Delete;
+    case NSInsertFunctionKey: return Insert;
+    case NSHomeFunctionKey: return Home;
+    case NSEndFunctionKey: return End;
+    case NSPageUpFunctionKey: return PageUp;
+    case NSPageDownFunctionKey: return PageDown;
+    case NSLeftArrowFunctionKey: return ArrowLeft;
+    case NSRightArrowFunctionKey: return ArrowRight;
+    case NSUpArrowFunctionKey: return ArrowUp;
+    case NSDownArrowFunctionKey: return ArrowDown;
+    default:
+        if (first >= NSF1FunctionKey && first <= NSF12FunctionKey)
+            return static_cast<ui::Key>(static_cast<uint32_t>(F1) + first - NSF1FunctionKey);
+        if (first >= 0xd800 && first <= 0xdbff && chars.length >= 2) {
+            const auto second = [chars characterAtIndex:1];
+            return static_cast<ui::Key>(CFStringGetLongCharacterForSurrogatePair(first, second));
+        }
+        return first < 0xf700 || first > 0xf8ff ? static_cast<ui::Key>(first) : Unknown;
+    }
+}
+
+ui::WheelPhase input_wheel_phase(NSEvent* event) {
+    using enum ui::WheelPhase;
+    if (event.momentumPhase) return event.momentumPhase == NSEventPhaseEnded ? End : Momentum;
+    switch (event.phase) {
+    case NSEventPhaseBegan: return Begin;
+    case NSEventPhaseChanged: return Update;
+    case NSEventPhaseEnded: return End;
+    case NSEventPhaseCancelled: return Cancel;
+    default: return None;
+    }
+}
+
+
 
 std::optional<Utf16Range> text_range(NSRange range) {
     constexpr auto limit = std::numeric_limits<uint32_t>::max();
@@ -56,6 +128,83 @@ NSRect host_rect(NSView* root, kovar::ui::Rect rect) {
     return NSMakeRect(NSMinX(bounds) + rect.x, y, rect.w, rect.h);
 }
 } // namespace
+
+@interface KovarInputRoot : KovarFlippedView {
+@public
+    std::weak_ptr<kovar::ui::SimWindow> inputScene;
+    id monitor;
+    id resignObserver;
+    NSTrackingArea* tracking;
+    NSPoint lastPoint;
+}
+- (NSEvent*)routeInput:(NSEvent*)event;
+@end
+
+@implementation KovarInputRoot
+- (void)dealloc {
+    if (monitor) [NSEvent removeMonitor:monitor];
+    if (resignObserver) [NSNotificationCenter.defaultCenter removeObserver:resignObserver];
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (tracking) [self removeTrackingArea:tracking];
+    tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveInKeyWindow |
+                NSTrackingInVisibleRect owner:self userInfo:nil];
+    [self addTrackingArea:tracking];
+}
+- (NSEvent*)routeInput:(NSEvent*)event {
+    const auto scene = inputScene.lock();
+    if (!scene || !self.window || event.window != self.window) return event;
+    const auto mods = input_modifiers(event.modifierFlags);
+    const auto time = static_cast<uint64_t>(event.timestamp * 1000);
+    if (event.type == NSEventTypeKeyDown) {
+        id responder = self.window.firstResponder;
+        if ([responder isKindOfClass:NSTextView.class] && ((NSTextView*)responder).isFieldEditor)
+            responder = ((NSTextView*)responder).delegate;
+        if (![responder isKindOfClass:NSView.class] || ![(NSView*)responder isDescendantOf:self])
+            return event;
+        return scene->key_event({logical_key(event), physical_key(event.keyCode), mods,
+                                 bool(event.isARepeat), time}, false) ? nil : event;
+    }
+    const auto point = [self convertPoint:event.locationInWindow fromView:nil];
+    if (!scene->has_pointer_capture() && !NSPointInRect(point, self.visibleRect) &&
+        event.type != NSEventTypeMouseExited) return event;
+    if ((event.type == NSEventTypeMouseEntered || event.type == NSEventTypeMouseExited) &&
+        event.trackingArea != tracking) return event;
+    lastPoint = point;
+    const auto x = static_cast<float>(point.x);
+    const auto y = static_cast<float>(point.y);
+    if (event.type == NSEventTypeScrollWheel)
+        return scene->wheel_event(x, y, {static_cast<float>(-event.scrollingDeltaX),
+            static_cast<float>(-event.scrollingDeltaY), bool(event.hasPreciseScrollingDeltas),
+            input_wheel_phase(event), mods}) ? nil : event;
+
+    using enum ui::PointerKind;
+    ui::PointerKind kind;
+    switch (event.type) {
+    case NSEventTypeLeftMouseDown: case NSEventTypeRightMouseDown: case NSEventTypeOtherMouseDown:
+        kind = Down; break;
+    case NSEventTypeLeftMouseUp: case NSEventTypeRightMouseUp: case NSEventTypeOtherMouseUp:
+        kind = Up; break;
+    case NSEventTypeMouseMoved: case NSEventTypeLeftMouseDragged: case NSEventTypeRightMouseDragged:
+    case NSEventTypeOtherMouseDragged: kind = Move; break;
+    case NSEventTypeMouseEntered: kind = Enter; break;
+    case NSEventTypeMouseExited: kind = Leave; break;
+    default: return event;
+    }
+    constexpr ui::PointerButton buttons[] = {ui::PointerButton::Primary, ui::PointerButton::Secondary,
+        ui::PointerButton::Middle, ui::PointerButton::Back, ui::PointerButton::Forward};
+    const bool button_event = kind == Down || kind == Up;
+    const auto button = button_event && event.buttonNumber >= 0 && event.buttonNumber < std::size(buttons)
+        ? buttons[event.buttonNumber] : ui::PointerButton::None;
+    const auto clicks = button_event ? static_cast<uint8_t>(std::clamp<NSInteger>(event.clickCount, 0, 255)) : 0;
+    const bool handled = scene->pointer_event({kind, x, y, button, static_cast<uint8_t>(clicks), mods, time});
+    const bool menu = kind == Down && (button == ui::PointerButton::Secondary ||
+        (button == ui::PointerButton::Primary && (mods & kovar::view_backend::Modifier::Control)));
+    return (menu && scene->context_menu(x, y)) || handled ? nil : event;
+}
+@end
 
 @interface KovarTextInputView : KovarFlippedView<NSTextInputClient> {
 @public
@@ -832,7 +981,7 @@ MacOsNativeHost::MacOsNativeHost(MacOsHostOptions options) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     }
     state_ = std::make_unique<State>(std::move(options));
-    state_->root.view = [[KovarFlippedView alloc] initWithFrame:NSZeroRect];
+    state_->root.view = [[KovarInputRoot alloc] initWithFrame:NSZeroRect];
     state_->root.view.wantsLayer = YES;
 }
 
@@ -888,6 +1037,37 @@ void MacOsNativeHost::attach_to_view(void* parent_view) {
     const LayerTransaction transaction;
     for (const auto& entry : state_->nodes) entry.second.apply_transform();
     state_->refresh_text_input_geometry();
+}
+
+bool bind_input(MacOsNativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
+    require_main_thread();
+    auto* root = (__bridge KovarInputRoot*)host.native_view();
+    root->inputScene = std::move(scene);
+    if (root->inputScene.expired() || root->monitor) return true;
+    __weak KovarInputRoot* weak = root;
+    constexpr auto mask = NSEventMaskKeyDown | NSEventMaskMouseMoved | NSEventMaskMouseEntered |
+        NSEventMaskMouseExited | NSEventMaskScrollWheel | NSEventMaskLeftMouseDown |
+        NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDown |
+        NSEventMaskRightMouseUp | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDown |
+        NSEventMaskOtherMouseUp | NSEventMaskOtherMouseDragged;
+    root->monitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent*(NSEvent* event) {
+        auto* active = weak;
+        try { return active ? [active routeInput:event] : event; }
+        catch (...) { return event; }
+    }];
+    root->resignObserver = [NSNotificationCenter.defaultCenter
+        addObserverForName:NSWindowDidResignKeyNotification object:nil queue:nil
+        usingBlock:^(NSNotification* note) {
+            auto* active = weak;
+            if (!active || note.object != active.window) return;
+            if (const auto bound = active->inputScene.lock(); bound && bound->has_pointer_capture()) {
+                try {
+                    bound->pointer_event({ui::PointerKind::Cancel, static_cast<float>(active->lastPoint.x),
+                                          static_cast<float>(active->lastPoint.y)});
+                } catch (...) {}
+            }
+        }];
+    return root->monitor != nil;
 }
 
 bool MacOsNativeHost::bind_text_input(NodeId id, std::shared_ptr<const ui::TextInputClient> client) {

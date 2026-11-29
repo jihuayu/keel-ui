@@ -8,15 +8,34 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <variant>
+
+namespace kovar::ui_host {
+class MacOsNativeHost;
+class Win32NativeHost;
+class Gtk4NativeHost;
+}
 
 namespace kovar::ui {
 
 using view_backend::Literal;
 using view_backend::PropertyId;
 using view_backend::ViewHirUnit;
+using view_backend::ContextMenuEvent;
+using view_backend::Key;
+using view_backend::KeyEvent;
+using view_backend::ModMask;
+using view_backend::PhysicalKey;
+using view_backend::PointerButton;
+using view_backend::PointerEvent;
+using view_backend::PointerKind;
+using view_backend::WheelEvent;
+using view_backend::WheelPhase;
 
 class SimWindow;
 using SignalId = uint32_t;
+using InputEvent = std::variant<KeyEvent, PointerEvent, WheelEvent, ContextMenuEvent>;
+using InputHandler = std::function<bool(SimWindow&, NodeId, const InputEvent&)>;
 
 // The mounted surface owns the document, selection and rendering of preedit.
 // All offsets are half-open UTF-16 code units. Geometry is in logical units
@@ -100,6 +119,8 @@ struct HirHostBindings {
     std::function<std::vector<uint64_t>(HirLocation, uint32_t count)> item_keys;
     std::function<Accessibility(HirLocation)> accessibility;
     std::array<std::optional<uint32_t>, 3> event_ids{}; // Click, Input, Scroll
+    std::function<bool(SimWindow&, const view_backend::CallbackImport&, NodeId,
+                       const InputEvent&)> dispatch_input;
 };
 
 // UI-thread timer queue with explicit virtual time. Driver operations never
@@ -175,6 +196,20 @@ public:
     void input_text(NodeId id, std::string_view text);
     void scroll_node(NodeId id, float dx, float dy);
 
+    // Rich events bubble from the hit/focused node until consumed.
+    // Pointer positions are logical host coordinates relative to the content origin.
+    void on_input_event(NodeId id, InputHandler handler);
+    bool focus_input(NodeId id);
+    [[nodiscard]] NodeId hit_test(float x, float y) const;
+    [[nodiscard]] bool has_pointer_capture() const;
+    bool key_event(KeyEvent event);
+    // Native hosts pass false to let the OS own text translation and IME.
+    bool key_event(KeyEvent event, bool text_fallback);
+    bool pointer_event(PointerEvent event);
+    bool wheel_event(float x, float y, WheelEvent event);
+    bool context_menu(float x, float y);
+    bool context_menu();
+
     // An empty binding detaches the client. Focus is explicitly driven by the
     // simulator and is independent of any virtual agent focus.
     void bind_text_input(NodeId id, std::shared_ptr<const TextInputClient> client);
@@ -244,3 +279,13 @@ private:
 void write_trace(std::ostream& out, const SimWindow& sim);
 
 } // namespace kovar::ui
+
+namespace kovar::ui_host {
+
+// Bind a mounted scene to the host on its UI thread. On Win32 and GTK the
+// native window must already exist. An empty pointer clears the binding.
+bool bind_input(MacOsNativeHost& host, std::weak_ptr<ui::SimWindow> scene);
+bool bind_input(Win32NativeHost& host, std::weak_ptr<ui::SimWindow> scene);
+bool bind_input(Gtk4NativeHost& host, std::weak_ptr<ui::SimWindow> scene);
+
+} // namespace kovar::ui_host

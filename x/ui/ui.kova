@@ -8,6 +8,7 @@ import reactive
 import style
 import platform
 import props
+import events
 import shader
 
 @annotation(targets: [.fn])
@@ -38,6 +39,10 @@ pub struct UiNode {
     pub linux: Option[LinuxProps] = None,
     pub web: Option[WebProps] = None,
     pub on_click: Option[fn() -> void] = None,
+    pub on_key: Option[fn(KeyEvent) -> bool] = None,
+    pub on_pointer: Option[fn(PointerEvent) -> bool] = None,
+    pub on_wheel: Option[fn(WheelEvent) -> bool] = None,
+    pub on_context_menu: Option[fn(f32, f32) -> bool] = None,
     pub on_click_ctx: Option[fn(WriteCtx) -> void] = None,
     pub on_input: Option[fn(String) -> void] = None,
     pub owner: Option[OwnerHandle] = None,
@@ -242,6 +247,10 @@ pub fn View(props: ViewProps) -> UiNode {
         linux: props.linux,
         web: props.web,
         on_click: props.on_click,
+        on_key: props.on_key,
+        on_pointer: props.on_pointer,
+        on_wheel: props.on_wheel,
+        on_context_menu: props.on_context_menu,
         children: copy_children(props.children),
     }
 }
@@ -260,6 +269,10 @@ pub fn Column(props: ColumnProps) -> UiNode {
         linux: props.linux,
         web: props.web,
         on_click: props.on_click,
+        on_key: props.on_key,
+        on_pointer: props.on_pointer,
+        on_wheel: props.on_wheel,
+        on_context_menu: props.on_context_menu,
         children: copy_children(props.children),
     }
 }
@@ -278,6 +291,10 @@ pub fn Row(props: RowProps) -> UiNode {
         linux: props.linux,
         web: props.web,
         on_click: props.on_click,
+        on_key: props.on_key,
+        on_pointer: props.on_pointer,
+        on_wheel: props.on_wheel,
+        on_context_menu: props.on_context_menu,
         children: copy_children(props.children),
     }
 }
@@ -294,6 +311,10 @@ pub fn Container(props: ContainerProps) -> UiNode {
         linux: props.linux,
         web: props.web,
         on_click: props.on_click,
+        on_key: props.on_key,
+        on_pointer: props.on_pointer,
+        on_wheel: props.on_wheel,
+        on_context_menu: props.on_context_menu,
         on_click_ctx: props.on_click_ctx,
         children: copy_children(props.children),
     }
@@ -311,6 +332,10 @@ pub fn Text(props: TextProps) -> UiNode {
         linux: props.linux,
         web: props.web,
         on_click: props.on_click,
+        on_key: props.on_key,
+        on_pointer: props.on_pointer,
+        on_wheel: props.on_wheel,
+        on_context_menu: props.on_context_menu,
         text: Some(props.text),
         font: props.font,
         color: props.color,
@@ -329,6 +354,10 @@ pub fn Image(props: ImageProps) -> UiNode {
         linux: props.linux,
         web: props.web,
         on_click: props.on_click,
+        on_key: props.on_key,
+        on_pointer: props.on_pointer,
+        on_wheel: props.on_wheel,
+        on_context_menu: props.on_context_menu,
         src: Some(props.src),
         alt: props.alt,
     }
@@ -346,6 +375,10 @@ pub fn Scroll(props: ScrollProps) -> UiNode {
         linux: props.linux,
         web: props.web,
         on_click: props.on_click,
+        on_key: props.on_key,
+        on_pointer: props.on_pointer,
+        on_wheel: props.on_wheel,
+        on_context_menu: props.on_context_menu,
         scroll_x: props.scroll_x,
         scroll_y: props.scroll_y,
         children: copy_children(props.children),
@@ -364,6 +397,10 @@ pub fn VirtualList[T, K: ListKey](props: VirtualListProps[T, K]) -> UiNode {
         linux: props.linux,
         web: props.web,
         on_click: props.on_click,
+        on_key: props.on_key,
+        on_pointer: props.on_pointer,
+        on_wheel: props.on_wheel,
+        on_context_menu: props.on_context_menu,
         control: UiControl.Keyed(list_rows[T, K](
             props.items, props.key, props.render_row, props.row_height, props.overscan,
         )),
@@ -382,6 +419,10 @@ pub fn Input(props: InputProps) -> UiNode {
         linux: props.linux,
         web: props.web,
         on_click: props.on_click,
+        on_key: props.on_key,
+        on_pointer: props.on_pointer,
+        on_wheel: props.on_wheel,
+        on_context_menu: props.on_context_menu,
         value: Some(props.value),
         placeholder: props.placeholder,
         on_input: props.on_input,
@@ -400,6 +441,10 @@ pub fn Canvas(props: CanvasProps) -> UiNode {
         linux: props.linux,
         web: props.web,
         on_click: props.on_click,
+        on_key: props.on_key,
+        on_pointer: props.on_pointer,
+        on_wheel: props.on_wheel,
+        on_context_menu: props.on_context_menu,
     }
 }
 
@@ -415,6 +460,10 @@ pub fn Overlay(props: OverlayProps) -> UiNode {
         linux: props.linux,
         web: props.web,
         on_click: props.on_click,
+        on_key: props.on_key,
+        on_pointer: props.on_pointer,
+        on_wheel: props.on_wheel,
+        on_context_menu: props.on_context_menu,
         children: copy_children(props.children),
     }
 }

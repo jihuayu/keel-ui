@@ -216,6 +216,221 @@ void enable_per_monitor_dpi_awareness() noexcept {
 }
 #endif
 
+#ifdef _WIN32
+constexpr wchar_t kRichInputProperty[] = L"Kovar.RichInput";
+
+ui::ModMask input_modifiers() {
+    using kovar::view_backend::Modifier;
+    return ((GetKeyState(VK_SHIFT) < 0) ? Modifier::Shift : 0) |
+           ((GetKeyState(VK_CONTROL) < 0) ? Modifier::Control : 0) |
+           ((GetKeyState(VK_MENU) < 0) ? Modifier::Alt : 0) |
+           ((GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0) ? Modifier::Meta : 0) |
+           ((GetKeyState(VK_CAPITAL) & 1) ? Modifier::CapsLock : 0);
+}
+
+ui::PhysicalKey physical_key(LPARAM flags) {
+    // Set-1 make codes and their E0 variants, expressed as HID usages.
+    const auto scan = (flags >> 16) & 0x7f;
+    if (flags & (1L << 24)) {
+        switch (scan) {
+        case 0x1c: return ui::PhysicalKey::NumpadEnter;
+        case 0x1d: return ui::PhysicalKey::ControlRight;
+        case 0x35: return ui::PhysicalKey::NumpadDivide;
+        case 0x37: return ui::PhysicalKey::PrintScreen;
+        case 0x38: return ui::PhysicalKey::AltRight;
+        case 0x47: return ui::PhysicalKey::Home;
+        case 0x48: return ui::PhysicalKey::ArrowUp;
+        case 0x49: return ui::PhysicalKey::PageUp;
+        case 0x4b: return ui::PhysicalKey::ArrowLeft;
+        case 0x4d: return ui::PhysicalKey::ArrowRight;
+        case 0x4f: return ui::PhysicalKey::End;
+        case 0x50: return ui::PhysicalKey::ArrowDown;
+        case 0x51: return ui::PhysicalKey::PageDown;
+        case 0x52: return ui::PhysicalKey::Insert;
+        case 0x53: return ui::PhysicalKey::Delete;
+        case 0x5b: return ui::PhysicalKey::MetaLeft;
+        case 0x5c: return ui::PhysicalKey::MetaRight;
+        case 0x5d: return ui::PhysicalKey::ContextMenu;
+        default: return ui::PhysicalKey::Unknown;
+        }
+    }
+    constexpr uint8_t usages[] = {
+        0,41,30,31,32,33,34,35,36,37,38,39,45,46,42,43,
+        20,26,8,21,23,28,24,12,18,19,47,48,40,224,4,22,
+        7,9,10,11,13,14,15,51,52,53,225,49,29,27,6,25,
+        5,17,16,54,55,56,229,85,226,44,57,58,59,60,61,62,
+        63,64,65,66,67,83,71,95,96,97,86,92,93,94,87,89,
+        90,91,98,99,0,0,100,68,69,
+    };
+    return scan < std::size(usages) ? static_cast<ui::PhysicalKey>(usages[scan]) : ui::PhysicalKey::Unknown;
+}
+
+ui::Key logical_key(WPARAM key, LPARAM flags) {
+    using enum ui::Key;
+    switch (key) {
+    case VK_RETURN: return Enter;
+    case VK_TAB: return Tab;
+    case VK_ESCAPE: return Escape;
+    case VK_BACK: return Backspace;
+    case VK_DELETE: return Delete;
+    case VK_INSERT: return Insert;
+    case VK_HOME: return Home;
+    case VK_END: return End;
+    case VK_PRIOR: return PageUp;
+    case VK_NEXT: return PageDown;
+    case VK_LEFT: return ArrowLeft;
+    case VK_RIGHT: return ArrowRight;
+    case VK_UP: return ArrowUp;
+    case VK_DOWN: return ArrowDown;
+    case VK_SHIFT: return Shift;
+    case VK_CONTROL: return Control;
+    case VK_MENU: return Alt;
+    case VK_LWIN: case VK_RWIN: return Meta;
+    case VK_CAPITAL: return CapsLock;
+    default: break;
+    }
+    if (key >= VK_F1 && key <= VK_F12)
+        return static_cast<ui::Key>(static_cast<uint32_t>(F1) + key - VK_F1);
+    BYTE state[256]{};
+    if (!GetKeyboardState(state)) return Unknown;
+    if (!(state[VK_RMENU] & 0x80)) {
+        state[VK_MENU] = 0;
+        state[VK_CONTROL] = 0;
+    }
+    wchar_t text[8]{};
+    // Flag 4 keeps keyboard/dead-key state available for TranslateMessage.
+    const int count = ToUnicodeEx(static_cast<UINT>(key), (flags >> 16) & 0xff,
+        state, text, static_cast<int>(std::size(text)), 4, GetKeyboardLayout(0));
+    if (!count || text[0] < 0x20) return Unknown;
+    uint32_t scalar = text[0];
+    if (count >= 2 && scalar >= 0xd800 && scalar <= 0xdbff && text[1] >= 0xdc00 && text[1] <= 0xdfff)
+        scalar = 0x10000 + ((scalar - 0xd800) << 10) + (text[1] - 0xdc00);
+    return static_cast<ui::Key>(scalar);
+}
+
+struct WinRichInput {
+    std::weak_ptr<ui::SimWindow> scene;
+    POINT point{};
+    POINT last_click{};
+    DWORD click_time = 0;
+    ui::PointerButton click_button = ui::PointerButton::None;
+    uint8_t clicks = 0;
+    bool tracking = false;
+    uint32_t consumed_scan = 0;
+
+    bool key(ui::SimWindow& target, WPARAM value, LPARAM flags, uint64_t time) {
+        return target.key_event({logical_key(value, flags), physical_key(flags), input_modifiers(),
+                                 (flags & (1L << 30)) != 0, time}, false);
+    }
+
+    std::optional<LRESULT> event(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
+                                 float scale, bool pretranslated) {
+        const auto target = scene.lock();
+        if (!target) return {};
+        const auto mods = input_modifiers();
+        const auto time = static_cast<DWORD>(GetMessageTime());
+        const auto scan = static_cast<uint32_t>((lparam >> 16) & 0x1ff);
+        if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
+            consumed_scan = 0;
+            if (!pretranslated && key(*target, wparam, lparam, time)) {
+                consumed_scan = scan;
+                return 0;
+            }
+            return {};
+        }
+        if (message == WM_CHAR || message == WM_SYSCHAR || message == WM_DEADCHAR || message == WM_SYSDEADCHAR)
+            return consumed_scan && consumed_scan == scan ? std::optional<LRESULT>{0} : std::nullopt;
+
+        using enum ui::PointerKind;
+        using Button = ui::PointerButton;
+        ui::PointerKind kind = Move;
+        Button button = Button::None;
+        switch (message) {
+        case WM_MOUSEMOVE: {
+            if (!tracking) {
+                TRACKMOUSEEVENT request{sizeof(TRACKMOUSEEVENT), TME_LEAVE, window, 0};
+                tracking = TrackMouseEvent(&request) != FALSE;
+            }
+            break;
+        }
+        case WM_MOUSELEAVE: kind = Leave; tracking = false; break;
+        case WM_CAPTURECHANGED: case WM_CANCELMODE: case WM_KILLFOCUS:
+            if (!target->has_pointer_capture()) return {};
+            kind = Cancel;
+            break;
+        case WM_LBUTTONDOWN: kind = Down; [[fallthrough]];
+        case WM_LBUTTONUP: button = Button::Primary; break;
+        case WM_RBUTTONDOWN: kind = Down; [[fallthrough]];
+        case WM_RBUTTONUP: button = Button::Secondary; break;
+        case WM_MBUTTONDOWN: kind = Down; [[fallthrough]];
+        case WM_MBUTTONUP: button = Button::Middle; break;
+        case WM_XBUTTONDOWN: kind = Down; [[fallthrough]];
+        case WM_XBUTTONUP: button = GET_XBUTTON_WPARAM(wparam) == XBUTTON1 ? Button::Back : Button::Forward; break;
+        case WM_CONTEXTMENU: case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: break;
+        default: return {};
+        }
+        if (message == WM_CONTEXTMENU && lparam == -1)
+            return target->context_menu() ? std::optional<LRESULT>{0} : std::nullopt;
+        if (kind != Leave && kind != Cancel) {
+            point = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            if (message == WM_CONTEXTMENU || message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL)
+                ScreenToClient(window, &point);
+        }
+        const auto x = point.x / scale;
+        const auto y = point.y / scale;
+        if (message == WM_CONTEXTMENU)
+            return target->context_menu(x, y) ? std::optional<LRESULT>{0} : std::nullopt;
+        if (message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) {
+            const auto delta = GET_WHEEL_DELTA_WPARAM(wparam) / float(WHEEL_DELTA);
+            return target->wheel_event(x, y, {message == WM_MOUSEHWHEEL ? delta : 0,
+                message == WM_MOUSEWHEEL ? -delta : 0, false, ui::WheelPhase::None, mods})
+                ? std::optional<LRESULT>{0} : std::nullopt;
+        }
+        if (kind == Down) {
+            const bool consecutive = click_button == button && time - click_time <= GetDoubleClickTime() &&
+                std::abs(point.x - last_click.x) <= GetSystemMetrics(SM_CXDOUBLECLK) / 2 &&
+                std::abs(point.y - last_click.y) <= GetSystemMetrics(SM_CYDOUBLECLK) / 2;
+            clicks = consecutive ? static_cast<uint8_t>(std::min(255, clicks + 1)) : 1;
+            click_button = button;
+            click_time = time;
+            last_click = point;
+        }
+        const uint8_t count = (kind == Down || kind == Up) && click_button == button ? clicks : 0;
+        const bool handled = target->pointer_event({kind, x, y, button, count, mods, time});
+        if (kind == Down && target->has_pointer_capture() && IsWindow(window)) SetCapture(window);
+        if (!target->has_pointer_capture() && GetCapture() == window) ReleaseCapture();
+        if (handled && message == WM_RBUTTONUP) {
+            target->context_menu(x, y);
+            return 0;
+        }
+        return handled ? std::optional<LRESULT>{message == WM_XBUTTONDOWN || message == WM_XBUTTONUP} : std::nullopt;
+    }
+};
+
+using WinInputBinding = std::shared_ptr<WinRichInput>;
+WinInputBinding win_input(HWND window) {
+    auto* binding = static_cast<WinInputBinding*>(GetPropW(window, kRichInputProperty));
+    return binding ? *binding : nullptr;
+}
+
+thread_local const MSG* translated_key = nullptr;
+void dispatch_native_message(const MSG& message) {
+    const auto input = win_input(message.hwnd);
+    const auto scene = input ? input->scene.lock() : nullptr;
+    const bool rich_key = scene && (message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN);
+    if (rich_key) {
+        try {
+            input->consumed_scan = 0;
+            if (input->key(*scene, message.wParam, message.lParam, message.time)) return;
+        } catch (...) {}
+    }
+    TranslateMessage(&message);
+    const auto* previous = std::exchange(translated_key, rich_key ? &message : nullptr);
+    DispatchMessageW(&message);
+    translated_key = previous;
+}
+#endif
+
 } // namespace
 
 #ifdef _WIN32
@@ -1497,6 +1712,15 @@ struct Win32NativeHost::Impl {
     LRESULT handle_window_message(HWND window, UINT message,
                                   WPARAM wparam, LPARAM lparam) {
         try {
+            if (!confirmation) {
+                if (const auto input = win_input(window)) {
+                    const bool translated = translated_key && translated_key->hwnd == window &&
+                        translated_key->message == message && translated_key->wParam == wparam &&
+                        translated_key->lParam == lparam;
+                    if (auto result = input->event(window, message, wparam, lparam, dpi / 96.0f, translated))
+                        return *result;
+                }
+            }
             if (auto result = text_input_message(window, message, wparam, lparam)) return *result;
         } catch (...) {
             return DefWindowProcW(window, message, wparam, lparam);
@@ -1593,6 +1817,7 @@ struct Win32NativeHost::Impl {
             if (options.window_mode == Win32WindowMode::Interactive) PostQuitMessage(0);
             return 0;
         case WM_NCDESTROY: {
+            delete static_cast<WinInputBinding*>(RemovePropW(window, kRichInputProperty));
             const LRESULT result = DefWindowProcW(window, message, wparam, lparam);
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
             if (hwnd == window) hwnd = nullptr;
@@ -1763,8 +1988,7 @@ struct Win32NativeHost::Impl {
                 PostQuitMessage(static_cast<int>(message.wParam));
                 return Cancel;
             }
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
+            dispatch_native_message(message);
         }
         return cancel.stop_requested() ? Cancel : Deny;
     }
@@ -2554,6 +2778,27 @@ bool Win32NativeHost::bind_native_editor(NodeId id, void* editor, void* tsf_cont
 #endif
 }
 
+bool bind_input(Win32NativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
+#ifdef _WIN32
+    const auto window = static_cast<HWND>(host.native_window_handle());
+    if (!window || GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId()) return false;
+    if (const auto input = win_input(window)) {
+        input->scene = std::move(scene);
+        return true;
+    }
+    if (scene.expired()) return true;
+    auto binding = std::make_unique<WinInputBinding>(std::make_shared<WinRichInput>());
+    (*binding)->scene = std::move(scene);
+    if (!SetPropW(window, kRichInputProperty, binding.get())) return false;
+    binding.release();
+    return true;
+#else
+    (void)host;
+    (void)scene;
+    return false;
+#endif
+}
+
 bool Win32NativeHost::bind_text_input(NodeId id, std::shared_ptr<const ui::TextInputClient> client) {
     const auto* surface = node(id);
     if (!surface || (surface->primitive != PrimitiveKind::Canvas && surface->primitive != PrimitiveKind::View) ||
@@ -2771,15 +3016,13 @@ int Win32NativeHost::pump_messages(bool block) {
     if (block) {
         const BOOL result = GetMessageW(&message, nullptr, 0, 0);
         if (result <= 0) return result == 0 ? 0 : -1;
-        TranslateMessage(&message);
-        DispatchMessageW(&message);
+        dispatch_native_message(message);
         return 1;
     }
     int count = 0;
     while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
         if (message.message == WM_QUIT) break;
-        TranslateMessage(&message);
-        DispatchMessageW(&message);
+        dispatch_native_message(message);
         ++count;
     }
     return count;

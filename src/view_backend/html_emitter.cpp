@@ -1622,6 +1622,7 @@ std::vector<SsrEventBinding> ssr_builtin_events(const ViewHirUnit& unit,
                 switch (static_cast<BuiltinEventId>(event.event_id)) {
                 case BuiltinEventId::Click: descriptors.push_back({slot, event.event_id, 0, "click", {}}); break;
                 case BuiltinEventId::Input: descriptors.push_back({slot, event.event_id, 0, "input", {}}); break;
+                default: break;
                 }
             }
         }
