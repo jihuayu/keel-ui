@@ -215,6 +215,7 @@ add_library(kovar_ui STATIC
     src/ui/offscreen_canvas.cpp
     src/ui/prepared_text.cpp
     src/ui/shader_view.cpp
+    src/ui/spring_animator.cpp
     src/ui/sim_window.cpp)
 target_link_libraries(kovar_ui PUBLIC kovar_view_backend
     PRIVATE kovar_obs ICU::uc ICU::i18n Threads::Threads PkgConfig::KOVAR_CANVAS PkgConfig::KOVAR_WEBP)
