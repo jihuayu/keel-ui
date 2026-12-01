@@ -26,6 +26,7 @@ set(KOVAR_UI_SIM_CASE_RESULTS "${PROJECT_BINARY_DIR}/.kovar-cache/sim-case-resul
 set(KOVAR_UI_SIM_EVIDENCE "${PROJECT_BINARY_DIR}/.kovar-cache/ui-evidence.jsonl")
 
 kovar_ui_test(kovar_ui_layout_parity_tests test_layout_parity.cpp kovar_ui)
+kovar_ui_test(kovar_ui_motion_tests test_ui_motion.cpp kovar_ui)
 kovar_ui_test(test_ui_host_android test_ui_host_android.cpp kovar_ui_host_android)
 
 kovar_ui_test(kovar_ui_conformance_tests test_ui_conformance.cpp kovar_ui_conformance)
@@ -239,6 +240,10 @@ set_tests_properties(kovar_ui_fmt_lint_tests PROPERTIES WORKING_DIRECTORY "${PRO
     add_test(NAME kovar_stage1_ui_behaviors_base COMMAND "${KOVAR_UI_KOVAR_BIN}" run
         "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_behaviors_base.kova")
     set_tests_properties(kovar_stage1_ui_behaviors_base PROPERTIES
+        TIMEOUT 60 ENVIRONMENT "KOVAR_CACHE_DIR=${PROJECT_BINARY_DIR}/.kovar-cache")
+    add_test(NAME kovar_stage1_ui_motion_spring COMMAND "${KOVAR_UI_KOVAR_BIN}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_motion_spring.kova")
+    set_tests_properties(kovar_stage1_ui_motion_spring PROPERTIES
         TIMEOUT 60 ENVIRONMENT "KOVAR_CACHE_DIR=${PROJECT_BINARY_DIR}/.kovar-cache")
     add_test(NAME kovar_showcase_app COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/test_showcase.py" "$<TARGET_FILE:kovar-ui>"
